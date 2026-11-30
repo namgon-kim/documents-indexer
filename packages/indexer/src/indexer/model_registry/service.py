@@ -76,6 +76,14 @@ def effective_availability(model: RegisteredModel, provider: ModelProvider | Non
     return model.availability
 
 
+def model_misconfigured(model: RegisteredModel) -> bool:
+    """The stored availability is a failed validation of the model itself (its settings), not of the
+    connection: the adapter marks those errors with `details.scope = model`."""
+    error = model.availability.error
+    return (model.availability.state == "misconfigured" and error is not None
+            and (error.details or {}).get("scope") == "model")
+
+
 def meets_task(model: RegisteredModel, task_type: TaskType) -> bool:
     types, capabilities = TASK_MODEL_REQUIREMENTS[task_type]
     return model.model_type in types and capabilities <= set(model.capabilities)
@@ -249,27 +257,38 @@ class ModelRegistryService:
         return self.catalog.validate(provider, secret, model)
 
     def _record(self, model: RegisteredModel, provider: ModelProvider, outcome: ValidationOutcome,
-                now: datetime) -> RegisteredModel:
-        update: dict = {"availability": availability("ready", now) if outcome.ok
-                        else availability("misconfigured", now, outcome.error)}
+                now: datetime) -> RegisteredModel | None:
+        """Store the validation result on the model and connection it checked. Only the validation fields
+        (`availability`, confirmed `capabilities`) are written, and only while the model still exists with the
+        version and `enabled` read before the call and its connection is unchanged; otherwise the result is
+        discarded (None) so it cannot re-enable, resurrect or overwrite a concurrent change."""
+        result = availability("ready", now) if outcome.ok else availability("misconfigured", now, outcome.error)
+        capabilities = None
         if outcome.ok and outcome.capabilities is not None:
             confirmed = [item for item in model.capabilities if item in outcome.capabilities]
             if confirmed != list(model.capabilities):
-                update["capabilities"] = confirmed
-        changed = model.model_copy(update=update)
-        if effective_availability(changed, provider, self.catalog.spec(provider.provider_kind)).state == "disabled":
-            changed = changed.model_copy(update={"availability": availability("disabled", now)})
-        return self.store.put_model(changed)
+                capabilities = confirmed
+        spec = self.catalog.spec(provider.provider_kind)
+        if effective_availability(model.model_copy(update={"availability": result}), provider,
+                                  spec).state == "disabled":
+            result = availability("disabled", now)
+        return self.store.record_validation(model, provider, result, capabilities)
 
     def validate_provider(self, provider_id: ProviderId) -> ValidationOutcome:
-        """Connection check; every model of the connection gets the result as its availability."""
+        """Connection check; the models of the connection get the result as their availability. A model's own
+        misconfiguration (a failed `validate_model`, `details.scope = model`) is not a connection result: the
+        connection check neither sets nor clears it, only `validate_model` does."""
         provider = self._provider(provider_id)
+        models = self._provider_models(provider_id)
         outcome, now = self._validate(provider, None), self.clock()
-        for model in self._provider_models(provider_id):
-            self._record(model, provider, outcome, now)
+        for model in models:
+            if not model_misconfigured(model):
+                self._record(model, provider, outcome, now)
         return outcome
 
     def validate_model(self, model_id: ModelId) -> ValidationOutcome:
+        """Validate the model and its connection. The outcome is returned even when a concurrent change made
+        it stale and it was not stored (see `_record`)."""
         model = self._model(model_id)
         provider = self._provider(model.provider_id)
         outcome = self._validate(provider, model)

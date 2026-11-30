@@ -7,7 +7,7 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import httpx
 
@@ -41,11 +41,26 @@ class CircuitBreaker:
                 return True
             return state.trial
 
-    def begin(self, key: str) -> None:
+    def acquire(self, key: str) -> Literal["refused", "call", "trial"]:
+        """Permission for one call, taken atomically: `call` while closed, `trial` for the single half-open
+        call after the cooldown, `refused` while open or while another trial runs. A `trial` must end with
+        `success`, `failure` or `release` (the gateway does this in `finally`)."""
         with self._lock:
             state = self._states.get(key)
-            if state is not None and state.opened_at is not None:
-                state.trial = True
+            if state is None or state.opened_at is None:
+                return "call"
+            if self.clock() - state.opened_at < self.cooldown_seconds or state.trial:
+                return "refused"
+            state.trial = True
+            return "trial"
+
+    def release(self, key: str) -> None:
+        """End a trial without a verdict (an error that says nothing about the provider): the breaker stays
+        open and the next call after the cooldown may try again."""
+        with self._lock:
+            state = self._states.get(key)
+            if state is not None:
+                state.trial = False
 
     def success(self, key: str) -> None:
         with self._lock:

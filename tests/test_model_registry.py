@@ -2,6 +2,7 @@
 import json
 import logging
 
+import httpx
 import pytest
 from indexer.contract.model_refs import ModelRef, TaskType
 from indexer.model_registry.errors import ModelError
@@ -11,10 +12,12 @@ from indexer.model_registry.secrets import (
     Secret,
     SecretUnavailable,
 )
-from indexer.model_registry.service import NoExternalReferences
+from indexer.model_registry.service import ModelRegistryService, NoExternalReferences
 
+from tests.support.contract_suite import implementations
 from tests.support.models import SECRET, make_world, model, provider
 from tests.support.store_data import ADMIN
+from tests.support.stores import memory_stores, postgres_stores
 
 
 @pytest.fixture
@@ -169,3 +172,71 @@ def test_1_10_delete_refused_while_referenced(world):
     with pytest.raises(ModelError) as caught:
         world.service.delete_model("s1")
     assert caught.value.code == "MODEL_NOT_FOUND"
+
+
+# Review fixes R12, R14 ------------------------------------------------------------------------------------
+
+stores = implementations(memory=memory_stores, postgres=postgres_stores)
+
+
+def _service_on(stores, world) -> ModelRegistryService:
+    return ModelRegistryService(stores.registry, world.adapters, world.service.secrets,
+                                secret_writer=world.service.secret_writer, clock=world.clock.now)
+
+
+@pytest.mark.parametrize("change", ["disable", "delete", "settings", "provider_disable"])
+def test_1_10_validation_does_not_overwrite_a_concurrent_change(stores, world, change):
+    """R12: a validation result is stored only on the model and connection it checked."""
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"), credential=SECRET)
+    service.put_model(model("m1"))
+
+    def handler(request):
+        if change == "disable":
+            service.set_model_enabled("m1", False)
+        elif change == "delete":
+            service.delete_model("m1")
+        elif change == "settings":
+            service.put_model(model("m1", provider_model_name="m1-new"))
+        else:
+            service.set_provider_enabled("ext", False)
+        return httpx.Response(200, json={"data": []})
+    world.adapters.client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert service.validate_model("m1").ok
+    current = stores.registry.get_model("m1")
+    if change == "delete":
+        assert current is None
+    elif change == "settings":
+        assert current.model_version == 2 and current.availability.checked_at is None
+    else:
+        assert current.availability.state == "disabled" and current.availability.checked_at is None
+        assert current.enabled is (change != "disable")
+
+
+def test_1_10_provider_validation_keeps_a_models_own_misconfiguration(stores, world):
+    """R14: the connection check neither clears nor sets a model's own settings failure."""
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"), credential=SECRET)
+    service.put_model(model("good"))
+    service.put_model(model("bad", model_type="embedding", settings={
+        "document_model": "doc", "query_model": "query", "dimension_count": 0, "max_input_bytes": 3800,
+        "batch_size": 8}))
+    world.http.responses["/models"] = [(200, {"data": []})]
+    outcome = service.validate_model("bad")
+    assert not outcome.ok and outcome.error.details["scope"] == "model"
+    assert service.validate_provider("ext").ok
+    bad, good = stores.registry.get_model("bad"), stores.registry.get_model("good")
+    assert bad.availability.state == "misconfigured" and bad.availability.error.details["scope"] == "model"
+    assert good.availability.state == "ready" and good.availability.checked_at == world.clock.now()
+    world.http.responses["/models"] = [(401, {})]
+    assert not service.validate_provider("ext").ok  # a connection failure is recorded on the others only
+    assert stores.registry.get_model("bad").availability == bad.availability
+    assert stores.registry.get_model("good").availability.state == "misconfigured"
+    world.http.responses["/models"] = [(200, {"data": []})]
+    assert service.validate_provider("ext").ok
+    assert stores.registry.get_model("good").availability.state == "ready"
+    service.put_model(model("bad", model_type="embedding", settings={
+        "document_model": "doc", "query_model": "query", "dimension_count": 3, "max_input_bytes": 3800,
+        "batch_size": 8}))
+    assert service.validate_model("bad").ok  # only the model's own validation clears it
+    assert stores.registry.get_model("bad").availability.state == "ready"

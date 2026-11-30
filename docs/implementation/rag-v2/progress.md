@@ -103,3 +103,17 @@
 - 삭제(24개 파일): 구버전 API·수집·색인 게시·채팅·진단·평가·이슈 재현 테스트(`test_chat`, `test_index_publication`, `test_ingestion_search_flow`, `test_ingestion_graph`, `test_page_quality`, `test_xlsx_structure`, `test_parser_profiles`, `test_server_settings`, `test_shutdown` 등). 새 구조는 이 경로를 쓰지 않으며, 필요한 동작은 해당 기능을 새로 만들 때 새 테스트로 작성.
 - 유지: 새 코드 테스트, 재사용 대상 말단 로직 회귀(`test_native_documents`, `test_office_inspection`, `test_chunking_regressions`, `test_xlsx_accuracy`, `test_xlsx_ranking_policy`, `test_search_engine`, `test_new_adapters`, `test_parser_contract`, `test_paddle_vl`, `test_answer_audit`, `test_visual_relations`, `test_table_expansion`, `test_pdf_page_expansion`, `test_embedding_quality`).
 - 결과: 846 통과, 101 건너뜀(PostgreSQL 미설정), 약 11초(이전 약 30초).
+
+### 리뷰 반영: R06–R15 (게이트웨이·등록·보안 판별·실행 이벤트)
+- R06 `model_gateway/gateway.py` `_verify_call`: 실제 호출 직전 입력의 원본 문서 정책을 다시 읽어 결합하고, 결정의 작업 유형과 연결 `data_location`을 확인한다. 외부 연결인데 현재 정책 또는 결정 당시 정책이 `denied`면 `EXTERNAL_PROCESSING_DISABLED`(`details.reason = call_policy_mismatch`). `store_document_policies`는 삭제 문서를 빼서 `denied`로 다룬다.
+- R07 `embed_with`: 공간별 `ValueError`(입력 한도·잘못된 벡터 응답)·`HTTPStatusError`(4xx)·기타 `httpx.HTTPError`를 계약 오류로 바꿔 그 공간만 미완료로 두고 다른 공간은 계속 호출한다.
+- R08 `security/service.py` `_reviewable`: 결정 경로는 삭제 문서를 저장소 쓰기 경계로 넘겨 `SECURITY_DECISION_STALE`, 판별 이력 조회는 삭제 문서를 `DOCUMENT_NOT_FOUND`로 막는다.
+- R09 `limits.CircuitBreaker.acquire`: 호출 허가를 잠금 안에서 한 번에 얻는다(`call`·`trial`·`refused`). 반개방 시험 호출은 하나뿐이고, 공급자와 무관한 예외로 끝나도 `finally`에서 `release`해 차단기가 계속 열려 있지 않는다(실패로 세지 않음).
+- R10 `store/runs`: 실행 중 이벤트의 호출자 `dedupe_key`가 저장소 예약 접두사 `final:`이면 `INVALID_REQUEST`.
+- R11 `SecurityService.assess(..., reassessment_id=)`: `from_step = assess_security` 재처리는 이미 판별한 내용도 현재 지침으로 다시 판별한다. 기록 ID를 (재판별 ID, 문서, 대상 키)에서 만들어 같은 재판별의 재개는 기록된 단위를 다시 호출하지 않는다.
+- R12 `ModelRegistryStore.record_validation`(메모리·PostgreSQL): 검증 결과는 읽었던 모델 버전·`enabled`와 연결 버전·`enabled`가 그대로일 때만 `availability`·확인된 `capabilities`만 갱신한다. 아니면 버린다(비활성화·삭제·설정 변경을 되돌리지 않음).
+- R13 결정 규칙 4 오류에 `details.causes`(후보별 실패 조건, `NO_TASK_DEFAULT`). `ModelGateway.request_only_restriction`은 요청 정책을 빼면 모델이 결정될 때만 참. `AssessorReply.request_only`가 참이고 요청 정책이 `denied`일 때만 미완료, 그 밖(미등록·전부 비활성·능력 부족·문서 정책)은 게이트웨이 오류로 실패 기록.
+- R14 모델 자체 설정 검증 실패는 `details.scope = model`. 연결 검증(`validate_provider`)은 이런 모델의 상태를 설정하거나 지우지 않는다.
+- R15 `assessment_target_key`: 항목을 (원본 범위 키, 근거 종류, 내용 해시)로 정렬해 해시한다. 순서만 다른 같은 항목은 임대·모델 호출 하나를 공유하고, 모델에 보내는 순서는 그대로다(미배포라 저장 키 이전 없음).
+- 테스트: `test_model_gateway`(R06·R07·R09·R13), `test_model_registry`·`test_store_registry`(R12·R14, 메모리·PostgreSQL), `test_security_service`(R08·R11·R13·R15), `test_store_runs`(R10).
+- 검증: DB 없이 868 통과·118 건너뜀, PostgreSQL 17 포함 984 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner`, 의도).

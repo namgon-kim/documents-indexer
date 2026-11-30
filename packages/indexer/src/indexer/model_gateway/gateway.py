@@ -9,7 +9,7 @@ Question-path input must already have passed access judgment and pre-delivery as
 the gateway only enforces the external-transfer policy of that input's source documents.
 """
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
 import httpx
@@ -74,6 +74,26 @@ class ModelGateway:
         return decide_all(call.task_type, policy=self.policy(call), view=self._view(), phase=call.phase,
                           request_selection=call.request_selection, document_selection=call.document_selection)
 
+    def request_only_restriction(self, call: ModelCall) -> bool:
+        """True when no model can be decided for `call` only because of its request policy: the decision
+        fails, and the same call under its source documents' policies alone (request policy `allowed`) has a
+        model. Security assessment uses this to keep a question's or direct read's restriction from being
+        recorded as the document's assessment failure (contract 1.10 rule 4, 3.13). Any other cause —
+        unregistered, disabled or unfit models, no default, the documents' own policy — gives False."""
+        try:
+            self.decide(call)
+            return False
+        except ModelError as error:
+            if error.code != "EXTERNAL_PROCESSING_DISABLED" or call.data_policy.external_transfer != "denied":
+                return False
+        documents_only = replace(call, data_policy=DataPolicy(external_transfer="allowed",
+                                                              policy_version=call.data_policy.policy_version))
+        try:
+            self.decide(documents_only)
+        except ModelError:
+            return False
+        return True
+
     def embedding_contract(self, decision: Decision) -> str:
         return embedding_contract(decision.provider, decision.model)
 
@@ -99,10 +119,27 @@ class ModelGateway:
                               model_id=model_ref.model_id, reason="embedding_contract_mismatch")
         return decision
 
+    def _verify_call(self, decision: Decision, call: ModelCall) -> None:
+        """Re-check, right before the call, that this input may go to the decided model (contract 1.7, 1.10
+        rule 2). The input's source documents and their current policies are read again (a deleted or missing
+        source counts as `denied`), so a decision made earlier or for another input cannot carry content whose
+        sources forbid external transfer to an external connection."""
+        if decision.task_type != call.task_type:
+            raise model_error("INVALID_REQUEST", "the decision was made for another task type",
+                              task_type=call.task_type.value)
+        current = self.policy(call)
+        if decision.provider.data_location == "external" and "denied" in (
+                current.external_transfer, decision.policy.external_transfer):
+            raise model_error("EXTERNAL_PROCESSING_DISABLED",
+                              "the data policy forbids sending this input to an external model",
+                              model_id=decision.model.model_id, reason="call_policy_mismatch")
+
     def run(self, decision: Decision, call: ModelCall, operation: Callable[[object], T]) -> GatewayResult[T]:
-        """Call the decided model. Throttling (429, timeout) is retried with backoff under the provider's cap;
-        a failure that remains counts for the circuit breaker and becomes `DEPENDENCY_UNAVAILABLE` or
-        `DEADLINE_EXCEEDED`. Other errors (rejected request, invalid response) reach the caller unchanged."""
+        """Call the decided model. The input's policy is checked again first (`_verify_call`). Throttling (429,
+        timeout) is retried with backoff under the provider's cap; a failure that remains counts for the
+        circuit breaker and becomes `DEPENDENCY_UNAVAILABLE` or `DEADLINE_EXCEEDED`. Other errors (rejected
+        request, invalid response) reach the caller unchanged and say nothing about the provider's health."""
+        self._verify_call(decision, call)
         try:
             secret = self.registry.credential(decision.provider)
         except SecretUnavailable:
@@ -110,7 +147,10 @@ class ModelGateway:
                               model_id=decision.model.model_id) from None
         adapter = self.adapters.create(decision.provider, decision.model, secret)
         key = decision.breaker_key
-        self.breaker.begin(key)
+        permit = self.breaker.acquire(key)
+        if permit == "refused":
+            raise model_error("DEPENDENCY_UNAVAILABLE", "model calls are failing; try again later",
+                              model_id=decision.model.model_id)
         try:
             value = self.limiter.run(decision.provider.provider_id, lambda: operation(adapter))
         except httpx.TimeoutException as error:
@@ -123,13 +163,17 @@ class ModelGateway:
                 self.breaker.failure(key)
                 raise model_error("DEPENDENCY_UNAVAILABLE", "the model provider failed",
                                   model_id=decision.model.model_id, status=status) from error
-            self.breaker.success(key)
+            self.breaker.success(key)  # the provider answered: the request itself was rejected
             raise
         except httpx.TransportError as error:
             self.breaker.failure(key)
             raise model_error("DEPENDENCY_UNAVAILABLE", "the model provider could not be reached",
                               model_id=decision.model.model_id) from error
-        self.breaker.success(key)
+        else:
+            self.breaker.success(key)
+        finally:
+            if permit == "trial":
+                self.breaker.release(key)  # no-op after a verdict; ends a trial an unexpected error left open
         usage = decision.usage()
         if self.usage_sink is not None:
             self.usage_sink(usage, call)
@@ -142,8 +186,9 @@ class ModelGateway:
 
     def embed_with(self, decisions: Sequence[Decision], call: ModelCall, texts: list[str], *, query: bool = False
                    ) -> dict[str, GatewayResult[list[list[float]]] | ModelError]:
-        """Rule 5 at search time: each space is called separately; a failed space is reported, never
-        replaced by another model or space. Keyed by `embedding_contract`."""
+        """Rule 5 at search time: each space is called separately; a failed space is reported as a contract
+        error and the other spaces still run, never replaced by another model or space. Keyed by
+        `embedding_contract`."""
         results: dict[str, GatewayResult | ModelError] = {}
         for decision in decisions:
             if decision.model.model_type != ModelType.EMBEDDING:
@@ -155,4 +200,15 @@ class ModelGateway:
                 results[space] = self.run(decision, call, lambda adapter: adapter.embed(texts, query=query))
             except ModelError as error:
                 results[space] = error
+            except httpx.HTTPStatusError as error:  # a rejected request (4xx other than 429)
+                results[space] = model_error("INVALID_REQUEST", "the embedding provider rejected the request",
+                                             model_id=decision.model.model_id, status=error.response.status_code)
+            except httpx.HTTPError:
+                results[space] = model_error("DEPENDENCY_UNAVAILABLE", "the embedding provider failed",
+                                             model_id=decision.model.model_id)
+            except ValueError:  # input over the space's limits, or a response that is not a valid vector set
+                results[space] = model_error("INVALID_REQUEST",
+                                             "the embedding space could not embed this input or returned an "
+                                             "invalid result", model_id=decision.model.model_id,
+                                             reason="embedding_rejected")
         return results

@@ -13,6 +13,7 @@ from indexer.store.runs.interface import (
     build_turn,
     check_finish,
     check_ledger,
+    check_live_dedupe_key,
     check_live_event,
     check_new_run,
     check_recovery_event,
@@ -172,6 +173,8 @@ class PostgresRunStore:
             run = require_run(self._run(row))
             if fencing_token is None:
                 dedupe_key = check_recovery_event(run, row["answer"], row["ledger_state_version"], event, data)
+            else:
+                check_live_dedupe_key(dedupe_key)
             existing = self._db.one(conn, "SELECT * FROM {runs}.events WHERE run_id = %s AND dedupe_key = %s",
                                     (run_id, dedupe_key)) if dedupe_key else None
             known = same_event(_event(existing) if existing else None, event, data)

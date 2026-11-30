@@ -1,7 +1,14 @@
 """Contract 1.10 / 4.5 ModelRegistryStore, on memory and PostgreSQL."""
 import pytest
 from indexer.contract.model_refs import ModelRef, TaskType
-from indexer.contract.model_registry import ModelProvider, ModelType, RegisteredModel, TaskModelDefault
+from indexer.contract.model_registry import (
+    ModelAvailability,
+    ModelCapability,
+    ModelProvider,
+    ModelType,
+    RegisteredModel,
+    TaskModelDefault,
+)
 from indexer.store.errors import StoreError
 
 from tests.support.contract_suite import implementations
@@ -112,3 +119,26 @@ def test_1_10_delete_refused_while_a_task_default_or_model_refers(stores):
     with pytest.raises(StoreError) as caught:
         stores.registry.delete_provider("p2")
     assert caught.value.code == "PROVIDER_NOT_FOUND"
+
+
+def test_1_10_validation_result_is_stored_only_on_what_it_read(stores):
+    """R12: `record_validation` writes availability/capabilities by compare-and-swap, never other fields."""
+    stores.registry.put_provider(provider())
+    read = stores.registry.put_model(model())
+    connection = stores.registry.get_provider("p1")
+    checked = {"state": "ready", "checked_at": TS}
+    stored = stores.registry.record_validation(read, connection, ModelAvailability.model_validate(checked),
+                                               [ModelCapability.TEXT_GENERATION])
+    assert stored.availability.checked_at == TS and stored.capabilities == ["text_generation"]
+    assert stored.model_version == 2 and stores.registry.get_model("m1") == stored
+    assert stores.registry.record_validation(read, connection, ModelAvailability.model_validate(checked)) is None
+    stores.registry.put_model(stored.model_copy(update={"enabled": False}))
+    assert stores.registry.record_validation(stored, connection, ModelAvailability.model_validate(checked)) is None
+    assert stores.registry.get_model("m1").enabled is False
+    disabled = stores.registry.get_model("m1")
+    stores.registry.put_provider(provider(base_url="https://other.example/v1"))
+    assert stores.registry.record_validation(disabled, connection, ModelAvailability.model_validate(checked)) is None
+    stores.registry.delete_model("m1")
+    assert stores.registry.record_validation(disabled, stores.registry.get_provider("p1"),
+                                             ModelAvailability.model_validate(checked)) is None
+    assert stores.registry.get_model("m1") is None

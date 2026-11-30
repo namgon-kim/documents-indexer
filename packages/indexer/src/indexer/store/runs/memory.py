@@ -21,6 +21,7 @@ from indexer.store.runs.interface import (
     build_turn,
     check_finish,
     check_ledger,
+    check_live_dedupe_key,
     check_live_event,
     check_new_run,
     check_recovery_event,
@@ -182,6 +183,8 @@ class MemoryRunStore:
             events = [item for key, item in self._db.table(EVENTS).items() if key[0] == run_id]
             if fencing_token is None:
                 dedupe_key = check_recovery_event(row.run, row.answer, row.ledger_state_version, event, data)
+            else:
+                check_live_dedupe_key(dedupe_key)
             existing = next((item for item in events if dedupe_key and item.dedupe_key == dedupe_key), None)
             known = same_event(existing, event, data)
             if known is not None:

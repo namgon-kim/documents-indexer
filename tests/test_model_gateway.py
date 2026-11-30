@@ -1,5 +1,6 @@
 """Contract 1.10 model decision rules 1–5, 1.7 DataPolicy combination, ModelUsage, limits (plan F-06 gateway)."""
 import logging
+import threading
 
 import httpx
 import pytest
@@ -8,13 +9,18 @@ from indexer.contract.model_refs import ModelRef, TaskType
 from indexer.model_gateway.decision import validate_selection
 from indexer.model_gateway.embedding import embedding_contract
 from indexer.model_gateway.gateway import ModelCall
-from indexer.model_gateway.policy import combine_input_policy
+from indexer.model_gateway.limits import CircuitBreaker
+from indexer.model_gateway.policy import combine_input_policy, store_document_policies
 from indexer.model_registry.errors import ModelError
+from indexer.store.registration import register_document
 
+from tests.support.contract_suite import implementations
 from tests.support.models import ALLOWED, DENIED, SECRET, make_world, model, provider
-from tests.support.store_data import ADMIN
+from tests.support.store_data import ADMIN, USER, meta
+from tests.support.stores import memory_stores, postgres_stores
 
 A, Q, E = TaskType.ANSWER_GENERATION, TaskType.QUERY_REWRITE, TaskType.EMBEDDING
+stores = implementations(memory=memory_stores, postgres=postgres_stores)
 
 
 @pytest.fixture
@@ -250,3 +256,131 @@ def test_1_10_search_embeds_each_space_separately_without_substitution(world):
     ext, loc = (results[gateway.embedding_contract(item)] for item in decisions)
     assert ext.value == [[0, 1, 0]] and isinstance(loc, ModelError) and loc.code == "DEPENDENCY_UNAVAILABLE"
 
+
+
+# Review fixes R06, R07, R09, R13 --------------------------------------------------------------------------
+
+def test_1_7_run_rechecks_the_input_policy_right_before_the_call(world):
+    """R06: a decision made for other input (or before a policy change) is not used for a denied input."""
+    policies = {"d1": ALLOWED, "d2": DataPolicy(external_transfer="denied", policy_version="x")}
+    gateway = world.gateway(policies)
+    decision = gateway.decide(call(source_document_ids=("d1",)))
+    assert decision.provider.data_location == "external"
+    sent = len(world.http.requests)
+    with pytest.raises(ModelError) as caught:
+        gateway.run(decision, call(source_document_ids=("d1", "d2")), lambda llm: llm.complete({}, timeout=5))
+    assert caught.value.code == "EXTERNAL_PROCESSING_DISABLED"
+    assert caught.value.error.details["reason"] == "call_policy_mismatch"
+    policies["d1"] = DataPolicy(external_transfer="denied", policy_version="changed")  # changed after deciding
+    with pytest.raises(ModelError) as caught:
+        gateway.run(decision, call(source_document_ids=("d1",)), lambda llm: llm.complete({}, timeout=5))
+    assert caught.value.code == "EXTERNAL_PROCESSING_DISABLED" and len(world.http.requests) == sent
+    with pytest.raises(ModelError) as caught:  # a decision of another task type
+        gateway.run(decision, call(Q), lambda llm: llm.complete({}, timeout=5))
+    assert caught.value.code == "INVALID_REQUEST"
+    local = gateway.decide(call(source_document_ids=("d1",)))
+    assert local.provider.data_location == "local"  # local connections may take denied input
+    world.http.responses["/chat/completions"] = [(200, {"choices": []})]
+    assert gateway.run(local, call(source_document_ids=("d1",)), lambda llm: llm.complete({}, timeout=5)).value
+
+
+def test_1_7_deleted_source_document_counts_as_denied(stores):
+    """R06: `store_document_policies` leaves deleted documents out (fail closed)."""
+    register_document(stores.db, stores.documents, stores.security, meta("d1", owner=USER))
+    lookup = store_document_policies(stores.documents)
+    assert combine_input_policy(ALLOWED, ["d1"], lookup).external_transfer == "allowed"
+    stores.documents.mark_deleted("d1", USER)
+    assert lookup(["d1"]) == {}
+    assert combine_input_policy(ALLOWED, ["d1"], lookup).external_transfer == "denied"
+
+
+def test_1_10_rule5_errors_of_one_space_do_not_stop_the_others(world):
+    """R07: invalid input/response (ValueError) and rejected requests (HTTPStatusError) become contract errors
+    of that space only."""
+    gateway = world.gateway()
+    decisions = gateway.decide_embeddings(call(E, request_selection={E: ["emb-ext", "emb-loc"]}))
+    ok = {"model": "query", "data": [{"index": 0, "embedding": [0, 1, 0]}]}
+    for local_reply, code in (({"model": "query", "data": [{"index": 0, "embedding": [1, 0]}]}, "INVALID_REQUEST"),
+                              ({"error": "bad"}, "INVALID_REQUEST")):
+        def handler(request, local_reply=local_reply):
+            if request.url.host == "llm.internal":
+                status = 400 if "error" in local_reply else 200
+                return httpx.Response(status, json=local_reply)
+            return httpx.Response(200, json=ok)
+        world.adapters.client = httpx.Client(transport=httpx.MockTransport(handler))
+        results = gateway.embed_with(decisions, call(E), ["질문"], query=True)
+        ext, loc = (results[gateway.embedding_contract(item)] for item in decisions)
+        assert ext.value == [[0, 1, 0]] and isinstance(loc, ModelError) and loc.code == code
+    results = gateway.embed_with(decisions, call(E), ["가" * 5000], query=True)  # over max_input_bytes everywhere
+    assert all(isinstance(value, ModelError) and value.code == "INVALID_REQUEST" for value in results.values())
+
+
+def test_1_10_half_open_breaker_allows_one_trial_at_a_time():
+    """R09: the trial permission is taken atomically; concurrent callers are refused while it runs."""
+    now = [0.0]
+    breaker = CircuitBreaker(failure_threshold=1, cooldown_seconds=10, clock=lambda: now[0])
+    breaker.failure("k")
+    assert breaker.acquire("k") == "refused"
+    now[0] = 11
+    barrier, permits = threading.Barrier(8), []
+
+    def take():
+        barrier.wait()
+        permits.append(breaker.acquire("k"))
+    threads = [threading.Thread(target=take) for _ in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert sorted(permits) == ["refused"] * 7 + ["trial"] and breaker.is_open("k")
+    breaker.release("k")  # ended without a verdict
+    assert breaker.acquire("k") == "trial"
+    breaker.success("k")
+    assert breaker.acquire("k") == "call" and not breaker.is_open("k")
+
+
+def test_1_10_unexpected_error_in_a_trial_call_does_not_leave_the_breaker_stuck(world):
+    """R09: a non-provider exception ends the trial (finally) without counting as a provider failure."""
+    gateway = world.gateway()
+    world.http.responses["/chat/completions"] = [(503, {})]
+    for _ in range(2):
+        with pytest.raises(ModelError):
+            gateway.invoke(call(request_selection={A: ["ext-1"]}), lambda llm: llm.complete({}, timeout=5))
+    assert gateway.breaker.is_open("ext/ext-1")
+    world.tick[0] = 11
+    decision = gateway.decide(call(request_selection={A: ["ext-1"]}))
+
+    def broken(llm):
+        raise KeyError("caller bug")
+    with pytest.raises(KeyError):
+        gateway.run(decision, call(), broken)
+    assert not gateway.breaker.is_open("ext/ext-1")  # the next call may try again
+    world.http.responses["/chat/completions"] = [(200, {"choices": []})]
+    gateway.run(decision, call(), lambda llm: llm.complete({}, timeout=5))
+    assert gateway.breaker.acquire("ext/ext-1") == "call"
+
+
+def test_1_10_rule4_error_names_the_causes_and_request_only_restriction(world):
+    """R13: selection failures carry their causes; only a restriction added by the request is request-only."""
+    S = TaskType.SECURITY_ASSESSMENT
+    gateway = world.gateway({"doc": ALLOWED, "denied-doc": DataPolicy(external_transfer="denied",
+                                                                       policy_version="d")})
+    error = rejected(world, task=S)
+    assert error.code == "MODEL_UNAVAILABLE" and error.details["causes"] == "NO_TASK_DEFAULT"
+    world.service.put_task_default(S, "ext-1", ["loc-1"], ADMIN, None)
+    query = call(S, DENIED, source_document_ids=("doc",))
+    world.service.set_model_enabled("loc-1", False)
+    with pytest.raises(ModelError) as caught:
+        gateway.decide(query)
+    assert caught.value.code == "EXTERNAL_PROCESSING_DISABLED"
+    assert caught.value.error.details["causes"] == "EXTERNAL_PROCESSING_DISABLED,MODEL_UNAVAILABLE"
+    assert gateway.request_only_restriction(query)  # the document alone could use ext-1
+    assert not gateway.request_only_restriction(call(S, DENIED, source_document_ids=("denied-doc",)))
+    world.service.set_model_enabled("ext-1", False)  # every candidate disabled: a real failure
+    assert not gateway.request_only_restriction(query)
+    world.service.set_model_enabled("ext-1", True)
+    world.service.put_model(model("ext-1", "ext", capabilities=["text_generation"]))  # capability missing
+    with pytest.raises(ModelError) as caught:
+        gateway.decide(call(S, ALLOWED, source_document_ids=("doc",)))
+    assert caught.value.error.details["causes"] == "MODEL_TYPE_MISMATCH,MODEL_UNAVAILABLE"
+    assert not gateway.request_only_restriction(query)

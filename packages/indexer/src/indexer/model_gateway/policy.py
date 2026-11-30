@@ -33,12 +33,13 @@ def combine_input_policy(request_policy: DataPolicy, source_document_ids: Iterab
 
 def store_document_policies(documents) -> DocumentPolicies:
     """`DocumentPolicies` over a `DocumentStore` (contract 2.4 stored `data_policy`). Deleted or missing
-    documents are left out, so they count as `denied`."""
+    documents are left out, so they count as `denied` (`get_document` returns deleted documents too, with
+    `deleted_at` set)."""
     def lookup(ids: Sequence[DocumentId]) -> Mapping[DocumentId, DataPolicy]:
         result = {}
         for document_id in ids:
             record = documents.get_document(document_id)
-            if record is not None:
+            if record is not None and record.deleted_at is None:
                 result[document_id] = record.document.data_policy
         return result
     return lookup

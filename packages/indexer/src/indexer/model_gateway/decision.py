@@ -12,7 +12,8 @@
    `details.deferred = true`: the caller holds the work as in 4 and reprocessing may choose again.
 4. When no default candidate passes, the error carries `details.rule = 4` and its code is
    `EXTERNAL_PROCESSING_DISABLED` if the policy blocked any candidate, else `DEPENDENCY_UNAVAILABLE` if a
-   breaker was open, else `MODEL_UNAVAILABLE`; ingestion defers the region,
+   breaker was open, else `MODEL_UNAVAILABLE`; `details.causes` lists every candidate's failed condition
+   (`MODEL_NOT_FOUND`, `MODEL_UNAVAILABLE`, `MODEL_TYPE_MISMATCH`, …, or `NO_TASK_DEFAULT`). Ingestion defers the region,
    security assessment and Agent map it by their own rules (3.13, 8.7).
 5. `embedding` may have several explicit models; each is decided as in 2–3 and none is replaced. Without a
    selection it is the default model alone: a fallback would be a different embedding space.
@@ -143,7 +144,7 @@ def decide_all(task_type: TaskType, *, policy: DataPolicy, view: RegistryView, p
                 for model_id, selected_by in candidates]
     if not candidates:
         raise model_error("MODEL_UNAVAILABLE", "no default model is set for the task type",
-                          task_type=task_type.value, rule=4)
+                          task_type=task_type.value, rule=4, causes="NO_TASK_DEFAULT")
     failures = []
     for model_id, selected_by in candidates:
         model = view.get_model(model_id)
@@ -160,7 +161,7 @@ def decide_all(task_type: TaskType, *, policy: DataPolicy, view: RegistryView, p
         code, message = "DEPENDENCY_UNAVAILABLE", "model calls are failing; try again later"
     else:
         code, message = "MODEL_UNAVAILABLE", "no configured model is available for the task type"
-    raise model_error(code, message, task_type=task_type.value, rule=4)
+    raise model_error(code, message, task_type=task_type.value, rule=4, causes=",".join(sorted(set(failures))))
 
 
 def decide(task_type: TaskType, **kwargs) -> Decision:

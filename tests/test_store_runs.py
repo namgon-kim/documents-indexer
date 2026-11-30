@@ -188,6 +188,20 @@ def test_8_6_post_finish_events_are_keyed_by_the_store_not_the_caller(stores):
     assert {event.dedupe_key for event in events} == {"final:answer.completed", "final:run.status"}
 
 
+def test_8_6_live_events_cannot_take_the_reserved_final_key(stores):
+    """R10: a caller key in the store's `final:` namespace would collide with post-finish recovery."""
+    lease = started(stores)
+    live = {"status": "running", "state_version": 0}
+    assert code(stores.runs.append_event, "r1", "run.status", live, lease.fencing_token,
+                "final:run.status") == "INVALID_REQUEST"
+    assert stores.runs.append_event("r1", "run.status", live, lease.fencing_token, "run.status:1") == 1
+    complete(stores, lease)
+    status = {"status": "completed", "state_version": 0}
+    recovered = stores.runs.append_event("r1", "run.status", status)
+    assert recovered == 2 and stores.runs.append_event("r1", "run.status", status) == recovered
+    assert [event.dedupe_key for event in stores.runs.list_events("r1")] == ["run.status:1", "final:run.status"]
+
+
 @pytest.mark.parametrize("event, data", [
     ("run.status", {"status": "completed", "state_version": 0, "extra": "late"}),  # more than the final result
     ("run.status", {"status": "completed", "state_version": 7}),  # not the finalized ledger version

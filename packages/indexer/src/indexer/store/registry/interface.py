@@ -20,6 +20,8 @@ from indexer.contract.common import ModelId, ProviderId
 from indexer.contract.model_refs import ModelRef, TaskType
 from indexer.contract.model_registry import (
     TASK_MODEL_REQUIREMENTS,
+    ModelAvailability,
+    ModelCapability,
     ModelProvider,
     ModelType,
     RegisteredModel,
@@ -58,6 +60,27 @@ def next_model(current: RegisteredModel | None, model: RegisteredModel) -> tuple
     return model.model_copy(update={"model_version": version}), new_version
 
 
+def validation_applies(read: RegisteredModel, provider: ModelProvider, current: RegisteredModel | None,
+                       current_provider: ModelProvider | None) -> bool:
+    """A validation result is stored only while the model and connection it checked are still current: the
+    model exists with the same `model_version` and `enabled`, and its connection has the same
+    `connection_version` and `enabled`. Otherwise the result belongs to settings that changed meanwhile."""
+    return (current is not None and current_provider is not None
+            and current.model_version == read.model_version and current.enabled == read.enabled
+            and current.provider_id == provider.provider_id
+            and current_provider.connection_version == provider.connection_version
+            and current_provider.enabled == provider.enabled)
+
+
+def validated(current: RegisteredModel, availability: ModelAvailability,
+              capabilities: list[ModelCapability] | None) -> RegisteredModel:
+    """The current model with only the validation fields replaced."""
+    update: dict = {"availability": availability}
+    if capabilities is not None:
+        update["capabilities"] = capabilities
+    return current.model_copy(update=update)
+
+
 def matches(model: RegisteredModel, model_type: ModelType | None, task_type: TaskType | None) -> bool:
     if model_type is not None and model.model_type != model_type:
         return False
@@ -94,6 +117,11 @@ class ModelRegistryStore(Protocol):
         """A past connection version carries the provider's current `display_name` and `enabled`."""
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         """`model_version` is assigned by the store. `PROVIDER_NOT_FOUND` for an unknown provider."""
+    def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
+                          capabilities: list[ModelCapability] | None = None) -> RegisteredModel | None:
+        """Store a validation result (availability, and confirmed capabilities when given) on the current model
+        only, compare-and-swap on what the validation read (`validation_applies`). Returns None, writing
+        nothing, when the model was deleted, disabled or changed or its connection changed meanwhile."""
     def get_model(self, model_ref: ModelRef | ModelId) -> RegisteredModel | None:
         """A `ModelRef` reads that version; a bare id reads the current version."""
     def list_models(self, model_type: ModelType | None = None, task_type: TaskType | None = None

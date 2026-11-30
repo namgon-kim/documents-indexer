@@ -190,10 +190,42 @@ def test_f10_sensitive_query_result_withholds_the_user_document(stores):
 def test_f10_request_only_restriction_is_incomplete_and_not_recorded(stores):
     published(stores)
     before = stores.security.get_state("d1")
-    check = service(stores, FakeGateway(AssessorReply(status="no_model"))).ensure_assessed(
+    reply = AssessorReply(status="no_model", request_only=True, error=make_error(
+        "EXTERNAL_PROCESSING_DISABLED", "policy", details={"rule": 4, "causes": "EXTERNAL_PROCESSING_DISABLED"}))
+    check = service(stores, FakeGateway(reply)).ensure_assessed(
         "d1", [item("u2", "새 내용")], "query", context(USER, DENIED), generation=1, run_id="r1")
     assert check.statuses == ("incomplete",)
     assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
+
+
+@pytest.mark.parametrize("code, causes", [
+    ("MODEL_UNAVAILABLE", "NO_TASK_DEFAULT"),  # no registered default
+    ("MODEL_UNAVAILABLE", "MODEL_NOT_FOUND"),  # the default refers to an unregistered model
+    ("MODEL_UNAVAILABLE", "MODEL_UNAVAILABLE"),  # every candidate disabled
+    ("MODEL_UNAVAILABLE", "MODEL_TYPE_MISMATCH"),  # missing capability
+    ("EXTERNAL_PROCESSING_DISABLED", "EXTERNAL_PROCESSING_DISABLED,MODEL_UNAVAILABLE"),  # not request-only
+])
+def test_f10_no_model_for_other_causes_is_a_recorded_failure_even_under_a_request_restriction(
+        stores, code, causes):
+    """R13: only a gateway-confirmed request-only restriction stays incomplete; real causes are failures."""
+    published(stores)
+    error = make_error(code, "no model", category="policy_denied" if code.startswith("EXTERNAL") else "unsupported",
+                       details={"rule": 4, "causes": causes})
+    check = service(stores, FakeGateway(AssessorReply(status="no_model", error=error))).ensure_assessed(
+        "d1", [item("u2", "새 내용")], "query", context(USER, DENIED), generation=1, run_id="r1")
+    assert check.statuses == ("withheld",)
+    recorded = stores.security.list_assessments("d1")[-1]
+    assert recorded.execution_status == "failed" and recorded.error == error
+    assert stores.security.get_state("d1").approval_state == "pending"
+
+
+def test_f10_request_only_flag_without_a_request_restriction_is_a_failure(stores):
+    published(stores)
+    reply = AssessorReply(status="no_model", request_only=True)
+    check = service(stores, FakeGateway(reply)).ensure_assessed(
+        "d1", [item("u2", "새 내용")], "query", context(USER), generation=1, run_id="r1")
+    assert check.statuses == ("withheld",)
+    assert stores.security.list_assessments("d1")[-1].execution_status == "failed"
 
 
 def test_f10_pending_or_unstored_content_is_withheld_without_assessment(stores):
@@ -230,6 +262,34 @@ def test_f10_concurrent_assessment_of_the_same_item_calls_the_model_once(stores)
     assert len(stores.security.list_assessments("d1")) == 2
 
 
+def test_f04_permuted_items_share_one_lease_and_one_model_call(stores):
+    """R15: the lease key does not depend on item order; the model still gets the caller's order."""
+    published(stores)
+    first, second = item("u2", "가"), make_item(item("u2", "나").source_range, "table_value",
+                                                 assessment_value("table_value", text="나"))
+    svc = service(stores)
+    forward, backward = svc._target(1, [first, second]), svc._target(1, [second, first])
+    assert forward != backward
+    assert assessment_target_key("d1", forward) == assessment_target_key("d1", backward)
+    key = ("d1", assessment_target_key("d1", backward))
+    other = stores.security.assessment_leases.acquire(key, "other-worker", timedelta(minutes=5))
+    other_gateway = FakeGateway("general")
+    other_service = service(stores, other_gateway)
+
+    def finish_other(seconds):  # the other caller assessed [second, first] under the shared lease
+        assessment = other_service._run_assessor(_run(other_service, stores), backward, [second, first])
+        other_service.record(assessment, fencing_token=other.fencing_token)
+        stores.security.assessment_leases.release(key, other.fencing_token)
+
+    gateway = FakeGateway()
+    check = service(stores, gateway, wait=finish_other).ensure_assessed(
+        "d1", [first, second], "direct_read", context(USER), generation=1)
+    assert gateway.calls == [] and len(other_gateway.calls) == 1
+    assert check.statuses == ("provisionable", "provisionable")
+    assert [entry.evidence_kind for entry in other_gateway.calls[0].items] == ["table_value", "body_text"]
+    assert len(stores.security.list_assessments("d1")) == 2
+
+
 def _run(svc, stores):
     from indexer.security.service import _Run
     return _Run(stores.documents.get_document("d1"), "direct_read", USER, None, 1, None, None, None)
@@ -256,6 +316,40 @@ def test_i03_result_arriving_after_deletion_is_not_recorded(user_doc):
     gateway = FakeGateway("general", before=lambda request: user_doc.documents.mark_deleted("d1", USER))
     outcome = upload(service(user_doc, gateway), item("u1"))
     assert outcome.statuses == ("withheld",) and user_doc.security.list_assessments("d1") == []
+
+
+def test_i01_explicit_reassessment_uses_current_criteria_and_resumes_without_new_calls(stores):
+    """R11: from_step = assess_security re-assesses assessed content; the same re-assessment resumes."""
+    published(stores)
+    svc = service(stores)
+    svc.save_settings("새 기준", ADMIN)
+    normal = FakeGateway()
+    service(stores, normal).assess("d1", [item("u1")], trigger="reprocess", requested_by=USER, generation=2)
+    assert normal.calls == []  # same content: reused without the explicit re-assessment
+
+    crashing = FakeGateway("general", RuntimeError("worker crashed"))
+    with pytest.raises(RuntimeError):
+        service(stores, crashing).assess("d1", [item("u1"), item("u2")], trigger="reprocess", requested_by=USER,
+                                         generation=2, reassessment_id="job-7")
+    assert crashing.calls[0].criteria.additional_instructions_version == "1"
+    resumed = FakeGateway("general")
+    outcome = service(stores, resumed).assess("d1", [item("u1"), item("u2")], trigger="reprocess",
+                                              requested_by=USER, generation=2, reassessment_id="job-7")
+    assert [request.items[0].source_range.source_unit_ids for request in resumed.calls] == [["u2"]]
+    assert len(outcome.recorded) == 1
+    again = FakeGateway("general")
+    service(stores, again).assess("d1", [item("u1"), item("u2")], trigger="reprocess", requested_by=USER,
+                                  generation=2, reassessment_id="job-7")
+    assert again.calls == []
+    history = stores.security.list_assessments("d1")
+    assert len(history) == 3 and history[1].criteria.additional_instructions_version == "1"
+    assert history[1].previous_assessment_id == history[0].assessment_id
+    later = FakeGateway("general", "general")
+    service(stores, later).assess("d1", [item("u1"), item("u2")], trigger="reprocess", requested_by=USER,
+                                  generation=2, reassessment_id="job-8")
+    assert len(later.calls) == 2 and len(stores.security.list_assessments("d1")) == 5
+    with pytest.raises(ValueError):
+        svc.assess("d1", [item("u1")], trigger="upload", requested_by=USER, reassessment_id="job-9")
 
 
 # --- I-02 decisions and settings --------------------------------------------------------------------------
@@ -316,6 +410,21 @@ def test_i02_stale_decisions(stores, case):
         stores.documents.mark_deleted("d1", USER)
     with pytest.raises(StoreError) as caught:
         svc.decide(context(ADMIN), "d1", ids, version, "approved", "late")
+    assert caught.value.code == "SECURITY_DECISION_STALE"
+
+
+def test_i02_deleted_document_history_is_not_returned_but_decision_stays_stale(stores):
+    """R08: the review history of a deleted document is not found; a decision on it is still STALE."""
+    state = pending_failed(stores)
+    svc = service(stores)
+    assessments, decisions = svc.review_history(context(ADMIN), "d1")
+    assert len(assessments) == 1 and decisions == []
+    stores.documents.mark_deleted("d1", USER)
+    with pytest.raises(SecurityServiceError) as caught:
+        svc.review_history(context(ADMIN), "d1")
+    assert caught.value.code == "DOCUMENT_NOT_FOUND"
+    with pytest.raises(StoreError) as caught:
+        svc.decide(context(ADMIN), "d1", state.approval_basis_assessment_ids, state.state_version, "approved", "x")
     assert caught.value.code == "SECURITY_DECISION_STALE"
 
 

@@ -41,4 +41,5 @@ class AdapterCatalog(Protocol):
 
     def validate(self, provider: ModelProvider, credential: Secret | None,
                  model: RegisteredModel | None = None) -> ValidationOutcome:
-        """Check the connection (and the model when given) with the provider."""
+        """Check the connection (and the model when given) with the provider. A failure of the model's own
+        settings carries `details.scope = "model"`; any other failure is a connection failure."""

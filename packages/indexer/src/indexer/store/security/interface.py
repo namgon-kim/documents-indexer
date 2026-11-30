@@ -42,13 +42,19 @@ INITIAL_STATE_VERSION = 1
 LIST_PENDING = "security.list_pending"
 
 
-def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
-    """Lease key of one assessment target: the same document, generation and items share a lease."""
-    return canonical_hash({"document_id": document_id, "target": target})
-
-
 def source_range_key(source_range: SourceRange) -> str:
     return canonical_hash(source_range)
+
+
+def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
+    """Lease key of one assessment target: the same document, generation and set of items share a lease.
+
+    Items enter the key sorted by (source range key, evidence kind, content hash), so callers that list the
+    same items in another order share one lease and one model call. The target itself (and the content sent
+    to the model) keeps the caller's order."""
+    items = sorted([source_range_key(item.source_range), str(item.evidence_kind), item.content_hash]
+                   for item in target.items)
+    return canonical_hash({"document_id": document_id, "generation": target.generation, "items": items})
 
 
 def initial_state(now: datetime) -> DocumentSecurityState:

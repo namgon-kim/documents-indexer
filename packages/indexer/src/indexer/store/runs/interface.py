@@ -100,9 +100,19 @@ def check_finish(run: Run, terminal_status: RunStatus, stop_reason: StopReason, 
         raise store_error("INVALID_REQUEST", "answer must belong to the run and carry its stop_reason")
 
 
+FINAL_EVENT_PREFIX = "final:"
+
+
 def final_event_key(event: str) -> str:
     """Idempotency key of a post-finish event; unique per run in the event table."""
-    return f"final:{event}"
+    return f"{FINAL_EVENT_PREFIX}{event}"
+
+
+def check_live_dedupe_key(dedupe_key: str | None) -> None:
+    """Caller keys of live events must not use the store's namespace for post-finish events (8.6), or a live
+    event could take the key recovery relies on."""
+    if dedupe_key is not None and dedupe_key.startswith(FINAL_EVENT_PREFIX):
+        raise store_error("INVALID_REQUEST", f"dedupe keys starting with {FINAL_EVENT_PREFIX!r} are reserved")
 
 
 def final_event_data(run: Run, answer: dict | None, ledger_state_version: int, event: str) -> dict:
@@ -223,7 +233,8 @@ class RunStore(Protocol):
     def append_event(self, run_id: RunId, event: str, data: dict, fencing_token: int | None = None,
                      dedupe_key: str | None = None) -> int:
         """With a token: a live event of the running run (`dedupe_key` dedupes its retries). Without: recovery
-        of a finished run's final event, keyed by the store (`final_event_key`); `dedupe_key` is not used."""
+        of a finished run's final event, keyed by the store (`final_event_key`); `dedupe_key` is not used. A caller key with the reserved
+        `final:` prefix is `INVALID_REQUEST`."""
     def list_events(self, run_id: RunId, after_event_id: int = 0) -> list[RunEvent]: ...
 
 

@@ -3,7 +3,14 @@ from datetime import datetime
 
 from indexer.contract.common import ModelId, ProviderId
 from indexer.contract.model_refs import ModelRef, TaskType
-from indexer.contract.model_registry import ModelProvider, ModelType, RegisteredModel, TaskModelDefault
+from indexer.contract.model_registry import (
+    ModelAvailability,
+    ModelCapability,
+    ModelProvider,
+    ModelType,
+    RegisteredModel,
+    TaskModelDefault,
+)
 from indexer.store.base import Clock, MemoryDatabase, utc_now
 from indexer.store.errors import store_error
 from indexer.store.registry.interface import (
@@ -15,6 +22,8 @@ from indexer.store.registry.interface import (
     next_model,
     next_provider,
     next_updated_at,
+    validated,
+    validation_applies,
 )
 
 PROVIDERS = "registry.provider_versions"  # (provider_id, connection_version) → ModelProvider
@@ -55,6 +64,15 @@ class MemoryModelRegistryStore:
                 self._db.table(MODELS)[(stored.model_id, stored.model_version)] = stored
             self._db.table(CURRENT_MODELS)[stored.model_id] = stored
             return stored
+
+    def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
+                          capabilities: list[ModelCapability] | None = None) -> RegisteredModel | None:
+        with self._db.transaction():
+            current = self._db.table(CURRENT_MODELS).get(read.model_id)
+            if not validation_applies(read, provider, current,
+                                      self._db.table(CURRENT_PROVIDERS).get(read.provider_id)):
+                return None
+            return self.put_model(validated(current, availability, capabilities))
 
     def get_model(self, model_ref: ModelRef | ModelId) -> RegisteredModel | None:
         with self._db.transaction():

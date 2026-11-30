@@ -8,7 +8,9 @@ to save assessment settings (the dependency test forbids calling the store's rec
   processing unit; each unit runs under the shared assessment lease (plan F-04), so a concurrent caller waits
   for and reuses the running result instead of calling the model again. Results are recorded with the state
   derived by `rules.derive_next_state` (compare-and-swap on `state_version`, re-derived on conflict) and the
-  lease token checked at the store's write boundary (`STALE_WORKER` for a late writer).
+  lease token checked at the store's write boundary (`STALE_WORKER` for a late writer). A reprocess with
+  `from_step = assess_security` passes `reassessment_id` to assess stored content again with the current
+  instructions (3.12); its records get ids derived from that id, so a resumed call does not call again.
 - `ensure_assessed`: the pre-provision check of contract 4.9 for query and direct-read paths. Callers pass
   content that already passed `access` and get, per item, `provisionable`, `withheld` or `incomplete`
   (request-only policy restriction or a shared assessment still running) — never the reason (4.9 비노출).
@@ -18,6 +20,7 @@ The model call goes through an injected `Assessor` (the F-06 gateway wraps `Task
 it combines the data policies, picks the model and retries transient failures, so a `failed` reply is final).
 """
 import time
+import uuid
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
@@ -118,11 +121,16 @@ class AssessmentRequest:
 @dataclass(frozen=True)
 class AssessorReply:
     """`output`: raw model output (checked here against `AssessmentOutput`); `failed`: final failure after the
-    gateway's retries; `no_model`: no model may be selected under the combined policy and settings."""
+    gateway's retries; `no_model`: no model may be selected under the combined policy and settings.
+
+    With `no_model`, `error` is the gateway's selection error (its `details.causes` name what failed) and
+    `request_only` is the gateway's `request_only_restriction`: no candidate passed only because of the
+    request policy, while the document's own policy and settings would have a model."""
     status: Literal["output", "failed", "no_model"]
     output: Any = None
     model: ModelUsage | None = None
     error: Error | None = None
+    request_only: bool = False
 
 
 Assessor = Callable[[AssessmentRequest], AssessorReply]
@@ -166,6 +174,15 @@ class ProvisionCheck:
         return [index for index, value in enumerate(self.statuses) if value == status]
 
 
+_REASSESSMENT_NAMESPACE = uuid.UUID("0f4d3a52-6f0e-5c1a-9a59-3d0c8a6b2e71")
+
+
+def reassessment_record_id(reassessment_id: str, document_id: DocumentId, target_key: str) -> SecurityAssessmentId:
+    """Record id of one unit of an explicit re-assessment: stable per (re-assessment, document, target)."""
+    return SecurityAssessmentId(str(uuid.uuid5(_REASSESSMENT_NAMESPACE,
+                                               f"{reassessment_id}\n{document_id}\n{target_key}")))
+
+
 @dataclass
 class _Run:
     document: DocumentRecord
@@ -178,6 +195,7 @@ class _Run:
     coverage: Completeness | None
     statuses: dict[int, str] = field(default_factory=dict)
     recorded: list[SecurityAssessmentId] = field(default_factory=list)
+    reassessment_id: str | None = None
 
 
 class SecurityService:
@@ -251,16 +269,25 @@ class SecurityService:
 
     def assess(self, document_id: DocumentId, items: Sequence[AssessmentItem], *, trigger: Trigger,
                requested_by: Actor, request_policy: DataPolicy | None = None, generation: Generation | None = None,
-               run_id: RunId | None = None, coverage: Completeness | None = None) -> AssessmentOutcome:
+               run_id: RunId | None = None, coverage: Completeness | None = None,
+               reassessment_id: str | None = None) -> AssessmentOutcome:
         """Assess the items not yet assessed and record one `SecurityAssessment` per processing unit.
 
         For a `not_evaluated` document this is the first assessment (only `upload` or `reprocess`): all its
         processing units must be passed in this call, and approval is settled once every unit has a final
-        result (3.13 최초 판별); a crashed call is resumed by calling again with the same items."""
+        result (3.13 최초 판별); a crashed call is resumed by calling again with the same items.
+
+        `reassessment_id` is the explicit re-assessment of a reprocess with `from_step = assess_security`
+        (3.12, the exception to 3.13 판별 여부와 재사용): every stored item is assessed again with the current
+        instructions even when its content was assessed before. The id names that re-assessment (its job), so
+        a resumed call with the same id reuses the units it already recorded instead of calling the model
+        again; a new id assesses again."""
         if any(item.document_id != document_id for item in items):
             raise ValueError("items must belong to the assessed document")
         if trigger == "query" and run_id is None:
             raise ValueError("query-time assessments carry the run id (3.13)")
+        if reassessment_id is not None and trigger != "reprocess":
+            raise ValueError("an explicit re-assessment is a reprocess (from_step = assess_security)")
         record = self._documents.get_document(document_id)
         state = self._security.get_state(document_id)
         if record is None or record.deleted_at is not None or state is None:
@@ -274,7 +301,8 @@ class SecurityService:
                 raise ValueError("the first assessment of a document runs in ingestion (upload or reprocess)")
             initial = [assessment_target_key(document_id, self._target(generation, [item for _, item in bundle]))
                        for bundle in bundles.values()]
-        run = _Run(record, trigger, requested_by, request_policy, generation, run_id, initial, coverage)
+        run = _Run(record, trigger, requested_by, request_policy, generation, run_id, initial, coverage,
+                   reassessment_id=reassessment_id)
         for bundle in bundles.values():
             self._assess_bundle(run, bundle)
         return AssessmentOutcome(tuple(run.statuses.get(index, "assessed") for index in range(len(items))),
@@ -297,11 +325,12 @@ class SecurityService:
 
     def _assess_bundle(self, run: _Run, bundle: list[tuple[int, AssessmentItem]]) -> None:
         document_id = run.document.document.document_id
-        if run.initial_target_keys is not None and self._recorded_target(
+        reassess = run.reassessment_id is not None
+        if not reassess and run.initial_target_keys is not None and self._recorded_target(
                 document_id, assessment_target_key(document_id, self._target(run.generation,
                                                                             [item for _, item in bundle]))):
             return  # this first-assessment unit is already settled (resumed after a crash)
-        remaining = self._unassessed(document_id, bundle)
+        remaining = list(bundle) if reassess else self._unassessed(document_id, bundle)
         for index, item in remaining:
             if item.content is None:
                 run.statuses[index] = "withheld"  # nothing stored to assess: provide nothing
@@ -310,8 +339,19 @@ class SecurityService:
             return
         target = self._target(run.generation, [item for _, item in remaining])
         target_key = assessment_target_key(document_id, target)
-        if self._recorded_target(document_id, target_key):
-            return  # the same content was already assessed with this exact target
+        assessment_id = None
+        if reassess:
+            # The same re-assessment and target always get the same record id: a resumed call finds it.
+            assessment_id = reassessment_record_id(run.reassessment_id, document_id, target_key)
+
+            def settled() -> bool:
+                return self._security.get_assessment(assessment_id) is not None
+        else:
+            def settled() -> bool:
+                return not self._unassessed(document_id, remaining) or self._recorded_target(document_id,
+                                                                                             target_key)
+        if settled():
+            return  # the same content was already assessed with this exact target (or by this re-assessment)
         key = (document_id, target_key)
         owner = f"security:{new_uuid7()}"
         lease = None
@@ -322,16 +362,16 @@ class SecurityService:
             if poll == self._max_polls:
                 break
             self._wait(self._poll)  # another caller runs the same target: share its result
-            if not self._unassessed(document_id, remaining) or self._recorded_target(document_id, target_key):
+            if settled():
                 return
         if lease is None:
             for index, _ in remaining:
                 run.statuses[index] = "incomplete"
             return
         try:
-            if not self._unassessed(document_id, remaining) or self._recorded_target(document_id, target_key):
+            if settled():
                 return
-            assessment = self._run_assessor(run, target, [item for _, item in remaining])
+            assessment = self._run_assessor(run, target, [item for _, item in remaining], assessment_id)
             if assessment is None:  # request-only restriction: no record, the check stays incomplete
                 for index, _ in remaining:
                     run.statuses[index] = "incomplete"
@@ -352,8 +392,8 @@ class SecurityService:
             except StoreError:
                 pass  # the lease was already reclaimed; the late write was rejected above
 
-    def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem]
-                      ) -> SecurityAssessment | None:
+    def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem],
+                      assessment_id: SecurityAssessmentId | None = None) -> SecurityAssessment | None:
         if self._assessor is None:
             raise ValueError("no assessor configured (F-06 gateway)")
         document = run.document.document
@@ -363,17 +403,20 @@ class SecurityService:
             document_policy=document.data_policy, request_policy=run.request_policy,
             base_instructions=self._base, additional_instructions=additional, criteria=criteria, run_id=run.run_id))
         if reply.status == "no_model":
-            if (run.request_policy is not None and run.request_policy.external_transfer == "denied"
-                    and document.data_policy.external_transfer == "allowed"):
+            if (reply.request_only and run.request_policy is not None
+                    and run.request_policy.external_transfer == "denied"):
                 return None  # 3.13: a request-only restriction is not the document's assessment failure
-            error = (make_error("EXTERNAL_PROCESSING_DISABLED", "문서 정책으로 사용할 수 있는 보안 판별 모델이 없습니다.")
-                     if document.data_policy.external_transfer == "denied" else
-                     make_error("MODEL_UNAVAILABLE", "사용할 수 있는 보안 판별 모델이 없습니다.",
-                                category=ErrorCategory.UNSUPPORTED))
-            return self._assessment(run, target, criteria, None, error=error)
+            # Unregistered, disabled or unfit models, no default, or the document's own policy: a real failure.
+            error = reply.error
+            if error is None and document.data_policy.external_transfer == "denied":
+                error = make_error("EXTERNAL_PROCESSING_DISABLED", "문서 정책으로 사용할 수 있는 보안 판별 모델이 없습니다.")
+            elif error is None:
+                error = make_error("MODEL_UNAVAILABLE", "사용할 수 있는 보안 판별 모델이 없습니다.",
+                                   category=ErrorCategory.UNSUPPORTED)
+            return self._assessment(run, target, criteria, None, error=error, assessment_id=assessment_id)
         if reply.status == "failed":
             error = reply.error or make_error("INTERNAL_ERROR", "보안 판별에 실패했습니다.")
-            return self._assessment(run, target, criteria, reply.model, error=error)
+            return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)
         try:
             output = AssessmentOutput.model_validate(reply.output)
             if any(index >= len(items) for finding in output.findings for index in finding.item_indexes):
@@ -381,12 +424,14 @@ class SecurityService:
         except (ValidationError, ValueError, TypeError):
             error = make_error(OUTPUT_INVALID, "보안 판별 결과가 정해진 형식을 벗어났습니다.",
                                category=ErrorCategory.INTERNAL)
-            return self._assessment(run, target, criteria, reply.model, error=error)
-        return self._assessment(run, target, criteria, reply.model, output=output, items=items)
+            return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)
+        return self._assessment(run, target, criteria, reply.model, output=output, items=items,
+                                assessment_id=assessment_id)
 
     def _assessment(self, run: _Run, target: SecurityAssessmentTarget, criteria: SecurityAssessmentCriteria,
                     model: ModelUsage | None, *, output: AssessmentOutput | None = None,
-                    items: Sequence[AssessmentItem] = (), error: Error | None = None) -> SecurityAssessment:
+                    items: Sequence[AssessmentItem] = (), error: Error | None = None,
+                    assessment_id: SecurityAssessmentId | None = None) -> SecurityAssessment:
         document_id = run.document.document.document_id
         findings = [SecurityFinding(
             category=finding.category, reason=finding.reason,
@@ -401,7 +446,7 @@ class SecurityService:
             if item_keys(assessment) & new_keys:
                 previous = assessment.assessment_id
         values: dict[str, Any] = {
-            "assessment_id": SecurityAssessmentId(new_uuid7()), "document_id": document_id, "trigger": run.trigger,
+            "assessment_id": assessment_id or SecurityAssessmentId(new_uuid7()), "document_id": document_id, "trigger": run.trigger,
             "target": target, "execution_status": "failed" if error else "succeeded",
             "classification": output.classification if output else None,
             "provenance": Provenance(origin=Origin.MODEL_GENERATED, confidence=output.confidence if output else None),
@@ -449,12 +494,19 @@ class SecurityService:
 
     # --- approval (I-02) ---------------------------------------------------------------------------------
 
-    def _reviewable(self, context: RequestContext, document_id: DocumentId) -> DocumentRecord:
+    def _reviewable(self, context: RequestContext, document_id: DocumentId, *, deleted_is_stale: bool
+                    ) -> DocumentRecord:
+        """Scope check of the approval review path. With `deleted_is_stale` (a decision) a deleted document
+        passes here and the store's write boundary rejects it as `SECURITY_DECISION_STALE`; otherwise (reading
+        the review history) a deleted document is `DOCUMENT_NOT_FOUND` like any document outside the path."""
         if not has_permission(context, Permission.DOCUMENT_APPROVAL):
             raise SecurityServiceError(permission_denied_error())
         record = self._documents.get_document(document_id)
-        # Deletion is judged by the store's write boundary (SECURITY_DECISION_STALE); the scope check here.
-        if record is None or not can_review_approval(context, DocumentFacts(document=record.document)):
+        if record is None:
+            raise SecurityServiceError(not_found_error())
+        facts = DocumentFacts(document=record.document,
+                              deleted_at=None if deleted_is_stale else record.deleted_at)
+        if not can_review_approval(context, facts):
             raise SecurityServiceError(not_found_error())
         return record
 
@@ -465,7 +517,7 @@ class SecurityService:
         (`PERMISSION_DENIED`); a document outside the decider's scope is `DOCUMENT_NOT_FOUND`; a deleted,
         non-pending or changed state is `SECURITY_DECISION_STALE` from the store's write boundary.
         Approval does not change the classification; `on_approved` signals the held work to resume (I-03)."""
-        self._reviewable(context, document_id)
+        self._reviewable(context, document_id, deleted_is_stale=True)
         state = self._security.record_decision(SecurityDecision(
             decision_id=SecurityDecisionId(new_uuid7()), document_id=document_id,
             assessment_ids=list(assessment_ids), expected_state_version=expected_state_version, decision=decision,
@@ -476,7 +528,8 @@ class SecurityService:
 
     def review_history(self, context: RequestContext, document_id: DocumentId
                        ) -> tuple[list[SecurityAssessment], list[SecurityDecision]]:
-        """Assessments and decisions for the approval review path (4.9 관리 경로); not search evidence."""
-        self._reviewable(context, document_id)
+        """Assessments and decisions for the approval review path (4.9 관리 경로); not search evidence.
+        A deleted document's history is not returned (`DOCUMENT_NOT_FOUND`)."""
+        self._reviewable(context, document_id, deleted_is_stale=False)
         return self._security.list_assessments(document_id), self._security.list_decisions(document_id)
 

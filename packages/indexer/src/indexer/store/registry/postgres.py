@@ -3,7 +3,14 @@ from datetime import datetime
 
 from indexer.contract.common import ModelId, ProviderId
 from indexer.contract.model_refs import ModelRef, TaskType
-from indexer.contract.model_registry import ModelProvider, ModelType, RegisteredModel, TaskModelDefault
+from indexer.contract.model_registry import (
+    ModelAvailability,
+    ModelCapability,
+    ModelProvider,
+    ModelType,
+    RegisteredModel,
+    TaskModelDefault,
+)
 from indexer.store.base import Clock, utc_now
 from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
@@ -13,6 +20,8 @@ from indexer.store.registry.interface import (
     next_model,
     next_provider,
     next_updated_at,
+    validated,
+    validation_applies,
 )
 
 _PROVIDER = """SELECT p.provider_id, p.display_name, p.enabled, p.updated_at, v.connection_version, v.provider_kind,
@@ -96,14 +105,28 @@ class PostgresModelRegistryStore:
                     return stored
                 # A concurrent first registration won; apply this one as a change of the row it created.
                 current = self._current_model(conn, model.model_id, "FOR UPDATE OF m")
-            stored, new_version = next_model(current, model)
-            self._db.run(conn, """UPDATE {registry}.models SET current_version = %s, enabled = %s,
-                availability = %s WHERE model_id = %s""",
-                         (stored.model_version, stored.enabled, jsonb(stored.availability.to_contract()),
-                          stored.model_id))
-            if new_version:
-                self._insert_model_version(conn, stored)
-            return stored
+            return self._update_model(conn, current, model)
+
+    def _update_model(self, conn, current: RegisteredModel, model: RegisteredModel) -> RegisteredModel:
+        stored, new_version = next_model(current, model)
+        self._db.run(conn, """UPDATE {registry}.models SET current_version = %s, enabled = %s,
+            availability = %s WHERE model_id = %s""",
+                     (stored.model_version, stored.enabled, jsonb(stored.availability.to_contract()),
+                      stored.model_id))
+        if new_version:
+            self._insert_model_version(conn, stored)
+        return stored
+
+    def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
+                          capabilities: list[ModelCapability] | None = None) -> RegisteredModel | None:
+        """The model row is locked and the provider row shared-locked, so a concurrent disable, change or
+        deletion either happens before (the result is discarded) or waits for this write."""
+        with self._db.transaction() as conn:
+            current = self._current_model(conn, read.model_id, "FOR UPDATE OF m")
+            current_provider = self._current_provider(conn, read.provider_id, "FOR SHARE OF p")
+            if not validation_applies(read, provider, current, current_provider):
+                return None
+            return self._update_model(conn, current, validated(current, availability, capabilities))
 
     def _insert_model_version(self, conn, stored: RegisteredModel) -> None:
         self._db.run(conn, """INSERT INTO {registry}.model_versions (model_id, model_version, provider_id,

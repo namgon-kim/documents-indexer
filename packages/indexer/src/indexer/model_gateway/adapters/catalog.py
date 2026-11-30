@@ -125,7 +125,8 @@ class ProviderAdapters:
                     adapter.parser()
             except (ValueError, KeyError, TypeError, IndexerError):
                 return ValidationOutcome(False, error=model_error(
-                    "PROVIDER_VALIDATION_FAILED", "model settings are not accepted by the adapter").error)
+                    "PROVIDER_VALIDATION_FAILED", "model settings are not accepted by the adapter",
+                    scope="model").error)
         if provider.provider_kind != "openai_compatible":
             return ValidationOutcome(True)
         try:
