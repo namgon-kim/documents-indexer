@@ -125,6 +125,8 @@ def test_aggregation_runs_the_query_plan_the_model_resolves_and_completes_only_o
     data = ledger(world, run.run_id)
     assert checks(data)["structured_query"] == ["completed"]
     assert data["requirements"][0]["strictness"] == "strict" and data["requirements"][0]["status"] == "satisfied"
+    [query] = [action for action in data["actions"] if action["tool"] == "query"]
+    assert query["selected_by"] == "model" and "rule_id" not in query  # the plan came from the assist (8.4)
     result = next(item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result")
     assert result["assessments"][0]["judged_by"] == "code"  # case 22: the structured result is judged by code
     assert answer["answer_status"] == "answered"
@@ -239,6 +241,30 @@ def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_
     assert len(searches) == 1  # the saved result was applied; the tool did not run again
     actions = ledger(world, run.run_id)["actions"]
     assert [action["status"] for action in actions if action["tool"] == "search"] == ["succeeded"]
+
+
+def test_an_action_whose_result_was_lost_is_failed_and_retried_never_completed_from_nothing(world):
+    publish(world, BUDGET)
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
+    world.agent.deps.settings = AgentSettings(limits=default_limits().model_copy(
+        update={"max_wall_time_ms": 3_600_000}))
+    executor = world.agent.deps.executor
+    original = executor.search.search
+
+    def crash_once(*args, **kwargs):
+        executor.search.search = original
+        raise Crash()
+
+    executor.search.search = crash_once
+    run = world.agent.create_run(context(), "교육혁신 사업 예산은?")
+    with pytest.raises(Crash):
+        world.agent.execute(run.run_id, "runtime-1")
+    world.clock.advance(minutes=10)
+    assert world.agent.work_once("runtime-2")
+    actions = [action for action in ledger(world, run.run_id)["actions"] if action["tool"] == "search"]
+    assert [(action["rule_id"], action["status"], action["attempt_count"]) for action in actions] == [
+        ("tool.ranked_search", "succeeded", 2)]  # failed on resume, then the same action retried (8.3)
+    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
 
 
 def test_stored_answers_are_re_exposed_without_claims_of_documents_that_became_inaccessible(world):

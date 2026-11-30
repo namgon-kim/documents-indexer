@@ -292,7 +292,8 @@ class AgentService:
 
     def history(self, run: Run) -> list[dict[str, Any]]:
         """Previous turns as goal-analysis input only (7.8): redacted with the new run's context, never search
-        terms; earlier element references are past citations."""
+        terms; earlier element references are past citations. `documents` (taken out before the model call)
+        names the documents the shown answers rest on, for the external-transfer policy of the call."""
         conversation_id = run.request.conversation_id
         if not conversation_id:
             return []
@@ -305,10 +306,15 @@ class AgentService:
         for turn in [turn for turn in state.turns if turn["run_id"] != run.run_id][-self.deps.settings.history_turns:]:
             answer = self.redacted_answer(context, turn["run_id"])
             view = self._turn_view(turn, answer, allowed)
+            documents = sorted({doc for claim in (answer.claims if answer else [])
+                                for doc in claim.dependency_document_ids or ()}
+                               | {doc for citation in (answer.citations if answer else [])
+                                  for doc in citation.evidence_ref.document_ids})
             found.append({"question": turn["question"][:HISTORY_CHARS], "answer_status": view["answer_status"],
                           "answer": answer.body[:HISTORY_CHARS] if answer else None,
                           "clarifications": view["clarifications"],
-                          "past_citations": [ref["element_id"] for ref in view["focus"]["element_refs"]]})
+                          "past_citations": [ref["element_id"] for ref in view["focus"]["element_refs"]],
+                          "documents": documents})
         return found
 
     # --- citations (9.3) --------------------------------------------------------------------------------

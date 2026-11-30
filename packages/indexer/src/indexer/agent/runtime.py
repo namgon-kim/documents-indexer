@@ -47,7 +47,7 @@ from indexer.agent.ledger import Ledger
 from indexer.agent.limits import Budget
 from indexer.agent.llm import AgentModelError, ModelCaller
 from indexer.agent.redaction import redact
-from indexer.agent.selector import Selected, select
+from indexer.agent.selector import MODEL_RESOLVED, Selected, select
 from indexer.agent.settings import AgentSettings
 from indexer.contract.agent import (
     TERMINAL_VERDICTS,
@@ -115,6 +115,8 @@ class Pending:
     assist_reason: str | None = None
     assist_requirements: list = field(default_factory=list)
     assist_checks: list[CheckId] = field(default_factory=list)
+    assist_mark: str = ""
+    assist_candidates: dict = field(default_factory=dict)
 
 
 class RunExecution:
@@ -240,10 +242,12 @@ class RunExecution:
         if not self.budget.reserve(max_model_calls=1):
             return "fail"
         history = self.deps.history(self.run)
+        # Earlier answers carry document content: their documents' policies apply to this call (1.7).
+        documents = sorted({doc for turn in history for doc in turn.pop("documents", [])})
         try:
             reply = self.deps.caller.json(
-                TaskType.AGENT_REASONING, self.context.data_policy, self._selection(), (), ANALYSIS_SYSTEM,
-                analysis_payload(self.request, history))
+                TaskType.AGENT_REASONING, self.context.data_policy, self._selection(), documents,
+                ANALYSIS_SYSTEM, analysis_payload(self.request, history))
         except AgentModelError:
             self.budget.settle(max_model_calls=1)
             return "fail"  # plan A-04: a final goal-analysis failure leaves no work (failed, internal_error)
@@ -552,7 +556,7 @@ class RunExecution:
 
     def _select(self) -> str:
         selection = select(self.ledger, self.request, self.deps.settings, self.excluded)
-        self.reopened.clear()
+        reopened, self.reopened = set(self.reopened), set()
         if selection.shared:
             for action_id, check_id in selection.shared:
                 self._share(action_id, check_id)
@@ -561,7 +565,7 @@ class RunExecution:
         if selection.actions:
             self.pending.batch = selection.actions
             return "execute"
-        assist = self._assist_need(selection.needs)
+        assist = self._assist_need(selection.needs, reopened)
         if assist is not None:
             return "assist"
         if not self.settled:
@@ -571,7 +575,7 @@ class RunExecution:
             return self._stop(StopReason.CYCLE_DETECTED)
         return self._stop(StopReason.NO_EXECUTABLE_ACTION)
 
-    def _assist_need(self, needs: list[CheckId]) -> str | None:
+    def _assist_need(self, needs: list[CheckId], reopened: set[GoalId] = frozenset()) -> str | None:
         candidates = self._candidates()
         open_checks = [check_id for check_id in needs if self.ledger.checks[check_id].check_type
                        != CheckType.CANDIDATE_JUDGMENT]
@@ -581,8 +585,9 @@ class RunExecution:
             reason = "semantic_resolution"
         else:
             unresolved = [requirement for requirement in self.ledger.requirements.values()
-                          if self.ledger.goals[requirement.goal_id].verdict not in TERMINAL_VERDICTS
-                          and requirement.status != RequirementStatus.SATISFIED]
+                          if (self.ledger.goals[requirement.goal_id].verdict not in TERMINAL_VERDICTS
+                              and requirement.status != RequirementStatus.SATISFIED)
+                          or requirement.goal_id in reopened]
             if not unresolved:
                 return None
             searched = any(check.check_type == CheckType.RANKED_SEARCH and check.state in DONE
@@ -604,14 +609,14 @@ class RunExecution:
         self.pending.assist_requirements = requirements
         self.pending.assist_checks = open_checks
         self.pending.batch = []
-        self._assist_mark = mark
-        self._assist_candidates = candidates
+        self.pending.assist_mark = mark
+        self.pending.assist_candidates = candidates
         return reason
 
     def _assist(self) -> str:
         reason = self.pending.assist_reason
         requirements = self.pending.assist_requirements
-        candidates = {evidence_id: values for evidence_id, values in self._assist_candidates.items()}
+        candidates = dict(self.pending.assist_candidates)
         open_checks = self.pending.assist_checks
         check_ids = [check.check_id for requirement_id in requirements
                      for check in self.ledger.checks_of(requirement_id, CheckType.CANDIDATE_JUDGMENT)
@@ -628,7 +633,7 @@ class RunExecution:
         action_id = self.ledger.new_action_id()
         self.ledger.put_action(Action(
             action_id=action_id, check_ids=check_ids, tool="internal", internal_kind="model_judgment",
-            input=plan.request.to_contract(), fingerprint=self._assist_mark, selected_by="rule",
+            input=plan.request.to_contract(), fingerprint=self.pending.assist_mark, selected_by="rule",
             rule_id=f"assist.{reason}", batch_id=f"B{action_id}", status="running", attempt_count=1,
             tool_call_id=None, progress=None, model_usages=[]))
         for check_id in check_ids:
@@ -762,11 +767,16 @@ class RunExecution:
             call_id = self._next_call_id()
             if new:
                 action_id = self.ledger.new_action_id()
+                # A query plan, calculation operands, a read or relation handle come only from an assist
+                # proposal (8.4): that first call is model-selected; its pages and retries follow the rules.
+                proposed = selected.rule_id.startswith("tool.") and all(
+                    self.ledger.checks[check_id].check_type in MODEL_RESOLVED for check_id in selected.check_ids)
                 self.ledger.put_action(Action(
                     action_id=action_id, check_ids=selected.check_ids, tool=ToolName(selected.tool),
-                    input=selected.input, fingerprint=selected.fingerprint, selected_by="rule",
-                    rule_id=selected.rule_id, batch_id=batch_id, status="running", attempt_count=1,
-                    tool_call_id=call_id, progress=None, model_usages=[]))
+                    input=selected.input, fingerprint=selected.fingerprint,
+                    selected_by="model" if proposed else "rule",
+                    **({} if proposed else {"rule_id": selected.rule_id}), batch_id=batch_id, status="running",
+                    attempt_count=1, tool_call_id=call_id, progress=None, model_usages=[]))
             else:
                 action_id = selected.retry_of
                 previous = self.ledger.actions[action_id]
