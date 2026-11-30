@@ -17,6 +17,8 @@ import typing
 from pathlib import Path
 
 TYPE_HEADER = re.compile(r"^(?:\*\*`(?P<bold>[A-Z]\w*)(?:<\w+>)?`\*\*|#{2,6} [\d.]+ `(?P<head>[A-Z]\w*)`\s*$)")
+# A labelled table title such as "**출력 — `view`**: **`ReadView`**" names its type at the end of the line.
+LABELLED_HEADER = re.compile(r"^\*\*[^`*][^*]*\*\*.*\*\*`(?P<tail>[A-Z]\w*)`\*\*\s*$")
 TABLE_HEADER = re.compile(r"^\|\s*필드\s*\|\s*타입\s*\|\s*필수\s*\|")
 CELL_SPLIT = re.compile(r"(?<!\\)\|")  # cells may contain escaped `\|`
 FIELD_NAME = re.compile(r"`([a-z][a-z0-9_]*)`")
@@ -76,9 +78,9 @@ def parse_tables(text: str) -> dict[str, dict[str, str]]:
     index = 0
     while index < len(lines):
         line = lines[index]
-        header = TYPE_HEADER.match(line)
+        header = TYPE_HEADER.match(line) or LABELLED_HEADER.match(line)
         if header:
-            current = header.group("bold") or header.group("head")
+            current = next(value for value in header.groupdict().values() if value)
         elif line.startswith("#"):
             current = None
         elif current and TABLE_HEADER.match(line):

@@ -31,6 +31,13 @@ ToolCallId = NewType("ToolCallId", str)
 EntityId = NewType("EntityId", str)
 RelationId = NewType("RelationId", str)
 DatasetId = NewType("DatasetId", str)
+# Agent run internal objects (unique inside a run, used with the RunId, 1.1)
+GoalId = NewType("GoalId", str)
+RequirementId = NewType("RequirementId", str)
+EvidenceId = NewType("EvidenceId", str)
+ActionId = NewType("ActionId", str)
+ClaimId = NewType("ClaimId", str)
+CitationId = NewType("CitationId", str)
 
 
 class Role(StrEnum):

@@ -1,7 +1,7 @@
 """Contract enumerations referenced across contract modules (leaf module: imports nothing from `indexer`).
 
 2.3 `ElementType`·`TextRole`, 2.9 `RelationType`·`RelationLayer`, 3.3 `DocumentCategory`, 3.4 `SourceLayer`·
-`ContentType`·`TableKind`·`TableTrait`·`FigureClass`, 3.5 `RegionStatus` (with its transitions), 3.6 `RouteId`.
+`ContentType`·`TableKind`·`TableTrait`·`FigureClass`, 3.5 `RegionStatus` (with its transitions), 3.6 `RouteId`, 7.4 `CheckType`.
 They replace the string stand-ins of `placeholders`, which re-exports the ones older modules import from there.
 
 Read fallbacks (contract 0.4): a stored element with an unknown `ElementType` is read with its common skeleton
@@ -191,3 +191,24 @@ class RelationLayer(StrEnum):
     STRUCTURAL = "structural"
     ENTITY = "entity"
     SEMANTIC = "semantic"
+
+
+class CheckType(StrEnum):
+    """7.4 확인 방법 종류 (also `PerformedScope.method`, 6.1)."""
+    SCOPE_RESOLUTION = "scope_resolution"
+    TARGET_IDENTIFICATION = "target_identification"
+    RANKED_SEARCH = "ranked_search"
+    EXACT_MATCH_SCAN = "exact_match_scan"
+    ENTITY_OCCURRENCE_SCAN = "entity_occurrence_scan"
+    STRUCTURED_QUERY = "structured_query"
+    RANGE_SCAN = "range_scan"
+    CONTENT_READ = "content_read"
+    RELATION_LOOKUP = "relation_lookup"
+    CALCULATION = "calculation"
+    CANDIDATE_JUDGMENT = "candidate_judgment"
+    REVISION_LINEAGE = "revision_lineage"
+
+
+# 7.4: methods whose completion needs the whole target set checked (exhaustive, nothing unprocessed).
+EXHAUSTIVE_CHECK_TYPES = frozenset({CheckType.EXACT_MATCH_SCAN, CheckType.ENTITY_OCCURRENCE_SCAN,
+                                    CheckType.STRUCTURED_QUERY, CheckType.RANGE_SCAN})
