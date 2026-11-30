@@ -1,29 +1,55 @@
-"""PostgreSQL PublicationStore (schema `publication`; reads documents, processing, security and model rows).
+"""PostgreSQL PublicationStore (schema `publication`, representations and embedding records in `model`; reads
+documents, processing, security and model rows).
 
 `commit` locks the document row (`FOR SHARE`), the security state (`FOR SHARE`: assessments and decisions wait),
 then the active pointer row (`FOR UPDATE`; for a first publication the pointer insert is the compare-and-set) and
 the manifests, then the job row of the fence; the publish worker changes the processing phase in the same
 transaction first.
 """
-from indexer.contract.common import DocumentId, Generation, PublicationId
+from collections.abc import Collection, Sequence
+from datetime import datetime
+
+from indexer.contract.common import (
+    DocumentId,
+    Generation,
+    PublicationId,
+    RepresentationId,
+    RequestContext,
+    SnapshotId,
+)
 from indexer.contract.ingestion import ApprovalState
 from indexer.contract.model import ModelVersion
 from indexer.contract.publication import (
+    ChannelPublication,
     DocumentGenerationState,
+    DocumentVisibility,
+    EmbeddingSpace,
     PublicationComponents,
+    PublicationEmbeddingSpace,
     PublicationManifest,
     PublicationStatus,
+    ReadSnapshot,
 )
-from indexer.store.base import Clock, ensure_not_deleted, new_uuid7, utc_now
+from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
+from indexer.store.base import Clock, ensure_not_deleted, new_uuid7, same_or_conflict, utc_now
 from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
 from indexer.store.jobs.postgres import verify_fence
 from indexer.store.publication.interface import (
+    ComponentCheck,
+    SnapshotDocument,
     check_abort,
     check_commit,
+    check_members,
+    check_preparing,
     check_ready,
+    check_snapshot,
     new_manifest,
+    snapshot_visibility,
+    unready_channels,
+    with_channel,
+    with_space,
     with_status,
 )
 
@@ -83,20 +109,134 @@ class PostgresPublicationStore:
                 return PublicationManifest.model_validate(existing["record"])
             return manifest
 
+    def _writable(self, conn, publication_id: PublicationId, fence: JobFence) -> PublicationManifest:
+        manifest = self._manifest(conn, publication_id)
+        ensure_not_deleted(self._document(conn, manifest.document_id)["deleted_at"])
+        manifest = self._manifest(conn, publication_id, "FOR UPDATE")
+        verify_fence(self._db, conn, fence, self._clock())
+        check_preparing(manifest)
+        return manifest
+
+    def record_representations(self, publication_id: PublicationId, representations: Sequence[Representation],
+                               memberships: Sequence[RepresentationMembership], fence: JobFence
+                               ) -> PublicationManifest:
+        with self._db.transaction() as conn:
+            manifest = self._writable(conn, publication_id, fence)
+            check_members(manifest, representations, memberships)
+            for item in representations:
+                inserted = self._db.run(conn, """INSERT INTO {model}.representations (representation_id, document_id,
+                    kind, element_type, page_numbers, excluded_from_fact_search, record)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                                        (item.representation_id, item.document_id, item.kind.value,
+                                         str(item.element_type), item.page_numbers, item.excluded_from_fact_search,
+                                         jsonb(item.to_contract())))
+                if not inserted:
+                    stored = self._db.one(conn, """SELECT record FROM {model}.representations
+                        WHERE representation_id = %s""", (item.representation_id,))
+                    same_or_conflict(Representation.model_validate(stored["record"]), item, "representation")
+            for member in memberships:
+                inserted = self._db.run(conn, """INSERT INTO {publication}.memberships (publication_id,
+                    representation_id, document_id, quality_status, validity, record)
+                    VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                                        (publication_id, member.representation_id, manifest.document_id,
+                                         member.quality_status.value, member.validity.value,
+                                         jsonb(member.to_contract())))
+                if not inserted:
+                    stored = self._db.one(conn, """SELECT record FROM {publication}.memberships
+                        WHERE publication_id = %s AND representation_id = %s""",
+                                          (publication_id, member.representation_id))
+                    same_or_conflict(RepresentationMembership.model_validate(stored["record"]), member, "membership")
+            count = self._db.one(conn, "SELECT count(*) AS n FROM {publication}.memberships WHERE publication_id = %s",
+                                 (publication_id,))["n"]
+            return self._save(conn, manifest.model_copy(update={"representation_count": count}))
+
+    def record_embedding_space(self, publication_id: PublicationId, space: PublicationEmbeddingSpace,
+                               fence: JobFence) -> PublicationManifest:
+        with self._db.transaction() as conn:
+            return self._save(conn, with_space(self._writable(conn, publication_id, fence), space))
+
+    def record_channel(self, publication_id: PublicationId, channel: ChannelPublication, fence: JobFence
+                       ) -> PublicationManifest:
+        with self._db.transaction() as conn:
+            return self._save(conn, with_channel(self._writable(conn, publication_id, fence), channel))
+
+    def record_embeddings(self, records: Sequence[EmbeddingRecord], fence: JobFence) -> None:
+        with self._db.transaction() as conn:
+            verify_fence(self._db, conn, fence, self._clock())
+            for record in records:
+                inserted = self._db.run(conn, """INSERT INTO {model}.embedding_records (representation_id,
+                    embedding_contract, embedding_input_hash, record) VALUES (%s, %s, %s, %s)
+                    ON CONFLICT DO NOTHING""", (record.representation_id, record.embedding_contract,
+                                                record.embedding_input_hash, jsonb(record.to_contract())))
+                if not inserted:
+                    stored = self._db.one(conn, """SELECT record FROM {model}.embedding_records
+                        WHERE representation_id = %s AND embedding_contract = %s""",
+                                          (record.representation_id, record.embedding_contract))
+                    same_or_conflict(EmbeddingRecord.model_validate(stored["record"]), record, "embedding record")
+
+    def embedding_records(self, embedding_contract: str, representation_ids: Collection[RepresentationId]
+                          ) -> dict[RepresentationId, EmbeddingRecord]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT record FROM {model}.embedding_records
+                WHERE embedding_contract = %s AND representation_id = ANY(%s)""",
+                                (embedding_contract, list(representation_ids)))
+        records = [EmbeddingRecord.model_validate(row["record"]) for row in rows]
+        return {record.representation_id: record for record in records}
+
+    def list_memberships(self, publication_id: PublicationId) -> list[RepresentationMembership]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT record FROM {publication}.memberships WHERE publication_id = %s
+                ORDER BY representation_id""", (publication_id,))
+        return [RepresentationMembership.model_validate(row["record"]) for row in rows]
+
+    def memberships_of(self, pairs: Collection[tuple[PublicationId, RepresentationId]]
+                       ) -> dict[tuple[PublicationId, RepresentationId], RepresentationMembership]:
+        pairs = list(pairs)
+        if not pairs:
+            return {}
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT m.record FROM {publication}.memberships m
+                JOIN unnest(%s::text[], %s::text[]) AS p(publication_id, representation_id)
+                  ON m.publication_id = p.publication_id AND m.representation_id = p.representation_id""",
+                                ([pair[0] for pair in pairs], [pair[1] for pair in pairs]))
+        members = [RepresentationMembership.model_validate(row["record"]) for row in rows]
+        return {(member.publication_id, member.representation_id): member for member in members}
+
+    def get_representations(self, representation_ids: Collection[RepresentationId]
+                            ) -> dict[RepresentationId, Representation]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT record FROM {model}.representations
+                WHERE representation_id = ANY(%s)""", (list(representation_ids),))
+        items = [Representation.model_validate(row["record"]) for row in rows]
+        return {item.representation_id: item for item in items}
+
+    def _check(self, conn, manifest: PublicationManifest) -> ComponentCheck:
+        key = (manifest.document_id, manifest.generation)
+        sealed = self._db.one(conn, """SELECT status = 'sealed' AS sealed FROM {model}.generations
+            WHERE document_id = %s AND generation = %s""", key)
+        missing = self._db.one(conn, """SELECT count(*) AS n FROM {model}.source_units u
+            WHERE u.document_id = %s AND u.generation = %s AND NOT EXISTS (SELECT 1 FROM {model}.coverage c
+              WHERE c.document_id = u.document_id AND c.generation = u.generation
+                AND c.source_unit_id = u.source_unit_id)""", key)
+        members = self._db.one(conn, """SELECT count(*) AS n FROM {publication}.memberships m
+            JOIN {model}.representations r ON r.representation_id = m.representation_id
+            WHERE m.publication_id = %s""", (manifest.publication_id,))
+        return ComponentCheck(bool(sealed and sealed["sealed"]), missing["n"], members["n"],
+                              manifest.representation_count, unready_channels(manifest))
+
+    def verify_components(self, publication_id: PublicationId, fence: JobFence) -> ComponentCheck:
+        with self._db.transaction() as conn:
+            manifest = self._manifest(conn, publication_id)
+            verify_fence(self._db, conn, fence, self._clock())
+            return self._check(conn, manifest)
+
     def mark_ready(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest:
         with self._db.transaction() as conn:
             manifest = self._manifest(conn, publication_id)
             ensure_not_deleted(self._document(conn, manifest.document_id)["deleted_at"])
             manifest = self._manifest(conn, publication_id, "FOR UPDATE")
             verify_fence(self._db, conn, fence, self._clock())
-            key = (manifest.document_id, manifest.generation)
-            sealed = self._db.one(conn, """SELECT status = 'sealed' AS sealed FROM {model}.generations
-                WHERE document_id = %s AND generation = %s""", key)
-            missing = self._db.one(conn, """SELECT count(*) AS n FROM {model}.source_units u
-                WHERE u.document_id = %s AND u.generation = %s AND NOT EXISTS (SELECT 1 FROM {model}.coverage c
-                  WHERE c.document_id = u.document_id AND c.generation = u.generation
-                    AND c.source_unit_id = u.source_unit_id)""", key)
-            check_ready(manifest, sealed=bool(sealed and sealed["sealed"]), units_without_coverage=missing["n"])
+            check_ready(manifest, self._check(conn, manifest))
             if manifest.status == PublicationStatus.READY:
                 return manifest
             return self._save(conn, with_status(manifest, PublicationStatus.READY, self._clock()))
@@ -166,3 +306,92 @@ class PostgresPublicationStore:
             return DocumentGenerationState(document_id=document_id, active_generation=row["active_generation"],
                                            active_publication_id=row["active_publication_id"],
                                            latest_generation=row["latest_generation"], deleted_at=row["deleted_at"])
+
+    # --- read snapshots (4.4) ------------------------------------------------------------------------------
+
+    def capture_snapshot(self, request_context: RequestContext, embedding_spaces: Sequence[EmbeddingSpace],
+                         document_ids: Collection[DocumentId], expires_at: datetime | None) -> ReadSnapshot:
+        from indexer.store.documents.postgres import PostgresDocumentStore
+
+        documents = PostgresDocumentStore(self._db, clock=self._clock)
+        with self._db.transaction() as conn:
+            snapshot = ReadSnapshot(snapshot_id=SnapshotId(new_uuid7()), captured_at=self._clock(),
+                                    request_context=request_context, embedding_spaces=list(embedding_spaces),
+                                    expires_at=expires_at)
+            self._db.run(conn, """INSERT INTO {publication}.snapshots (snapshot_id, captured_at, expires_at, record)
+                VALUES (%s, %s, %s, %s)""", (snapshot.snapshot_id, snapshot.captured_at, expires_at,
+                                             jsonb(snapshot.to_contract())))
+            ids = sorted(set(document_ids))
+            active = {row["document_id"]: row for row in self._db.all(conn, """SELECT document_id,
+                active_generation, active_publication_id FROM {publication}.document_state
+                WHERE document_id = ANY(%s) FOR SHARE""", (ids,))}
+            for document_id in ids:
+                record = documents.get_document(document_id)
+                processing = documents.get_processing_state(document_id)
+                if record is None or record.deleted_at is not None or processing is None:
+                    continue
+                pointer = active.get(document_id)
+                visibility = snapshot_visibility(record.document, pointer["active_generation"] if pointer else None,
+                                                 processing.phase)
+                self._db.run(conn, """INSERT INTO {publication}.snapshot_documents (snapshot_id, document_id,
+                    publication_id, record) VALUES (%s, %s, %s, %s)""",
+                             (snapshot.snapshot_id, document_id, pointer["active_publication_id"] if pointer else None,
+                              jsonb(visibility.to_contract())))
+            return snapshot
+
+    def get_snapshot(self, snapshot_id: SnapshotId) -> ReadSnapshot | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, "SELECT record FROM {publication}.snapshots WHERE snapshot_id = %s",
+                               (snapshot_id,))
+        return check_snapshot(ReadSnapshot.model_validate(row["record"]) if row else None, self._clock())
+
+    def snapshot_documents(self, snapshot_id: SnapshotId) -> list[SnapshotDocument]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT publication_id, record FROM {publication}.snapshot_documents
+                WHERE snapshot_id = %s ORDER BY document_id""", (snapshot_id,))
+        return [SnapshotDocument(DocumentVisibility.model_validate(row["record"]), row["publication_id"])
+                for row in rows]
+
+    def visible_generation(self, snapshot_id: SnapshotId, document_id: DocumentId) -> Generation | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, """SELECT record FROM {publication}.snapshot_documents
+                WHERE snapshot_id = %s AND document_id = %s""", (snapshot_id, document_id))
+        return DocumentVisibility.model_validate(row["record"]).visible_generation if row else None
+
+    # --- retention (4.6) -------------------------------------------------------------------------------------
+
+    def retire_unreferenced(self, now: datetime) -> list[PublicationId]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT publication_id FROM {publication}.manifests m
+                WHERE status = 'superseded' AND NOT EXISTS (
+                  SELECT 1 FROM {publication}.snapshot_documents sd
+                  JOIN {publication}.snapshots s ON s.snapshot_id = sd.snapshot_id
+                  WHERE sd.publication_id = m.publication_id AND (s.expires_at IS NULL OR s.expires_at > %s))
+                ORDER BY publication_id FOR UPDATE""", (now,))
+            retired = []
+            for row in rows:
+                manifest = self._manifest(conn, row["publication_id"])
+                self._save(conn, with_status(manifest, PublicationStatus.RETIRED, now))
+                retired.append(manifest.publication_id)
+            return retired
+
+    def _drop_orphans(self, conn, document_id: DocumentId) -> list[RepresentationId]:
+        rows = self._db.all(conn, """DELETE FROM {model}.representations r WHERE r.document_id = %s
+            AND NOT EXISTS (SELECT 1 FROM {publication}.memberships m WHERE m.representation_id = r.representation_id)
+            RETURNING representation_id""", (document_id,))
+        return sorted(row["representation_id"] for row in rows)
+
+    def release_publication(self, publication_id: PublicationId) -> list[RepresentationId]:
+        with self._db.transaction() as conn:
+            manifest = self._manifest(conn, publication_id, "FOR UPDATE")
+            if manifest.status not in (PublicationStatus.RETIRED, PublicationStatus.ABORTED):
+                raise store_error("INVALID_REQUEST", "only retired or aborted publications are released")
+            self._db.run(conn, "DELETE FROM {publication}.memberships WHERE publication_id = %s", (publication_id,))
+            return self._drop_orphans(conn, manifest.document_id)
+
+    def remove_document(self, document_id: DocumentId) -> list[RepresentationId]:
+        with self._db.transaction() as conn:
+            if self._document(conn, document_id)["deleted_at"] is None:
+                raise store_error("INVALID_REQUEST", "only a deleted document's representations are removed")
+            self._db.run(conn, "DELETE FROM {publication}.memberships WHERE document_id = %s", (document_id,))
+            return self._drop_orphans(conn, document_id)
