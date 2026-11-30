@@ -275,6 +275,7 @@ def build_status_view(context: RequestContext, document: DocumentFacts,
         "searchable": document.active_generation is not None and can_access(context, None, document, parent),
         "paused": processing.pause is not None,
         "failure": DocumentFailureSummary(reason=failure.reason, user_action=failure.user_action) if failure else None,
+        "warnings": list(processing.quality_warnings),
         "updated_at": processing.updated_at,
     }
     if _is_owner(context, document.document) or has_permission(context, Permission.DOCUMENT_APPROVAL):

@@ -22,7 +22,9 @@ MAX_UPLOAD_BYTES = 200 * 1024 * 1024
 
 
 class ModelInvoker(Protocol):
-    """The part of `model_gateway.ModelGateway` ingestion calls (`invoke(call, operation)`)."""
+    """The part of `model_gateway.ModelGateway` ingestion calls (`decide(call)`, `invoke(call, operation)`)."""
+
+    def decide(self, call: Any) -> Any: ...
 
     def invoke(self, call: Any, operation: Callable[[Any], Any]) -> Any: ...
 

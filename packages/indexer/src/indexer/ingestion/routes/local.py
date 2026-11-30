@@ -3,7 +3,8 @@
 - DOCX/PPTX/XLSX/HWP/HWPX: the PoC `NativeExtractor` in `native_text` mode (no image analysis, no XLSX structure
   model). The same elements are the first-pass model input, so `extract` reuses them (I-03 구현 결정).
 - TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings.
-- PDF: the text layer per page (`pypdf`), for the security assessment only; the model comes from the layout route.
+- PDF: the text layer per page (`pypdf`), for the security assessment; the model comes from the layout route, or
+  from this text layer when no parser can be used (`extract`, contract 1.10 rule 4).
 - PNG/JPEG: nothing is read locally.
 Elements have the shape of the parsing adapters' `ParseResult.elements`, the input of `parser_output`.
 """
@@ -97,6 +98,26 @@ def _pdf_text_layer(path: Path) -> LocalContent:
                                         category=ErrorCategory.INVALID_REQUEST),
                              UserAction.CONVERT_FORMAT) from error
     return LocalContent("pdf_text_layer", elements, False)
+
+
+def pdf_image_pages(path: Path) -> set[int]:
+    """Pages that draw image objects (`/XObject` of `/Subtype /Image` in the page resources): their image content
+    needs a parser or VLM. Unreadable pages or files give no pages (the text layer read reports those)."""
+    pages: set[int] = set()
+    try:
+        with path.open("rb") as stream:
+            for number, page in enumerate(PdfReader(stream).pages, 1):
+                try:
+                    resources = page.get("/Resources")
+                    objects = resources.get_object().get("/XObject") if resources is not None else None
+                    if objects is not None and any(item.get_object().get("/Subtype") == "/Image"
+                                                   for item in objects.get_object().values()):
+                        pages.add(number)
+                except (PdfReadError, ValueError, KeyError, TypeError, AttributeError):
+                    continue
+    except (PdfReadError, OSError, ValueError):
+        return set()
+    return pages
 
 
 def read_local(path: Path, document_format: DocumentFormat) -> LocalContent:

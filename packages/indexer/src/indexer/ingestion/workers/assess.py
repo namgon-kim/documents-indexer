@@ -9,6 +9,9 @@
   with those units as `unconfirmed_ranges` and they are assessed before provision (4.9). When nothing at all can
   be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
   approval (3.13 승인 필요 판정 "실패").
+- Nothing readable and no parser the document can use (`routes.layout.parser_available`): the approval rule above
+  is unchanged, and `PARSER_UNAVAILABLE_WARNING` is set on the processing state so the status shows why nothing
+  will be extracted after the decision (the `extract` job sets the warnings again).
 - After the assessment: `not_required`/`approved` → `extract` is enqueued; `pending`/`rejected` → the job ends
   and the document waits in `assessing_security` until the decision (`IngestionControl.on_approved`).
 """
@@ -26,12 +29,14 @@ from indexer.contract.values import Completeness, CoverageGapReason, SourceLocat
 from indexer.element_types.identity import source_unit_id
 from indexer.ingestion.failures import JobStopped, RetryLater
 from indexer.ingestion.parser_output import ParserOutput, read_blocks
+from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_available
 from indexer.ingestion.routes.local import LocalContent, read_local
 from indexer.ingestion.runtime import IngestionRuntime, document_prefix
 from indexer.ingestion.scheduler.pipeline import extract_after
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.security import AssessmentItem, assessment_value, make_item
+from indexer.security.gateway_assessor import items_have_content
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
 
@@ -95,6 +100,18 @@ def assessment_items(document_id: DocumentId, document: Document, units: list[So
         SourceRange(document_id=document_id, source_unit_ids=[unit.source_unit_id]) for unit in unconfirmed])
 
 
+def _warn(ctx: JobContext, warnings: list[str]) -> None:
+    """Set the processing state's warnings while the document is still in `assessing_security`; a decision that
+    already moved it on leaves them to the `extract` job."""
+    try:
+        ctx.runtime.stores.documents.transition(ctx.document_id, ProcessingPhase.ASSESSING_SECURITY,
+                                                expected={ProcessingPhase.ASSESSING_SECURITY}, fence=ctx.fence,
+                                                quality_warnings=warnings)
+    except StoreError as error:
+        if error.code != "PHASE_MISMATCH":
+            raise
+
+
 def _decide_next(runtime: IngestionRuntime, ctx: JobContext, approval: ApprovalState, result: dict) -> None:
     if approval in (ApprovalState.NOT_REQUIRED, ApprovalState.APPROVED):
         ctx.finish(result, phase=ProcessingPhase.EXTRACTING,
@@ -123,6 +140,8 @@ def run(ctx: JobContext) -> None:
     if "incomplete" in outcome.statuses:  # another caller still runs the same unit
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
     ctx.checkpoint(approval_gate=False)
+    if not items_have_content(items) and not parser_available(ctx.runtime.gateway, record.document):
+        _warn(ctx, [PARSER_UNAVAILABLE_WARNING])
     state = outcome.state
     if state is None:
         raise JobStopped(JobStatus.CANCELLED)

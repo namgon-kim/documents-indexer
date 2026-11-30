@@ -43,4 +43,6 @@ class DocumentStatusView(ContractModel):
     failure: DocumentFailureSummary | None
     assessment_state: AssessmentState | None = None
     approval_state: ApprovalState | None = None
+    # Ahead of the contract text (0.5.0): `DocumentProcessingState.quality_warnings` (3.1), empty when none.
+    warnings: list[str]
     updated_at: datetime

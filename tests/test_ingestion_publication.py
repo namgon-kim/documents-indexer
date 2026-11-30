@@ -161,19 +161,6 @@ def test_provider_errors_retry_with_backoff_then_fail_the_document(world):
     assert len(calls) == 3 and world.stores.jobs.get(extract[0].job_id).status == JobStatus.FAILED
 
 
-def test_document_policy_without_a_usable_parser_fails_without_retry(world):
-    def invoke(call, operation):
-        raise _Unavailable("EXTERNAL_PROCESSING_DISABLED")
-
-    world.parser.invoke = invoke
-    document_id = world.upload(pdf_bytes("text"), name="p.pdf",
-                               document_external_transfer="denied").document_id
-    world.run()
-    state = world.stores.documents.get_processing_state(document_id)
-    assert state.failure.reason == "provider_unavailable" and state.failure.error.code == "EXTERNAL_PROCESSING_DISABLED"
-    assert world.stores.documents.get_document(document_id).document.data_policy.external_transfer == "denied"
-
-
 def test_lease_expiry_hands_the_job_to_another_worker(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     _record, fence = world.stores.jobs.claim("slow", world.ingestion.runtime.settings.lease_ttl)

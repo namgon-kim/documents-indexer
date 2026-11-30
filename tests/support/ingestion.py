@@ -1,5 +1,6 @@
 """Ingestion worlds over memory and PostgreSQL stores with a fake assessor and fake parser (no real providers)."""
 import io
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from types import SimpleNamespace
@@ -10,6 +11,8 @@ from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postg
 from indexer.ingestion.quality import QualityPolicy
 from indexer.ingestion.runtime import IngestionSettings
 from indexer.ingestion.upload import UploadRequest
+from indexer.model_gateway.gateway import ModelGateway
+from indexer.model_gateway.policy import store_document_policies
 from indexer.parsing.contracts import ParseResult
 from indexer.security import AssessorReply, BaseInstructions
 from indexer.security.gateway_assessor import require_content
@@ -18,6 +21,7 @@ from pypdf import PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
 
 from tests.support.faults import FakeClock
+from tests.support.models import ModelWorld, make_world
 from tests.support.stores import postgres_database
 
 USER = Actor(actor_type="user", user_id="u1", role="user")
@@ -61,6 +65,9 @@ class FakeParserGateway:
     failed: set[int] = field(default_factory=set)
     calls: list = field(default_factory=list)
 
+    def decide(self, call):  # a parser is always registered and usable
+        return None
+
     def invoke(self, call, operation):
         self.calls.append(call)
         elements = [{"page": page, "category": "paragraph", "content": {"text": text, "html": f"<p>{text}</p>"},
@@ -79,6 +86,7 @@ class World:
     clock: FakeClock
     assessor: KeywordAssessor
     parser: FakeParserGateway
+    models: ModelWorld | None = None  # set when the world runs the real gateway over a model registry
 
     @property
     def stores(self):
@@ -98,11 +106,13 @@ class World:
         return self.stores.documents.get_processing_state(document_id).phase.value
 
 
-def _world(stores, clock, settings=SETTINGS) -> World:
+def _world(stores, clock, settings=SETTINGS, models: ModelWorld | None = None) -> World:
     assessor, parser = KeywordAssessor(), FakeParserGateway()
-    ingestion = assemble(stores, settings, BASE, assessor=require_content(assessor), gateway=parser,
+    gateway = parser if models is None else ModelGateway(models.service, models.adapters,
+                                                         store_document_policies(stores.documents))
+    ingestion = assemble(stores, settings, BASE, assessor=require_content(assessor), gateway=gateway,
                          clock=clock.now, wait=lambda seconds: None)
-    return World(ingestion, clock, assessor, parser)
+    return World(ingestion, clock, assessor, parser, models)
 
 
 def memory_world(request) -> World:
@@ -114,6 +124,24 @@ def postgres_world(request) -> World:
     clock = FakeClock()
     db = postgres_database(request)
     return _world(postgres_stores(db, request.getfixturevalue("tmp_path") / "objects", clock=clock.now), clock)
+
+
+def registry_worlds(setup: Callable[[ModelWorld], None]):
+    """(memory, postgres) world factories whose gateway is the real `ModelGateway` over a model registry that
+    `setup` fills (mock HTTP transport: no provider is reached)."""
+    def build(request, stores_of) -> World:
+        clock, tmp_path = FakeClock(), request.getfixturevalue("tmp_path")
+        models = make_world(tmp_path)
+        setup(models)
+        return _world(stores_of(request, tmp_path / "objects", clock), clock, models=models)
+
+    def memory(request) -> World:
+        return build(request, lambda _request, root, clock: memory_stores(root, clock=clock.now))
+
+    def postgres(request) -> World:
+        return build(request, lambda request, root, clock: postgres_stores(postgres_database(request), root,
+                                                                           clock=clock.now))
+    return memory, postgres
 
 
 # --- synthetic fixtures -------------------------------------------------------------------------------------

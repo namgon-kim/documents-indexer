@@ -17,6 +17,8 @@ First-pass region outcome (implementation decision, contract 3.5, plan C-2): no 
 - Layout parser / VLM output: the primary route's result is adopted with no fallback attempted and nothing
   verified → `degraded` (element quality `degraded`: usable with a trust marker), every property unverified.
 - Parser blocks the image policy suppressed → `excluded` (no element).
+- Placeholders for content a parser has to read when none could be used (`Block.deferred`: a page without a text
+  layer, the images of a page) → `deferred` (1.10 rule 4; no element, the coverage reports the gap).
 A validating route later moves regions to `accepted` through reprocessing (3.5 transitions).
 """
 import re
@@ -282,6 +284,8 @@ def _region(block: Block, output: ParserOutput, unit_id: SourceUnitId, key: str,
             properties: Properties, evidence: list[EvidenceKind], options: BuildOptions) -> Region:
     if block.excluded:
         status, verified, unverified = RegionStatus.EXCLUDED, [], []
+    elif block.deferred:
+        status, verified, unverified = RegionStatus.DEFERRED, [], []
     elif block.origin == Origin.SOURCE:
         status = RegionStatus.ACCEPTED
         verified = [name for name in properties.produced if name not in properties.inferred]
@@ -426,7 +430,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
     unit_ids = {spec: source_unit_id(output.document_id, spec.unit_kind, spec.ordinal) for spec in specs}
     blocks = [block for block in all_blocks if _has_content(block)]
     items = _hierarchy(blocks, output)
-    captions, continues = _links([block for block in blocks if not block.excluded], items)
+    captions, continues = _links([block for block in blocks if not (block.excluded or block.deferred)], items)
     split = set(continues) | set(continues.values())
     page_ranges = _page_ranges(blocks)
 
@@ -450,9 +454,12 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         evidence = list(bundle.evidence_kinds())
         if (extra := SUBTYPE_EVIDENCE.get(block.kind)) and extra not in evidence:
             evidence.append(extra)
+        if block.deferred == "page":  # anything the layout route reads on a page may be there
+            evidence += [kind for kind in EvidenceKind if kind in DETECTED_KINDS[RouteId.LAYOUT_ANALYSIS]
+                         and kind not in evidence]
         regions[block.index] = _region(block, output, unit_id, region_key, region_id, bundle.properties(candidate),
                                        evidence, options)
-        if not block.excluded:
+        if not (block.excluded or block.deferred):
             candidates[block.index] = candidate
 
     built = [block for block in blocks if block.index in candidates]
@@ -492,7 +499,8 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         by_block[block.index] = produced[0]
 
     relations = _relations(output, options, by_block, captions, continues)
-    route = (RouteId.NATIVE_EXTRACTION if all_blocks and all(block.origin == Origin.SOURCE for block in all_blocks)
+    route = (RouteId.NATIVE_EXTRACTION if all_blocks and all(block.origin == Origin.SOURCE for block in all_blocks
+                                                             if not block.deferred)
              else RouteId.LAYOUT_ANALYSIS)
     kinds_seen = set(registry.evidence_kinds()) | {kind for region in regions.values() for kind in region.evidence_kinds}
     kinds = [kind for kind in EvidenceKind if kind in kinds_seen]

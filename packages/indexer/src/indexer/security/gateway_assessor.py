@@ -33,8 +33,13 @@ def _content_text(content: dict[str, Any] | None) -> str:
     return "\n".join(str(content[key]) for key in ("markup", "text") if content.get(key))
 
 
+def items_have_content(items) -> bool:
+    """Whether any assessment item carries readable content (nothing readable at upload: none does)."""
+    return any(_content_text(item.content).strip() for item in items)
+
+
 def _has_content(request: AssessmentRequest) -> bool:
-    return any(_content_text(item.content).strip() for item in request.items)
+    return items_have_content(request.items)
 
 
 def _no_content() -> AssessorReply:

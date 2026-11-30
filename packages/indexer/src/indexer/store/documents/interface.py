@@ -148,8 +148,9 @@ class DocumentStore(Protocol):
     def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
                    fence: JobFence | None = None, failure: DocumentFailure | None = None,
                    quality_warnings: list[str] | None = None) -> DocumentProcessingState:
-        """Move to `phase` from one of `expected` (no-op when already there). `failure` is required for
-        `failed` and cleared otherwise; `quality_warnings` replaces the warnings when given."""
+        """Move to `phase` from one of `expected` (no-op when already there, except that other
+        `quality_warnings` replace the warnings). `failure` is required for `failed` and cleared otherwise;
+        `quality_warnings` replaces the warnings when given."""
 
     def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState: ...
 
@@ -182,12 +183,16 @@ DELETION_PHASES = frozenset({ProcessingPhase.DELETING, ProcessingPhase.DELETED})
 def next_processing(state: DocumentProcessingState, phase: ProcessingPhase, expected: Collection[ProcessingPhase],
                     deleted_at: datetime | None, now: datetime, failure: DocumentFailure | None,
                     quality_warnings: list[str] | None) -> DocumentProcessingState | None:
-    """Shared phase-change rule; None when the state is already `phase` (idempotent retry)."""
+    """Shared phase-change rule; None when the state is already `phase` (idempotent retry) with the same
+    warnings. Already in `phase` with other `quality_warnings` given, only the warnings are replaced."""
     phase = ProcessingPhase(phase)
     if phase not in DELETION_PHASES:
         ensure_not_deleted(deleted_at)
     if state.phase == phase and (phase != ProcessingPhase.FAILED or failure is None or state.failure == failure):
-        return None
+        if quality_warnings is None or list(quality_warnings) == state.quality_warnings:
+            return None
+        return DocumentProcessingState.model_validate(
+            dict(state) | {"quality_warnings": list(quality_warnings), "updated_at": now})
     if state.phase not in set(expected):
         raise store_error("PHASE_MISMATCH", f"document is {state.phase}, not one of the expected phases")
     if (phase == ProcessingPhase.FAILED) != (failure is not None):

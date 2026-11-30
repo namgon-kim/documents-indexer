@@ -175,7 +175,8 @@ def test_status_view_fields_and_no_internal_objects():
     view = build_status_view(ctx("user", "u1"), doc)
     data = view.to_contract()
     assert set(data) == {"document_id", "file_name", "phase", "refinement_progress", "searchable", "paused",
-                         "failure", "assessment_state", "approval_state", "updated_at"}
+                         "failure", "assessment_state", "approval_state", "warnings", "updated_at"}
+    assert data["warnings"] == []
     assert data["failure"] == {"reason": "encrypted", "user_action": "reupload_decrypted"}
     assert data["searchable"] is False and data["paused"] is True and data["approval_state"] == "pending"
     assert build_status_view(ctx("user", "u2"), doc) is None

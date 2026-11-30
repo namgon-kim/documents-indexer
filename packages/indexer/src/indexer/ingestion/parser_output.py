@@ -27,9 +27,11 @@ from indexer.element_types.identity import bbox_position, text_position
 
 PAGE_FORMATS = {DocumentFormat.PDF, DocumentFormat.JPEG, DocumentFormat.PNG, DocumentFormat.TIFF}
 CONVERTED_FORMATS = {DocumentFormat.DOC, DocumentFormat.XLS, DocumentFormat.PPT}
-NATIVE_ORIGINS = {"native_extraction", "native_image"}
+NATIVE_ORIGINS = {"native_extraction", "native_image", "pdf_text_layer"}
 VISUAL_ORIGINS = {"visual_analysis", "visual_description"}
 FIGURE_KINDS = {"figure", "chart", "image"}
+# `_deferred` marks of a placeholder element: a whole page, or the images of a page, a parser has to read.
+DEFERRED_SCOPES = {"page", "image"}
 _CELL = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")
 _HWPX_SECTION = re.compile(r"^Contents/section(\d+)\.xml$")
 _HEADING = re.compile(r"^h[1-6]$")
@@ -107,6 +109,7 @@ class Block:
     parser_label: str | None = None
     asset_id: str | None = None
     excluded: bool = False
+    deferred: str | None = None  # `page` | `image`: content left for a parser that could not be used (3.5)
     input_hash: str = ""
 
 
@@ -285,7 +288,8 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
             paragraph_path=place.get("paragraph_path"), heading_level=level, heading_level_origin=level_origin,
             heading_explicit=explicit, parser_label=raw.get("_source_label") if isinstance(
                 raw.get("_source_label"), str) else None,
-            asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")))
+            asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")),
+            deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None)
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",
                                            "asset": asset_id})
         blocks.append(block)
