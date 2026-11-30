@@ -1,0 +1,103 @@
+import { useEffect, useState } from "react";
+import { APPROVAL_LABELS, ApiError, download, get, post } from "./api";
+import type {
+  ApprovalState, DocumentSecurityState, Page, SecurityAssessment, SecurityDecision, SecurityReviewItem, Session,
+} from "./api";
+
+interface Detail { state: DocumentSecurityState; assessments: SecurityAssessment[]; decisions: SecurityDecision[] }
+
+const CLASSIFICATION = { general: "일반", sensitive: "보안", undetermined: "미확정" } as const;
+
+function ReviewDetail({ item, session, onDecided, onError }: {
+  item: SecurityReviewItem; session: Session; onDecided: () => void; onError: (reason: unknown) => void;
+}) {
+  const [detail, setDetail] = useState<Detail>();
+  const [reason, setReason] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function load() {
+    setDetail(await get<Detail>(`/v1/documents/${item.document_id}/security`, session));
+  }
+  useEffect(() => { void load().catch(onError); }, [item.document_id]);
+
+  async function decide(decision: "approved" | "rejected") {
+    if (!detail || !reason.trim()) return;
+    setBusy(true); setNotice("");
+    try {
+      await post(`/v1/documents/${item.document_id}/security/decisions`, session, {
+        assessment_ids: detail.state.approval_basis_assessment_ids, expected_state_version: detail.state.state_version,
+        decision, reason: reason.trim(),
+      });
+      setReason("");
+      onDecided();
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "SECURITY_DECISION_STALE") {
+        // The state changed since it was read (a new assessment, another decision): show the latest one.
+        setNotice("검토하는 동안 판별 결과나 승인 상태가 바뀌었습니다. 최신 상태를 다시 확인해 주세요.");
+        await load().catch(onError);
+      } else onError(error);
+    } finally { setBusy(false); }
+  }
+
+  if (!detail) return <p className="hint">불러오는 중…</p>;
+  const basis = new Set(detail.state.approval_basis_assessment_ids);
+  return <div className="document-details">
+    {notice && <p className="settings-inline-notice" role="status">{notice}</p>}
+    <p className="hint">분류 {detail.state.classification ? CLASSIFICATION[detail.state.classification] : "판별 전"} · 상태 버전 {detail.state.state_version}</p>
+    {detail.assessments.filter(assessment => basis.has(assessment.assessment_id)).map(assessment => <div key={assessment.assessment_id} className="evidence">
+      <p><strong>{assessment.execution_status === "failed" ? "판별 실패" : CLASSIFICATION[assessment.classification ?? "undetermined"]}</strong>
+        <span className="hint"> · {new Date(assessment.assessed_at).toLocaleString("ko-KR")} · 지침 {assessment.criteria.base_version}
+          {assessment.criteria.additional_instructions_version ? ` + 추가 ${assessment.criteria.additional_instructions_version}` : ""}</span></p>
+      {assessment.error && <p className="hint">{assessment.error.message}</p>}
+      {assessment.findings.map((finding, index) => <p key={index} className="hint">• {finding.category}: {finding.reason}
+        {finding.source_locations.length ? ` (위치 ${finding.source_locations.map(location => location.page_number ? `${location.page_number}쪽` : location.sheet_name ?? (location.slide_number ? `슬라이드 ${location.slide_number}` : "원본 단위")).join(", ")})` : ""}</p>)}
+      {!assessment.findings.length && assessment.execution_status === "succeeded" && <p className="hint">보안 요소가 발견되지 않았습니다(판별한 범위 기준).</p>}
+    </div>)}
+    {detail.decisions.map(decision => <p key={decision.decision_id} className="hint">{decision.decision === "approved" ? "승인" : "거부"} · {decision.decided_by.user_id} · {decision.reason}</p>)}
+    <div className="actions">
+      <button className="secondary" onClick={() => void download(`/v1/ingest/${item.document_id}/source`, session, item.file_name).catch(onError)}>원본 열기</button>
+    </div>
+    {detail.state.approval_state === "pending" && <>
+      <label>결정 사유<textarea value={reason} maxLength={2000} onChange={event => setReason(event.target.value)} placeholder="승인 또는 거부 사유"/></label>
+      <div className="actions">
+        <button className="primary" disabled={busy || !reason.trim()} onClick={() => void decide("approved")}>승인</button>
+        <button className="secondary" disabled={busy || !reason.trim()} onClick={() => void decide("rejected")}>거부</button>
+      </div></>}
+  </div>;
+}
+
+export function SecurityReviews({ session, onError }: { session: Session; onError: (reason: unknown) => void }) {
+  const [state, setState] = useState<ApprovalState>("pending");
+  const [items, setItems] = useState<SecurityReviewItem[]>([]);
+  const [open, setOpen] = useState<string>();
+
+  async function load() {
+    const page = await get<Page<SecurityReviewItem>>(`/v1/security-reviews?approval_state=${state}`, session);
+    setItems(page.items);
+  }
+  useEffect(() => { void load().catch(onError); }, [state, session]);
+
+  return <section className="card" aria-labelledby="reviews-title">
+    <div className="section-heading"><div><span className="section-kicker">SECURITY</span>
+      <h2 id="reviews-title">보안 승인 <span className="count-pill">{items.length}</span></h2></div>
+      <label className="sr-only" htmlFor="approval-filter">승인 상태</label>
+      <select id="approval-filter" value={state} onChange={event => setState(event.target.value as ApprovalState)} style={{ width: "auto" }}>
+        {(["pending", "approved", "rejected"] as const).map(value => <option key={value} value={value}>{APPROVAL_LABELS[value]}</option>)}
+      </select></div>
+    <p className="hint">승인은 검색 허용 조건을 채울 뿐이며 다른 사용자에게 공개하지 않습니다. 판별 결과는 검색·답변에 쓰이지 않습니다.</p>
+    {!items.length && <div className="empty-state"><strong>검토할 문서가 없습니다</strong></div>}
+    {items.map(item => <article className="hit" key={item.document_id}>
+      <div className="document-card-head">
+        <div className="document-name"><strong>{(item.title || item.file_name).normalize("NFC")}</strong>
+          <small>소유자 {item.owner?.user_id ?? "미확정"} · 최근 판별 {item.latest_assessment ? (item.latest_assessment.execution_status === "failed" ? "실패" : CLASSIFICATION[item.latest_assessment.classification ?? "undetermined"]) : "없음"}</small></div>
+        <span className={item.security.approval_state === "pending" ? "badge partial" : item.security.approval_state === "rejected" ? "badge failed" : "badge completed"}>
+          {APPROVAL_LABELS[item.security.approval_state]}</span>
+      </div>
+      <button className="text-button" onClick={() => setOpen(open === item.document_id ? undefined : item.document_id)}>
+        {open === item.document_id ? "닫기" : "판별 결과 보기"}</button>
+      {open === item.document_id && <ReviewDetail item={item} session={session} onError={onError}
+        onDecided={() => { setOpen(undefined); void load().catch(onError); }}/>}
+    </article>)}
+  </section>;
+}

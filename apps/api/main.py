@@ -302,6 +302,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         web decides which menus to show from these permissions; every endpoint still checks on its own."""
         return {"actor": context.actor.to_contract(),
                 "permissions": sorted(permission.value for permission in permissions_for(context.actor)),
+                "collection_ids": context.access_scope.collection_ids,
                 "development": dev_context is not None}
 
     # --- ingestion (10.2) ---
