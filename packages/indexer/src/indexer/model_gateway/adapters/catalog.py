@@ -9,7 +9,6 @@ which are required, and registration refuses settings that do not match:
   `sync_timeout` (int)
 - `cohere` reranker: none
 """
-from collections.abc import Callable
 from typing import Any
 
 import httpx
@@ -17,15 +16,13 @@ import httpx
 from indexer.contract.model_registry import ModelCapability as Cap
 from indexer.contract.model_registry import ModelProvider, ModelType, RegisteredModel
 from indexer.contracts import IndexerError
-from indexer.dense_index import EmbeddingClient, EmbeddingProfile
+from indexer.model_gateway.adapters.clients import CohereReranker, EmbeddingClient, EmbeddingProfile
 from indexer.model_registry.catalog import AdapterSpec, Setting, ValidationOutcome
 from indexer.model_registry.errors import model_error
 from indexer.model_registry.secrets import Secret
 from indexer.parsing.contracts import Parser, ParserConfig
 from indexer.parsing.registry import build_registry
 from indexer.parsing.settings import parse_options
-from indexer.reranker import CohereReranker
-from indexer.search_engine import SearchHit
 
 _PARSER_CAPS = frozenset({Cap.LAYOUT_ANALYSIS, Cap.TEXT_RECOGNITION})
 _INT, _STR = Setting((int,)), Setting((str,))
@@ -87,11 +84,10 @@ class CohereRerankerAdapter:
     def __init__(self, client: httpx.Client, base_url: str, secret: Secret | None, model_name: str):
         self._client, self._url, self._secret, self.model_name = client, base_url, secret, model_name
 
-    def rerank(self, query: str, candidates: list[SearchHit], limit: int,
-               load_text: Callable[[str], str]) -> list[SearchHit]:
+    def rerank(self, query: str, documents: list[str], limit: int) -> list[tuple[int, float]]:
         reranker = CohereReranker(self._client, self._url, self._secret.reveal() if self._secret else "",
-                                  self.model_name, load_text)
-        return reranker.rerank(query, candidates, limit)
+                                  self.model_name)
+        return reranker.rerank(query, documents, limit)
 
 
 class RegistryParser:

@@ -2,8 +2,8 @@
 
 The adapters wrap the existing clients instead of reimplementing them:
 - `document_parser`: `parsing.registry` factories (`UpstageParser`, `PaddleVLParser`)
-- `embedding`: `dense_index.EmbeddingClient`
-- `reranker`: `reranker.CohereReranker`
+- `embedding`: `clients.EmbeddingClient` (moved from the PoC `dense_index`)
+- `reranker`: `clients.CohereReranker` (moved from the PoC `reranker`)
 - `llm`: the OpenAI-compatible `/chat/completions` call used by `chat`, `query_rewrite` and `xlsx_analysis`
 
 Only `model_registry` and `model_gateway` may use them (plan 2.2). Existing call sites move here in the

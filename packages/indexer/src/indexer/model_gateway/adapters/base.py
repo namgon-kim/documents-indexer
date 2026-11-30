@@ -1,9 +1,7 @@
 """Per-`ModelType` adapter interfaces the gateway hands to callers' operations."""
-from collections.abc import Callable
 from typing import Any, Protocol
 
 from indexer.parsing.contracts import Parser
-from indexer.search_engine import SearchHit
 
 
 class LLMAdapter(Protocol):
@@ -21,8 +19,8 @@ class EmbeddingAdapter(Protocol):
 
 
 class RerankerAdapter(Protocol):
-    def rerank(self, query: str, candidates: list[SearchHit], limit: int,
-               load_text: Callable[[str], str]) -> list[SearchHit]: ...
+    def rerank(self, query: str, documents: list[str], limit: int) -> list[tuple[int, float]]:
+        """(index into `documents`, relevance score), best first, at most `limit`."""
 
 
 class DocumentParserAdapter(Protocol):
