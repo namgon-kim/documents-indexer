@@ -46,6 +46,8 @@ ALLOWED = {
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
                  "indexer.store.lease"),
     "element_types": ("indexer.contract",),
+    # Model construction (contract 11.2 ingestion.workers → element_types); stores are called by the workers.
+    "ingestion": ("indexer.contract", "indexer.element_types"),
 }
 
 

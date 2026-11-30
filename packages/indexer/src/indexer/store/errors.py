@@ -19,6 +19,13 @@ STORE_CODES: dict[str, ErrorCategory] = {
     # Contract 8.6 says completion must not overwrite the cancel but names no code; the runtime then finishes
     # the run through the cancel rule (8.5).
     "RUN_CANCEL_REQUESTED": ErrorCategory.CONFLICT,
+    # Internal signals of the model store, never returned to API callers. Contract 4.5 states the rules (no
+    # writes to a finished generation or a ready dataset, a batch key reused with other rows is a load
+    # conflict) without naming codes; the publication step maps them when it reports a failed preparation.
+    "GENERATION_NOT_PREPARING": ErrorCategory.CONFLICT,
+    "DATASET_NOT_PREPARING": ErrorCategory.CONFLICT,
+    "DATASET_BATCH_CONFLICT": ErrorCategory.CONFLICT,
+    "DATASET_INCOMPLETE": ErrorCategory.CONFLICT,
 }
 
 

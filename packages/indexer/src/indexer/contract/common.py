@@ -25,8 +25,12 @@ ProviderId = NewType("ProviderId", str)
 ModelId = NewType("ModelId", str)
 AttemptId = NewType("AttemptId", str)
 OverrideId = NewType("OverrideId", str)
+ReviewItemId = NewType("ReviewItemId", str)
 CheckId = NewType("CheckId", str)
 ToolCallId = NewType("ToolCallId", str)
+EntityId = NewType("EntityId", str)
+RelationId = NewType("RelationId", str)
+DatasetId = NewType("DatasetId", str)
 
 
 class Role(StrEnum):

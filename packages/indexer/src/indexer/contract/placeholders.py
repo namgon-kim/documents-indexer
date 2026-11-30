@@ -1,17 +1,15 @@
-"""Stand-ins for types whose contract sections are not implemented yet.
+"""Stand-ins for types whose contract sections are not implemented yet, plus re-exports of landed ones.
 
-Each alias keeps the contract type name so it can be replaced in place when its section lands.
-Values are not validated against the contract enumerations until then. `SourceUnitKind` (3.2) and
-`EvidenceKind` (3.4) have landed in `source_units` and are re-exported here for existing imports.
+Each alias keeps the contract type name so it can be replaced in place when its section lands. `CategorySegment`
+(3.3) and `CheckType` (7.4) are still unvalidated stand-ins. `ElementType`, `RegionStatus`, `RouteId` (`enums`),
+`SourceUnitKind` and `EvidenceKind` (`source_units`) have landed and are re-exported for existing imports.
 """
 from typing import Any, NewType
 
+from indexer.contract.enums import ElementType, RegionStatus, RouteId
 from indexer.contract.source_units import EvidenceKind, SourceUnitKind
 
-ElementType = NewType("ElementType", str)  # 2.3 (enum with stored-record fallback, contract 0.4)
 CategorySegment = dict[str, Any]  # 3.3 { category, source_unit_ids, confidence }
-RegionStatus = NewType("RegionStatus", str)  # 3.5
-RouteId = NewType("RouteId", str)  # 3.6
 CheckType = NewType("CheckType", str)  # 7.4
 
 __all__ = ["CategorySegment", "CheckType", "ElementType", "EvidenceKind", "RegionStatus", "RouteId", "SourceUnitKind"]
