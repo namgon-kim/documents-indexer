@@ -126,6 +126,12 @@ class ModelRegistryService:
         self._refresh_provider_models(stored)
         return stored
 
+    def providers(self) -> list[ModelProvider]:
+        return self.store.list_providers()
+
+    def provider(self, provider_id: ProviderId) -> ModelProvider:
+        return self._provider(provider_id)
+
     def _provider(self, provider_id: ProviderId) -> ModelProvider:
         provider = self.store.get_provider(provider_id)
         if provider is None:

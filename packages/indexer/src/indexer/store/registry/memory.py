@@ -56,6 +56,10 @@ class MemoryModelRegistryStore:
             return version and version.model_copy(
                 update={name: getattr(current, name) for name in (*CURRENT_PROVIDER_FIELDS, "updated_at")})
 
+    def list_providers(self) -> list[ModelProvider]:
+        with self._db.transaction():
+            return [provider for _, provider in sorted(self._db.table(CURRENT_PROVIDERS).items())]
+
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         with self._db.transaction():
             if model.provider_id not in self._db.table(CURRENT_PROVIDERS):

@@ -53,6 +53,9 @@ class Config:
     # how long `POST /v1/runs` with `wait = true` waits for a worker before returning the current state.
     inline_runs: bool = False
     run_wait_seconds: float = 120.0
+    # Development only (plan D-01): a JSON `RequestContext` the API injects into loopback requests that carry no
+    # context. Refused unless `dev_auth`; production relies on a trusted front proxy (contract 10.1).
+    dev_actor: str = ""
 
     @property
     def objects_root(self) -> Path:
@@ -76,4 +79,5 @@ class Config:
             qdrant_url=os.getenv("INDEXER_QDRANT_URL", ""),
             inline_runs=flag("INDEXER_INLINE_RUNS"),
             run_wait_seconds=float(os.getenv("INDEXER_RUN_WAIT_SECONDS", "120")),
+            dev_actor=os.getenv("INDEXER_DEV_ACTOR", ""),
         )

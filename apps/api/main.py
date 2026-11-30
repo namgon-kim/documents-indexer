@@ -25,8 +25,9 @@ from indexer.agent.assembly import assemble_agent
 from indexer.agent.service import AgentError, AgentService
 from indexer.auth_store import AuthStore
 from indexer.config import Config
-from indexer.contract.common import ConversationId, DocumentId, RunId
-from indexer.contract.errors import Error, ErrorCategory, http_status, make_error
+from indexer.contract.base import CONTRACT_VERSION
+from indexer.contract.common import ConversationId, DocumentId, RunId, permissions_for
+from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.contracts import IndexerError
 from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores, vector_index
@@ -35,8 +36,9 @@ from indexer.ingestion.runtime import IngestionSettings
 from indexer.ingestion.source import open_source
 from indexer.ingestion.upload import UploadRequest
 from indexer.model_gateway.factory import build_gateway
+from indexer.model_registry import ModelError, ModelRegistryService
 from indexer.observability import log_context
-from indexer.security import BaseInstructions
+from indexer.security import BaseInstructions, SecurityServiceError
 from indexer.store.errors import StoreError
 from indexer.store.objects.interface import CHUNK_SIZE
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -44,7 +46,12 @@ from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from apps.api.auth import Auth, EmbedExchange, Login
 from apps.api.base_path import StripBasePath, with_base_tag
-from apps.api.request_context import RequestContextDep
+from apps.api.deps import BASE_NOT_LOADED, Services
+from apps.api.errors import contract_response, indexer_error_response
+from apps.api.request_context import RequestContextDep, development_context
+from apps.api.routes import documents as document_routes
+from apps.api.routes import models as model_routes
+from apps.api.routes import security as security_routes
 
 LOG = logging.getLogger(__name__)
 _MODEL_SELECTION = TypeAdapter(ModelSelection)
@@ -65,7 +72,7 @@ _DOCUMENT_POLICY = TypeAdapter(DocumentPolicy)
 class RunBody(BaseModel):
     """10.2 `POST /v1/runs`."""
     model_config = ConfigDict(extra="forbid")
-    context: dict[str, Any]
+    context: dict[str, Any] | None = None
     question: str = Field(min_length=1, max_length=2000)
     conversation_id: str | None = Field(default=None, min_length=1, max_length=256)
     requested_scope: dict[str, Any] | None = None
@@ -77,45 +84,21 @@ class RunBody(BaseModel):
 class ContextBody(BaseModel):
     """`{ context }` of 10.2 cancel."""
     model_config = ConfigDict(extra="forbid")
-    context: dict[str, Any]
+    context: dict[str, Any] | None = None
 
 
 class ControlBody(BaseModel):
     """10.2 `{ context, reason? }`. `context` is read by the request-context dependency."""
     model_config = ConfigDict(extra="forbid")
-    context: dict[str, Any]
+    context: dict[str, Any] | None = None
     reason: str | None = Field(default=None, max_length=1000)
 
 
-# --- errors (10.5) -------------------------------------------------------------------------------------------
-
-_STATUS_CATEGORIES = {401: ErrorCategory.POLICY_DENIED, 403: ErrorCategory.POLICY_DENIED,
-                      404: ErrorCategory.NOT_FOUND, 409: ErrorCategory.CONFLICT, 411: ErrorCategory.INVALID_REQUEST,
-                      413: ErrorCategory.LIMIT_EXCEEDED, 503: ErrorCategory.UNAVAILABLE}
-
-
-def error_body(request: Request, error: Error) -> dict:
-    body = {"code": error.code, "message": error.message, "request_id": getattr(request.state, "request_id", None),
-            "category": error.category.value, "retryable": error.retryable}
-    if error.retry_after_ms is not None:
-        body["retry_after_ms"] = error.retry_after_ms
-    if error.details:
-        body["details"] = error.details
-    return {"error": body}
-
-
-def contract_response(request: Request, error: Error, status: int | None = None) -> JSONResponse:
-    status = status or http_status(error, size_limit=error.code == "UPLOAD_LIMIT")
-    return JSONResponse(status_code=status, content=error_body(request, error))
-
-
-def indexer_error_response(request: Request, error: IndexerError) -> JSONResponse:
-    """`IndexerError` of the API's own checks (authentication, request context) keeps its status."""
-    contract = getattr(error, "error", None)
-    if contract is None:
-        category = _STATUS_CATEGORIES.get(error.status, ErrorCategory.INVALID_REQUEST)
-        contract = Error(code=error.code, category=category, message=error.message, retryable=error.retryable)
-    return contract_response(request, contract, error.status)
+# Store codes that are internal signals (store.errors): never shown to API callers.
+_INTERNAL_STORE_CODES = frozenset({
+    "STATE_VERSION_MISMATCH", "RUN_CANCEL_REQUESTED", "GENERATION_NOT_PREPARING", "DATASET_NOT_PREPARING",
+    "DATASET_BATCH_CONFLICT", "DATASET_INCOMPLETE", "PHASE_MISMATCH", "DOCUMENT_PAUSED", "PUBLICATION_NOT_PREPARING",
+    "STALE_WORKER", "INTERNAL_ERROR"})
 
 
 # --- wiring --------------------------------------------------------------------------------------------------
@@ -125,7 +108,7 @@ def _base_instructions(config: Config) -> BaseInstructions:
     if config.base_instructions_file is None:
         # The API registers uploads and controls documents; it starts no assessment, so the base instructions
         # are not read here. `ingest-worker --base-instructions` is where they matter.
-        return BaseInstructions(version="not-loaded", text="")
+        return BaseInstructions(version=BASE_NOT_LOADED, text="")
     text = config.base_instructions_file.read_text(encoding="utf-8")
     return BaseInstructions(version=hashlib.sha256(text.encode()).hexdigest()[:16], text=text)
 
@@ -184,8 +167,10 @@ def _content_disposition(file_name: str) -> str:
 
 
 def create_app(config: Config | None = None, *, ingestion: Ingestion | None = None, agent: AgentService | None = None,
-               inline_runs: bool | None = None) -> FastAPI:
+               inline_runs: bool | None = None, models: ModelRegistryService | None = None) -> FastAPI:
+    """`models`: the model registry of the settings API; by default the registry behind the ingestion gateway."""
     config = config or Config.from_env()
+    dev_context = development_context(config.dev_actor, config.dev_auth)  # refused outside development
     auth = Auth(config, AuthStore(config.data_dir))
     resources = _Resources()
     store_kind = "provided"
@@ -207,9 +192,16 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         finally:
             resources.close()
 
+    if models is None:
+        models = getattr(ingestion.runtime.gateway, "registry", None)
     app = FastAPI(title="DocumentIndexer", version="0.2.0", lifespan=lifespan)
     app.state.ingestion = ingestion
     app.state.agent = agent
+    app.state.services = Services(config, auth, ingestion, agent, models, inline_runs, runner)
+    app.state.dev_context = dev_context
+    app.state.is_local = auth.local
+    if dev_context is not None:
+        LOG.warning("INDEXER_DEV_ACTOR is set: loopback requests without a context act as the development user")
 
     @app.exception_handler(IndexerError)
     async def handle_indexer(request: Request, error: IndexerError):
@@ -223,9 +215,17 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
     async def handle_ingestion(request: Request, error: IngestionError):
         return contract_response(request, error.error)
 
+    @app.exception_handler(SecurityServiceError)
+    async def handle_security(request: Request, error: SecurityServiceError):
+        return contract_response(request, error.error)
+
+    @app.exception_handler(ModelError)
+    async def handle_model(request: Request, error: ModelError):
+        return contract_response(request, error.error)
+
     @app.exception_handler(StoreError)
     async def handle_store(request: Request, error: StoreError):
-        if error.error.category == ErrorCategory.NOT_FOUND:
+        if error.code not in _INTERNAL_STORE_CODES and error.error.category != ErrorCategory.INTERNAL:
             return contract_response(request, error.error)
         LOG.error("store rejected an API request: %s", error.code)
         return contract_response(request, make_error("INTERNAL_ERROR", "요청을 처리하지 못했습니다."))
@@ -239,8 +239,15 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         request.state.request_id = str(uuid4())
         # Plan F-11: the response's X-Request-ID is the `request_id` field of every log record of the request.
         with log_context(request_id=request.state.request_id):
-            response = await handle_request(request, call_next)
+            requested = request.headers.get("x-contract-version")
+            if requested and requested.split(".")[0] != CONTRACT_VERSION.split(".")[0]:
+                # Contract 0.4 / plan X-02: another major version is refused; no header is not checked.
+                response = contract_response(request, make_error(
+                    "UNSUPPORTED_CONTRACT_VERSION", "지원하지 않는 계약 버전입니다."))
+            else:
+                response = await handle_request(request, call_next)
         response.headers["X-Request-ID"] = request.state.request_id
+        response.headers["X-Contract-Version"] = CONTRACT_VERSION
         response.headers["X-Content-Type-Options"] = "nosniff"
         if request.url.path.startswith("/v1/"):
             response.headers["Cache-Control"] = "no-store"
@@ -252,7 +259,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
             length = request.headers.get("content-length", "")
             if not length.isdigit():
                 return indexer_error_response(request, IndexerError(
-                    "LENGTH_REQUIRED", "업로드 크기 정보가 필요합니다.", 411))
+                    "LENGTH_REQUIRED", "업로드 크기 정보가 필요합니다."))
             if int(length) > upload_limit + _UPLOAD_FRAMING_BYTES:
                 return contract_response(request, ingestion_error("UPLOAD_LIMIT", "파일 크기 제한을 초과했습니다."))
             try:
@@ -288,6 +295,14 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
     @app.post("/v1/auth/embed/exchange")
     def embed_exchange(request: Request, body: EmbedExchange):
         return auth.exchange(request, body)
+
+    @app.get("/v1/context", dependencies=[Depends(auth.require)])
+    def request_context_view(context: RequestContextDep):
+        """The requester as this API received it and the permissions derived from its role (contract 1.7). The
+        web decides which menus to show from these permissions; every endpoint still checks on its own."""
+        return {"actor": context.actor.to_contract(),
+                "permissions": sorted(permission.value for permission in permissions_for(context.actor)),
+                "development": dev_context is not None}
 
     # --- ingestion (10.2) ---
 
@@ -419,6 +434,9 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
     def open_citation(context: RequestContextDep, run_id: str, number: int):
         return agent.open_citation(context, RunId(run_id), number)
 
+    for module in (document_routes, security_routes, model_routes):
+        app.include_router(module.router)
+
     # --- web app ---
 
     if config.web_dir.is_dir():
@@ -431,6 +449,8 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         @app.get("/chat", include_in_schema=False)
         @app.get("/search", include_in_schema=False)
         @app.get("/settings", include_in_schema=False)
+        @app.get("/documents", include_in_schema=False)
+        @app.get("/reviews", include_in_schema=False)
         def web():
             ancestors = " ".join(["'self'", *config.frame_origins])
             document = (config.web_dir / "index.html").read_text(encoding="utf-8")

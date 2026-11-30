@@ -130,6 +130,9 @@ class ModelRegistryStore(Protocol):
         """`connection_version` and `updated_at` are assigned by the store."""
     def get_provider(self, provider_id: ProviderId, connection_version: int | None = None) -> ModelProvider | None:
         """A past connection version carries the provider's current `display_name` and `enabled`."""
+    def list_providers(self) -> list[ModelProvider]:
+        """Current connections in `provider_id` order (settings screen)."""
+
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         """`model_version` is assigned by the store. `PROVIDER_NOT_FOUND` for an unknown provider."""
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,

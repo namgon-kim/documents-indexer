@@ -21,9 +21,10 @@ from indexer.model_registry.service import ModelRegistryService
 def build_gateway(registry_store, documents, *, secrets_dir: Path | None = None,
                   client: httpx.Client | None = None) -> ModelGateway:
     """`registry_store`: a `ModelRegistryStore`; `documents`: the `DocumentStore` the document policies come from."""
-    providers = [EnvironmentSecretProvider()]
+    providers, writer = [EnvironmentSecretProvider()], None
     if secrets_dir is not None:
-        providers.append(MountedFileSecretProvider(secrets_dir))
+        writer = MountedFileSecretProvider(secrets_dir)  # credentials entered in the settings API land here
+        providers.append(writer)
     adapters = ProviderAdapters(client or httpx.Client())
-    registry = ModelRegistryService(registry_store, adapters, SchemeSecretProvider(*providers))
+    registry = ModelRegistryService(registry_store, adapters, SchemeSecretProvider(*providers), secret_writer=writer)
     return ModelGateway(registry, adapters, store_document_policies(documents))

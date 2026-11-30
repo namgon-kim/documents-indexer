@@ -148,6 +148,12 @@ class PostgresModelRegistryStore:
             return _model(self._db.one(conn, f"{_MODEL} WHERE m.model_id = %s AND v.model_version = %s",
                                        (model_ref.model_id, model_ref.model_version)))
 
+    def list_providers(self) -> list[ModelProvider]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, f"""{_PROVIDER} WHERE v.connection_version = p.current_connection_version
+                ORDER BY p.provider_id""")
+            return [_provider(row) for row in rows]
+
     def list_models(self, model_type: ModelType | None = None, task_type: TaskType | None = None
                     ) -> list[RegisteredModel]:
         with self._db.transaction() as conn:

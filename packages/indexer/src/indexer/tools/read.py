@@ -92,29 +92,37 @@ def _structure(element: Element, datasets: DatasetStore) -> dict | None:
                       for cell in cells[:400]], "cells_truncated": len(cells) > 400}
 
 
+def element_view(models: ModelStore, element: Element, element_range: ElementRange | None = None,
+                 before: int = 0, after: int = 0) -> ReadView:
+    """The `ReadView` of one stored element (6.4): the range of it when given (`char_span` cuts the text), the
+    sibling context and the type bundle's capabilities. Shared by the `read` tool and the element view
+    endpoint (10.2); access and the pre-provision check belong to the caller."""
+    shown = element
+    if element_range is not None and element_range.kind == "char_span":
+        span = element_range.char_span
+        shown = element.model_copy(update={"text": element.text[span.start:span.end]})
+    context_elements: list[Element] = []
+    if before or after:
+        siblings = models.list_elements(element.document_id, element.generation,
+                                        parent_element_id=element.parent_element_id, limit=10_000).items
+        index = next((i for i, item in enumerate(siblings) if item.element_id == element.element_id), None)
+        if index is not None:
+            context_elements = siblings[max(0, index - before):index] + siblings[index + 1:index + 1 + after]
+    bundle = _REGISTRY.get(element.element_type)
+    capabilities = bundle.capabilities(element) if bundle else None
+    if capabilities is None:
+        raise fail("CAPABILITY_UNAVAILABLE", "the element type has no registered bundle")
+    return ReadView(element=shown, context_elements=context_elements or None, capabilities=capabilities,
+                    region_image_available=False, continuation=NO_MORE)
+
+
 def read_view(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
               request: ReadInput) -> ToolRun:
     ref = request.element_ref
     _visible(publication, scope, ref)
     element = _element(models, ref)
-    shown = element
-    if ref.range is not None and ref.range.kind == "char_span":
-        span = ref.range.char_span
-        shown = element.model_copy(update={"text": element.text[span.start:span.end]})
-    context_elements: list[Element] = []
-    if request.context and (request.context.before or request.context.after):
-        siblings = models.list_elements(element.document_id, element.generation,
-                                        parent_element_id=element.parent_element_id, limit=10_000).items
-        index = next((i for i, item in enumerate(siblings) if item.element_id == element.element_id), None)
-        if index is not None:
-            context_elements = (siblings[max(0, index - request.context.before):index]
-                                + siblings[index + 1:index + 1 + request.context.after])
-    bundle = _REGISTRY.get(element.element_type)
-    capabilities = bundle.capabilities(element) if bundle else None
-    if capabilities is None:
-        raise fail("CAPABILITY_UNAVAILABLE", "the element type has no registered bundle")
-    view = ReadView(element=shown, context_elements=context_elements or None, capabilities=capabilities,
-                    region_image_available=False, continuation=NO_MORE)
+    context = request.context
+    view = element_view(models, element, ref.range, context.before if context else 0, context.after if context else 0)
     target = [ref.model_copy(update={"range": None}) if ref.range is None else ref]
     return ToolRun(ToolOutcome.OK, performed(CheckType.CONTENT_READ, conditions=[], target=target,
                                              completed=target, exhaustive=False),

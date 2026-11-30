@@ -1,0 +1,269 @@
+"""Document endpoints of contract 10.2 besides upload and control: the document list (4.9 문서 목록), progress
+events (10.3), source units, regions, the element view, reprocessing (3.12) and tags/access tags.
+
+Access names are those of 4.9: progress status (`can_view_status`), content (`can_access` and the common
+pre-provision check, or the approval review path for `document_approval`), change requests
+(`IngestionControl`, `check_change_request`). A missing and an inaccessible document give the same 404.
+"""
+import asyncio
+import json
+from typing import Annotated, Any, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, Query
+from fastapi.responses import StreamingResponse
+from indexer.access import (
+    DocumentFacts,
+    build_status_view,
+    can_access,
+    can_review_approval,
+    can_view_status,
+    has_permission,
+    is_processing,
+    not_found_error,
+)
+from indexer.contract.common import Permission, RequestContext, access_fingerprint
+from indexer.contract.documents import Document
+from indexer.contract.errors import make_error
+from indexer.contract.values import Continuation, ElementRange, Page
+from indexer.ingestion.errors import IngestionError
+from indexer.search.service import assessment_item
+from indexer.store.base import cursor_binding, decode_cursor, encode_cursor
+from indexer.tools.read import element_view
+from pydantic import Field, TypeAdapter, ValidationError
+from starlette.concurrency import run_in_threadpool
+
+from apps.api.deps import Body, Services, ServicesDep, document_id, not_found, signed_in
+from apps.api.request_context import RequestContextDep
+
+router = APIRouter(dependencies=[Depends(signed_in)])
+PAGE_SIZE = 100
+LIST_STATUS = "api.documents.list"
+LIST_SOURCE_UNITS = "api.documents.source_units"
+_RANGE = TypeAdapter(ElementRange)
+
+
+class ReprocessBody(Body):
+    reason: Literal["query_time", "operator", "user_request", "policy_change", "model_version_change",
+                    "user_override"]
+    region_ids: list[str] | None = None
+    requested_route: str | None = None
+    from_step: Literal["assess_security", "extract", "build_model", "represent", "embed"] | None = None
+    model_selection: dict[str, list[str]] | None = None
+
+
+class TagsBody(Body):
+    tags: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(max_length=100)
+
+
+class AccessTagsBody(Body):
+    access_tags: list[Annotated[str, Field(min_length=1, max_length=128)]] = Field(max_length=100)
+
+
+# --- shared judgments ----------------------------------------------------------------------------------------
+
+
+def _facts(s: Services, doc_id) -> tuple[DocumentFacts, DocumentFacts | None]:
+    facts = s.ingestion.control.facts(doc_id)
+    if facts is None:
+        raise not_found()
+    parent = None
+    if facts.document.parent is not None:
+        parent = s.ingestion.control.facts(facts.document.parent.document_id)
+    return facts, parent
+
+
+def content_access(s: Services, context: RequestContext, doc_id) -> tuple[DocumentFacts, Literal["general", "review"]]:
+    """4.9: the general content path (`can_access`) or, for `document_approval`, the approval review path."""
+    facts, parent = _facts(s, doc_id)
+    if can_access(context, None, facts, parent):
+        return facts, "general"
+    if can_review_approval(context, facts):
+        return facts, "review"
+    raise not_found()
+
+
+def _owner_or_approver(context: RequestContext, document: Document) -> bool:
+    return document.owner.user_id == context.actor.user_id or has_permission(context, Permission.DOCUMENT_APPROVAL)
+
+
+# --- list ----------------------------------------------------------------------------------------------------
+
+
+@router.get("/v1/documents")
+def list_documents(context: RequestContextDep, s: ServicesDep, cursor: str | None = None):
+    """4.9 문서 목록: documents the requester may see through the progress-status path, each as its
+    `DocumentStatusView`. Document attributes (collection, tags, format, size) are added for documents the
+    requester may access (`can_access`) or owns; other documents carry the status view only."""
+    stores = s.ingestion.runtime.stores
+
+    def visible(document: Document) -> bool:
+        return can_view_status(context, DocumentFacts(document=document))
+
+    page = stores.documents.list_documents(visible, cursor, PAGE_SIZE,
+                                           conditions={"fingerprint": access_fingerprint(context)},
+                                           operation=LIST_STATUS)
+    items = []
+    for document in page.items:
+        facts = s.ingestion.control.facts(document.document_id)
+        if facts is None:
+            continue
+        parent = (s.ingestion.control.facts(document.parent.document_id) if document.parent else None)
+        view = build_status_view(context, facts, parent)
+        if view is None:
+            continue
+        item: dict[str, Any] = {"status": view.model_dump(mode="json")}
+        if can_access(context, None, facts, parent) or document.owner.user_id == context.actor.user_id:
+            item["document"] = {"collection_id": document.collection_id, "tags": document.tags,
+                                "access_tags": document.access_tags, "format": document.format.value,
+                                "size_bytes": document.file.size_bytes, "created_at": document.created_at.isoformat(),
+                                "title": document.title}
+        items.append(item)
+    return {"items": items, "continuation": page.continuation.to_contract(), "total_count": None}
+
+
+# --- events (10.3) -------------------------------------------------------------------------------------------
+
+
+def _sse(event_id: int, name: str, data: dict) -> str:
+    return f"id: {event_id}\nevent: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+def deliverable(context: RequestContext, facts: DocumentFacts, parent: DocumentFacts | None, name: str) -> bool:
+    """10.3 per-recipient filter: phase and control for the progress-status path, security for the owner and
+    `document_approval`, regions for content access."""
+    if name in ("document.phase", "document.control"):
+        return True  # the stream stops as soon as the progress-status path no longer allows the requester
+    if name == "document.security":
+        return _owner_or_approver(context, facts.document)
+    if name == "document.region":
+        return can_access(context, None, facts, parent) or can_review_approval(context, facts)
+    return False
+
+
+@router.get("/v1/documents/{doc}/events")
+async def document_events(context: RequestContextDep, s: ServicesDep, doc: UUID,
+                          last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None):
+    """`text/event-stream` of the document's events after `Last-Event-ID`. Each batch is filtered for the
+    requester with the current values; the stream ends when the document is no longer processing (after the
+    remaining events) or no longer visible, and otherwise after the configured wait (the client reconnects)."""
+    target = document_id(doc)
+    after = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
+    await run_in_threadpool(s.ingestion.control.status, context, target)  # 404 before streaming
+    stores = s.ingestion.runtime.stores
+
+    def batch(position: int) -> tuple[list[tuple[int, str, dict]], bool, int]:
+        try:
+            facts, parent = _facts(s, target)
+        except IngestionError:
+            return [], True, position
+        if not can_view_status(context, facts, parent):
+            return [], True, position
+        events = stores.documents.list_events(target, position)
+        last = events[-1].event_id if events else position
+        sent = [(item.event_id, item.event, item.data) for item in events
+                if deliverable(context, facts, parent, item.event)]
+        return sent, not is_processing(facts), last
+
+    async def stream():
+        position, idle = after, 0
+        for _ in range(int(s.config.run_wait_seconds * 2) + 1):
+            events, finished, position = await run_in_threadpool(batch, position)
+            for event_id, name, data in events:
+                yield _sse(event_id, name, data)
+            if finished:
+                return
+            idle = 0 if events else idle + 1
+            if idle and idle % 30 == 0:
+                yield ": keep-alive\n\n"
+            await asyncio.sleep(0.5)
+
+    return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+
+# --- content -------------------------------------------------------------------------------------------------
+
+
+@router.get("/v1/documents/{doc}/source-units")
+def source_units(context: RequestContextDep, s: ServicesDep, doc: UUID, cursor: str | None = None):
+    """`Page<SourceUnit>` of the pre-inspection (3.2); content access."""
+    target = document_id(doc)
+    content_access(s, context, target)
+    binding = cursor_binding(LIST_SOURCE_UNITS, {"document_id": target, "fingerprint": access_fingerprint(context)})
+    start = int(decode_cursor(cursor, binding) or 0)
+    units = s.ingestion.runtime.stores.documents.list_source_units(target)
+    chunk = units[start:start + PAGE_SIZE]
+    more = start + PAGE_SIZE < len(units)
+    page = Page(items=chunk, continuation=Continuation(
+        has_more=more, next_cursor=encode_cursor(str(start + PAGE_SIZE), binding) if more else None),
+        total_count=len(units))
+    return page.to_contract()
+
+
+def _no_region_store() -> IngestionError:
+    return IngestionError(make_error("CAPABILITY_UNAVAILABLE", "영역 정보는 아직 제공하지 않습니다."))
+
+
+@router.get("/v1/documents/{doc}/regions")
+def regions(context: RequestContextDep, s: ServicesDep, doc: UUID, status: str | None = None,
+            content_type: str | None = None, cursor: str | None = None):
+    """Regions (3.5) are not stored yet: after the content access check, `CAPABILITY_UNAVAILABLE` (an empty
+    page would claim the document has no regions)."""
+    content_access(s, context, document_id(doc))
+    raise _no_region_store()
+
+
+@router.get("/v1/documents/{doc}/regions/{region_id}/image")
+def region_image(context: RequestContextDep, s: ServicesDep, doc: UUID, region_id: str):
+    content_access(s, context, document_id(doc))
+    raise _no_region_store()
+
+
+@router.get("/v1/documents/{doc}/elements/{element_id}")
+def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: str,
+            generation: Annotated[int | None, Query(ge=1)] = None, range: str | None = None):
+    """`ReadView` (6.4) of one stored element. General path: `can_access` and the pre-provision check
+    (`direct_read`), default generation the active one. Approval review path: no check, default generation the
+    active or else the latest one (a pending document may have none active)."""
+    target = document_id(doc)
+    _, path = content_access(s, context, target)
+    try:
+        element_range = _RANGE.validate_json(range) if range else None
+    except ValidationError as error:
+        raise IngestionError(make_error("INVALID_REQUEST", "range 값을 확인해 주세요.")) from error
+    stores = s.ingestion.runtime.stores
+    state = stores.models.generation_state(target)
+    chosen = generation or (state and (state.active_generation or (path == "review" and state.latest_generation)))
+    if not chosen:
+        raise IngestionError(not_found_error("evidence"))
+    stored = stores.models.get_element(target, chosen, element_id)
+    if stored is None:
+        raise IngestionError(not_found_error("evidence"))
+    if path == "general":
+        check = s.ingestion.security.ensure_assessed(target, [assessment_item(stored)], "direct_read", context,
+                                                     generation=chosen)
+        if check.statuses[0] != "provisionable":
+            raise IngestionError(not_found_error("evidence"))
+    return element_view(stores.models, stored, element_range).to_contract()
+
+
+# --- changes -------------------------------------------------------------------------------------------------
+
+
+@router.post("/v1/documents/{doc}/reprocess", status_code=202)
+def reprocess(context: RequestContextDep, s: ServicesDep, doc: UUID, body: ReprocessBody):
+    return s.ingestion.control.reprocess(context, document_id(doc), reason=body.reason, region_ids=body.region_ids,
+                                         requested_route=body.requested_route, from_step=body.from_step,
+                                         model_selection=body.model_selection)
+
+
+@router.put("/v1/documents/{doc}/tags")
+def put_tags(context: RequestContextDep, s: ServicesDep, doc: UUID, body: TagsBody):
+    tags = s.ingestion.control.set_tags(context, document_id(doc), body.tags)
+    return {"document_id": str(doc), "tags": tags}
+
+
+@router.put("/v1/documents/{doc}/access-tags")
+def put_access_tags(context: RequestContextDep, s: ServicesDep, doc: UUID, body: AccessTagsBody):
+    access_tags = s.ingestion.control.set_access_tags(context, document_id(doc), body.access_tags)
+    return {"document_id": str(doc), "access_tags": access_tags}

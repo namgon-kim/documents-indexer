@@ -4,6 +4,12 @@ Locations: JSON body `context` field, multipart `context` part (JSON text), and 
 `X-Request-Context` header (Base64 of the JSON). The query string is never read and a `context` there is
 rejected. Any other body type is treated as body-less, so the header carries the context.
 The values are trusted as delivered by the front end (contract 10.1); this module only checks the form.
+
+Trust boundary (plan D-01): in production a trusted front proxy sets the context in these locations and the
+API is reachable only through it. For local development without such a proxy, `INDEXER_DEV_ACTOR` (a JSON
+`RequestContext`) is injected into requests that carry no context at all. It is refused at start-up unless
+`INDEXER_DEV_AUTH` is on, and applies only to loopback requests (`Auth.local`); a request that carries a
+context always uses its own, so the browser never chooses a role.
 """
 import base64
 import binascii
@@ -93,12 +99,25 @@ async def request_context(request: Request) -> RequestContext:
         raise _invalid("요청 문맥은 본문 또는 X-Request-Context 헤더 중 정해진 한 곳으로만 보낼 수 있습니다.")
     if not has_body:
         raw = _header_context(request)
+    if raw is None and not header_present:
+        development = getattr(request.app.state, "dev_context", None)
+        if development is not None and request.app.state.is_local(request):
+            return development
     if not isinstance(raw, dict) or raw.get("actor") is None:
         raise _invalid("요청 문맥(context)의 요청자(actor)가 필요합니다.")
     try:
         return RequestContext.model_validate(raw)
     except ValidationError as error:
         raise _invalid("요청 문맥(context)을 확인해 주세요.") from error
+
+
+def development_context(value: str, dev_auth: bool) -> RequestContext | None:
+    """`INDEXER_DEV_ACTOR`: None when empty; refused unless the development login is on."""
+    if not value:
+        return None
+    if not dev_auth:
+        raise ValueError("INDEXER_DEV_ACTOR is for development only: set INDEXER_DEV_AUTH=1 or remove it")
+    return RequestContext.model_validate_json(value)
 
 
 RequestContextDep = Annotated[RequestContext, Depends(request_context)]
