@@ -2,6 +2,7 @@ import json
 import stat
 
 from indexer.parsing.contracts import ParserConfig, parser_config_snapshot, restore_parser_config
+
 from scripts.scrub_parser_secrets import scrub
 
 
