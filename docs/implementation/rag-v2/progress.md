@@ -98,3 +98,8 @@
 - 삭제: `legacy/`(기존 색인 읽기 스냅샷)·`store/publication/`(기존 스냅샷만 보관)·`0005_legacy_identity_snapshots.sql`·`publication` 스키마 토큰, `DocumentStore.assign_legacy_generations`·`max_generation`과 기존 작업 세대 번호, `security.items.legacy_element_item`, `model_registry/migration.py`, `model_gateway.embedding.legacy_compatibility`, `scripts/scrub_parser_secrets.py`와 각 테스트. `security.assessments.recorded_seq`(3.13 기록 순서)는 `0002_security.sql`로 옮김. F-00의 저장 차단 코드(`parsing/contracts.py`·`ingestion_service.py`·`apps/api/main.py`)는 유지.
 - F-07 `element_types/identity.py`: 기존 작업 JSON 해석(`office_location`·`xlsx_region`·`kind` 등)을 없애고 2.6 입력만 받는다. `source_unit_id` 유지, `ElementKey`(영역 키·요소 유형·글 역할·위치 키)·`SectionKey`(상위 경로·번호·제목) → `element_ids`·`element_refs`, 위치 키 도우미 `bbox_position`(1/1000 반올림)·`text_position`(글 해시). 식별 버전 상수는 `IDENTITY_VERSION`.
 - 검증: DB 없이 1262 통과·101 건너뜀, PostgreSQL 17 포함 1361 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner` `Y?≠Y`, 의도).
+
+### 정리: 구버전 중심 모듈 테스트 삭제
+- 삭제(24개 파일): 구버전 API·수집·색인 게시·채팅·진단·평가·이슈 재현 테스트(`test_chat`, `test_index_publication`, `test_ingestion_search_flow`, `test_ingestion_graph`, `test_page_quality`, `test_xlsx_structure`, `test_parser_profiles`, `test_server_settings`, `test_shutdown` 등). 새 구조는 이 경로를 쓰지 않으며, 필요한 동작은 해당 기능을 새로 만들 때 새 테스트로 작성.
+- 유지: 새 코드 테스트, 재사용 대상 말단 로직 회귀(`test_native_documents`, `test_office_inspection`, `test_chunking_regressions`, `test_xlsx_accuracy`, `test_xlsx_ranking_policy`, `test_search_engine`, `test_new_adapters`, `test_parser_contract`, `test_paddle_vl`, `test_answer_audit`, `test_visual_relations`, `test_table_expansion`, `test_pdf_page_expansion`, `test_embedding_quality`).
+- 결과: 846 통과, 101 건너뜀(PostgreSQL 미설정), 약 11초(이전 약 30초).
