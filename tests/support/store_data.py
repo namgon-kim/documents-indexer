@@ -42,7 +42,7 @@ def meta(document_id="d1", *, owner=USER, parent=None, tags=("a",), access_tags=
 
 def target(document_id="d1", content_hash="sha256:" + "1" * 64, unit="u1"):
     return {"generation": None, "items": [{"source_range": {"document_id": document_id, "source_unit_ids": [unit]},
-                                           "evidence_kind": "text_layer", "content_hash": content_hash}]}
+                                           "evidence_kind": "body_text", "content_hash": content_hash}]}
 
 
 def assessment(assessment_id="a1", document_id="d1", *, classification="general", status="succeeded",

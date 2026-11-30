@@ -142,6 +142,9 @@ class SecurityStore(Protocol):
 
     def get_assessment(self, assessment_id: SecurityAssessmentId) -> SecurityAssessment | None: ...
 
+    def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
+        """The document's decisions in recording order (management path; approval rules of 3.13)."""
+
     def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
                     content_hash: str) -> bool: ...
 

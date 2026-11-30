@@ -11,7 +11,10 @@
 """
 import base64
 import json
+import os
 import threading
+import time
+import uuid
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime
@@ -29,6 +32,14 @@ AccessPredicate = Callable[[Document], bool]
 
 def utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def new_uuid7() -> str:
+    """UUIDv7 for server-made identifiers (contract 1.1): 48-bit Unix ms, version 7, variant 10, random rest."""
+    random = int.from_bytes(os.urandom(10), "big")
+    value = ((time.time_ns() // 1_000_000) & ((1 << 48) - 1)) << 80 | 0x7 << 76
+    value |= (random >> 68) << 64 | 0b10 << 62 | random & ((1 << 62) - 1)
+    return str(uuid.UUID(int=value))
 
 
 class FaultHook(Protocol):

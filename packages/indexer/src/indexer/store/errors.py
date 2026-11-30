@@ -10,6 +10,7 @@ STORE_CODES: dict[str, ErrorCategory] = {
     "RUN_ALREADY_FINISHED": ErrorCategory.CONFLICT,  # 8.7
     "MODEL_NOT_FOUND": ErrorCategory.NOT_FOUND,  # 1.10
     "PROVIDER_NOT_FOUND": ErrorCategory.NOT_FOUND,  # 1.10
+    "MODEL_IN_USE": ErrorCategory.CONFLICT,  # 1.10
     "CURSOR_INVALID": ErrorCategory.INVALID_REQUEST,  # 1.9, defined in 6.9
     # Internal signals, never returned to API callers. Contract 4.5/8.6 define compare-and-swap on
     # `state_version` but name no code for a mismatch; the caller re-reads and recomputes.

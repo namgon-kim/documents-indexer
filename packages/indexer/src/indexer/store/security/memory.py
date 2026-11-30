@@ -93,6 +93,10 @@ class MemorySecurityStore:
         with self._db.transaction():
             return self._db.table(ASSESSMENTS).get(assessment_id)
 
+    def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
+        with self._db.transaction():
+            return [item for item in self._db.table(DECISIONS).values() if item.document_id == document_id]
+
     def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
                     content_hash: str) -> bool:
         range_key = source_range_key(source_range)

@@ -8,6 +8,10 @@
 - Task defaults are created (`expected_updated_at = None`) or replaced by compare-and-swap on the
   `updated_at` the caller read; each replacement moves `updated_at` forward.
 - Model validation (adapter registration, capability checks, policy) is `model_registry`'s job (plan F-06).
+- `delete_model`/`delete_provider` remove a model or connection with all its version rows. Contract 1.10 refuses
+  deletion while task defaults, processing history or publications refer to it (`MODEL_IN_USE`); the store
+  enforces the references it holds (task defaults, models of a provider) and `model_registry` checks the rest
+  before calling.
 """
 from datetime import datetime, timedelta
 from typing import Protocol
@@ -72,6 +76,10 @@ def check_task_default(current: TaskModelDefault | None, expected_updated_at: da
             raise store_error("MODEL_NOT_FOUND", "task default refers to an unregistered model")
 
 
+def default_refers(default: TaskModelDefault, model_id: str) -> bool:
+    return model_id == default.model_id or model_id in default.fallback_model_ids
+
+
 def next_updated_at(current: TaskModelDefault | None, now: datetime) -> datetime:
     """`updated_at` is the compare-and-swap version of a task default, so a replacement always moves it."""
     if current is None or now > current.updated_at:
@@ -91,5 +99,9 @@ class ModelRegistryStore(Protocol):
     def list_models(self, model_type: ModelType | None = None, task_type: TaskType | None = None
                     ) -> list[RegisteredModel]: ...
     def get_task_defaults(self) -> list[TaskModelDefault]: ...
+    def delete_model(self, model_id: ModelId) -> None:
+        """`MODEL_NOT_FOUND` when absent, `MODEL_IN_USE` while a task default refers to it."""
+    def delete_provider(self, provider_id: ProviderId) -> None:
+        """`PROVIDER_NOT_FOUND` when absent, `MODEL_IN_USE` while any model version refers to it."""
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault: ...

@@ -10,6 +10,7 @@ from indexer.store.registry.interface import (
     CURRENT_MODEL_FIELDS,
     CURRENT_PROVIDER_FIELDS,
     check_task_default,
+    default_refers,
     matches,
     next_model,
     next_provider,
@@ -83,3 +84,25 @@ class MemoryModelRegistryStore:
             stored = default.model_copy(update={"updated_at": next_updated_at(current, self._clock())})
             self._db.table(TASK_DEFAULTS)[default.task_type] = stored
             return stored
+
+    def delete_model(self, model_id: ModelId) -> None:
+        with self._db.transaction():
+            if model_id not in self._db.table(CURRENT_MODELS):
+                raise store_error("MODEL_NOT_FOUND", "model is not registered")
+            if any(default_refers(item, model_id) for item in self._db.table(TASK_DEFAULTS).values()):
+                raise store_error("MODEL_IN_USE", "a task default refers to the model; disable it instead")
+            del self._db.table(CURRENT_MODELS)[model_id]
+            versions = self._db.table(MODELS)
+            for key in [key for key in versions if key[0] == model_id]:
+                del versions[key]
+
+    def delete_provider(self, provider_id: ProviderId) -> None:
+        with self._db.transaction():
+            if provider_id not in self._db.table(CURRENT_PROVIDERS):
+                raise store_error("PROVIDER_NOT_FOUND", "provider is not registered")
+            if any(model.provider_id == provider_id for model in self._db.table(MODELS).values()):
+                raise store_error("MODEL_IN_USE", "a registered model refers to the provider; disable it instead")
+            del self._db.table(CURRENT_PROVIDERS)[provider_id]
+            versions = self._db.table(PROVIDERS)
+            for key in [key for key in versions if key[0] == provider_id]:
+                del versions[key]

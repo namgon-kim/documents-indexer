@@ -157,3 +157,26 @@ class PostgresModelRegistryStore:
             if not written:
                 raise store_error("STATE_VERSION_MISMATCH", "task default changed; read it again")
             return stored
+
+    def delete_model(self, model_id: ModelId) -> None:
+        """The model row is locked first; `put_task_defaults` reads models `FOR SHARE`, so a default cannot
+        start referring to the model while it is being deleted."""
+        with self._db.transaction() as conn:
+            if not self._db.one(conn, "SELECT 1 FROM {registry}.models WHERE model_id = %s FOR UPDATE", (model_id,)):
+                raise store_error("MODEL_NOT_FOUND", "model is not registered")
+            if self._db.one(conn, """SELECT 1 FROM {registry}.task_defaults WHERE model_id = %s
+                OR fallback_model_ids ? %s LIMIT 1""", (model_id, model_id)):
+                raise store_error("MODEL_IN_USE", "a task default refers to the model; disable it instead")
+            self._db.run(conn, "DELETE FROM {registry}.model_versions WHERE model_id = %s", (model_id,))
+            self._db.run(conn, "DELETE FROM {registry}.models WHERE model_id = %s", (model_id,))
+
+    def delete_provider(self, provider_id: ProviderId) -> None:
+        with self._db.transaction() as conn:
+            if not self._db.one(conn, "SELECT 1 FROM {registry}.providers WHERE provider_id = %s FOR UPDATE",
+                                (provider_id,)):
+                raise store_error("PROVIDER_NOT_FOUND", "provider is not registered")
+            if self._db.one(conn, "SELECT 1 FROM {registry}.model_versions WHERE provider_id = %s LIMIT 1",
+                            (provider_id,)):
+                raise store_error("MODEL_IN_USE", "a registered model refers to the provider; disable it instead")
+            self._db.run(conn, "DELETE FROM {registry}.provider_versions WHERE provider_id = %s", (provider_id,))
+            self._db.run(conn, "DELETE FROM {registry}.providers WHERE provider_id = %s", (provider_id,))

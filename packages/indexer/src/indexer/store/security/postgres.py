@@ -139,12 +139,18 @@ class PostgresSecurityStore:
     def list_assessments(self, document_id: DocumentId) -> list[SecurityAssessment]:
         with self._db.transaction() as conn:
             rows = self._db.all(conn, """SELECT record FROM {security}.assessments WHERE document_id = %s
-                ORDER BY assessed_at, assessment_id""", (document_id,))
+                ORDER BY recorded_seq""", (document_id,))
             return [SecurityAssessment.model_validate(row["record"]) for row in rows]
 
     def get_assessment(self, assessment_id: SecurityAssessmentId) -> SecurityAssessment | None:
         with self._db.transaction() as conn:
             return self._assessment(conn, assessment_id)
+
+    def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT record FROM {security}.decisions WHERE document_id = %s
+                ORDER BY decided_at, decision_id""", (document_id,))
+            return [SecurityDecision.model_validate(row["record"]) for row in rows]
 
     def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
                     content_hash: str) -> bool:

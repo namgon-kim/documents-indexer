@@ -1,7 +1,8 @@
 """PostgreSQL DocumentStore (schema `documents`; reads `security.states` for `Document.security`)."""
+from collections.abc import Sequence
 from typing import Any
 
-from indexer.contract.common import Actor, DocumentId
+from indexer.contract.common import Actor, DocumentId, Generation
 from indexer.contract.documents import Document
 from indexer.contract.values import Continuation, Page
 from indexer.store.base import (
@@ -19,6 +20,7 @@ from indexer.store.documents.interface import (
     LIST_DOCUMENTS,
     DocumentMeta,
     DocumentRecord,
+    extend_generations,
     normalize_tags,
     to_document,
 )
@@ -167,3 +169,27 @@ class PostgresDocumentStore:
                 self._db.run(conn, """UPDATE {documents}.documents SET deleted_at = %s, meta_version = meta_version + 1
                     WHERE document_id = %s""", (self._clock(), document_id))
             return self._record(conn, self._row(conn, document_id))
+
+    def assign_legacy_generations(self, document_id: DocumentId, job_ids: Sequence[str]) -> dict[str, Generation]:
+        with self._db.transaction() as conn:
+            # The document row lock serializes numbering of the same document.
+            row = self._row(conn, document_id, lock="FOR UPDATE")
+            if row is None:
+                raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+            recorded = {item["job_id"]: item["generation"] for item in self._db.all(
+                conn, "SELECT job_id, generation FROM {documents}.legacy_generations WHERE document_id = %s",
+                (document_id,))}
+            result = extend_generations(recorded, job_ids)
+            added = [(job_id, number) for job_id, number in result.items() if job_id not in recorded]
+            if added:
+                ensure_not_deleted(row["deleted_at"])
+            for job_id, number in added:
+                self._db.run(conn, """INSERT INTO {documents}.legacy_generations (document_id, job_id, generation)
+                    VALUES (%s, %s, %s)""", (document_id, job_id, number))
+            return result
+
+    def max_generation(self, document_id: DocumentId) -> Generation | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, "SELECT MAX(generation) AS generation FROM {documents}.legacy_generations "
+                                     "WHERE document_id = %s", (document_id,))
+            return row["generation"]

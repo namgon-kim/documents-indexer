@@ -69,3 +69,21 @@
 - 기준: 계약 4.5 `append_turn(conversation_id, turn, fencing_token?)` 그대로 따른다. 계약 8.6 "대화 턴은 확정된 `run_id`의 결과에서 멱등하게 반영·복구"는 저장소가 확정 실행(질문·답변·장부)에서 기대 턴을 다시 만들어 받은 `turn`과 정확히 같을 때만 기록하는 방식으로 지킨다. 다르면 `INVALID_REQUEST`, 같은 턴 재요청은 멱등 성공. 호출자는 같은 생성 함수(`build_turn`)로 턴을 만든다. 계약 변경 없음.
 - `focus` 추출은 임시 해석(장부 목표의 조건·확정 출력). 7.2 목표 타입 구현 시 재확인.
 - 테스트: 확정 결과와 다른 턴 거부 추가. PostgreSQL 포함 1252 통과·2 건너뜀, DB 없이 1177 통과·77 건너뜀.
+
+### F-07·F-08·F-10, 그룹 1 I-01·I-02 식별·스냅샷·보안 판별
+- 계약 타입: `contract/source_units.py`에 `SourceUnitKind`(3.2)·`EvidenceKind`(3.4) 열거형. `placeholders`는 재노출만 한다(계약 밖 값은 거부).
+- F-07 `element_types/identity.py`(유일한 식별 함수): 기존 작업 → 세대(문서별 작업 생성 순서, `DocumentStore.assign_legacy_generations`로 영속, 삭제·재시도에도 재번호 없음, 새 작업은 최대값 다음), `source_unit_id(document_id, 종류, 순번)`, `legacy_element_ids`(2.6: 원본 단위 + 요소 유형·글 역할 + 위치 키[XLSX 범위·셀 → 정규화 좌표 → HWP 문단·DOCX 블록 → PPTX 도형 → 이미지 해시 → 글 해시], 절은 상위 경로·제목, 같은 키는 등장 순서). 기존 `e{n}`·목록 위치를 쓰지 않아 다른 요소의 삽입·삭제에도 유지. 기존 DOCX 블록·위치 없는 요소는 물리 단위 기록이 없어 `whole_file`.
+- F-08 `legacy/snapshot.py` + `store/publication`(메모리·PostgreSQL): 실행 시작 시 활성 기존 색인 버전·접근 가능 대상 상한(`access.narrow_requested_scope`)·임베딩 공간을 고정해 `snapshot_id`로 저장. 읽을 때마다 `readable_document_ids`·`can_read`가 삭제·보안 상태를 현재 값으로 다시 판정(실행 중 제외 문서는 재추가 안 함). `cleanup_orphans`는 활성 이력 밖 새 형식 빌드만 지우므로 고정 버전은 남는다(테스트로 확인). 저장소는 접근을 판정하지 않으므로 상한 계산은 `legacy/`가 한다.
+- F-10·I-01·I-02 `security/`: `rules.py`(승인 필요 표, 결합·하향 금지, 최초 판별 정산, 승인 유지·재승인, 거부 근거 유지), `items.py`(근거 종류별 해시 입력), `service.py`(`assess`: 처리 단위별 묶음·판별 임대 공유·CAS 재계산 기록, `ensure_assessed`: 제공 전 판별 결과 `provisionable`/`withheld`/`incomplete`, `decide`·`save_settings`·`review_history`). 모델 호출은 주입한 `Assessor`(F-06 게이트웨이 연결 전)이며 형식 위반 출력은 `SECURITY_OUTPUT_INVALID`(구현 오류 코드, `internal`)로 실패 기록. 요청에만 붙은 외부 전송 금지는 기록 없이 미완료.
+- 결정하지 않은 것: 소유자 미확정 문서의 `general` 결과(그룹 4 D-04)는 `ApprovalRuleUndecided`로 기록 없이 중단. 기본 판별 지침 내용·`SecurityFinding.category` 목록은 확인 필요라 `BaseInstructions`로 호출자가 넘긴다. 승인 후 재개 신호는 `on_approved` 훅만 두고 I-03에서 연결.
+- 저장소 변경: `SecurityStore.list_decisions`, `DocumentStore.assign_legacy_generations`·`max_generation`, 마이그레이션 `0005_legacy_identity_snapshots.sql`(`documents.legacy_generations`, `security.assessments.recorded_seq`로 기록 순서, `publication.legacy_snapshots`; 병행 작업과 번호 충돌을 피하려 0007). `store.base.new_uuid7`.
+- 의존 테스트: `security`·`element_types` 허용 목록, `record_assessment`·`record_decision`·`is_assessed` 호출 위치를 AST로 검사(`security`·`store` 밖 금지, `apps` 포함).
+- 테스트: `test_element_identity`, `test_security_rules`, `test_security_service`(부록 A 1–5·7, 늦은 기록·삭제 후 기록 거부, 동시 판별 1회 호출), `test_legacy_snapshot`. 호출 지점(검색·API·도구)의 연결은 I-03·I-04·P-01·X-03에서.
+
+### F-06 모델 등록·게이트웨이, F-11 관측(최소)
+- `model_registry/`: 비밀값 공급자(`env:`/`file:` 참조, 값 비노출), 어댑터 선언 카탈로그, 등록·버전·사용 중지·연결 검증·`MODEL_IN_USE`, X-06 설정→등록 모델 이전 함수(건조 실행 지원, 실제 데이터 미실행).
+- `model_gateway/`: 1.10 결정 규칙 1–5, 요청·원본 문서 `DataPolicy` 결합(정책 미확인 문서는 denied), 차단기·공급자별 고정 동시성 상한·429/시간 초과 백오프, `embedding_contract` 해시와 기존 색인 호환 판정, 버전 고정 호출, 공간별 임베딩(대체 없음), `ModelUsage`. 어댑터는 기존 파서·임베딩·재순위 클라이언트와 LLM 호출 형태를 감쌈. 기존 호출 지점 전환은 그룹 작업에서.
+- `observability/structured_log.py`: request_id·run_id·document_id·job_id 문맥, 비밀 키·긴 원문 가림. API 미들웨어가 `X-Request-ID`를 문맥에 묶음.
+- 대기 항목: `agent_reasoning`(D-06)·`security_assessment` 기본 모델 지정, 처리 이력·게시 참조 기반 `MODEL_IN_USE`(참조 저장소 생기면 연결).
+- 마이그레이션 번호: 미배포 상태라 `0007_legacy_identity_snapshots`를 `0005`로 바꿔 순번 빈칸 제거.
+- 검증: DB 없이 1282 통과·107 건너뜀, PostgreSQL 17 포함 1387 통과·2 건너뜀. 계약 대조 차이 0.

@@ -1,0 +1,311 @@
+"""Model registration service over `ModelRegistryStore` (contract 1.10, 4.5, 10.2; plan F-06 model_registry).
+
+- Providers and models are versioned by the store; this service checks adapter registration, allowed
+  `settings` keys and declared capabilities, computes `settings_hash`, keeps `availability`, moves credentials
+  to the secret provider (only `credential_ref` is stored) and refuses deletion of referenced models
+  (`MODEL_IN_USE`).
+- Credentials are accepted write-only (`credential`); they are never returned, logged or put into errors.
+"""
+import hashlib
+from collections.abc import Callable
+from datetime import datetime
+from typing import Protocol
+
+from indexer.contract.base import canonical_hash
+from indexer.contract.common import Actor, ModelId, ProviderId
+from indexer.contract.errors import Error
+from indexer.contract.model_refs import ModelRef, TaskType
+from indexer.contract.model_registry import (
+    TASK_MODEL_REQUIREMENTS,
+    ModelAvailability,
+    ModelCapability,
+    ModelProvider,
+    RegisteredModel,
+    TaskModelDefault,
+)
+from indexer.model_registry.catalog import AdapterCatalog, AdapterSpec, ValidationOutcome
+from indexer.model_registry.errors import ModelError, model_error
+from indexer.model_registry.secrets import NAME, Secret, SecretProvider, SecretUnavailable, SecretWriter
+from indexer.store.base import utc_now
+from indexer.store.errors import StoreError
+from indexer.store.registry.interface import ModelRegistryStore
+
+
+class ModelReferences(Protocol):
+    """References outside the registry store that block deletion (contract 1.10: processing history and
+    active/retained publication lists). Returns short reason labels, never content."""
+
+    def model_references(self, model_id: ModelId) -> list[str]: ...
+
+
+class NoExternalReferences:
+    """Stage 1-A placeholder.
+
+    TODO(plan F-06 → group 2 P-05/P-06, group 3 run records): processing history (`ModelUsage` in job and run
+    records) and active/retained publication lists are not queryable by model yet. Until they are, only task
+    defaults and provider→model references (enforced by the store) block deletion. Wire the real checkers
+    here when those stores gain a by-model lookup; do not invent tables for it.
+    """
+
+    def model_references(self, model_id: ModelId) -> list[str]:
+        return []
+
+
+def settings_hash(provider: ModelProvider, provider_model_name: str, settings: dict) -> str:
+    """Contract 1.10: normalized hash of `provider_kind`, `base_url`, `provider_model_name`, `settings`."""
+    return canonical_hash({"provider_kind": provider.provider_kind, "base_url": provider.base_url,
+                           "provider_model_name": provider_model_name, "settings": settings})
+
+
+def availability(state: str, checked_at: datetime | None = None, error: Error | None = None) -> ModelAvailability:
+    values = {"state": state, "checked_at": checked_at}
+    return ModelAvailability.model_validate(values | ({"error": error} if error else {}))
+
+
+def effective_availability(model: RegisteredModel, provider: ModelProvider | None,
+                           spec: AdapterSpec | None) -> ModelAvailability:
+    """The availability a call must respect now: `disabled` when the model or its connection is disabled,
+    `misconfigured` when the adapter is missing or a required credential reference is absent (contract 1.10)."""
+    if not model.enabled or provider is None or not provider.enabled:
+        return availability("disabled", model.availability.checked_at)
+    if spec is None or model.model_type not in spec.model_types or (
+            spec.requires_credential and not provider.credential_ref):
+        return availability("misconfigured", model.availability.checked_at)
+    if model.availability.state == "disabled":  # stored while disabled; enabled again but not checked since
+        return availability("ready")
+    return model.availability
+
+
+def meets_task(model: RegisteredModel, task_type: TaskType) -> bool:
+    types, capabilities = TASK_MODEL_REQUIREMENTS[task_type]
+    return model.model_type in types and capabilities <= set(model.capabilities)
+
+
+def credential_name(provider_id: str) -> str:
+    name = f"provider-{provider_id}"
+    return name if NAME.fullmatch(name) else "provider-" + hashlib.sha256(provider_id.encode()).hexdigest()[:32]
+
+
+def _converted(error: StoreError) -> ModelError:
+    return ModelError(error.error)
+
+
+class ModelRegistryService:
+    def __init__(self, store: ModelRegistryStore, catalog: AdapterCatalog, secrets: SecretProvider, *,
+                 secret_writer: SecretWriter | None = None, references: ModelReferences | None = None,
+                 clock: Callable[[], datetime] = utc_now):
+        self.store, self.catalog, self.secrets = store, catalog, secrets
+        self.secret_writer, self.references, self.clock = secret_writer, references or NoExternalReferences(), clock
+
+    # Providers -------------------------------------------------------------------------------------------
+
+    def put_provider(self, provider: ModelProvider, credential: str | None = None) -> ModelProvider:
+        """Create or change a connection. `credential` is write-only; omitted keeps the current one (10.2).
+        `connection_version` and `updated_at` in the input are ignored (the store assigns them)."""
+        if self.catalog.spec(provider.provider_kind) is None:
+            raise model_error("INVALID_REQUEST", "provider_kind has no registered adapter")
+        current = self.store.get_provider(provider.provider_id)
+        reference = provider.credential_ref if current is None else current.credential_ref
+        if credential is not None:
+            if self.secret_writer is None:
+                raise model_error("INVALID_REQUEST", "credentials cannot be stored in this deployment")
+            reference = self.secret_writer.store(credential_name(provider.provider_id), credential)
+        stored = self.store.put_provider(provider.model_copy(update={"credential_ref": reference}))
+        self._refresh_provider_models(stored)
+        return stored
+
+    def set_provider_enabled(self, provider_id: ProviderId, enabled: bool) -> ModelProvider:
+        current = self._provider(provider_id)
+        stored = self.store.put_provider(current.model_copy(update={"enabled": enabled}))
+        self._refresh_provider_models(stored)
+        return stored
+
+    def _provider(self, provider_id: ProviderId) -> ModelProvider:
+        provider = self.store.get_provider(provider_id)
+        if provider is None:
+            raise model_error("PROVIDER_NOT_FOUND", "provider is not registered")
+        return provider
+
+    def _provider_models(self, provider_id: ProviderId) -> list[RegisteredModel]:
+        return [model for model in self.store.list_models() if model.provider_id == provider_id]
+
+    def _refresh_provider_models(self, provider: ModelProvider) -> None:
+        for model in self._provider_models(provider.provider_id):
+            refreshed = self._availability_after_change(model, model, provider)
+            if refreshed != model.availability:
+                self.store.put_model(model.model_copy(update={"availability": refreshed}))
+
+    def delete_provider(self, provider_id: ProviderId) -> None:
+        self._provider(provider_id)
+        for model in self._provider_models(provider_id):
+            self._check_unreferenced(model.model_id)
+        try:
+            self.store.delete_provider(provider_id)
+        except StoreError as error:
+            raise _converted(error) from None
+
+    # Models ----------------------------------------------------------------------------------------------
+
+    def _spec(self, provider: ModelProvider) -> AdapterSpec:
+        spec = self.catalog.spec(provider.provider_kind)
+        if spec is None:
+            raise model_error("INVALID_REQUEST", "provider_kind has no registered adapter")
+        return spec
+
+    def _availability_after_change(self, current: RegisteredModel | None, model: RegisteredModel,
+                                   provider: ModelProvider) -> ModelAvailability:
+        """A changed setting or connection needs validation again; until then the model is `ready` with
+        `checked_at = null` (not yet checked). Disabled or misconfigured states follow the current values."""
+        effective = effective_availability(model, provider, self.catalog.spec(provider.provider_kind))
+        if effective.state != "ready":
+            return availability(effective.state)
+        if current is not None and current.availability.state != "disabled" and \
+                current.settings_hash == model.settings_hash:
+            return current.availability
+        return availability("ready")
+
+    def put_model(self, model: RegisteredModel) -> RegisteredModel:
+        """Create or change a model. `model_version`, `settings_hash` and `availability` in the input are
+        recomputed. Empty `capabilities` means the adapter's declaration for the model type."""
+        provider = self._provider(model.provider_id)
+        spec = self._spec(provider)
+        if model.model_type not in spec.model_types:
+            raise model_error("MODEL_TYPE_MISMATCH", "the provider's adapter does not serve this model type")
+        unknown = set(model.settings) - spec.settings_keys.get(model.model_type, frozenset())
+        if unknown:
+            raise model_error("INVALID_REQUEST", "settings has keys the adapter does not accept",
+                              keys=",".join(sorted(unknown)))
+        declared = spec.capabilities[model.model_type]
+        capabilities = list(model.capabilities) or sorted(declared)
+        if not set(capabilities) <= declared:
+            raise model_error("INVALID_REQUEST", "capabilities exceed the adapter's declaration")
+        candidate = model.model_copy(update={
+            "capabilities": [ModelCapability(item) for item in capabilities],
+            "settings_hash": settings_hash(provider, model.provider_model_name, dict(model.settings))})
+        current = self.store.get_model(model.model_id)
+        candidate = candidate.model_copy(
+            update={"availability": self._availability_after_change(current, candidate, provider)})
+        try:
+            return self.store.put_model(candidate)
+        except StoreError as error:
+            raise _converted(error) from None
+
+    def set_model_enabled(self, model_id: ModelId, enabled: bool) -> RegisteredModel:
+        current = self._model(model_id)
+        changed = current.model_copy(update={"enabled": enabled})
+        provider = self._provider(current.provider_id)
+        return self.store.put_model(changed.model_copy(
+            update={"availability": self._availability_after_change(current, changed, provider)}))
+
+    def _model(self, model_id: ModelId) -> RegisteredModel:
+        model = self.store.get_model(model_id)
+        if model is None:
+            raise model_error("MODEL_NOT_FOUND", "model is not registered")
+        return model
+
+    def get_model(self, model_ref: ModelRef | ModelId) -> RegisteredModel:
+        model = self.store.get_model(model_ref)
+        if model is None:
+            raise model_error("MODEL_NOT_FOUND", "model is not registered")
+        return model
+
+    def _check_unreferenced(self, model_id: ModelId) -> None:
+        if any(model_id == item.model_id or model_id in item.fallback_model_ids
+               for item in self.store.get_task_defaults()):
+            raise model_error("MODEL_IN_USE", "a task default refers to the model; disable it instead",
+                              model_id=model_id, reference="task_default")
+        reasons = self.references.model_references(model_id)
+        if reasons:
+            raise model_error("MODEL_IN_USE", "the model is referenced; disable it instead",
+                              model_id=model_id, reference=",".join(sorted(set(reasons))))
+
+    def delete_model(self, model_id: ModelId) -> None:
+        self._model(model_id)
+        self._check_unreferenced(model_id)
+        try:
+            self.store.delete_model(model_id)
+        except StoreError as error:
+            raise _converted(error) from None
+
+    # Validation and availability -------------------------------------------------------------------------
+
+    def credential(self, provider: ModelProvider) -> Secret | None:
+        """Resolve the provider's credential. Raises `SecretUnavailable` (reference only, no value)."""
+        return self.secrets.resolve(provider.credential_ref) if provider.credential_ref else None
+
+    def _validate(self, provider: ModelProvider, model: RegisteredModel | None) -> ValidationOutcome:
+        spec = self.catalog.spec(provider.provider_kind)
+        if spec is None:
+            return ValidationOutcome(False, error=model_error(
+                "PROVIDER_VALIDATION_FAILED", "provider_kind has no registered adapter").error)
+        if spec.requires_credential and not provider.credential_ref:
+            return ValidationOutcome(False, error=model_error(
+                "PROVIDER_VALIDATION_FAILED", "the connection has no credential").error)
+        try:
+            secret = self.credential(provider)
+        except SecretUnavailable:
+            return ValidationOutcome(False, error=model_error(
+                "PROVIDER_VALIDATION_FAILED", "the connection's credential cannot be read").error)
+        return self.catalog.validate(provider, secret, model)
+
+    def _record(self, model: RegisteredModel, provider: ModelProvider, outcome: ValidationOutcome,
+                now: datetime) -> RegisteredModel:
+        update: dict = {"availability": availability("ready", now) if outcome.ok
+                        else availability("misconfigured", now, outcome.error)}
+        if outcome.ok and outcome.capabilities is not None:
+            confirmed = [item for item in model.capabilities if item in outcome.capabilities]
+            if confirmed != list(model.capabilities):
+                update["capabilities"] = confirmed
+        changed = model.model_copy(update=update)
+        if effective_availability(changed, provider, self.catalog.spec(provider.provider_kind)).state == "disabled":
+            changed = changed.model_copy(update={"availability": availability("disabled", now)})
+        return self.store.put_model(changed)
+
+    def validate_provider(self, provider_id: ProviderId) -> ValidationOutcome:
+        """Connection check; every model of the connection gets the result as its availability."""
+        provider = self._provider(provider_id)
+        outcome, now = self._validate(provider, None), self.clock()
+        for model in self._provider_models(provider_id):
+            self._record(model, provider, outcome, now)
+        return outcome
+
+    def validate_model(self, model_id: ModelId) -> ValidationOutcome:
+        model = self._model(model_id)
+        provider = self._provider(model.provider_id)
+        outcome = self._validate(provider, model)
+        self._record(model, provider, outcome, self.clock())
+        return outcome
+
+    # Task defaults ---------------------------------------------------------------------------------------
+
+    def put_task_default(self, task_type: TaskType, model_id: ModelId, fallback_model_ids: list[ModelId],
+                         actor: Actor, expected_updated_at: datetime | None) -> TaskModelDefault:
+        ids = [model_id, *fallback_model_ids]
+        if len(set(ids)) != len(ids):
+            raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
+        for item in ids:
+            if not meets_task(self._model(item), task_type):
+                raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
+                                  model_id=item, task_type=task_type.value)
+        default = TaskModelDefault(task_type=task_type, model_id=model_id, fallback_model_ids=fallback_model_ids,
+                                   updated_by=actor, updated_at=self.clock())
+        try:
+            return self.store.put_task_defaults(default, expected_updated_at)
+        except StoreError as error:
+            raise _converted(error) from None
+
+    def task_default(self, task_type: TaskType) -> TaskModelDefault | None:
+        return next((item for item in self.store.get_task_defaults() if item.task_type == task_type), None)
+
+    def options(self, task_type: TaskType) -> list[RegisteredModel]:
+        """Models a user may pick for the task: right type and capabilities, enabled and ready (X-06 선택지)."""
+        result = []
+        for model in self.store.list_models(task_type=task_type):
+            provider = self.store.get_provider(model.provider_id)
+            spec = provider and self.catalog.spec(provider.provider_kind)
+            if effective_availability(model, provider, spec).state == "ready":
+                result.append(model)
+        return result
+
+    def provider_for(self, model: RegisteredModel) -> ModelProvider:
+        return self._provider(model.provider_id)

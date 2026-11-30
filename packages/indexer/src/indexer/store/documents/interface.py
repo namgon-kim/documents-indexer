@@ -6,6 +6,7 @@ and change events (`list_source_units`, `get_processing_state`, `record_change`)
 document content stays in the legacy `artifact_store` during 1-A.
 """
 import unicodedata
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -13,7 +14,7 @@ from typing import Any, Protocol
 from pydantic import model_validator
 
 from indexer.contract.base import ContractModel
-from indexer.contract.common import Actor, CollectionId, ConversationId, DataPolicy, DocumentId
+from indexer.contract.common import Actor, CollectionId, ConversationId, DataPolicy, DocumentId, Generation
 from indexer.contract.documents import (
     Document,
     DocumentFormat,
@@ -92,6 +93,18 @@ def normalize_tags(tags: list[str]) -> list[str]:
 LIST_DOCUMENTS = "documents.list_documents"
 
 
+def extend_generations(recorded: Mapping[str, int], job_ids: Sequence[str]) -> dict[str, Generation]:
+    """Plan F-07: keep recorded numbers and give unseen jobs the next numbers after the recorded maximum, in
+    the given (creation) order. Never renumbers, so deleting or retrying a job leaves every number in place."""
+    result = {job_id: Generation(number) for job_id, number in recorded.items()}
+    following = max(result.values(), default=0)
+    for job_id in job_ids:
+        if job_id not in result:
+            following += 1
+            result[job_id] = Generation(following)
+    return result
+
+
 class DocumentStore(Protocol):
     def create_document(self, meta: DocumentMeta) -> None:
         """Creation operation (plan F-03). Use `store.registration.register_document`, which also creates
@@ -114,3 +127,12 @@ class DocumentStore(Protocol):
 
     def mark_deleted(self, document_id: DocumentId, actor: Actor) -> DocumentRecord:
         """First step of deletion (4.6): record `deleted_at`. Idempotent."""
+
+    def assign_legacy_generations(self, document_id: DocumentId, job_ids: Sequence[str]) -> dict[str, Generation]:
+        """Legacy job → generation numbers (plan F-07; use `element_types.identity.legacy_generations`).
+
+        Returns every recorded number of the document. New numbers follow `extend_generations` and are not
+        given to a deleted document (`DOCUMENT_NOT_FOUND`); reading the recorded numbers is always allowed."""
+
+    def max_generation(self, document_id: DocumentId) -> Generation | None:
+        """Highest recorded generation; a new publication generation starts after it (plan F-07)."""

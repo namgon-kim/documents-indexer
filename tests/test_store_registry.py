@@ -81,3 +81,34 @@ def test_1_10_task_defaults_compare_and_swap(stores):
         stores.registry.put_task_defaults(default.model_copy(update={"fallback_model_ids": ["missing"]}),
                                           stores.clock.now())
     assert caught.value.code == "MODEL_NOT_FOUND"
+
+
+def test_1_10_delete_refused_while_a_task_default_or_model_refers(stores):
+    stores.registry.put_provider(provider())
+    stores.registry.put_model(model("m1"))
+    stores.registry.put_model(model("m2"))
+    stores.registry.put_model(model("m2", settings={"context_tokens": 1}))  # two version rows
+    default = TaskModelDefault(task_type=TaskType.ANSWER_GENERATION, model_id="m1", fallback_model_ids=["m2"],
+                               updated_by=ADMIN, updated_at=TS)
+    saved = stores.registry.put_task_defaults(default, None)
+    for model_id in ("m1", "m2"):
+        with pytest.raises(StoreError) as caught:
+            stores.registry.delete_model(model_id)
+        assert caught.value.code == "MODEL_IN_USE"
+    with pytest.raises(StoreError) as caught:
+        stores.registry.delete_provider("p1")
+    assert caught.value.code == "MODEL_IN_USE"
+    stores.clock.advance(seconds=1)
+    stores.registry.put_task_defaults(default.model_copy(update={"fallback_model_ids": []}), saved.updated_at)
+    stores.registry.delete_model("m2")
+    assert stores.registry.get_model("m2") is None
+    assert stores.registry.get_model(ModelRef(model_id="m2", model_version=1)) is None
+    with pytest.raises(StoreError) as caught:
+        stores.registry.delete_model("m2")
+    assert caught.value.code == "MODEL_NOT_FOUND"
+    stores.registry.put_provider(provider(provider_id="p2"))
+    stores.registry.delete_provider("p2")
+    assert stores.registry.get_provider("p2") is None
+    with pytest.raises(StoreError) as caught:
+        stores.registry.delete_provider("p2")
+    assert caught.value.code == "PROVIDER_NOT_FOUND"

@@ -26,6 +26,7 @@ from indexer.documents import CHUNK_DEFAULTS, select_profile
 from indexer.embedding_profiles import EmbeddingProfiles
 from indexer.index_publication import IndexPublisher
 from indexer.ingestion_service import DuplicateDocument, IngestionFailure, IngestionService
+from indexer.observability import log_context
 from indexer.parser_profiles import (
     ENVIRONMENT_PROFILE_ID,
     ParserProfiles,
@@ -413,6 +414,11 @@ def create_app(config: Config | None = None, *, ingestion_service=None):
     @app.middleware("http")
     async def request_headers(request, call_next):
         request.state.request_id = str(uuid4())
+        # Plan F-11: the response's X-Request-ID is the `request_id` field of every log record of the request.
+        with log_context(request_id=request.state.request_id):
+            return await handle_request(request, call_next)
+
+    async def handle_request(request, call_next):
         if request.method == "POST" and request.url.path == "/v1/ingest":
             length = request.headers.get("content-length", "")
             if not length.isdigit():
