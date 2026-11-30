@@ -9,7 +9,6 @@ import { DocumentChat } from "./DocumentChat";
 import { VisualAssets } from "./VisualAssets";
 import { TableRelations } from "./TableRelations";
 import type { ChatMessage } from "./DocumentChat";
-import indukLogo from "./assets/induk-logo.svg";
 import "./style.css";
 
 const embed = route === "embed";
@@ -247,8 +246,7 @@ function App() {
   return <main className={embed ? "shell embedded" : "shell"}>
     <header className="brand">
       <a className="brand-home" href="./" aria-label="문서 마트 홈">
-        <img className="university-logo" src={indukLogo} alt="인덕대학교"/>
-        <span className="brand-divider" aria-hidden="true"/>
+        <span className="brand-mark" aria-hidden="true"/>
         <span className="brand-title"><strong>문서 마트</strong><small>DOCUMENT MART</small></span>
       </a>
       <nav className="navigation" aria-label="주 메뉴">
