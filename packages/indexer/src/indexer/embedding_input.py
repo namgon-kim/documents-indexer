@@ -1,9 +1,17 @@
+"""Text budget rules shared by representation building (`element_types.represent`), the embedding input of a
+representation (`search.embedding`) and the embedding space identity (`model_gateway.embedding`).
+
+Leaf module: imports nothing from `indexer`.
+"""
 import re
 from unicodedata import normalize as unicode_normalize
 
 # UTF-8 bytes are a local guardrail, not the provider tokenizer's token count.
 MAX_INPUT_BYTES = 3800
 PREPROCESSING_VERSION = "nfc-structure-v2"
+# How a representation becomes the embedding input (`search.embedding.embedding_input`): its NFC text, cut to
+# the space's input byte limit keeping both ends (`context_prefix`). Part of every `embedding_contract`.
+EMBEDDING_INPUT_RULE = "representation-text-v1"
 
 
 def embedding_text(text: str) -> str:
@@ -98,8 +106,3 @@ def split_text_ranges(text: str, *, chars: int, max_bytes: int, overlap: int = 0
 def split_text(text: str, *, chars: int, max_bytes: int, overlap: int = 0):
     for part, _, _ in split_text_ranges(text, chars=chars, max_bytes=max_bytes, overlap=overlap):
         yield part
-
-
-def render_embedding(context: str, parts: list[dict]) -> str:
-    lines = [" / ".join(value for value in (part.get("label", ""), part["text"]) if value) for part in parts]
-    return embedding_text("\n".join(filter(None, [context, *lines])))

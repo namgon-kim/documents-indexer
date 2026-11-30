@@ -10,6 +10,7 @@ from indexer.contract.capabilities import ElementCapabilities
 from indexer.contract.enums import ElementType, TextRole
 from indexer.contract.model import Element, TextStyle
 from indexer.contract.regions import Candidate, CandidateSchema, Region
+from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
 from indexer.element_types.bundle import (
     WHOLE_REGION,
@@ -20,6 +21,7 @@ from indexer.element_types.bundle import (
     operations,
 )
 from indexer.element_types.identity import ElementKey
+from indexer.element_types.represent import RepresentContext, default_represent
 
 
 class TextBundle:
@@ -46,3 +48,6 @@ class TextBundle:
     def capabilities(self, element: Element) -> ElementCapabilities:
         """Plain text supports no structured operation (2.7: nothing unsupported is registered as available)."""
         return capabilities_of(element, operations())
+
+    def represent(self, element: Element, context: RepresentContext) -> list[Representation]:
+        return default_represent(element, context)

@@ -1,10 +1,11 @@
 """`TypeBundle` interface and registration (contract 2.7, 11.1 `element_types`).
 
-Methods implemented now: `build_elements`, `identify`, `evidence_kinds`, `capabilities`, plus `properties`
+Methods implemented now: `build_elements`, `identify`, `represent` (5.1, `represent` module), `evidence_kinds`,
+`capabilities`, plus `properties`
 (which candidate properties were produced and which of them were inferred, the input of the region's verified
 and unverified properties, 3.5) and `evidence_properties` (the properties that establish each evidence kind,
-used for `EvidenceCoverage`, 3.4). `represent` and `read_view` (5.1, 6.4), `classify`, `validate` and
-`cross_check` (3.7) arrive with their contract sections and routes; registration checks what exists.
+used for `EvidenceCoverage`, 3.4). `read_view` (6.4), `classify`, `validate` and `cross_check` (3.7) arrive with
+their contract sections and routes; registration checks what exists.
 
 `identify` returns the 2.6 key of each element the candidate builds (`identity.ElementKey`/`SectionKey`), in
 the order `build_elements` emits them. `identity.element_ids` turns all keys of a document into `ElementId`s
@@ -22,9 +23,11 @@ from indexer.contract.enums import ElementType
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.model import EXTENSION_TYPES, Element, ElementExtension
 from indexer.contract.regions import Candidate, CandidateSchema, Region
+from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import ElementRef, Provenance, QualityStatus, SourceLocation
 from indexer.element_types.identity import ElementKey, SectionKey
+from indexer.element_types.represent import RepresentContext
 
 _SEMVER = re.compile(r"^\d+\.\d+\.\d+$")
 WHOLE_REGION = {"part": "whole"}  # position key of the one element a region yields
@@ -68,8 +71,10 @@ class TypeBundle(Protocol):
 
     def capabilities(self, element: Element) -> ElementCapabilities: ...
 
+    def represent(self, element: Element, context: RepresentContext) -> list[Representation]: ...
 
-REQUIRED_METHODS = ("identify", "build_elements", "properties", "evidence_kinds", "capabilities")
+
+REQUIRED_METHODS = ("identify", "build_elements", "properties", "evidence_kinds", "capabilities", "represent")
 
 
 class TypeBundleError(Exception):

@@ -21,6 +21,7 @@ from indexer.contract.capabilities import CapabilityState, ElementCapabilities
 from indexer.contract.enums import ElementType, TableKind, TableTrait, table_complexity
 from indexer.contract.model import AxisNode, Cell, Element, TableExtension, TableFragment
 from indexer.contract.regions import Candidate, CandidateSchema, Region
+from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import (
     CellRange,
@@ -51,6 +52,7 @@ from indexer.element_types.html_content import (
     readable,
 )
 from indexer.element_types.identity import ElementKey
+from indexer.element_types.represent import RepresentContext, table_represent
 
 VERSION = "1.0.0"
 _NUMBER = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
@@ -220,6 +222,12 @@ class TableBundle:
         """Rows can be enumerated from the grid (limited while the grid is not verified). Structured query
         operations on grid tables need the table row/column execution (plan P-17), not provided yet."""
         extension = self.extension(element)
+        if extension is not None and extension.representation == "dataset":
+            # Structured queries run on the dataset (`DatasetStore.execute`, 6.5).
+            state = (CapabilityState.AVAILABLE if element.quality_status in CONFIRMED
+                     else (CapabilityState.LIMITED, ["dataset_unverified"]))
+            return capabilities_of(element, operations(
+                exact_lookup=state, filter=state, sort=state, aggregate=state, enumerate=state, range_scan=state))
         if extension is None or not extension.cells:
             return capabilities_of(element, operations())
         enumerate_state = (CapabilityState.AVAILABLE if element.quality_status in CONFIRMED
@@ -227,3 +235,6 @@ class TableBundle:
         not_provided = {name: CapabilityState.UNAVAILABLE
                         for name in ("exact_lookup", "filter", "sort", "aggregate", "compare", "range_scan")}
         return capabilities_of(element, operations(enumerate=enumerate_state, **not_provided))
+
+    def represent(self, element: Element, context: RepresentContext) -> list[Representation]:
+        return table_represent(element, self.extension(element), context)
