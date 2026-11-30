@@ -226,9 +226,7 @@ class SecurityService:
     def record(self, assessment: SecurityAssessment, *, fencing_token: int | None = None,
                initial_target_keys: Iterable[str] | None = None,
                coverage: Completeness | None = None) -> DocumentSecurityState:
-        """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict).
-
-        Raises `rules.ApprovalRuleUndecided` without writing when the result falls in an undecided case."""
+        """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict)."""
         keys = list(initial_target_keys) if initial_target_keys is not None else None
         owner = self._owner(assessment.document_id)
         for _ in range(self._cas_attempts):

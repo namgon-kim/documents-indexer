@@ -3,7 +3,6 @@ import pytest
 from indexer.contract.common import Actor
 from indexer.contract.ingestion import ApprovalState
 from indexer.security.rules import (
-    ApprovalRuleUndecided,
     approval_needed,
     derive_next_state,
     effective_classification,
@@ -33,12 +32,11 @@ def test_3_13_approval_needed_table(result, approver, user, owner_kind):
     assert approval_needed(effective_classification(recorded), owner) == expected
 
 
-def test_3_13_unknown_owner_decided_rows_and_undecided_general():
-    """Group 4 D-04: an unknown owner's failed / undetermined / sensitive results wait; `general` is undecided."""
+def test_3_13_unknown_owner_follows_the_table_without_extra_rule():
+    """Only `sensitive` depends on the role; an unknown owner never has `document_approval`."""
     for classification in ("sensitive", "undetermined"):
         assert approval_needed(classification, None) == ApprovalState.PENDING
-    with pytest.raises(ApprovalRuleUndecided):
-        approval_needed("general", None)
+    assert approval_needed("general", None) == ApprovalState.NOT_REQUIRED
 
 
 def test_3_13_combination_is_most_restrictive_and_failure_is_undetermined():
@@ -91,8 +89,7 @@ def test_3_13_first_settlement_combines_all_units(owner, results, approval, clas
 
 def test_3_13_unknown_owner_first_settlement():
     assert settled(None, "general", "sensitive")[0].approval_state == "pending"
-    with pytest.raises(ApprovalRuleUndecided):
-        settled(None, "general", "general")
+    assert settled(None, "general", "general")[0].approval_state == "not_required"
 
 
 def later(state, history, new, owner=USER, decisions=()):

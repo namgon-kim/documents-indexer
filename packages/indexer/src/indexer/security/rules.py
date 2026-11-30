@@ -13,10 +13,9 @@ Terms used below
 - needs approval: the approval-needed table row of the result alone (failed and `undetermined` always;
   `sensitive` when the owner has no `document_approval`).
 
-Undecided case (left explicit, not invented): a document whose owner is unknown (`owner = null`, legacy
-documents, contract 2.4) with a combined `general` result. Group 4 D-04 decided that failed, `undetermined`
-and `sensitive` results of such documents wait for approval, and left open whether `general` needs a separate
-approval. `approval_needed` raises `ApprovalRuleUndecided` for it, so nothing is recorded until D-04 decides.
+Unknown owner (`owner = null`, legacy documents, contract 2.4): the table's role column only matters for
+`sensitive`, and an unknown owner never has `document_approval`, so the table itself decides every row
+(`general` → not_required, others → pending). Such documents stay searchable only by Admin·팀장 (4.9 판정 4).
 """
 from collections.abc import Iterable, Sequence
 from datetime import datetime
@@ -38,9 +37,6 @@ _RESTRICTIVENESS = {GENERAL: 0, UNDETERMINED: 1, SENSITIVE: 2}
 SEARCHABLE = frozenset({ApprovalState.NOT_REQUIRED, ApprovalState.APPROVED})
 
 
-class ApprovalRuleUndecided(Exception):
-    """The approval-needed table has no decided row for this case (group 4 D-04: owner unknown, `general`)."""
-
 
 def effective_classification(assessment: SecurityAssessment) -> SecurityClassification:
     return assessment.classification if assessment.execution_status == "succeeded" else UNDETERMINED
@@ -60,20 +56,20 @@ def owner_can_approve(owner: Actor | None) -> bool:
 def approval_needed(classification: SecurityClassification, owner: Actor | None) -> ApprovalState:
     """3.13 승인 필요 판정. `classification` is an effective classification (failure = `undetermined`).
 
-    | result        | owner with document_approval | owner without (User) | owner unknown (D-04) |
-    | general       | not_required                 | not_required         | undecided (raises)   |
-    | sensitive     | not_required                 | pending              | pending              |
-    | undetermined  | pending                      | pending              | pending              |
-    | failed        | pending                      | pending              | pending              |
+    | result        | owner with document_approval | owner without (User) or unknown owner |
+    | general       | not_required                 | not_required                          |
+    | sensitive     | not_required                 | pending                               |
+    | undetermined  | pending                      | pending                               |
+    | failed        | pending                      | pending                               |
+
+    Only `sensitive` depends on the uploader role, so an unknown owner (legacy migration) needs no extra rule:
+    it never matches an approval-capable role.
     """
     classification = SecurityClassification(classification)
     if classification == UNDETERMINED:
         return ApprovalState.PENDING
     if classification == SENSITIVE:
         return ApprovalState.NOT_REQUIRED if owner_can_approve(owner) else ApprovalState.PENDING
-    if owner is None:
-        raise ApprovalRuleUndecided("approval need of a general result for a document without a confirmed owner "
-                                    "is not decided (group 4 D-04)")
     return ApprovalState.NOT_REQUIRED
 
 

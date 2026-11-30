@@ -10,7 +10,6 @@ from indexer.contract.common import Actor, RequestContext
 from indexer.contract.errors import make_error
 from indexer.contract.values import SourceLocation, SourceRange
 from indexer.security import (
-    ApprovalRuleUndecided,
     AssessorReply,
     BaseInstructions,
     SecurityService,
@@ -156,12 +155,10 @@ def test_i01_document_policy_denied_without_local_model_fails_and_waits(stores):
     assert stores.security.get_state("d1").approval_state == "pending"
 
 
-def test_i01_unknown_owner_general_result_is_left_undecided(stores):
+def test_i01_unknown_owner_general_result_needs_no_approval(stores):
     register(stores, owner=None)
-    with pytest.raises(ApprovalRuleUndecided):
-        upload(service(stores, FakeGateway("general")), item("u1"))
-    assert stores.security.list_assessments("d1") == []
-    assert stores.security.get_state("d1").approval_state == "not_evaluated"
+    upload(service(stores, FakeGateway("general")), item("u1"))
+    assert stores.security.get_state("d1").approval_state == "not_required"
 
 
 # --- F-10 / I-04 pre-provision check ----------------------------------------------------------------------

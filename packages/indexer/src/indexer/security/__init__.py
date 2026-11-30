@@ -10,7 +10,7 @@ from indexer.security.items import (
     legacy_element_item,
     make_item,
 )
-from indexer.security.rules import ApprovalRuleUndecided, approval_needed, derive_next_state, is_searchable
+from indexer.security.rules import approval_needed, derive_next_state, is_searchable
 from indexer.security.service import (
     AssessmentOutcome,
     AssessmentOutput,
@@ -24,7 +24,7 @@ from indexer.security.service import (
 )
 
 __all__ = [
-    "ApprovalRuleUndecided", "AssessmentItem", "AssessmentOutcome", "AssessmentOutput", "AssessmentRequest",
+    "AssessmentItem", "AssessmentOutcome", "AssessmentOutput", "AssessmentRequest",
     "Assessor", "AssessorReply", "BaseInstructions", "ProvisionCheck", "SecurityService", "SecurityServiceError",
     "approval_needed", "assessment_value", "content_hash", "derive_next_state", "is_searchable",
     "legacy_element_item", "make_item",
