@@ -66,4 +66,21 @@ class FileSystemObjectStore:
             raise store_error("RESOURCE_NOT_FOUND", "object does not exist") from None
 
     def delete(self, key: str) -> None:
-        self._path(key).unlink(missing_ok=True)
+        path = self._path(key)
+        path.unlink(missing_ok=True)
+        for parent in path.parents:  # drop directories the deletion emptied, up to the root
+            if parent == self.root or not parent.is_relative_to(self.root):
+                break
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+
+    def list_keys(self, prefix: str) -> list[str]:
+        base = self._path(prefix.rstrip("/"))
+        if base.is_file():
+            return [prefix.rstrip("/")]
+        if not base.is_dir():
+            return []
+        return sorted(path.relative_to(self.root).as_posix() for path in base.rglob("*")
+                      if path.is_file() and not path.name.startswith(".writing-"))

@@ -1,7 +1,7 @@
 """Document registration in one transaction (plan F-03 구현 결정 — 생성 연산).
 
-Registers the document metadata and its initial security state (`not_evaluated`, contract 3.13) together;
-a failure in between leaves neither. Upload calls this through the ingestion service function (group 1).
+Registers the document metadata, its processing state (`uploaded`, contract 3.1) and its initial security
+state (`not_evaluated`, contract 3.13) together; a failure in between leaves none of them. Upload calls this through the ingestion service function (group 1).
 The source must already be stored under its immutable object key; an object left unreferenced by a failed
 registration is cleaned up or reused by the retry (plan F-03).
 Ingestion jobs start only after this returns.
@@ -19,4 +19,5 @@ def register_document(db: Transactional, documents: DocumentStore, security: Sec
         documents.create_document(meta)
         if faults:
             faults.check("register_document.after_meta")
+        documents.create_processing_state(meta.document_id)
         return security.create_initial_state(meta.document_id)

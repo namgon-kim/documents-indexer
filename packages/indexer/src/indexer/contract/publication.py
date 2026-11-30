@@ -1,10 +1,12 @@
-"""Contract 4.1 document generation state, 4.3 lineage between generations and 4.4 read snapshots."""
+"""Contract 4.1 document generation state, 4.2 publication manifest, 4.3 lineage between generations and 4.4 read snapshots."""
 from datetime import datetime
+from enum import StrEnum
 from typing import Literal
 
 from pydantic import model_validator
 
 from indexer.contract.base import ContractModel
+from indexer.contract.capabilities import SearchChannel
 from indexer.contract.common import (
     DocumentId,
     ElementId,
@@ -14,6 +16,8 @@ from indexer.contract.common import (
     RequestContext,
     SnapshotId,
 )
+from indexer.contract.errors import Error
+from indexer.contract.model import ModelVersion
 from indexer.contract.model_refs import ModelRef
 from indexer.contract.values import ElementRef
 
@@ -34,6 +38,80 @@ class DocumentGenerationState(ContractModel):
             raise ValueError("the active generation must have been issued")
         if (self.active_generation is None) != (self.active_publication_id is None):
             raise ValueError("active_generation and active_publication_id go together")
+        return self
+
+
+# 4.2
+
+
+class PublicationStatus(StrEnum):
+    PREPARING = "preparing"
+    READY = "ready"
+    COMMITTING = "committing"
+    ACTIVE = "active"
+    SUPERSEDED = "superseded"
+    RETIRED = "retired"
+    ABORTED = "aborted"
+
+
+class PublicationEmbeddingSpace(ContractModel):
+    embedding_model_id: ModelId
+    embedding_contract: str
+    document_model: ModelRef
+    document_connection_version: int
+    query_model: ModelRef
+    query_connection_version: int
+
+
+class PublicationComponents(ContractModel):
+    elements: bool
+    datasets: bool
+    entities: bool
+    relations: bool
+    evidence_coverage: bool
+    capabilities: bool
+    lineage: bool
+
+
+# Components every basic publication declares (4.2 게시 구성 요소).
+REQUIRED_COMPONENTS = ("elements", "evidence_coverage", "capabilities")
+
+
+class ChannelPublication(ContractModel):
+    channel: SearchChannel
+    embedding_contract: str | None = None
+    required: bool
+    state: Literal["pending", "ready", "failed", "not_applicable"]
+    item_count: int
+    verified_at: datetime | None = None
+    error: Error | None = None
+
+    @model_validator(mode="after")
+    def _dense_has_space(self):
+        if self.channel == SearchChannel.DENSE and not self.embedding_contract:
+            raise ValueError("a dense channel names its embedding_contract")
+        return self
+
+
+class PublicationManifest(ContractModel):
+    publication_id: PublicationId
+    document_id: DocumentId
+    generation: Generation
+    base_generation: Generation | None
+    model_version: ModelVersion
+    embedding_spaces: list[PublicationEmbeddingSpace]
+    components: PublicationComponents
+    representation_count: int
+    channels: list[ChannelPublication]
+    status: PublicationStatus
+    created_at: datetime
+    activated_at: datetime | None = None
+    superseded_at: datetime | None = None
+
+    @model_validator(mode="after")
+    def _required_components(self):
+        if not all(getattr(self.components, name) for name in REQUIRED_COMPONENTS):
+            raise ValueError("elements, evidence_coverage and capabilities are required components (4.2)")
         return self
 
 

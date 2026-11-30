@@ -39,6 +39,7 @@ from indexer.store.model.interface import (
 )
 
 DOCUMENTS = "documents.documents"  # read: deleted_at of the document store's rows
+ACTIVE = "publication.document_state"  # read: the active pointer of the publication store (4.1)
 COUNTERS = "model.document_generations"
 GENERATIONS = "model.generations"
 SOURCE_UNITS = "model.source_units"
@@ -108,8 +109,10 @@ class MemoryModelStore:
             document = self._db.table(DOCUMENTS).get(document_id)
             if document is None:
                 return None
-            return DocumentGenerationState(document_id=document_id, active_generation=None,
-                                           active_publication_id=None,
+            active = self._db.table(ACTIVE).get(document_id)
+            return DocumentGenerationState(document_id=document_id,
+                                           active_generation=active.generation if active else None,
+                                           active_publication_id=active.publication_id if active else None,
                                            latest_generation=self._db.table(COUNTERS).get(document_id),
                                            deleted_at=document.deleted_at)
 

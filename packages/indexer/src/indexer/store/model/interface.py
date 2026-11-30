@@ -2,13 +2,13 @@
 
 Generations (plan P-05 구현 결정)
 - `issue_generation` allocates the next generation of a document under the document's counter row: 1, 2, ...
-  (contract 1.1, 4.1 `latest_generation`). Contract 1.1 makes the publication store the issuer; until the
-  publication store exists it lives here and moves with `DocumentGenerationState` when publication lands.
+  (contract 1.1, 4.1 `latest_generation`). `generation_state` joins the active pointer the publication store
+  writes on commit (`store.publication`), so both stores report the same 4.1 view.
 - An issued generation is `preparing`. Writes carry the fencing token of the generation lease
   (`generation_leases`, keyed by `(document_id, generation)`, `store.lease`) and are checked at the write
   boundary (`STALE_WORKER`), together with the document's `deleted_at` (`DOCUMENT_NOT_FOUND`).
 - `seal_generation` ends preparation: a sealed generation never changes (`GENERATION_NOT_PREPARING`). The
-  publication store's `mark_ready` takes this role in the next step.
+  publication store's `mark_ready` checks the seal before a manifest becomes `ready`.
 
 Writes
 - `write_generation` may be called several times (split loading). Every component is keyed (elements by
@@ -171,7 +171,7 @@ class ModelStore(Protocol):
         deleted document."""
 
     def generation_state(self, document_id: DocumentId) -> DocumentGenerationState | None:
-        """4.1 view: `latest_generation` from issuance; no generation is active before publication."""
+        """4.1 view: `latest_generation` from issuance, the active pointer from the publication store."""
 
     def get_generation(self, document_id: DocumentId, generation: Generation) -> GenerationRecord | None: ...
 

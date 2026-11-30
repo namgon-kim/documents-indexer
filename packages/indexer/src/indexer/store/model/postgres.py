@@ -141,14 +141,16 @@ class PostgresModelStore:
 
     def generation_state(self, document_id: DocumentId) -> DocumentGenerationState | None:
         with self._db.transaction() as conn:
-            row = self._db.one(conn, """SELECT d.deleted_at, g.latest_generation FROM {documents}.documents d
+            row = self._db.one(conn, """SELECT d.deleted_at, g.latest_generation, a.active_generation,
+                a.active_publication_id FROM {documents}.documents d
                 LEFT JOIN {model}.document_generations g ON g.document_id = d.document_id
+                LEFT JOIN {publication}.document_state a ON a.document_id = d.document_id
                 WHERE d.document_id = %s""", (document_id,))
             if row is None:
                 return None
-            return DocumentGenerationState(document_id=document_id, active_generation=None,
-                                           active_publication_id=None, latest_generation=row["latest_generation"],
-                                           deleted_at=row["deleted_at"])
+            return DocumentGenerationState(document_id=document_id, active_generation=row["active_generation"],
+                                           active_publication_id=row["active_publication_id"],
+                                           latest_generation=row["latest_generation"], deleted_at=row["deleted_at"])
 
     def get_generation(self, document_id: DocumentId, generation: Generation) -> GenerationRecord | None:
         with self._db.transaction() as conn:

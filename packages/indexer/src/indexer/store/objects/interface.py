@@ -26,3 +26,6 @@ class ObjectStore(Protocol):
     def get(self, key: str) -> BinaryIO:
         """An open binary stream; the caller closes it. `RESOURCE_NOT_FOUND` when the key is absent."""
     def delete(self, key: str) -> None: ...
+    def list_keys(self, prefix: str) -> list[str]:
+        """Keys under `prefix` (a key prefix ending at a segment boundary, e.g. `documents/<id>`), sorted;
+        used to find and remove one document's objects (4.7)."""
