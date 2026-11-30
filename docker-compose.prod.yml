@@ -1,34 +1,108 @@
 name: document-indexer
 
+# One image, three entrypoints (plan 2.3): the API (`pipeline`, name and state directory kept), `ingest-worker`
+# and `run-worker`, sharing PostgreSQL and the object store directory. The API must be reachable only through a
+# trusted front proxy that sets the request context (contract 10.1, plan D-01); INDEXER_DEV_ACTOR is refused here.
+# Qdrant (dense channels) is optional: set INDEXER_QDRANT_URL to an existing server; empty means lexical only.
+x-indexer: &indexer
+  build:
+    context: .
+    target: pipeline
+  user: "${INDEXER_UID:-1000}:${INDEXER_GID:-1000}"
+  restart: unless-stopped
+  env_file:
+    - "${INDEXER_ENV_FILE:-.env.production}"
+  extra_hosts:
+    - "host.docker.internal:host-gateway"
+  depends_on:
+    postgres:
+      condition: service_healthy
+
+x-indexer-environment: &indexer-environment
+  DATA_DIR: /data
+  INDEXER_DATABASE_URL: "postgresql://indexer:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/indexer"
+  INDEXER_OBJECTS_DIR: /data/objects
+  INDEXER_SECRETS_DIR: /secrets
+  INDEXER_BASE_INSTRUCTIONS_FILE: /config/security-base-instructions.md
+  INDEXER_QDRANT_URL: "${INDEXER_QDRANT_URL:-}"
+
+x-indexer-volumes: &indexer-volumes
+  - type: bind
+    source: "${INDEXER_STATE_DIR:-./data/production}/pipeline"
+    target: /data
+    bind:
+      create_host_path: false
+  - type: bind
+    source: "${INDEXER_STATE_DIR:-./data/production}/secrets"
+    target: /secrets
+    bind:
+      create_host_path: false
+  - type: bind
+    source: "${INDEXER_BASE_INSTRUCTIONS:?Set INDEXER_BASE_INSTRUCTIONS to the security assessment base instructions file}"
+    target: /config/security-base-instructions.md
+    read_only: true
+
 services:
-  pipeline:
-    build:
-      context: .
-      target: pipeline
-    user: "${INDEXER_UID:-1000}:${INDEXER_GID:-1000}"
+  postgres:
+    image: postgres:17
     restart: unless-stopped
-    stop_grace_period: "${PIPELINE_STOP_GRACE_PERIOD:-16m}"
-    ports:
-      - "${APP_BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-8000}:8000"
-    env_file:
-      - "${INDEXER_ENV_FILE:-.env.production}"
     environment:
-      DATA_DIR: /data
-      WEB_DIR: /app/apps/web/dist
-      INDEXER_DEV_AUTH: "0"
-      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to the public HTTPS origin}"
-      INDEXER_ACCESS_KEY: "${INDEXER_ACCESS_KEY:?Set INDEXER_ACCESS_KEY}"
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      POSTGRES_DB: indexer
+      POSTGRES_USER: indexer
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}"
     volumes:
       - type: bind
-        source: "${INDEXER_STATE_DIR:-./data/production}/pipeline"
-        target: /data
+        source: "${INDEXER_STATE_DIR:-./data/production}/postgres"
+        target: /var/lib/postgresql/data
         bind:
           create_host_path: false
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U indexer -d indexer"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  pipeline:
+    <<: *indexer
+    stop_grace_period: "${PIPELINE_STOP_GRACE_PERIOD:-1m}"
+    ports:
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8000}:8000"
+    environment:
+      <<: *indexer-environment
+      WEB_DIR: /app/apps/web/dist
+      INDEXER_DEV_AUTH: "0"
+      INDEXER_DEV_ACTOR: ""
+      PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to the public HTTPS origin}"
+      INDEXER_ACCESS_KEY: "${INDEXER_ACCESS_KEY:?Set INDEXER_ACCESS_KEY}"
+    volumes: *indexer-volumes
     healthcheck:
       test: ["CMD", "/app/.venv/bin/python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/health', timeout=3).close()"]
       interval: 10s
       timeout: 5s
       retries: 6
       start_period: 30s
+
+  ingest-worker:
+    <<: *indexer
+    stop_grace_period: "${INGEST_STOP_GRACE_PERIOD:-16m}"
+    environment: *indexer-environment
+    volumes: *indexer-volumes
+    command:
+      - /app/.venv/bin/ingest-worker
+      - --objects-root=/data/objects
+      - --base-instructions=/config/security-base-instructions.md
+      - --secrets-dir=/secrets
+      - --quality-failure=${INGEST_QUALITY_FAILURE:?Set INGEST_QUALITY_FAILURE (publish_with_warnings or hold_for_review)}
+      - --max-missing-unit-ratio=${INGEST_MAX_MISSING_UNIT_RATIO:?Set INGEST_MAX_MISSING_UNIT_RATIO}
+      - --max-failed-region-ratio=${INGEST_MAX_FAILED_REGION_RATIO:?Set INGEST_MAX_FAILED_REGION_RATIO}
+
+  run-worker:
+    <<: *indexer
+    stop_grace_period: "${RUN_STOP_GRACE_PERIOD:-2m}"
+    environment: *indexer-environment
+    volumes: *indexer-volumes
+    command:
+      - /app/.venv/bin/run-worker
+      - --objects-root=/data/objects
+      - --base-instructions=/config/security-base-instructions.md
+      - --secrets-dir=/secrets

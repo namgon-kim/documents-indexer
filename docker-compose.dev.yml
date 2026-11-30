@@ -1,39 +1,37 @@
 name: document-indexer-dev
 
+# Development services. PostgreSQL holds documents, jobs, runs and the model registry (INDEXER_DATABASE_URL);
+# Qdrant is optional (dense channels only): start it with `docker compose -f docker-compose.dev.yml --profile qdrant up -d`.
+# The API, ingest-worker and run-worker run on the host (`make run`, `make ingest-worker`, `make run-worker`).
 services:
+  postgres:
+    image: postgres:17
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: indexer
+      POSTGRES_USER: indexer
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-indexer-dev}"
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U indexer -d indexer"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
   qdrant:
     image: qdrant/qdrant:v1.19.1
+    profiles: ["qdrant"]
     restart: unless-stopped
     ports:
-      - "${QDRANT_BIND_ADDRESS:-0.0.0.0}:${QDRANT_HTTP_PORT:-6333}:6333"
+      - "${QDRANT_BIND_ADDRESS:-127.0.0.1}:${QDRANT_HTTP_PORT:-6333}:6333"
     environment:
       - QDRANT__SERVICE__API_KEY
     volumes:
       - qdrant_storage:/qdrant/storage
 
-  # pipeline:
-  #   # The pipeline image runs the FastAPI app on 0.0.0.0:8000.
-  #   image: ${PIPELINE_IMAGE:?Set PIPELINE_IMAGE}
-  #   env_file: .env
-  #   environment:
-  #     DATA_DIR: /data
-  #     QDRANT_URL: http://qdrant:6333
-  #     QDRANT_API_KEY: ${QDRANT__SERVICE__API_KEY:-}
-  #   volumes:
-  #     - pipeline_data:/data
-  #   expose:
-  #     - "8000"
-  #   depends_on:
-  #     - qdrant
-
-  # web:
-  #   # The web image serves the build and proxies /v1 and /health to http://pipeline:8000.
-  #   image: ${WEB_IMAGE:?Set WEB_IMAGE}
-  #   ports:
-  #     - "127.0.0.1:8080:80"
-  #   depends_on:
-  #     - pipeline
-
 volumes:
+  postgres_data:
   qdrant_storage:
-  # pipeline_data:
