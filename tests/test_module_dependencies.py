@@ -58,7 +58,23 @@ ALLOWED = {
     # document embeddings), security (pre-provision checks before reranking), element_types (`represent`).
     "search": ("indexer.contract", "indexer.element_types", "indexer.embedding_input", "indexer.store",
                "indexer.access", "indexer.security", "indexer.model_gateway"),
+    # Contract 11.2 tools → search, store.model, store.publication, store.documents, access; security (pre-provision
+    # checks of returned content, F-10), element_types (capabilities of read views).
+    "tools": ("indexer.contract", "indexer.search", "indexer.store", "indexer.access", "indexer.security",
+              "indexer.element_types"),
+    # Contract 11.2 agent → tools, store.runs (and the snapshot-side reads of 7.6 coverage: store.publication,
+    # store.model), model_gateway, security (query-time checks), access; search for the read snapshot of a new
+    # run (4.4). The `run-worker` entrypoint (`agent.cli`) wires the same stores and services as `ingest-worker`.
+    "agent": ("indexer.contract", "indexer.tools", "indexer.store", "indexer.model_gateway", "indexer.security",
+              "indexer.access", "indexer.search", "indexer.ingestion.assembly", "indexer.ingestion.runtime"),
 }
+
+
+def test_only_the_run_worker_entrypoint_wires_ingestion_services():
+    """Contract 11.2: the agent reaches ingestion only through `ReprocessRequest`; the entrypoint is wiring."""
+    violations = [f"{path.relative_to(ROOT)} -> {name}" for path in (ROOT / "agent").rglob("*.py")
+                  if path.name != "cli.py" for name in imports(path) if name.startswith("indexer.ingestion")]
+    assert not violations, violations
 
 
 def test_module_dependency_allow_lists():

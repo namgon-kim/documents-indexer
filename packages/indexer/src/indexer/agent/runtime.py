@@ -1,0 +1,1176 @@
+"""Execution control of one run (contract 8.1–8.6; structure 7.6, 7.9; plan A-07, A-09).
+
+A fixed LangGraph control graph (structure 7.9 구현 형태) drives the nodes:
+
+    analyze → judge ─(all required goals finished)→ answer → finalize
+                ↑   └─ select ─┬─ execute ─┐
+                │              └─ assist ──┤
+                └──────────────────────────┘
+    answer ─(a required claim removed, limits left)→ judge   (answering → running, 8.1)
+    every node: a confirmed cancel request → cancel; an unrecoverable error → fail
+
+The graph only orders the nodes; all state lives in the ledger saved to `RunStore` with compare-and-swap on
+`state_version` and the lease token (8.6). LangGraph's own checkpointers are not used (plan F-09): a resumed run
+rebuilds from the stored ledger. An action is saved as `running` before its tool call; after a crash the saved
+tool result is applied without calling the tool again, and an action without a saved result becomes `failed`
+(never completed without its result).
+
+Stop reasons are recorded where execution actually stops (plan A-07 구현 결정): a cancel request at node entry →
+`cancelled`; judge → `goals_resolved`; select → `no_executable_action` (or `cycle_detected` when every candidate
+repeats an exhausted fingerprint); a refused reservation or the wall time → `limit_exhausted`; after a batch
+without progress → `no_progress`. Goal verdicts and stop reasons are kept apart (8.5).
+"""
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, TypedDict
+
+from langgraph.graph import END, START, StateGraph
+
+from indexer.agent import answer as assembly
+from indexer.agent import assist as assist_module
+from indexer.agent.answer_status import decide
+from indexer.agent.check_registry import PlannedGoal, checks_for, strictness
+from indexer.agent.coverage import (
+    TABLE_KINDS,
+    TEXT_KINDS,
+    SourceFacts,
+    execution_of,
+    scope_of,
+    source_processing_of,
+)
+from indexer.agent.goal_analysis import SYSTEM as ANALYSIS_SYSTEM
+from indexer.agent.goal_analysis import AnalysisInvalid, analysis_payload, physical_pdf_pages, validate
+from indexer.agent.judgment import ambiguous, goal_outputs, goal_verdict, requirement_status, stances
+from indexer.agent.ledger import Ledger
+from indexer.agent.limits import Budget
+from indexer.agent.llm import AgentModelError, ModelCaller
+from indexer.agent.redaction import redact
+from indexer.agent.selector import Selected, select
+from indexer.agent.settings import AgentSettings
+from indexer.contract.agent import (
+    TERMINAL_VERDICTS,
+    Action,
+    Check,
+    CheckInput,
+    CheckParameters,
+    CheckState,
+    Condition,
+    GoalCandidate,
+    GoalVerdict,
+    RelevantSource,
+    RequirementStatus,
+    Stance,
+)
+from indexer.contract.answer import Answer, ClaimSupport
+from indexer.contract.base import canonical_hash
+from indexer.contract.common import CheckId, DocumentId, EvidenceId, GoalId, ToolCallId
+from indexer.contract.enums import EXHAUSTIVE_CHECK_TYPES, CheckType
+from indexer.contract.model_refs import TaskType
+from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopReason
+from indexer.contract.tools import ToolCall, ToolName, ToolOutcome
+from indexer.contract.values import Provenance, SourceRange
+from indexer.store.errors import StoreError
+from indexer.tools import Executed, RunScope, ToolExecutor
+from indexer.tools.common import Facts, accessible, make_evidence
+from indexer.tools.query import UNCONFIRMING_WARNINGS
+
+LOG = logging.getLogger(__name__)
+SEARCHING = frozenset({CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION, CheckType.EXACT_MATCH_SCAN,
+                       CheckType.RANGE_SCAN, CheckType.CONTENT_READ, CheckType.RELATION_LOOKUP})
+DONE = frozenset({CheckState.COMPLETED, CheckState.SUBSTITUTED})
+
+
+class LostRun(Exception):
+    """The lease or the open run is gone (another runtime, or the run ended): stop without writing."""
+
+
+@dataclass
+class AgentDeps:
+    runs: Any  # store.runs.RunStore
+    conversations: Any  # store.runs.ConversationStore
+    documents: Any
+    publication: Any
+    models: Any
+    datasets: Any
+    executor: ToolExecutor
+    caller: ModelCaller
+    settings: AgentSettings
+    clock: Callable[[], datetime]
+    history: Callable[[Run], list[dict]] = lambda run: []  # previous turns for goal analysis (7.8)
+
+
+class Flow(TypedDict):
+    next: str
+
+
+NODES = ("analyze", "judge", "select", "assist", "execute", "answer", "finalize", "cancel", "fail")
+
+
+@dataclass
+class Pending:
+    """Work handed from one node to the next inside this runtime."""
+    batch: list[Selected] = field(default_factory=list)
+    assist_reason: str | None = None
+    assist_requirements: list = field(default_factory=list)
+    assist_checks: list[CheckId] = field(default_factory=list)
+
+
+class RunExecution:
+    def __init__(self, deps: AgentDeps, run: Run, fencing_token: int):
+        self.deps, self.run, self.token = deps, run, fencing_token
+        self.request = run.request
+        self.context = run.request.request_context
+        stored = deps.runs.get_ledger(run.run_id)
+        self.ledger = Ledger.load(stored) if stored else Ledger.empty(run.run_id, run.snapshot_id)
+        self.saved = self.ledger.snapshot().to_contract() if stored else None
+        self.budget = Budget.of(run.limits, run.usage)
+        self.model_usages = list(run.model_usages)
+        self.saved_usage = (run.usage, list(run.model_usages))
+        self.status = run.status
+        self.stop_reason: StopReason | None = None
+        self.answer: Answer | None = None
+        self.pending = Pending()
+        self.settled = False
+        self.no_progress = 0
+        self.answer_attempts = 0
+        self.reopened: set[GoalId] = set()
+        self.excluded: set[DocumentId] = set()
+        self.valid: set[EvidenceId] = set()
+        self.coverage_sent: dict[str, str] = {}
+        self.sources: SourceFacts | None = None
+        self.call_evidence: dict[str, list[EvidenceId]] = {}
+        self.limit_hit = False
+
+    # --- the graph --------------------------------------------------------------------------------------
+
+    def execute(self) -> None:
+        graph = StateGraph(Flow)
+        for name in NODES:
+            graph.add_node(name, self._node(name))
+        graph.add_edge(START, "analyze")
+        for name in NODES:
+            graph.add_conditional_edges(name, lambda state: state["next"], {**{node: node for node in NODES},
+                                                                             "end": END})
+        try:
+            graph.compile().invoke({"next": "analyze"}, {"recursion_limit": 100_000})
+        except LostRun:
+            LOG.info("run %s: lease lost, stopping without writing", self.run.run_id)
+
+    def _node(self, name: str):
+        method = getattr(self, f"_{name}")
+
+        def run_node(state: Flow) -> Flow:
+            if name not in ("finalize", "cancel", "fail") and self._cancel_requested():
+                return {"next": "cancel"}
+            try:
+                return {"next": method()}
+            except LostRun:
+                raise
+            except StoreError as error:
+                if error.code in ("STALE_WORKER", "RUN_ALREADY_FINISHED", "RUN_LEASE_CONFLICT"):
+                    raise LostRun() from error
+                if name in ("fail", "cancel"):
+                    raise
+                LOG.exception("run %s: store error in %s", self.run.run_id, name)
+                return {"next": "fail"}
+            except Exception:
+                if name in ("fail", "cancel"):
+                    raise
+                LOG.exception("run %s: unrecoverable error in %s", self.run.run_id, name)
+                return {"next": "fail"}
+        return run_node
+
+    # --- persistence ------------------------------------------------------------------------------------
+
+    def _cancel_requested(self) -> bool:
+        current = self.deps.runs.get_run(self.run.run_id)
+        if current is None or current.status in TERMINAL_RUN_STATUSES:
+            raise LostRun()
+        return current.cancel_requested is not None
+
+    def _checkpoint(self, *, force: bool = False) -> None:
+        candidate = self.ledger.snapshot(self.ledger.state_version + 1).to_contract()
+        comparable = {**candidate, "state_version": None}
+        if force or self.saved is None or comparable != {**self.saved, "state_version": None}:
+            self.deps.runs.save_ledger(self.run.run_id, candidate, self.ledger.state_version, self.token)
+            self.ledger.state_version += 1
+            self.saved = candidate
+            self.deps.runs.renew_lease(self.run.run_id, self.token, self.deps.settings.lease_ttl)
+        usage = (self.budget.usage(), list(self.model_usages))
+        if usage != self.saved_usage:
+            self.deps.runs.record_usage(self.run.run_id, usage[0], usage[1], self.token)
+            self.saved_usage = usage
+
+    def _set_status(self, status: RunStatus) -> None:
+        if self.status == status:
+            return
+        self.deps.runs.set_status(self.run.run_id, status, self.token)
+        self.status = status
+        self._event("run.status", {"status": status.value, "state_version": self.ledger.state_version},
+                    f"status:{status.value}:{self.ledger.state_version}")
+
+    def _event(self, event: str, data: dict, key: str) -> None:
+        self.deps.runs.append_event(self.run.run_id, event, data, self.token, key)
+
+    def _elapsed_ms(self) -> int:
+        return int((self.deps.clock() - self.run.started_at).total_seconds() * 1000)
+
+    def _over_time(self) -> bool:
+        return self._elapsed_ms() > self.run.limits.max_wall_time_ms
+
+    def _source_facts(self) -> SourceFacts:
+        if self.sources is None:
+            snapshot = self.deps.publication.get_snapshot(self.run.snapshot_id)
+            self.sources = SourceFacts(self.deps.publication, self.deps.models, snapshot)
+        return self.sources
+
+    # --- analyze ----------------------------------------------------------------------------------------
+
+    def _analyze(self) -> str:
+        self._set_status(RunStatus.RUNNING)
+        if self.ledger.goals:
+            self._recover_actions()
+            return "judge"
+        try:
+            self.deps.publication.get_snapshot(self.run.snapshot_id)
+        except StoreError:
+            return "fail"  # RUN_NOT_RESUMABLE: the snapshot expired (8.6)
+        if not self.budget.reserve(max_model_calls=1):
+            return "fail"
+        history = self.deps.history(self.run)
+        try:
+            reply = self.deps.caller.json(
+                TaskType.AGENT_REASONING, self.context.data_policy, self._selection(), (), ANALYSIS_SYSTEM,
+                analysis_payload(self.request, history))
+        except AgentModelError:
+            self.budget.settle(max_model_calls=1)
+            return "fail"  # plan A-04: a final goal-analysis failure leaves no work (failed, internal_error)
+        self.budget.settle(max_model_calls=1)
+        self.budget.add(max_model_tokens=reply.tokens)
+        self.model_usages.append(reply.usage)
+        clarified = [candidate.get("label", "") for turn in history for item in turn.get("clarifications", [])
+                     for candidate in item.get("candidates", [])]
+        try:
+            planned = validate(reply.value, self.request.question, clarified, self.run.limits.max_logical_depth)
+        except AnalysisInvalid:
+            LOG.warning("run %s: the goal analysis did not satisfy the plan contract", self.run.run_id)
+            return "fail"
+        self._register(planned)
+        self._checkpoint(force=True)
+        return "judge"
+
+    def _selection(self):
+        options = self.request.model_options
+        return options.model_selection if options and options.model_selection else None
+
+    def _scope_conditions(self) -> list[Condition]:
+        scope = self.request.requested_scope
+        found = []
+        for kind, label, values in (("document", "documents", scope.document_ids),
+                                    ("target_set", "collections", scope.collection_ids),
+                                    ("other", "tags", scope.tags)):
+            if values is not None:
+                found.append(Condition(condition_id=f"scope-{label}", kind=kind, value=",".join(values),
+                                       origin="user_explicit", confirmed=True))
+        pages = physical_pdf_pages(self.request.question)
+        if pages:
+            found.append(Condition(condition_id="pdf-pages", kind="other", value="PDF " + ",".join(map(str, pages)),
+                                   origin="user_explicit", confirmed=True))
+        return found
+
+    def _register(self, planned: list[PlannedGoal]) -> None:
+        ids: dict[str, GoalId] = {}
+        pages = physical_pdf_pages(self.request.question)
+        remaining = list(planned)
+        while remaining:  # parents and prerequisites first (validated acyclic)
+            ready = [goal for goal in remaining if (goal.parent is None or goal.parent in ids)
+                     and all(ref in ids for ref in goal.depends_on)]
+            for goal in ready:
+                remaining.remove(goal)
+                if pages:
+                    goal.page_range = (min(pages), max(pages))
+                conditions = [Condition(condition_id=f"c{index + 1}", **condition)
+                              for index, condition in enumerate(goal.conditions)]
+                if goal.parent is None:
+                    conditions = self._scope_conditions() + conditions
+                options = (goal.ambiguity or {}).get("options", [])
+                conditions += [Condition(condition_id=f"amb{index + 1}", kind=option["condition_kind"],
+                                         value=option["label"], origin="inferred", confirmed=False)
+                               for index, option in enumerate(options)]
+                created = self.ledger.add_goal(parent=ids.get(goal.parent) if goal.parent else None,
+                                               goal_type=goal.goal_type, required=goal.required,
+                                               statement=goal.statement, conditions=conditions,
+                                               depends_on=[ids[ref] for ref in goal.depends_on], change="registered")
+                ids[goal.ref] = created.goal_id
+                if goal.ambiguity:
+                    self.ledger.update_goal(created.goal_id, candidates=[
+                        GoalCandidate(description=option["label"], element_refs=[], entity_ids=[])
+                        for option in options])
+                    self.ledger.record_change(created.goal_id, "ambiguity", goal.ambiguity["question"],
+                                              [created.goal_id])
+                inputs = [CheckInput(from_goal=ids[link["from_goal"]], output_key="result",
+                                     output_field=link["output_field"], input_field=link["input_field"])
+                          for link in goal.inputs]
+                checks = checks_for(goal, inputs)
+                if not checks:
+                    continue
+                requirement = self.ledger.add_requirement(created.goal_id, goal.statement, strictness(goal))
+                for check_type, parameters in checks:
+                    self.ledger.add_check(requirement.requirement_id, check_type, parameters)
+
+    # --- recovery ---------------------------------------------------------------------------------------
+
+    def _recover_actions(self) -> None:
+        """8.6: a `running` action with a saved result gets that result; without one it is `failed`."""
+        for action in list(self.ledger.actions.values()):
+            if action.status != "running":
+                continue
+            if action.tool == "internal" or action.tool_call_id is None:
+                self.ledger.update_action(action.action_id, status="failed", progress=False)
+                self._fail_checks(action.check_ids)
+                continue
+            stored = self.deps.runs.get_tool_result(self.run.run_id, action.tool_call_id)
+            if stored is None:
+                self.ledger.update_action(action.action_id, status="failed", progress=False)
+                self._fail_checks(action.check_ids)
+                continue
+            executed = self.deps.executor.rehydrate(action.tool, action.input, stored, self._scope())
+            self._apply(action.action_id, executed)
+        self._checkpoint()
+
+    def _fail_checks(self, check_ids: list[CheckId]) -> None:
+        for check_id in check_ids:
+            check = self.ledger.checks.get(check_id)
+            if check is not None and check.state == CheckState.RUNNING:
+                self.ledger.update_check(check_id, state=CheckState.FAILED)
+
+    # --- judge ------------------------------------------------------------------------------------------
+
+    def _documents_in_use(self) -> set[DocumentId]:
+        found: set[DocumentId] = set()
+        for item in self.ledger.evidence.values():
+            found |= set(item.evidence_ref.document_ids)
+            for inner in item.evidence_ref.inputs or ():
+                found |= set(inner.document_ids)
+        for requirement in self.ledger.requirements.values():
+            if requirement.relevant_source is not None:
+                found |= {item.document_id for item in requirement.relevant_source.ranges}
+        return found
+
+    def _refresh_access(self) -> None:
+        """Current access of every document the run uses (4.4, 4.9); evidence of inaccessible documents is no
+        longer valid (7.6)."""
+        facts = Facts(self.deps.documents)
+        self.excluded = {doc for doc in self._documents_in_use() if not accessible(self.context, facts, [doc])}
+        self.valid = set()
+        for evidence_id, item in self.ledger.evidence.items():
+            documents = set(item.evidence_ref.document_ids)
+            for inner in item.evidence_ref.inputs or ():
+                documents |= set(inner.document_ids)
+            if not documents & self.excluded:
+                self.valid.add(evidence_id)
+
+    def _invalidate(self) -> None:
+        """7.6: results over excluded documents and results built on invalid evidence are re-done."""
+        for check in list(self.ledger.checks.values()):
+            touched = False
+            if check.performed is not None:
+                ranges = [*check.performed.target_ranges, *check.performed.completed_ranges]
+                touched = any(getattr(item, "document_id", None) in self.excluded for item in ranges)
+            evidence_inputs = self._evidence_in_input(check)
+            if evidence_inputs and not evidence_inputs <= self.valid:
+                touched = True
+            if not touched or check.state == CheckState.PENDING:
+                continue
+            model_input = check.check_type in (CheckType.STRUCTURED_QUERY, CheckType.CALCULATION,
+                                               CheckType.CONTENT_READ, CheckType.RELATION_LOOKUP)
+            self.ledger.checks[check.check_id] = check.model_copy(update={
+                "state": CheckState.PENDING, "performed": None, "tool_call_ids": [],
+                "parameters": check.parameters.model_copy(update={"tool_input": None}) if model_input
+                else check.parameters})
+        for requirement in list(self.ledger.requirements.values()):
+            source = requirement.relevant_source
+            if source is not None and any(item.document_id in self.excluded for item in source.ranges):
+                kept = [item for item in source.ranges if item.document_id not in self.excluded]
+                self.ledger.update_requirement(requirement.requirement_id,
+                                               relevant_source=source.model_copy(update={"ranges": kept}))
+
+    def _evidence_in_input(self, check: Check) -> set[EvidenceId]:
+        found: set[EvidenceId] = set()
+        tool_input = check.parameters.tool_input or {}
+        for operand in tool_input.get("operands", []) if isinstance(tool_input, dict) else []:
+            source = operand.get("source", {})
+            if "evidence_id" in source:
+                found.add(source["evidence_id"])
+        return found
+
+    def _evidence_of_call(self, call_id: str) -> list[EvidenceId]:
+        """The ledger evidence a tool call returned (an element another call brought first is the same
+        evidence, so this is kept per call; after a restart it is rebuilt from the saved result)."""
+        if call_id not in self.call_evidence:
+            found: list[EvidenceId] = []
+            action = next((item for item in self.ledger.actions.values() if item.tool_call_id == call_id), None)
+            stored = self.deps.runs.get_tool_result(self.run.run_id, call_id) if action else None
+            if action is not None and stored is not None:
+                hashes = {item.evidence_ref.content_hash: evidence_id
+                          for evidence_id, item in self.ledger.evidence.items()}
+                executed = self.deps.executor.rehydrate(action.tool, action.input, stored, self._scope())
+                found = [hashes[item.evidence.content_hash] for item in executed.items
+                         if item.evidence is not None and item.evidence.content_hash in hashes]
+            self.call_evidence[call_id] = found
+        return self.call_evidence[call_id]
+
+    def _requirement_evidence(self, requirement_id) -> list[EvidenceId]:
+        found: list[EvidenceId] = []
+        for check in self.ledger.checks_of(requirement_id):
+            if check.check_type not in SEARCHING:
+                continue
+            for call_id in check.tool_call_ids:
+                found += [item for item in self._evidence_of_call(call_id) if item not in found]
+        return found
+
+    def _candidates(self) -> dict[EvidenceId, list]:
+        """Valid evidence a requirement's searches brought that has no judgment for it yet."""
+        found: dict[EvidenceId, list] = {}
+        for requirement in self.ledger.requirements.values():
+            if self.ledger.goals[requirement.goal_id].verdict in TERMINAL_VERDICTS and requirement.goal_id \
+                    not in self.reopened:
+                continue
+            for evidence_id in self._requirement_evidence(requirement.requirement_id):
+                item = self.ledger.evidence[evidence_id]
+                if evidence_id in self.valid and item.evidence_ref.kind == "element" \
+                        and self.ledger.stance(evidence_id, requirement.requirement_id) is None:
+                    found.setdefault(evidence_id, [])
+                    if requirement.requirement_id not in found[evidence_id]:
+                        found[evidence_id].append(requirement.requirement_id)
+        return found
+
+    def _goal_evidence(self, goal_id: GoalId) -> set[EvidenceId]:
+        return {evidence_id for requirement in self.ledger.requirements_of(goal_id)
+                for evidence_id in self._requirement_evidence(requirement.requirement_id)}
+
+    def _maintain_judgment_checks(self, candidates: dict[EvidenceId, list]) -> None:
+        waiting = {requirement_id for requirements in candidates.values() for requirement_id in requirements}
+        for requirement in list(self.ledger.requirements.values()):
+            checks = self.ledger.checks_of(requirement.requirement_id, CheckType.CANDIDATE_JUDGMENT)
+            if requirement.requirement_id in waiting:
+                if not checks:
+                    self.ledger.add_check(requirement.requirement_id, CheckType.CANDIDATE_JUDGMENT, CheckParameters())
+                elif checks[-1].state in DONE:
+                    self.ledger.checks[checks[-1].check_id] = checks[-1].model_copy(
+                        update={"state": CheckState.PENDING})
+            elif checks and checks[-1].state in (CheckState.PENDING, CheckState.FAILED):
+                self.ledger.update_check(checks[-1].check_id, state=CheckState.RUNNING)
+                self.ledger.update_check(checks[-1].check_id, state=CheckState.COMPLETED)
+
+    def _register_substitutes(self) -> None:
+        """common.substitute (7.4 rule 3): an exact-match scan that could not complete is replaced by a code scan
+        of the stored text over the same range and conditions."""
+        for check in list(self.ledger.checks.values()):
+            if check.check_type != CheckType.EXACT_MATCH_SCAN or check.state not in (
+                    CheckState.UNSUPPORTED, CheckState.EXHAUSTED):
+                continue
+            if any(other.substitutes_check_id == check.check_id for other in self.ledger.checks.values()):
+                continue
+            self.ledger.add_check(check.requirement_id, CheckType.RANGE_SCAN,
+                                  CheckParameters(conditions=check.parameters.conditions,
+                                                  terms=check.parameters.terms), substitutes=check.check_id)
+
+    def _relevant_source(self, requirement) -> RelevantSource | None:
+        source = requirement.relevant_source
+        if source is None:
+            return None
+        structured = self.ledger.checks_of(requirement.requirement_id, CheckType.STRUCTURED_QUERY)
+        target = next((check.parameters.tool_input.get("target") for check in structured
+                       if check.parameters.tool_input), None)
+        if target is not None:
+            narrowed = [item for item in source.ranges if item.document_id == target["document_id"]]
+            return source.model_copy(update={"ranges": narrowed})
+        return source
+
+    def _judge_state(self) -> bool:
+        """Re-judge everything from the current ledger and current access. True when a goal changed."""
+        self._refresh_access()
+        self._invalidate()
+        self._register_substitutes()
+        self._maintain_judgment_checks(self._candidates())
+        facts = self._source_facts()
+        changed = False
+        for requirement in list(self.ledger.requirements.values()):
+            checks = self.ledger.checks_of(requirement.requirement_id)
+            goal = self.ledger.goals[requirement.goal_id]
+            coverage = requirement.coverage.model_copy(update={
+                "scope": scope_of(checks, ambiguous(goal)),
+                "source_processing": source_processing_of(self._relevant_source(requirement), checks, facts),
+                "execution": execution_of(checks, limit_exhausted=self.limit_hit)})
+            requirement = self.ledger.update_requirement(requirement.requirement_id, coverage=coverage)
+            status = requirement_status(self.ledger, requirement, self.valid)
+            self.ledger.update_requirement(
+                requirement.requirement_id, status=status,
+                evidence_ids=stances(self.ledger, requirement, self.valid, Stance.SUPPORTS),
+                counter_evidence_ids=stances(self.ledger, requirement, self.valid, Stance.REFUTES))
+        for goal in list(self.ledger.goals.values()):
+            verdict = goal_verdict(self.ledger, goal, self.valid, settled=self.settled)
+            if goal.goal_id in self.reopened and verdict == GoalVerdict.SATISFIED:
+                verdict = GoalVerdict.INSUFFICIENT
+            outputs = goal_outputs(self.ledger, goal, self.valid) if verdict == GoalVerdict.SATISFIED else []
+            if verdict != goal.verdict:
+                changed = True
+                if goal.verdict in TERMINAL_VERDICTS and verdict not in TERMINAL_VERDICTS:
+                    self.ledger.record_change(goal.goal_id, "reopened", f"verdict {goal.verdict.value} changed",
+                                              [goal.goal_id])
+            self.ledger.update_goal(goal.goal_id, verdict=verdict, outputs=outputs,
+                                    **({"verdict_reason": verdict.value} if verdict != GoalVerdict.PENDING else {}))
+        return changed
+
+    def _judge(self) -> str:
+        self._judge_state()
+        self._checkpoint()
+        self._coverage_events()
+        if self._over_time():
+            self.limit_hit = True
+            return self._stop(StopReason.LIMIT_EXHAUSTED)
+        if all(goal.verdict in TERMINAL_VERDICTS for goal in self.ledger.required_goals()):
+            return self._stop(StopReason.GOALS_RESOLVED)
+        return "select"
+
+    def _coverage_events(self) -> None:
+        for requirement in self.ledger.requirements.values():
+            data = {"requirement_id": requirement.requirement_id, "coverage": requirement.coverage.to_contract()}
+            key = canonical_hash(data)
+            if self.coverage_sent.get(requirement.requirement_id) != key:
+                self.coverage_sent[requirement.requirement_id] = key
+                self._event("run.coverage", data, f"coverage:{requirement.requirement_id}:{key}")
+
+    def _stop(self, reason: StopReason) -> str:
+        self.stop_reason = reason
+        return "answer"
+
+    # --- select and assist ------------------------------------------------------------------------------
+
+    def _select(self) -> str:
+        selection = select(self.ledger, self.request, self.deps.settings, self.excluded)
+        self.reopened.clear()
+        if selection.shared:
+            for action_id, check_id in selection.shared:
+                self._share(action_id, check_id)
+            self._checkpoint()
+            return "judge"
+        if selection.actions:
+            self.pending.batch = selection.actions
+            return "execute"
+        assist = self._assist_need(selection.needs)
+        if assist is not None:
+            return "assist"
+        if not self.settled:
+            self.settled = True  # no more exploration: unresolved ambiguities become verdicts
+            return "judge"
+        if selection.exhausted_fingerprints:
+            return self._stop(StopReason.CYCLE_DETECTED)
+        return self._stop(StopReason.NO_EXECUTABLE_ACTION)
+
+    def _assist_need(self, needs: list[CheckId]) -> str | None:
+        candidates = self._candidates()
+        open_checks = [check_id for check_id in needs if self.ledger.checks[check_id].check_type
+                       != CheckType.CANDIDATE_JUDGMENT]
+        if candidates:
+            reason = "candidate_judgment"
+        elif open_checks:
+            reason = "semantic_resolution"
+        else:
+            unresolved = [requirement for requirement in self.ledger.requirements.values()
+                          if self.ledger.goals[requirement.goal_id].verdict not in TERMINAL_VERDICTS
+                          and requirement.status != RequirementStatus.SATISFIED]
+            if not unresolved:
+                return None
+            searched = any(check.check_type == CheckType.RANKED_SEARCH and check.state in DONE
+                           for requirement in unresolved for check in self.ledger.checks_of(requirement.requirement_id))
+            reason = "new_search_terms" if searched else "no_applicable_rule"
+            self.pending.assist_requirements = [item.requirement_id for item in unresolved]
+        requirements = sorted({item for values in candidates.values() for item in values}
+                              | {self.ledger.checks[check_id].requirement_id for check_id in open_checks}
+                              | set(self.pending.assist_requirements if reason in ("new_search_terms",
+                                                                                   "no_applicable_rule") else ()),
+                              key=lambda item: int(item[1:]))
+        mark = canonical_hash({"reason": reason, "candidates": sorted(candidates), "checks": open_checks,
+                               "requirements": requirements, "excluded": sorted(self.excluded)})
+        tried = [action for action in self.ledger.actions.values() if action.fingerprint == mark]
+        if any(action.status == "succeeded" for action in tried) or len(tried) > \
+                self.run.limits.max_retries_per_action:
+            return None
+        self.pending.assist_reason = reason
+        self.pending.assist_requirements = requirements
+        self.pending.assist_checks = open_checks
+        self.pending.batch = []
+        self._assist_mark = mark
+        self._assist_candidates = candidates
+        return reason
+
+    def _assist(self) -> str:
+        reason = self.pending.assist_reason
+        requirements = self.pending.assist_requirements
+        candidates = {evidence_id: values for evidence_id, values in self._assist_candidates.items()}
+        open_checks = self.pending.assist_checks
+        check_ids = [check.check_id for requirement_id in requirements
+                     for check in self.ledger.checks_of(requirement_id, CheckType.CANDIDATE_JUDGMENT)
+                     if check.state in (CheckState.PENDING, CheckState.FAILED)] or list(open_checks) or [
+            check.check_id for requirement_id in requirements
+            for check in self.ledger.checks_of(requirement_id)][:1]
+        if not check_ids:
+            return self._stop(StopReason.NO_EXECUTABLE_ACTION)
+        if not self.budget.reserve(max_model_calls=1, max_actions=1):
+            self.limit_hit = True
+            return self._stop(StopReason.LIMIT_EXHAUSTED)
+        plan = assist_module.build(self.ledger, reason, self.request.question, requirements, candidates, open_checks,
+                                   self.valid, self.budget.remaining_limits(), self.deps.settings.view_budget_bytes)
+        action_id = self.ledger.new_action_id()
+        self.ledger.put_action(Action(
+            action_id=action_id, check_ids=check_ids, tool="internal", internal_kind="model_judgment",
+            input=plan.request.to_contract(), fingerprint=self._assist_mark, selected_by="rule",
+            rule_id=f"assist.{reason}", batch_id=f"B{action_id}", status="running", attempt_count=1,
+            tool_call_id=None, progress=None, model_usages=[]))
+        for check_id in check_ids:
+            check = self.ledger.checks[check_id]
+            if check.check_type == CheckType.CANDIDATE_JUDGMENT and check.state != CheckState.RUNNING:
+                self.ledger.update_check(check_id, state=CheckState.RUNNING)
+        self._checkpoint()
+        before = self._progress_signature()
+        try:
+            reply = self.deps.caller.json(TaskType.AGENT_REASONING, self.context.data_policy, self._selection(),
+                                          plan.documents, assist_module.SYSTEM, plan.payload)
+        except AgentModelError:
+            self.budget.settle(max_model_calls=1, max_actions=1)
+            self.ledger.update_action(action_id, status="failed", progress=False)
+            self._fail_checks(check_ids)
+            self._checkpoint()
+            self._action_event(action_id)
+            return "judge"  # 8.7: the code continues with what it can do
+        self.budget.settle(max_model_calls=1, max_actions=1)
+        self.budget.add(max_model_tokens=reply.tokens)
+        response = assist_module.parse(reply.value, plan, self.ledger, self.valid)
+        if response is not None:
+            self._apply_assist(response, plan)
+        waiting = {item for values in self._candidates().values() for item in values}
+        for check_id in check_ids:
+            check = self.ledger.checks[check_id]
+            if check.state == CheckState.RUNNING:
+                judged = check.check_type == CheckType.CANDIDATE_JUDGMENT and check.requirement_id not in waiting
+                self.ledger.update_check(check_id, state=CheckState.COMPLETED if judged else CheckState.FAILED)
+        progress = self._progress_signature() != before
+        self.ledger.update_action(action_id, status="succeeded" if response is not None else "failed",
+                                  progress=progress, model_usages=[reply.usage])
+        self._after_batch(progress)
+        self._checkpoint()
+        self._action_event(action_id)
+        if self.stop_reason is not None:
+            return "answer"
+        return "judge"
+
+    def _apply_assist(self, response, plan) -> None:
+        for judgment in response.judgments:
+            self.ledger.assess(judgment.evidence_id, judgment.requirement_id, judgment.stance, "model",
+                               judgment.reason[:500])
+        for proposal in response.proposed_actions:
+            check = self.ledger.checks[proposal.check_id]
+            if check.state in (CheckState.PENDING, CheckState.FAILED) and not check.parameters.tool_input:
+                self.ledger.checks[check.check_id] = check.model_copy(update={
+                    "state": CheckState.PENDING,
+                    "parameters": check.parameters.model_copy(update={"tool_input": proposal.input})})
+        for requirement_id in plan.request.requirement_ids:
+            requirement = self.ledger.requirements[requirement_id]
+            if not response.proposed_terms or requirement.status == RequirementStatus.SATISFIED:
+                continue
+            if len(self.ledger.checks_of(requirement_id, CheckType.RANKED_SEARCH)) >= 3:
+                continue
+            self.ledger.add_check(requirement_id, CheckType.RANKED_SEARCH,
+                                  CheckParameters(terms=[" ".join(response.proposed_terms)]))
+            self.ledger.record_change(requirement.goal_id, "check added", "assist proposed search terms",
+                                      [requirement.goal_id])
+        for proposal in response.proposed_requirements:
+            goal = self.ledger.goals[proposal.goal_id]
+            if goal.verdict in TERMINAL_VERDICTS:
+                continue
+            requirement = self.ledger.add_requirement(goal.goal_id, proposal.statement, proposal.strictness)
+            planned = PlannedGoal(ref=goal.goal_id, parent=None, goal_type=goal.goal_type, required=goal.required,
+                                  statement=proposal.statement, conditions=[], depends_on=[],
+                                  search_terms=[proposal.statement])
+            for check_type, parameters in checks_for(planned, []):
+                self.ledger.add_check(requirement.requirement_id, check_type, parameters)
+            self.ledger.record_change(goal.goal_id, "requirement added", "assist proposed a requirement",
+                                      [goal.goal_id])
+        changes = response.plan_changes
+        if changes is not None:
+            for proposal in changes.goals:
+                parent = self.ledger.goals[proposal["parent"]]
+                try:
+                    goal_type = type(parent.goal_type)(proposal.get("goal_type", "lookup"))
+                except ValueError:
+                    continue
+                if goal_type.value == "out_of_scope" or not isinstance(proposal.get("statement"), str):
+                    continue
+                child = self.ledger.add_goal(parent=parent.goal_id, goal_type=goal_type,
+                                             required=proposal.get("required") is True,
+                                             statement=proposal["statement"][:1000], conditions=[], depends_on=[],
+                                             change="registered by plan adjustment")
+                planned = PlannedGoal(ref=child.goal_id, parent=parent.goal_id, goal_type=goal_type,
+                                      required=child.required, statement=child.statement, conditions=[],
+                                      depends_on=[], search_terms=[str(term) for term in
+                                                                   proposal.get("search_terms", [])][:3])
+                requirement = self.ledger.add_requirement(child.goal_id, child.statement, strictness(planned))
+                for check_type, parameters in checks_for(planned, []):
+                    self.ledger.add_check(requirement.requirement_id, check_type, parameters)
+                self.ledger.record_change(parent.goal_id, "plan adjusted", changes.reason[:500],
+                                          [parent.goal_id, child.goal_id])
+
+    # --- execute ----------------------------------------------------------------------------------------
+
+    def _scope(self) -> RunScope:
+        explicit = tuple(condition.value for goal in self.ledger.goals.values() for condition in goal.conditions
+                         if condition.origin == "user_explicit")
+        by_call = {item.tool_call_id: item for item in self.ledger.evidence.values() if item.tool_call_id}
+        return RunScope(
+            run_id=self.run.run_id, snapshot_id=self.run.snapshot_id, request_context=self.context,
+            question=self.request.question, explicit_values=explicit,
+            evidence=lambda evidence_id: self.ledger.evidence.get(evidence_id)
+            if evidence_id in self.valid else None,
+            tool_result=lambda call_id: self.deps.runs.get_tool_result(self.run.run_id, call_id),
+            evidence_of_call=lambda call_id: by_call.get(call_id))
+
+    def _next_call_id(self) -> ToolCallId:
+        numbers = [int(action.tool_call_id[1:]) for action in self.ledger.actions.values()
+                   if action.tool_call_id and action.tool_call_id[1:].isdigit()]
+        return ToolCallId(f"T{max(numbers, default=0) + 1}")
+
+    def _execute(self) -> str:
+        batch, self.pending.batch = self.pending.batch, []
+        batch_id = f"B{len({action.batch_id for action in self.ledger.actions.values()}) + 1}"
+        before = self._progress_signature()
+        for selected in batch:
+            if self._over_time():
+                self.limit_hit = True
+                return self._stop(StopReason.LIMIT_EXHAUSTED)
+            if selected.tool == "internal":
+                self._resolve_scope(selected, batch_id)
+                continue
+            new = selected.retry_of is None
+            if not self.budget.reserve(max_tool_calls=1, **({"max_actions": 1} if new else {})):
+                self.limit_hit = True
+                self._checkpoint()
+                return self._stop(StopReason.LIMIT_EXHAUSTED)
+            call_id = self._next_call_id()
+            if new:
+                action_id = self.ledger.new_action_id()
+                self.ledger.put_action(Action(
+                    action_id=action_id, check_ids=selected.check_ids, tool=ToolName(selected.tool),
+                    input=selected.input, fingerprint=selected.fingerprint, selected_by="rule",
+                    rule_id=selected.rule_id, batch_id=batch_id, status="running", attempt_count=1,
+                    tool_call_id=call_id, progress=None, model_usages=[]))
+            else:
+                action_id = selected.retry_of
+                previous = self.ledger.actions[action_id]
+                self.ledger.update_action(action_id, status="running", attempt_count=previous.attempt_count + 1,
+                                          tool_call_id=call_id, batch_id=batch_id)
+            for check_id in selected.check_ids:
+                check = self.ledger.checks[check_id]
+                self.ledger.update_check(check_id, state=CheckState.RUNNING, parameters=check.parameters.model_copy(
+                    update={"tool_input": selected.input}))
+            self._checkpoint()
+            if self._cancel_requested():
+                return "cancel"
+            call = ToolCall(tool_call_id=call_id, run_id=self.run.run_id, tool=ToolName(selected.tool),
+                            snapshot_id=self.run.snapshot_id, request_context=self.context, action_id=action_id,
+                            input=selected.input,
+                            deadline_ms=max(0, self.run.limits.max_wall_time_ms - self._elapsed_ms()))
+            executed = self.deps.executor.execute(call, self._scope(), self.token)
+            self.budget.settle(max_tool_calls=1, **({"max_actions": 1} if new else {}))
+            if self._cancel_requested():
+                return "cancel"  # 8.5: a result arriving after the cancel request is not applied
+            self._apply(action_id, executed)
+            self._checkpoint()
+            self._action_event(action_id)
+        self._after_batch(self._progress_signature() != before)
+        self._checkpoint()
+        if self.stop_reason is not None:
+            return "answer"
+        return "judge"
+
+    def _after_batch(self, progress: bool) -> None:
+        self.no_progress = 0 if progress else self.no_progress + 1
+        if self.no_progress >= self.deps.settings.no_progress_batches:
+            self.stop_reason = StopReason.NO_PROGRESS
+
+    def _action_event(self, action_id: str) -> None:
+        action = self.ledger.actions[action_id]
+        summary = f"{action.tool if action.tool == 'internal' else action.tool.value} {action.status}"
+        if action.internal_kind:
+            summary += f" ({action.internal_kind})"
+        data = {"action_id": action_id, "tool": action.tool if action.tool == "internal" else action.tool.value,
+                "status": action.status, "summary": summary,
+                **({"rule_id": action.rule_id} if action.rule_id else {})}
+        self._event("run.action", data, f"action:{action_id}:{action.attempt_count}:{action.status}")
+
+    def _resolve_scope(self, selected: Selected, batch_id: str) -> None:
+        """Internal `scope_resolution` (7.4): the snapshot's documents inside the requested scope (snapshot-time
+        collection and tags, 4.4) that the requester can access now. Unpublished ones stay in the range (their
+        source processing is unknown) unless the request asks for published documents only."""
+        if not self.budget.reserve(max_actions=1):
+            self.limit_hit = True
+            self.stop_reason = StopReason.LIMIT_EXHAUSTED
+            return
+        scope = self.request.requested_scope
+        facts = Facts(self.deps.documents)
+        ranges = []
+        for document_id, row in self._source_facts().documents().items():
+            visibility = row.visibility
+            if scope.document_ids is not None and document_id not in scope.document_ids:
+                continue
+            if scope.collection_ids is not None and visibility.collection_id not in scope.collection_ids:
+                continue
+            if scope.tags is not None and not set(scope.tags) & set(visibility.tags):
+                continue
+            if scope.published_only and visibility.visible_generation is None:
+                continue
+            if not accessible(self.context, facts, [document_id]):
+                continue
+            ranges.append(SourceRange(document_id=document_id))
+        action_id = self.ledger.new_action_id()
+        self.ledger.put_action(Action(
+            action_id=action_id, check_ids=selected.check_ids, tool="internal", internal_kind="scope_resolution",
+            input=selected.input, fingerprint=selected.fingerprint, selected_by="rule", rule_id=selected.rule_id,
+            batch_id=batch_id, status="succeeded", attempt_count=1, tool_call_id=None, progress=True,
+            model_usages=[]))
+        self.budget.settle(max_actions=1)
+        from indexer.tools.common import performed as performed_scope
+
+        for check_id in selected.check_ids:
+            check = self.ledger.checks[check_id]
+            requirement = self.ledger.requirements[check.requirement_id]
+            structured = bool(self.ledger.checks_of(requirement.requirement_id, CheckType.STRUCTURED_QUERY))
+            self.ledger.update_requirement(requirement.requirement_id, relevant_source=RelevantSource(
+                ranges=ranges, evidence_kinds=list(TABLE_KINDS if structured else TEXT_KINDS),
+                required_properties=[], exclusions=[]))
+            self.ledger.update_check(check_id, state=CheckState.RUNNING)
+            self.ledger.update_check(check_id, state=CheckState.COMPLETED, performed=performed_scope(
+                CheckType.SCOPE_RESOLUTION, conditions=["requested_scope"], target=ranges, completed=ranges,
+                exhaustive=True))
+        self._checkpoint()
+        self._action_event(action_id)
+
+    def _share(self, action_id: str, check_id: CheckId) -> None:
+        """8.3 결과 공유: a succeeded action with the same fingerprint serves the check without a new call."""
+        action = self.ledger.actions[action_id]
+        self.ledger.update_action(action_id, check_ids=[*action.check_ids, check_id])
+        stored = self.deps.runs.get_tool_result(self.run.run_id, action.tool_call_id) if action.tool_call_id else None
+        if stored is None:
+            return
+        executed = self.deps.executor.rehydrate(action.tool, action.input, stored, self._scope())
+        check = self.ledger.checks[check_id]
+        self.ledger.update_check(check_id, state=CheckState.RUNNING,
+                                 parameters=check.parameters.model_copy(update={"tool_input": action.input}))
+        self._apply_to_check(check_id, executed, action.input)
+
+    # --- recording results ------------------------------------------------------------------------------
+
+    def _apply(self, action_id: str, executed: Executed) -> None:
+        action = self.ledger.actions[action_id]
+        for check_id in action.check_ids:
+            if check_id in self.ledger.checks:
+                self._apply_to_check(check_id, executed, action.input)
+        ok = executed.result.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY)
+        self.ledger.update_action(action_id, status="succeeded" if ok else "failed", progress=None)
+
+    def _apply_to_check(self, check_id: CheckId, executed: Executed, data: dict) -> None:
+        result = executed.result
+        check = self.ledger.checks[check_id]
+        requirement = self.ledger.requirements[check.requirement_id]
+        performed = result.performed
+        chain_start = not (data or {}).get("cursor")
+        if check.check_type in EXHAUSTIVE_CHECK_TYPES and not chain_start and check.performed is not None:
+            completed = list(check.performed.completed_ranges)
+            for item in performed.completed_ranges:
+                if item not in completed:
+                    completed.append(item)
+            target = check.performed.target_ranges or performed.target_ranges
+            performed = performed.model_copy(update={
+                "target_ranges": target, "completed_ranges": completed,
+                "unprocessed_ranges": [item for item in target if item not in completed],
+                "conditions": check.performed.conditions})
+        elif check.check_type in EXHAUSTIVE_CHECK_TYPES and not chain_start:
+            performed = performed.model_copy(update={"exhaustive": False})
+        outcome = result.outcome
+        tool_input = dict(data)
+        if outcome == ToolOutcome.UNSUPPORTED:
+            state = CheckState.UNSUPPORTED
+        elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):
+            state = CheckState.FAILED
+        elif performed.continuation.has_more:
+            state = CheckState.AWAITING_CONTINUATION
+            tool_input["cursor"] = performed.continuation.next_cursor
+            tool_input.pop("offset", None)
+        elif check.check_type in EXHAUSTIVE_CHECK_TYPES:
+            warnings = set((result.output or {}).get("warnings") or ())
+            state = (CheckState.COMPLETED if performed.exhaustive and not performed.unprocessed_ranges
+                     and not warnings & UNCONFIRMING_WARNINGS else CheckState.EXHAUSTED)
+        else:
+            state = CheckState.COMPLETED
+        if check.state != CheckState.RUNNING:
+            self.ledger.update_check(check_id, state=CheckState.RUNNING)
+        self.ledger.update_check(check_id, state=state, tool_call_ids=[*check.tool_call_ids, result.tool_call_id],
+                                 performed=performed,
+                                 parameters=self.ledger.checks[check_id].parameters.model_copy(
+                                     update={"tool_input": tool_input}))
+        produced = list(self.call_evidence.get(result.tool_call_id, []))
+        for item in executed.items:
+            if item.evidence is None:
+                continue
+            evidence, _ = self.ledger.add_evidence(item.evidence, result.tool_call_id)
+            if evidence.evidence_id not in produced:
+                produced.append(evidence.evidence_id)
+            if item.context_only:
+                self.ledger.assess(evidence.evidence_id, requirement.requirement_id, Stance.CONTEXT, "code",
+                                   "surrounding context")
+            elif check.check_type in (CheckType.STRUCTURED_QUERY, CheckType.CALCULATION):
+                self.ledger.assess(evidence.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "code",
+                                   "result of the confirmed structured check")
+        self.call_evidence[result.tool_call_id] = produced
+        if state == CheckState.COMPLETED and check.substitutes_check_id:
+            original = self.ledger.checks[check.substitutes_check_id]
+            if original.state != CheckState.SUBSTITUTED:
+                self.ledger.update_check(original.check_id, state=CheckState.SUBSTITUTED)
+        if state == CheckState.COMPLETED and check.check_type in EXHAUSTIVE_CHECK_TYPES \
+                and requirement.strictness == "strict" and not self._chain_evidence(check_id):
+            self._record_empty_check(check_id)
+
+    def _chain_evidence(self, check_id: CheckId) -> bool:
+        return any(self._evidence_of_call(call_id) for call_id in self.ledger.checks[check_id].tool_call_ids)
+
+    def _record_empty_check(self, check_id: CheckId) -> None:
+        """7.4: a whole-range check completed by code with no match is evidence of the verified empty set
+        (`check_result`), judged by code."""
+        check = self.ledger.checks[check_id]
+        performed = check.performed
+        documents = sorted({item.document_id for item in performed.completed_ranges if hasattr(item, "document_id")})
+        ref = make_evidence(
+            kind="check_result", document_ids=documents, run_id=self.run.run_id,
+            check_result={"check_id": check_id, "method": check.check_type.value, "conditions": performed.conditions,
+                          "checked_ranges": [item.to_contract() for item in performed.completed_ranges],
+                          "exhaustive": True, "tool_call_ids": list(check.tool_call_ids)},
+            snapshot_id=self.run.snapshot_id, source_locations=[],
+            excerpt=f"{check.check_type.value}: no match in {len(documents)} document(s)",
+            provenance=Provenance(origin="source", confidence=None), quality_status="accepted")
+        evidence, _ = self.ledger.add_evidence(ref, None)
+        self.ledger.assess(evidence.evidence_id, check.requirement_id, Stance.SUPPORTS, "code",
+                           "verified empty result of a whole-range check")
+
+    def _progress_signature(self) -> tuple:
+        """8.5 진전: new evidence, judgments (candidate narrowing), completed checks, wider checked ranges,
+        fewer unmet requirements."""
+        return (len(self.ledger.evidence),
+                sum(len(item.assessments) for item in self.ledger.evidence.values()),
+                sum(1 for check in self.ledger.checks.values() if check.state in DONE),
+                sum(len(check.performed.completed_ranges) for check in self.ledger.checks.values() if check.performed),
+                sum(1 for item in self.ledger.requirements.values() if item.status == RequirementStatus.SATISFIED),
+                sum(1 for check in self.ledger.checks.values() if check.parameters.tool_input))
+
+    # --- answer -----------------------------------------------------------------------------------------
+
+    def _answer(self) -> str:
+        if self.status == RunStatus.RUNNING:
+            self._set_status(RunStatus.ANSWERING)
+        self.settled = True
+        self._judge_state()  # 8.5 (1)-(3): access again, invalidate, re-judge before assembly
+        self._checkpoint()
+        self.answer_attempts += 1
+        answer = self._assemble()
+        if answer is None:
+            return "fail"
+        missing = self._missing_required_claims(answer)
+        stop = self.stop_reason or StopReason.GOALS_RESOLVED
+        if missing and self.answer_attempts < self.deps.settings.max_answer_attempts and stop not in (
+                StopReason.LIMIT_EXHAUSTED,) and self.budget.remaining("max_model_calls") > 1:
+            for goal_id in missing:  # 9.2: reopen the goal and resume the search (answering → running)
+                self.ledger.record_change(goal_id, "reopened", "a required claim was removed by verification",
+                                          [goal_id])
+            self.reopened = set(missing)
+            self.stop_reason = None
+            self.settled = False
+            self.no_progress = 0
+            self._set_status(RunStatus.RUNNING)
+            self._judge_state()
+            self._checkpoint()
+            return "select"
+        self.answer = answer
+        return "finalize"
+
+    def _missing_required_claims(self, answer: Answer) -> list[GoalId]:
+        supported = {claim.goal_id for claim in answer.claims if claim.support == ClaimSupport.SUPPORTED}
+        return [goal.goal_id for goal in self.ledger.required_goals()
+                if goal.parent_goal_id is None and goal.verdict == GoalVerdict.SATISFIED
+                and goal.goal_id not in supported]
+
+    def _titles(self, evidence_ids) -> dict[str, str | None]:
+        titles = {}
+        for evidence_id in evidence_ids:
+            for document_id in self.ledger.evidence[evidence_id].evidence_ref.document_ids:
+                if document_id not in titles:
+                    record = self.deps.documents.get_document(document_id)
+                    titles[document_id] = record.document.file.file_name if record else None
+        return titles
+
+    def _assemble(self) -> Answer | None:
+        settings = self.deps.settings
+        evidence_ids = assembly.answer_evidence(self.ledger, self.valid)
+        body, claims, numbered = "", [], []
+        if evidence_ids and self.budget.reserve(max_model_calls=1):
+            payload, mapping = assembly.prompt_input(self.ledger, self.request.question, evidence_ids,
+                                                     settings.answer_budget_bytes,
+                                                     self.request.answer_options.output_format)
+            documents = sorted({doc for evidence_id in mapping.values()
+                                for doc in self.ledger.evidence[evidence_id].evidence_ref.document_ids})
+            try:
+                reply = self.deps.caller.text(TaskType.ANSWER_GENERATION, self.context.data_policy, self._selection(),
+                                              documents, assembly.SYSTEM, payload)
+            except AgentModelError:
+                self.budget.settle(max_model_calls=1)
+                reply = None
+            if reply is not None:
+                self.budget.settle(max_model_calls=1)
+                self.budget.add(max_model_tokens=reply.tokens)
+                self.model_usages.append(reply.usage)
+                draft = assembly.verify_text(reply.value, mapping, self.ledger, self.valid)
+                revise = assembly.revision_input(draft)
+                if revise and self.budget.reserve(max_model_calls=1):
+                    try:
+                        second = self.deps.caller.text(
+                            TaskType.ANSWER_GENERATION, self.context.data_policy, self._selection(), documents,
+                            assembly.REVISE, {**payload, "previous_answer": reply.value, "unverified": revise})
+                        self.budget.settle(max_model_calls=1)
+                        self.budget.add(max_model_tokens=second.tokens)
+                        self.model_usages.append(second.usage)
+                        draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid)
+                    except AgentModelError:
+                        self.budget.settle(max_model_calls=1)
+                body, claims, numbered = assembly.build_body(draft)
+        clarifications = assembly.clarifications(self.ledger, self.valid, self._goal_evidence)
+        status = decide(self.ledger, claims)
+        if not claims:
+            body = assembly.status_body(status, clarifications)
+        elif clarifications:
+            body += "\n" + "\n".join(f"- {item.question}" for item in clarifications)
+        citations = assembly.citations_of(numbered, self.ledger, self._titles([item for _, item in numbered]))
+        return Answer(run_id=self.run.run_id, answer_status=status, body=body, citations=citations, claims=claims,
+                      **({"steps": steps} if (steps := assembly.steps_of(self.ledger, claims)) else {}),
+                      goals=assembly.goal_outcomes(self.ledger), coverage=assembly.coverage_reports(self.ledger),
+                      clarifications=clarifications, stop_reason=self.stop_reason or StopReason.GOALS_RESOLVED,
+                      snapshot_id=self.run.snapshot_id, completed_at=self.deps.clock())
+
+    def _allowed(self):
+        facts = Facts(self.deps.documents)
+        return lambda documents: accessible(self.context, facts, documents)
+
+    def _evidence_documents(self, evidence_id):
+        item = self.ledger.evidence.get(evidence_id)
+        return list(item.evidence_ref.document_ids) if item else None
+
+    def _confirmed_output(self, answer: Answer, *, supported_only: bool = False) -> Answer | None:
+        """8.5: the same access judgment right before the output; dependent content leaves and the status is
+        decided again on what remains."""
+        drop = {claim.claim_id for claim in answer.claims
+                if supported_only and claim.support != ClaimSupport.SUPPORTED}
+        checked = redact(answer, self._allowed(), evidence_documents=self._evidence_documents, drop=drop)
+        if checked is None:
+            return None
+        if checked is answer:
+            return answer
+        status = decide(self.ledger, checked.claims)
+        update = {**checked.to_contract(), "answer_status": status.value}
+        if not checked.claims:
+            update["body"] = assembly.status_body(status, checked.clarifications)
+        return Answer.model_validate(update)
+
+    def _finalize(self) -> str:
+        answer = self.answer
+        output = self._confirmed_output(answer)
+        if output is None:  # nothing separable remains: the status on no claims, with no derived detail
+            status = decide(self.ledger, [])
+            data = {**answer.to_contract(), "answer_status": status.value, "claims": [], "citations": [],
+                    "body": assembly.status_body(status, []), "clarifications": [], "coverage": [], "goals": []}
+            data.pop("steps", None)
+            output = Answer.model_validate(data)
+        self._checkpoint()
+        try:
+            finished = self.deps.runs.finish_run(self.run.run_id, RunStatus.COMPLETED, output.stop_reason,
+                                                 output.to_contract(), self.ledger.state_version, self.token)
+        except StoreError as error:
+            if error.code == "RUN_CANCEL_REQUESTED":
+                return "cancel"
+            raise
+        self._after_finish(finished, output)
+        return "end"
+
+    def finish_cancelled(self) -> None:
+        """End the run by the cancel rule now (a cancel request found no runtime holding the run)."""
+        self._cancel()
+
+    def _cancel(self) -> str:
+        """8.5 검색 중단: no new work; with `allow_partial` and supported claims already verified, an answer from
+        them only (no model call), after the same access judgment; otherwise no answer."""
+        output = None
+        if self.request.answer_options.allow_partial and self.answer is not None and any(
+                claim.support == ClaimSupport.SUPPORTED for claim in self.answer.claims):
+            partial = Answer.model_validate({**self.answer.to_contract(), "stop_reason": StopReason.CANCELLED.value})
+            output = self._confirmed_output(partial, supported_only=True)
+            if output is not None and not any(claim.support == ClaimSupport.SUPPORTED for claim in output.claims):
+                output = None
+        try:
+            self._checkpoint()
+            finished = self.deps.runs.finish_run(self.run.run_id, RunStatus.CANCELLED, StopReason.CANCELLED,
+                                                 output.to_contract() if output else None, self.ledger.state_version,
+                                                 self.token)
+        except StoreError as error:
+            if error.code in ("STALE_WORKER", "RUN_ALREADY_FINISHED"):
+                raise LostRun() from error
+            raise
+        self._after_finish(finished, output)
+        return "end"
+
+    def _fail(self) -> str:
+        try:
+            self._checkpoint()
+        except StoreError as error:
+            if error.code in ("STALE_WORKER", "RUN_ALREADY_FINISHED"):
+                raise LostRun() from error
+        try:
+            finished = self.deps.runs.finish_run(self.run.run_id, RunStatus.FAILED, StopReason.INTERNAL_ERROR, None,
+                                                 self.ledger.state_version, self.token)
+        except StoreError as error:
+            if error.code == "RUN_CANCEL_REQUESTED":
+                finished = self.deps.runs.finish_run(self.run.run_id, RunStatus.CANCELLED, StopReason.CANCELLED,
+                                                     None, self.ledger.state_version, self.token)
+            elif error.code in ("STALE_WORKER", "RUN_ALREADY_FINISHED"):
+                raise LostRun() from error
+            else:
+                raise
+        self._after_finish(finished, None)
+        return "end"
+
+    def _after_finish(self, run: Run, answer: Answer | None) -> None:
+        complete_after_finish(self.deps.runs, self.deps.conversations, run)
+
+
+def complete_after_finish(runs, conversations, run: Run) -> None:
+    """8.6: the final events and the conversation turn of a finished run, from its stored result only
+    (idempotent; also the run-worker's recovery)."""
+    from indexer.store.runs.interface import build_turn
+
+    stored = runs.get_answer(run.run_id)
+    ledger = runs.get_ledger(run.run_id)
+    version = (ledger or {}).get("state_version", 0)
+    runs.append_event(run.run_id, "run.status", {"status": run.status.value, "state_version": version})
+    if stored is not None:
+        runs.append_event(run.run_id, "answer.completed", stored)
+    if run.request.conversation_id:
+        conversations.append_turn(run.request.conversation_id, build_turn(run, stored, ledger))
+
