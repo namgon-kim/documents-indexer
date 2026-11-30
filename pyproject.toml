@@ -33,6 +33,7 @@ dependencies = [
 
 [project.scripts]
 ingest-worker = "indexer.ingestion.cli:main"
+run-worker = "indexer.agent.cli:main"
 
 [dependency-groups]
 dev = ["pytest>=8,<10", "ruff>=0.11,<1"]

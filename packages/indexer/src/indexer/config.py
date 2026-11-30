@@ -1,7 +1,8 @@
 """Operator settings of the API process, read from the environment only.
 
 Model providers, credentials and defaults are not here: they are in the model registry (plan F-06), read by
-reference. The ingestion jobs run in `ingest-worker` (`indexer.ingestion.cli`), which takes its own options.
+reference. The ingestion jobs run in `ingest-worker` (`indexer.ingestion.cli`) and question runs in `run-worker`
+(`indexer.agent.cli`), which take their own options.
 """
 import os
 import re
@@ -47,6 +48,11 @@ class Config:
     secrets_dir: Path | None = None  # mounted credential files of the model registry (`credential_ref`)
     # Qdrant server of the dense channels (plan P-11). Empty with PostgreSQL: the lexical channel only.
     qdrant_url: str = ""
+    # Question runs (plan 2.3): `run-worker` leases and executes them. With `inline_runs` the API executes runs
+    # itself (development; always on with memory stores, which no worker can see). `run_wait_seconds` bounds
+    # how long `POST /v1/runs` with `wait = true` waits for a worker before returning the current state.
+    inline_runs: bool = False
+    run_wait_seconds: float = 120.0
 
     @property
     def objects_root(self) -> Path:
@@ -68,4 +74,6 @@ class Config:
             base_instructions_file=_optional_path("INDEXER_BASE_INSTRUCTIONS_FILE"),
             secrets_dir=_optional_path("INDEXER_SECRETS_DIR"),
             qdrant_url=os.getenv("INDEXER_QDRANT_URL", ""),
+            inline_runs=flag("INDEXER_INLINE_RUNS"),
+            run_wait_seconds=float(os.getenv("INDEXER_RUN_WAIT_SECONDS", "120")),
         )
