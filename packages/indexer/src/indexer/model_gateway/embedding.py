@@ -8,12 +8,12 @@ different deployment and the contract forbids assuming compatibility that cannot
 """
 from indexer.contract.base import canonical_hash
 from indexer.contract.model_registry import ModelProvider, RegisteredModel
-from indexer.embedding_input import PREPROCESSING_VERSION
+from indexer.embedding_input import EMBEDDING_INPUT_RULE, PREPROCESSING_VERSION
 
 NON_RESULT_SETTINGS = frozenset({"batch_size"})
-# Values the current embedding path applies (`index_publication.embedding_contract`, `dense_index`).
-ADAPTER = "indexer.dense_index.EmbeddingClient"
-REPRESENTATION = "chunk-text-v1"
+# Values the embedding path applies (`adapters.clients.EmbeddingClient`, `search.embedding.embedding_input`).
+ADAPTER = "indexer.model_gateway.adapters.clients.EmbeddingClient"
+REPRESENTATION = EMBEDDING_INPUT_RULE
 DISTANCE = "cosine"
 
 

@@ -17,6 +17,7 @@ import httpx
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.model_refs import ModelRef, ModelSelection, ModelUsage, TaskType
 from indexer.contract.model_registry import ModelType
+from indexer.embedding_input import MAX_INPUT_BYTES
 from indexer.model_gateway.adapters.catalog import CONSTRUCTION_ERRORS, ProviderAdapters
 from indexer.model_gateway.decision import Decision, Phase, RegistryView, check, decide, decide_all
 from indexer.model_gateway.embedding import embedding_contract
@@ -38,6 +39,17 @@ class ModelCall:
     request_selection: ModelSelection | None = None
     document_selection: ModelSelection | None = None
     phase: Phase = "request"
+
+
+@dataclass(frozen=True)
+class EmbeddingSpaceInfo:
+    """What a caller indexing or querying a space needs, without provider details (contract 4.2, 4.4)."""
+    embedding_contract: str
+    embedding_model_id: str
+    model: ModelRef
+    connection_version: int
+    dimension_count: int
+    max_input_bytes: int
 
 
 @dataclass(frozen=True)
@@ -96,6 +108,24 @@ class ModelGateway:
 
     def embedding_contract(self, decision: Decision) -> str:
         return embedding_contract(decision.provider, decision.model)
+
+    def embedding_space(self, decision: Decision) -> EmbeddingSpaceInfo:
+        settings = decision.model.settings
+        return EmbeddingSpaceInfo(
+            self.embedding_contract(decision), decision.model.model_id,
+            ModelRef(model_id=decision.model.model_id, model_version=decision.model.model_version),
+            decision.provider.connection_version, int(settings["dimension_count"]),
+            int(settings.get("max_input_bytes", MAX_INPUT_BYTES)))
+
+    def embed_documents(self, decision: Decision, call: ModelCall, texts: list[str]) -> GatewayResult[list[list[float]]]:
+        """Document embeddings in the adapter's batch size, under one call of the decided model."""
+        def operation(adapter) -> list[list[float]]:
+            size = max(1, int(getattr(adapter, "batch_size", 24)))
+            vectors: list[list[float]] = []
+            for start in range(0, len(texts), size):
+                vectors += adapter.embed(texts[start:start + size])
+            return vectors
+        return self.run(decision, call, operation)
 
     def pinned(self, call: ModelCall, model_ref: ModelRef, connection_version: int,
                expected_embedding_contract: str | None = None, selected_by: str = "request") -> Decision:

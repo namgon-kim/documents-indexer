@@ -1,0 +1,185 @@
+"""Index writing of a publication (contract 4.2, 5.1; plans P-06, P-07, P-12; module `search`, called by the
+`publish` worker).
+
+`represent` → lexical channel → dense channel per embedding space, all into the `preparing` publication:
+- Representations come from the type bundles (`element_types.represent`); memberships carry the generation's
+  element refs and quality and the document's validity.
+- Lexical (required channel, C-4: basic publication on BM25): one entry per representation; verified by counting
+  the stored entries of the publication's representations.
+- Dense (optional channels): every embedding space decided for the document (contract 1.10 rule 5: the
+  document's selected models, else the default model; none decided → BM25 only). An existing record and point of
+  the same representation in the space is reused; a missing vector of an input already embedded in the space
+  (same `embedding_input_hash`) is copied; only the rest is embedded, in the adapter's batch size. A failing
+  space is recorded `failed` with its error and does not stop the others or the publication.
+All writes are idempotent, so a retried job resumes without embedding again.
+"""
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any
+
+from indexer.contract.capabilities import SearchChannel
+from indexer.contract.common import DocumentId, Generation
+from indexer.contract.documents import Document
+from indexer.contract.errors import Error, make_error
+from indexer.contract.model import Element
+from indexer.contract.model_refs import TaskType
+from indexer.contract.publication import ChannelPublication, PublicationEmbeddingSpace, PublicationManifest
+from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
+from indexer.element_types import BundleRegistry, default_registry
+from indexer.element_types.bundle import element_ref
+from indexer.element_types.represent import represent_elements
+from indexer.search.embedding import embedding_input, input_hash
+from indexer.search.lexical_index import LexicalEntry, LexicalIndex
+from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
+from indexer.store.jobs.interface import JobFence
+from indexer.store.model.interface import ModelStore
+from indexer.store.publication.interface import PublicationStore
+
+
+@dataclass
+class SearchIndexes:
+    lexical: LexicalIndex
+    vectors: QdrantVectorIndex | None = None  # no vector store configured: BM25 only
+
+    def remove(self, representation_ids) -> None:
+        self.lexical.remove(representation_ids)
+        if self.vectors is not None:
+            self.vectors.remove(representation_ids)
+
+    def remove_document(self, document_id: DocumentId) -> None:
+        self.lexical.remove_document(document_id)
+        if self.vectors is not None:
+            self.vectors.remove_document(document_id)
+
+
+def generation_elements(models: ModelStore, document_id: DocumentId, generation: Generation) -> list[Element]:
+    elements, cursor = [], None
+    while True:
+        page = models.list_elements(document_id, generation, cursor=cursor, limit=500)
+        elements += page.items
+        if not page.continuation.has_more:
+            return elements
+        cursor = page.continuation.next_cursor
+
+
+def _error_of(error: Exception) -> Error:
+    found = getattr(error, "error", None)
+    if isinstance(found, Error):
+        return found
+    return make_error("DEPENDENCY_UNAVAILABLE", "the embedding space could not be indexed")
+
+
+@dataclass
+class IndexWriter:
+    publication: PublicationStore
+    models: ModelStore
+    indexes: SearchIndexes
+    gateway: Any = None  # model_gateway.ModelGateway (decide_embeddings, embedding_contract, run)
+    clock: Callable[[], datetime] | None = None
+    registry: BundleRegistry | None = None
+
+    def _now(self) -> datetime:
+        from indexer.store.base import utc_now
+        return (self.clock or utc_now)()
+
+    def index(self, manifest: PublicationManifest, document: Document, fence: JobFence) -> PublicationManifest:
+        representations = self.represent(manifest, document, fence)
+        manifest = self.index_lexical(manifest, representations, fence)
+        return self.index_dense(manifest, representations, document, fence)
+
+    def represent(self, manifest: PublicationManifest, document: Document, fence: JobFence) -> list[Representation]:
+        elements = generation_elements(self.models, manifest.document_id, manifest.generation)
+        registry = self.registry or default_registry()
+        representations = represent_elements(elements, registry.get)
+        by_id = {element.element_id: element for element in elements}
+        memberships = [RepresentationMembership(
+            publication_id=manifest.publication_id, representation_id=item.representation_id,
+            element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
+            quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
+            effective_date=document.effective_date, semantic_type=None) for item in representations]
+        for start in range(0, max(len(representations), 1), 500):
+            self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
+                                                    memberships[start:start + 500], fence)
+        return representations
+
+    def index_lexical(self, manifest: PublicationManifest, representations: list[Representation],
+                      fence: JobFence) -> PublicationManifest:
+        self.indexes.lexical.add([LexicalEntry.of(item) for item in representations])
+        count = self.indexes.lexical.count([item.representation_id for item in representations])
+        ready = count == len(representations)
+        return self.publication.record_channel(manifest.publication_id, ChannelPublication(
+            channel=SearchChannel.LEXICAL, required=True, state="ready" if ready else "failed", item_count=count,
+            verified_at=self._now(), **({} if ready else {"error": make_error(
+                "INTERNAL_ERROR", "the lexical index does not hold every representation")})), fence)
+
+    def _decisions(self, document: Document) -> list:
+        if self.indexes.vectors is None or not hasattr(self.gateway, "decide_embeddings"):
+            return []
+        from indexer.model_gateway import ModelCall, ModelError
+
+        call = ModelCall(TaskType.EMBEDDING, document.data_policy, (document.document_id,),
+                         document_selection=document.model_selection, phase="processing")
+        try:
+            return [(decision, call) for decision in self.gateway.decide_embeddings(call)]
+        except ModelError:
+            return []  # no embedding model decided for the document: basic publication on BM25 (C-4)
+
+    def index_dense(self, manifest: PublicationManifest, representations: list[Representation],
+                    document: Document, fence: JobFence) -> PublicationManifest:
+        seen: set[str] = set()
+        for decision, call in self._decisions(document):
+            info = self.gateway.embedding_space(decision)
+            space = info.embedding_contract
+            if space in seen:
+                continue
+            seen.add(space)
+            try:
+                count = self._index_space(manifest, representations, decision, call, info, fence)
+            except Exception as error:  # isolate the space (contract 1.10 rule 5); the store's fence still holds
+                from indexer.store.errors import StoreError
+                if isinstance(error, StoreError) and error.code in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
+                    raise
+                manifest = self.publication.record_channel(manifest.publication_id, ChannelPublication(
+                    channel=SearchChannel.DENSE, embedding_contract=space, required=False, state="failed",
+                    item_count=0, error=_error_of(error)), fence)
+                continue
+            ready = count == len(representations)
+            self.publication.record_embedding_space(manifest.publication_id, PublicationEmbeddingSpace(
+                embedding_model_id=info.embedding_model_id, embedding_contract=space, document_model=info.model,
+                document_connection_version=info.connection_version, query_model=info.model,
+                query_connection_version=info.connection_version), fence)
+            manifest = self.publication.record_channel(manifest.publication_id, ChannelPublication(
+                channel=SearchChannel.DENSE, embedding_contract=space, required=False,
+                state="ready" if ready else "failed", item_count=count, verified_at=self._now(),
+                **({} if ready else {"error": make_error("INTERNAL_ERROR", "the space misses representations")})),
+                fence)
+        return manifest
+
+    def _index_space(self, manifest: PublicationManifest, representations: list[Representation], decision, call,
+                     info, fence: JobFence) -> int:
+        vectors = self.indexes.vectors
+        space, dimension, max_bytes = info.embedding_contract, info.dimension_count, info.max_input_bytes
+        vectors.ensure_space(space, dimension)
+        ids = [item.representation_id for item in representations]
+        records = self.publication.embedding_records(space, ids)
+        points = vectors.existing(space, ids)
+        reused = [key for key in ids if key in records and key in points]
+        pending = [item for item in representations if item.representation_id not in reused]
+        inputs = {item.representation_id: embedding_input(item, max_bytes) for item in pending}
+        hashes = {key: input_hash(text) for key, text in inputs.items()}
+        known = vectors.find_vectors(space, hashes.values())
+        missing = [item for item in pending if hashes[item.representation_id] not in known]
+        if missing:
+            result = self.gateway.embed_documents(decision, call, [inputs[item.representation_id] for item in missing])
+            for item, vector in zip(missing, result.value, strict=True):
+                known[hashes[item.representation_id]] = vector
+        new_points = [VectorPoint(item.representation_id, item.document_id, known[hashes[item.representation_id]],
+                                  hashes[item.representation_id], item.kind.value, str(item.element_type),
+                                  item.page_numbers, item.excluded_from_fact_search) for item in pending]
+        self.publication.record_embeddings([EmbeddingRecord(
+            representation_id=item.representation_id, embedding_model_id=info.embedding_model_id,
+            embedding_contract=space, embedding_input_hash=hashes[item.representation_id],
+            dimension_count=dimension) for item in pending if item.representation_id not in records], fence)
+        vectors.upsert(space, manifest.publication_id, new_points, reused)
+        return vectors.count(space, manifest.publication_id)

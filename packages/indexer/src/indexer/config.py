@@ -45,6 +45,8 @@ class Config:
     # and controls documents, so it is optional here; `ingest-worker` requires it.
     base_instructions_file: Path | None = None
     secrets_dir: Path | None = None  # mounted credential files of the model registry (`credential_ref`)
+    # Qdrant server of the dense channels (plan P-11). Empty with PostgreSQL: the lexical channel only.
+    qdrant_url: str = ""
 
     @property
     def objects_root(self) -> Path:
@@ -65,4 +67,5 @@ class Config:
             objects_dir=_optional_path("INDEXER_OBJECTS_DIR"),
             base_instructions_file=_optional_path("INDEXER_BASE_INSTRUCTIONS_FILE"),
             secrets_dir=_optional_path("INDEXER_SECRETS_DIR"),
+            qdrant_url=os.getenv("INDEXER_QDRANT_URL", ""),
         )

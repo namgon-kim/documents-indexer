@@ -23,7 +23,7 @@ from indexer.contract.common import DocumentId
 from indexer.contract.errors import Error, ErrorCategory, http_status, make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.contracts import IndexerError
-from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores
+from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores, vector_index
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.runtime import IngestionSettings
 from indexer.ingestion.source import open_source
@@ -131,7 +131,8 @@ def build_ingestion(config: Config, resources: _Resources) -> tuple[Ingestion, s
         db = Database.from_url(config.database_url)
         resources.closers.append(db.close)
         migrate(db)
-        stores = postgres_stores(db, config.objects_root)
+        stores = postgres_stores(db, config.objects_root,
+                                 vectors=vector_index(config.qdrant_url) if config.qdrant_url else None)
         registry, kind = PostgresModelRegistryStore(db), "postgres"
     else:
         from indexer.store.registry.memory import MemoryModelRegistryStore

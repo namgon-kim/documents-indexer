@@ -239,6 +239,27 @@ def build_access_filter(context: RequestContext, requested: AccessFilterRequeste
     )
 
 
+def filter_allows(access_filter: AccessFilter, facts: DocumentFacts, parent: DocumentFacts | None,
+                  snapshot_values: Document | None = None) -> bool:
+    """Apply an `AccessFilter` to one document (contract 4.9 사전 필터) with the same judgments as `can_access`:
+    deletion, the front-end scope against the current access attributes, approval and the owner condition are
+    current values; the requested scope (`requested`) is judged on the snapshot-time values when given
+    (`snapshot_values`, contract 4.4 질문 범위); `excluded_document_ids` are out. A child also needs its parent
+    to pass judgments 1, 2 (front-end scope), 3 and 4 (judgment 5)."""
+
+    def base(item: DocumentFacts) -> bool:
+        return (_not_deleted(item) and _in_access_scope(access_filter.scope, item.document)
+                and _approval_satisfied(item.document)
+                and (item.document.owner.user_id == access_filter.user_id or access_filter.can_access_other_documents)
+                and item.document_id not in access_filter.excluded_document_ids)
+
+    if not _parent_matches(facts, parent) or not base(facts):
+        return False
+    if not _in_requested_scope(access_filter.requested, snapshot_values or facts.document):
+        return False
+    return facts.document.parent is None or base(parent)
+
+
 def compute_excluded_document_ids(context: RequestContext, unsynced: Iterable[DocumentFacts],
                                   run_excluded: Iterable[DocumentId] = (),
                                   parents: Mapping[DocumentId, DocumentFacts] | None = None) -> list[DocumentId]:

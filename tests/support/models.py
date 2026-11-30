@@ -29,9 +29,15 @@ class Http:
     """Records requests; `responses` maps a path suffix to a list of (status, json) consumed in order."""
     responses: dict[str, list[tuple[int, dict]]] = field(default_factory=dict)
     requests: list[httpx.Request] = field(default_factory=list)
+    # path suffix → callable(request) -> (status, json): computed replies (e.g. deterministic fake embeddings)
+    handlers: dict = field(default_factory=dict)
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append(request)
+        for suffix, reply in self.handlers.items():
+            if request.url.path.endswith(suffix):
+                status, body = reply(request)
+                return httpx.Response(status, json=body)
         for suffix, queue in self.responses.items():
             if request.url.path.endswith(suffix) and queue:
                 status, body = queue.pop(0) if len(queue) > 1 else queue[0]
