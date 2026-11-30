@@ -8,6 +8,7 @@ from indexer.contract.common import DatasetId, DocumentId, ElementId, Generation
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Dataset, DatasetRow, DocumentOverview, Element, ModelVersion, Relation
 from indexer.contract.publication import DocumentGenerationState, ElementLineage
+from indexer.contract.query import QueryPlan, QueryResult
 from indexer.contract.regions import EvidenceCoverage, SourceUnit
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Continuation, Page
@@ -37,6 +38,7 @@ from indexer.store.model.interface import (
     readable,
     unit_without_coverage,
 )
+from indexer.store.model.query import check_visible, compile_plan, dataset_of, evaluate_rows, result_of
 
 DOCUMENTS = "documents.documents"  # read: deleted_at of the document store's rows
 ACTIVE = "publication.document_state"  # read: the active pointer of the publication store (4.1)
@@ -312,3 +314,20 @@ class MemoryDatasetStore:
         with self._db.transaction():
             keys = sorted(key for key in self._db.table(ROWS) if key[0] == dataset_id and key[1] >= start_row)
             return [self._db.table(ROWS)[key] for key in keys[:limit]]
+
+    def execute(self, snapshot_id: str, plan: QueryPlan) -> QueryResult:
+        """Contract 4.5/6.5 over the memory rows (`query.evaluate_rows`, the reference meaning)."""
+        with self._db.transaction():
+            snapshot = self._db.table("publication.snapshots").get(snapshot_id)
+            row = self._db.table("publication.snapshot_documents").get((snapshot_id, plan.target.document_id))
+            check_visible(snapshot, row.visibility.visible_generation if row else None, plan, self._models._clock())
+            target = plan.target
+            dataset_id = dataset_of(self._models.get_element(target.document_id, target.generation,
+                                                             target.element_id), plan)
+            record = self._dataset(dataset_id)
+            if record.status != "ready":
+                raise store_error("CAPABILITY_UNAVAILABLE", "the dataset is not ready")
+            compiled = compile_plan(plan, record.dataset, snapshot_id)
+            rows = [self._db.table(ROWS)[key] for key in sorted(key for key in self._db.table(ROWS)
+                                                                if key[0] == dataset_id)]
+            return result_of(compiled, evaluate_rows(compiled, rows), target.model_copy(update={"range": None}))

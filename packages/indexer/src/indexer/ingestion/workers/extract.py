@@ -28,9 +28,10 @@ from indexer.contract.documents import DocumentFormat
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
 from indexer.contract.source_units import SourceUnitKind
+from indexer.ingestion.datasets import as_dataset_element, batches, dataset_plans
 from indexer.ingestion.failures import DocumentFailed, RetryLater
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
-from indexer.ingestion.model_build import BuildOptions, build_model
+from indexer.ingestion.model_build import BuildOptions, build_model, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import (
@@ -135,6 +136,20 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
                         unavailable_pages=frozenset(raw.get("unavailable", ())), units=specs), None
 
 
+def _load_datasets(ctx: JobContext, output: ParserOutput, generation, build, fencing_token: int) -> dict:
+    """Confirmed XLSX table regions → datasets, loaded in row batches under the generation lease (P-17)."""
+    store = ctx.runtime.stores.datasets
+    if store is None or output.format != DocumentFormat.XLSX:
+        return {}
+    plans = dataset_plans(ctx.document_id, generation, build.elements, output.elements)
+    for plan in plans.values():
+        store.prepare_dataset(plan.dataset, fencing_token)
+        for batch_key, rows in batches(plan.rows):
+            store.append_rows(plan.dataset.dataset_id, batch_key, rows, fencing_token)
+        store.mark_dataset_ready(plan.dataset.dataset_id, fencing_token)
+    return plans
+
+
 def run(ctx: JobContext) -> None:
     record = ctx.checkpoint()
     output, no_parser = parser_output(ctx, record)
@@ -146,13 +161,18 @@ def run(ctx: JobContext) -> None:
     if lease is None:
         raise RetryLater(make_error("INTERNAL_ERROR", "새 세대의 임대를 얻지 못했습니다."))
     try:
-        build = build_model(output, BuildOptions(generation=generation, attempt_id=AttemptId(new_uuid7()),
-                                                 title=record.document.title,
-                                                 phase=ProcessingPhase.BASIC_PUBLISHED))
+        options = BuildOptions(generation=generation, attempt_id=AttemptId(new_uuid7()), title=record.document.title,
+                               phase=ProcessingPhase.BASIC_PUBLISHED)
+        build = build_model(output, options)
     except (ValueError, TypeError) as error:  # parser output that cannot be placed on the source units
         raise DocumentFailed(FailureReason.INTERNAL, make_error("INTERNAL_ERROR", "문서 모델을 만들 수 없습니다.",
                                                                  category=ErrorCategory.INTERNAL),
                              UserAction.CONTACT_OPERATOR) from error
+    datasets = _load_datasets(ctx, output, generation, build, lease.fencing_token)
+    if datasets:
+        build = replace_elements(build, output, options, [
+            as_dataset_element(element, datasets[element.element_id]) if element.element_id in datasets else element
+            for element in build.elements])
     models.write_generation(ctx.document_id, generation, fencing_token=lease.fencing_token,
                             elements=build.elements, relations=build.relations, source_units=build.source_units,
                             evidence_coverage=build.evidence_coverage, overview=build.overview,
@@ -175,4 +195,4 @@ def run(ctx: JobContext) -> None:
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
         return
     ctx.finish(result, next_jobs=[publish_after(ctx.document_id, ctx.record.job_id, generation, {
-        "quality_warnings": warnings, "relations": bool(build.relations)})])
+        "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets)})])

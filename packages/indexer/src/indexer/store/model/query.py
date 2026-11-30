@@ -1,0 +1,440 @@
+"""`DatasetStore.execute` (contract 6.5, 4.5; plan P-17 storage side): plan checks and the meaning of each
+operation, shared by the memory evaluator and the PostgreSQL SQL builder.
+
+Semantics (from the PoC `xlsx_query`, restated over typed dataset rows):
+- Rows in range: every row except confirmed totals (`row_kind = total`, always excluded) and, unless
+  `include_hidden_rows` (default true), hidden rows. `uncertain_total` rows stay in range with the
+  `ambiguous_total_rows` warning when matched.
+- Filters (AND): a blank value (missing, `empty`, blank text) passes a comparison only with `blanks = include`;
+  `is_blank`/`not_blank` test blankness. Numbers compare as `value × scale` (percentages as ratios), text as
+  NFKC + case-folded strings (`contains` is a substring test), dates and times as ISO strings of the same type,
+  booleans with `eq`/`ne` only. A value of another type does not match.
+- Numeric aggregates use `value × scale` of numeric cells. A value whose unit is `unconfirmed` is never a
+  confirmed input: the plan fails `QUERY_AMBIGUOUS` (`unconfirmed_unit`); confirmed values with different units
+  fail `UNIT_MISMATCH`. Blank or non-numeric values count as missing; formulas without a stored result count as
+  missing with `formula_not_calculated`. An empty set has no value (never 0); `count` may be 0.
+- `distribution` and `group_by` keys are the typed values; groups and buckets are ordered by row count, then key.
+- `rows` are ordered by `sort` keys, then by row index; pages continue through a cursor bound to the plan hash
+  and the snapshot (no offset cap on the cursor path), or by `offset` (≤ 5000).
+- Joins (`ApprovedJoin`, `MappedJoin`) and grid tables (`representation = grid`) are not executed here yet:
+  `CAPABILITY_UNAVAILABLE`.
+"""
+import unicodedata
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from decimal import Decimal
+
+from indexer.contract.base import canonical_hash
+from indexer.contract.model import Dataset, DatasetRow
+from indexer.contract.query import (
+    NUMERIC_OPERATIONS,
+    Bucket,
+    ColumnRef,
+    FilterOperator,
+    Group,
+    QueryPlan,
+    QueryResult,
+    QueryWarning,
+    ResultUnit,
+)
+from indexer.contract.values import Continuation, ElementRange, ElementRef, RowRange, TypedValue, ValueType
+from indexer.store.base import decode_cursor, encode_cursor
+from indexer.store.errors import store_error
+
+NUMERIC_TYPES = frozenset({ValueType.INTEGER, ValueType.DECIMAL, ValueType.PERCENT, ValueType.CURRENCY})
+TEMPORAL_TYPES = frozenset({ValueType.DATE, ValueType.DATETIME, ValueType.TIME})
+DEFAULT_LIMIT = 100
+EXECUTE = "model.dataset_execute"
+
+
+def fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).strip().casefold()
+
+
+@dataclass(frozen=True)
+class Filter:
+    ordinal: int
+    operator: FilterOperator
+    value: TypedValue | None
+    include_blanks: bool
+
+
+@dataclass(frozen=True)
+class Compiled:
+    plan: QueryPlan
+    dataset: Dataset
+    column: int | None
+    group: int | None
+    filters: tuple[Filter, ...]
+    include_hidden: bool
+    sort: tuple[tuple[int, bool], ...]  # (ordinal, descending)
+    start: int
+    limit: int
+    plan_hash: str
+    binding: str
+
+
+def resolve(dataset: Dataset, ref: ColumnRef) -> int:
+    """6.5 `ColumnRef`: every given field must name the same single column, else `QUERY_AMBIGUOUS`."""
+    if ref.side not in (None, "left"):
+        raise store_error("CAPABILITY_UNAVAILABLE", "joined tables are not queried yet")
+    found: set[int] | None = None
+    for ordinals in (
+            None if ref.column_index is None else {c.ordinal for c in dataset.columns if c.ordinal == ref.column_index},
+            None if ref.source_column is None else {c.ordinal for c in dataset.columns
+                                                    if c.source_column == ref.source_column},
+            None if ref.column_name is None else {c.ordinal for c in dataset.columns
+                                                  if fold(c.name) == fold(ref.column_name)},
+            None if ref.axis_path is None else {c.ordinal for c in dataset.columns
+                                                if [fold(part) for part in c.name.split(" > ")]
+                                                == [fold(part) for part in ref.axis_path]}):
+        if ordinals is None:
+            continue
+        found = ordinals if found is None else found & ordinals
+        if len(ordinals) != 1:
+            raise store_error("QUERY_AMBIGUOUS", "the column reference does not name exactly one column")
+    if not found:
+        raise store_error("QUERY_AMBIGUOUS", "the column reference fields name different or no columns")
+    return next(iter(found))
+
+
+def compile_plan(plan: QueryPlan, dataset: Dataset, snapshot_id: str) -> Compiled:
+    if plan.join is not None:
+        raise store_error("CAPABILITY_UNAVAILABLE", "joined queries are not executed yet")
+    if plan.aggregate_unit not in (None, "auto"):
+        raise store_error("INVALID_REQUEST", "aggregate_unit applies to joined queries")
+    hashed = plan.to_contract()
+    for key in ("cursor", "offset", "limit"):
+        hashed.pop(key, None)
+    plan_hash = canonical_hash({"plan": hashed, "generation": dataset.generation, "dataset": dataset.dataset_id})
+    binding = canonical_hash({"plan_hash": plan_hash, "snapshot": snapshot_id, "limit": plan.limit})
+    start = plan.offset or 0
+    if plan.cursor is not None:
+        start = int(decode_cursor(plan.cursor, binding) or 0)
+    return Compiled(
+        plan=plan, dataset=dataset, column=resolve(dataset, plan.column) if plan.column else None,
+        group=resolve(dataset, plan.group_by) if plan.group_by else None,
+        filters=tuple(Filter(resolve(dataset, rule.column), rule.operator, rule.value, rule.blanks == "include")
+                      for rule in plan.filters or ()),
+        include_hidden=plan.include_hidden_rows is not False,
+        sort=tuple((resolve(dataset, key.column), key.direction == "desc") for key in plan.sort or ()),
+        start=start, limit=plan.limit or DEFAULT_LIMIT, plan_hash=plan_hash, binding=binding)
+
+
+# --- row-level meaning ----------------------------------------------------------------------------------------
+
+
+def is_blank(value: TypedValue | None) -> bool:
+    return (value is None or value.value_type == ValueType.EMPTY or value.value is None
+            or (value.value_type == ValueType.TEXT and not str(value.value).strip()))
+
+
+def number(value: TypedValue) -> Decimal:
+    return Decimal(str(value.value)) * (value.scale or Decimal(1))
+
+
+def comparable(value: TypedValue) -> tuple[str, object] | None:
+    kind = ValueType(value.value_type)
+    if kind in NUMERIC_TYPES:
+        return "number", number(value)
+    if kind in TEMPORAL_TYPES:
+        return kind.value, str(value.value)
+    if kind == ValueType.BOOLEAN:
+        return "boolean", bool(value.value)
+    if kind == ValueType.TEXT:
+        return "text", fold(str(value.value))
+    return None
+
+
+def passes(rule: Filter, value: TypedValue | None) -> bool:
+    if rule.operator == FilterOperator.IS_BLANK:
+        return is_blank(value)
+    if rule.operator == FilterOperator.NOT_BLANK:
+        return not is_blank(value)
+    if is_blank(value):
+        return rule.include_blanks
+    actual, expected = comparable(value), comparable(rule.value)
+    if actual is None or expected is None or actual[0] != expected[0]:
+        return False
+    left, right = actual[1], expected[1]
+    if rule.operator == FilterOperator.CONTAINS:
+        return actual[0] == "text" and right in left
+    if actual[0] == "boolean" and rule.operator not in (FilterOperator.EQ, FilterOperator.NE):
+        return False
+    return {FilterOperator.EQ: left == right, FilterOperator.NE: left != right, FilterOperator.LT: left < right,
+            FilterOperator.LTE: left <= right, FilterOperator.GT: left > right,
+            FilterOperator.GTE: left >= right}[rule.operator]
+
+
+def key_of(value: TypedValue | None) -> tuple:
+    """Group/bucket identity of a value: its comparable form (blank values share one key)."""
+    if is_blank(value):
+        return ("empty", "")
+    found = comparable(value)
+    if found is not None and found[0] == "number":
+        return "number", found[1].normalize()
+    return found if found is not None else (str(value.value_type), str(value.value))
+
+
+def _key_value(key: tuple, sample: TypedValue | None) -> TypedValue:
+    if key[0] == "empty" or sample is None:
+        return TypedValue(raw=None, value=None, value_type=ValueType.EMPTY)
+    return sample
+
+
+# --- evaluation ---------------------------------------------------------------------------------------------
+
+
+@dataclass
+class Numbers:
+    count: int = 0
+    total: Decimal = Decimal(0)
+    low: Decimal | None = None
+    high: Decimal | None = None
+
+    def add(self, value: Decimal) -> None:
+        self.count += 1
+        self.total += value
+        self.low = value if self.low is None else min(self.low, value)
+        self.high = value if self.high is None else max(self.high, value)
+
+
+@dataclass
+class Summary:
+    """What the store computed for a compiled plan (memory: Python over rows; PostgreSQL: SQL aggregates)."""
+    matched: int = 0
+    total_rows: int = 0
+    hidden_excluded: int = 0
+    filtered: int = 0
+    uncertain_matched: int = 0
+    first_row: int | None = None
+    last_row: int | None = None
+    numbers: Numbers = field(default_factory=Numbers)
+    units: set[str | None] = field(default_factory=set)
+    unconfirmed: int = 0
+    not_calculated: int = 0
+    missing: int = 0
+    temporal: tuple[str, str] | None = None
+    temporal_count: int = 0
+    groups: list[tuple[tuple, TypedValue | None, int, Numbers]] = field(default_factory=list)
+    buckets: list[tuple[tuple, TypedValue | None, int]] = field(default_factory=list)
+    rows: list[DatasetRow] = field(default_factory=list)
+
+
+def evaluate_rows(compiled: Compiled, rows: Iterable[DatasetRow]) -> Summary:
+    """The memory evaluator: the reference meaning of every operation."""
+    summary = Summary()
+    matched: list[DatasetRow] = []
+    for row in rows:
+        if row.row_kind == "total":
+            summary.total_rows += 1
+            continue
+        if row.hidden and not compiled.include_hidden:
+            summary.hidden_excluded += 1
+            continue
+        if not all(passes(rule, row.values.get(rule.ordinal)) for rule in compiled.filters):
+            summary.filtered += 1
+            continue
+        matched.append(row)
+    summary.matched = len(matched)
+    summary.uncertain_matched = sum(row.row_kind == "uncertain_total" for row in matched)
+    if matched:
+        summary.first_row, summary.last_row = matched[0].row_index, matched[-1].row_index
+    operation = compiled.plan.operation
+    groups: dict[tuple, list] = {}
+    buckets: dict[tuple, list] = {}
+    temporal: list[str] = []
+    for row in matched:
+        value = row.values.get(compiled.column) if compiled.column is not None else None
+        usable = None
+        if compiled.column is not None and operation in NUMERIC_OPERATIONS:
+            if value is not None and value.formula_value_state == "not_calculated":
+                summary.not_calculated += 1
+                summary.missing += 1
+            elif is_blank(value) or ValueType(value.value_type) not in NUMERIC_TYPES:
+                summary.missing += 1
+            else:
+                summary.unconfirmed += value.unit_state == "unconfirmed"
+                summary.units.add(value.unit)
+                usable = number(value)
+                summary.numbers.add(usable)
+        elif operation == "date_range":
+            if not is_blank(value) and ValueType(value.value_type) in (ValueType.DATE, ValueType.DATETIME):
+                temporal.append(str(value.value))
+            else:
+                summary.missing += 1
+        elif operation == "distribution":
+            entry = buckets.setdefault(key_of(value), [value, 0])
+            entry[1] += 1
+        if compiled.group is not None:
+            group_value = row.values.get(compiled.group)
+            entry = groups.setdefault(key_of(group_value), [group_value, 0, Numbers()])
+            entry[1] += 1
+            if usable is not None:
+                entry[2].add(usable)
+    if temporal:
+        summary.temporal, summary.temporal_count = (min(temporal), max(temporal)), len(temporal)
+    summary.groups = [(key, sample, count, numbers) for key, (sample, count, numbers) in groups.items()]
+    summary.buckets = [(key, sample, count) for key, (sample, count) in buckets.items()]
+    if operation == "rows":
+        def sort_key(row: DatasetRow):
+            return (*(_Ordered(key_of(row.values.get(ordinal)), descending) for ordinal, descending in compiled.sort),
+                    row.row_index)
+        summary.rows = sorted(matched, key=sort_key)[compiled.start:compiled.start + compiled.limit + 1]
+    return summary
+
+
+class _Ordered:
+    """Sort key over typed keys: blanks last, then by type name and value; reversed for descending."""
+
+    def __init__(self, key: tuple, descending: bool):
+        self.key, self.descending = key, descending
+
+    def _tuple(self):
+        return (self.key[0] == "empty", self.key[0], self.key[1])
+
+    def __lt__(self, other: "_Ordered") -> bool:
+        if self._tuple() == other._tuple():
+            return False
+        if self.key[0] == "empty" or other.key[0] == "empty":
+            return other.key[0] == "empty"
+        return (self._tuple() > other._tuple()) if self.descending else (self._tuple() < other._tuple())
+
+    def __eq__(self, other) -> bool:
+        return self._tuple() == other._tuple()
+
+    def __hash__(self) -> int:
+        return hash(self._tuple())
+
+
+def _decimal_value(value: Decimal | None, unit: ResultUnit) -> TypedValue | None:
+    if value is None:
+        return None
+    integral = value == value.to_integral_value()
+    return TypedValue(raw=None, value=value.normalize() if not integral else value.quantize(Decimal(1)),
+                      value_type=ValueType.INTEGER if integral else ValueType.DECIMAL, unit=unit.unit,
+                      scale=unit.scale, unit_state=unit.unit_state)
+
+
+def _aggregate(operation: str, numbers: Numbers) -> Decimal | None:
+    if not numbers.count:
+        return None
+    if operation == "sum":
+        return numbers.total
+    if operation == "average":
+        return numbers.total / numbers.count
+    return numbers.low if operation == "min" else numbers.high
+
+
+def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> QueryResult:
+    plan, operation = compiled.plan, compiled.plan.operation
+    warnings: list[QueryWarning] = []
+    if summary.uncertain_matched:
+        warnings.append(QueryWarning.AMBIGUOUS_TOTAL_ROWS)
+    if summary.not_calculated:
+        warnings.append(QueryWarning.FORMULA_NOT_CALCULATED)
+    unit = ResultUnit(unit=None, scale=None, unit_state="not_applicable")
+    if operation in NUMERIC_OPERATIONS:
+        if summary.unconfirmed:
+            raise store_error("QUERY_AMBIGUOUS", "values with an unconfirmed unit cannot be aggregated (6.5)")
+        units = summary.units
+        if len(units) > 1:
+            raise store_error("UNIT_MISMATCH", "the values have different units")
+        found = next(iter(units)) if units else None
+        unit = ResultUnit(unit=found, scale=Decimal(1) if found else None,
+                          unit_state="confirmed" if found else "not_applicable")
+        if plan.target_unit is not None:
+            if found != plan.target_unit.unit:
+                raise store_error("UNIT_MISMATCH", "the result cannot be converted to the target unit")
+            unit = ResultUnit(unit=found, scale=plan.target_unit.scale, unit_state="confirmed")
+    elif operation in ("count", "rows", "distribution") and plan.target_unit is not None:
+        raise store_error("INVALID_REQUEST", "target_unit applies to numeric aggregates")
+    elif operation == "distribution" and compiled.column is not None and any(
+            sample is not None and sample.unit_state == "unconfirmed" for _, sample, _ in summary.buckets):
+        warnings.append(QueryWarning.UNCONFIRMED_UNIT)
+
+    def converted(value: Decimal | None) -> Decimal | None:
+        if value is None or plan.target_unit is None:
+            return value
+        return value / plan.target_unit.scale
+
+    values: dict = {}
+    included = summary.matched
+    page_size, total_items = compiled.limit, 0
+    if operation == "count":
+        values["value"] = TypedValue(raw=None, value=Decimal(summary.matched), value_type=ValueType.INTEGER,
+                                     unit_state="not_applicable")
+    elif operation in NUMERIC_OPERATIONS:
+        included = summary.numbers.count
+        values["value"] = _decimal_value(converted(_aggregate(operation, summary.numbers)), unit)
+    elif operation == "date_range":
+        included = summary.temporal_count
+        if summary.temporal:
+            low, high = summary.temporal
+            kind = ValueType.DATETIME if "T" in low or "T" in high else ValueType.DATE
+            values["range"] = {"min": TypedValue(raw=low, value=low, value_type=kind),
+                               "max": TypedValue(raw=high, value=high, value_type=kind)}
+    elif operation == "distribution":
+        ordered = sorted(summary.buckets, key=lambda item: (-item[2], str(item[0])))
+        total_items = len(ordered)
+        page = ordered[compiled.start:compiled.start + page_size]
+        values["buckets"] = [Bucket(value=_key_value(key, sample), count=count) for key, sample, count in page]
+        values["omitted_count"] = max(0, total_items - compiled.start - len(page))
+    if compiled.group is not None:
+        ordered_groups = sorted(summary.groups, key=lambda item: (-item[2], str(item[0])))
+        total_items = len(ordered_groups)
+        page = ordered_groups[compiled.start:compiled.start + page_size]
+        groups = []
+        for key, sample, count, numbers in page:
+            if operation == "count":
+                value = TypedValue(raw=None, value=Decimal(count), value_type=ValueType.INTEGER,
+                                   unit_state="not_applicable")
+            else:
+                value = _decimal_value(converted(_aggregate(operation, numbers)), unit) or TypedValue(
+                    raw=None, value=None, value_type=ValueType.EMPTY)
+            groups.append(Group(key=_key_value(key, sample), value=value, row_count=count))
+        values["groups"] = groups
+        values["omitted_count"] = max(0, total_items - compiled.start - len(page))
+    if operation == "rows":
+        values["rows"] = summary.rows[:page_size]
+        has_more = len(summary.rows) > page_size
+    elif compiled.group is not None or operation == "distribution":
+        has_more = compiled.start + page_size < total_items
+    else:
+        has_more = False
+    next_position = compiled.start + page_size
+    continuation = Continuation(has_more=has_more,
+                                next_cursor=encode_cursor(str(next_position), compiled.binding) if has_more else None)
+    ranges = []
+    if summary.first_row is not None:
+        ranges.append(target.model_copy(update={"range": ElementRange(kind="row_range", row_range=RowRange(
+            start_row=summary.first_row, end_row=summary.last_row))}))
+    return QueryResult(
+        plan_hash=compiled.plan_hash, matched_count=summary.matched, continuation=continuation,
+        included_count=included,
+        excluded_counts={"total_row": summary.total_rows, "hidden_row": summary.hidden_excluded,
+                         "filter": summary.filtered},
+        missing_count=summary.missing, unit=unit, source_ranges=ranges, warnings=list(dict.fromkeys(warnings)),
+        **values)
+
+
+
+def dataset_of(element, plan: QueryPlan) -> str:
+    """The dataset behind the query target (a dataset-represented table or a dataset element)."""
+    if element is None or element.element_type != plan.target.element_type:
+        raise store_error("DOCUMENT_NOT_FOUND", "the query target does not exist")
+    data = element.extension.data if element.extension else {}
+    if element.element_type not in ("table", "dataset") or not data.get("dataset_id") or (
+            element.element_type == "table" and data.get("representation") != "dataset"):
+        raise store_error("CAPABILITY_UNAVAILABLE", "structured queries run on dataset tables only")
+    return data["dataset_id"]
+
+
+def check_visible(snapshot, visible_generation: int | None, plan: QueryPlan, now) -> None:
+    """The snapshot exists, is not past retention and shows the target's generation (4.4)."""
+    if snapshot is None:
+        raise store_error("RESOURCE_NOT_FOUND", "the snapshot does not exist")
+    if snapshot.expires_at is not None and snapshot.expires_at <= now:
+        raise store_error("SNAPSHOT_EXPIRED", "the snapshot's retention has ended")
+    if visible_generation != plan.target.generation:
+        raise store_error("DOCUMENT_NOT_FOUND", "the target is not visible in the snapshot")

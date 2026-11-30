@@ -534,6 +534,16 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
                       coverage, overview, model_version)
 
 
+def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOptions, elements: list[Element],
+                     registry: BundleRegistry | None = None) -> ModelBuild:
+    """The build with some elements replaced (same ids), its overview capabilities recomputed (dataset tables)."""
+    registry = registry or default_registry()
+    overview = build.overview.model_copy(update={"capabilities": _capabilities(
+        output, options, elements, build.relations, build.source_units, registry)})
+    return ModelBuild(build.source_units, build.regions, build.candidates, elements, build.relations,
+                      build.evidence_coverage, overview, build.model_version)
+
+
 def _relations(output: ParserOutput, options: BuildOptions, by_block: Mapping[int, Element],
                captions: Mapping[int, int], continues: Mapping[int, int]) -> list[Relation]:
     relations = []
