@@ -1,0 +1,83 @@
+"""What a job handler gets: its lease (`JobFence`), checkpoints and the one transaction that finishes it.
+
+- `checkpoint()` renews the lease (`STALE_WORKER` once the lease was revoked or reclaimed) and stops the job at a
+  job boundary (group 1 I-05 구현 결정) when the document was deleted (`cancelled`), paused (`paused`) or its
+  approval became `pending`/`rejected` (`queued` again: it waits for the decision, contract 3.12 임대 조건).
+- `finish()` changes the processing phase, enqueues the successors and completes the job in one transaction,
+  in the lock order of the stores (document rows, then job rows). Every write carries the fence.
+Handlers raise `failures.DocumentFailed` for a document failure before the basic publication (3.1 `failed`)
+and `failures.RetryLater` for transient conditions; the runner records both.
+"""
+import tempfile
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from indexer.contract.common import DocumentId
+from indexer.contract.ingestion import ApprovalState, ProcessingPhase
+from indexer.contract.jobs import JobStatus
+from indexer.ingestion.failures import JobStopped
+from indexer.ingestion.runtime import IngestionRuntime
+from indexer.store.documents.interface import DocumentRecord
+from indexer.store.jobs.interface import JobFence, JobRecord, NewJob
+from indexer.store.objects.interface import CHUNK_SIZE
+
+
+@dataclass
+class JobContext:
+    runtime: IngestionRuntime
+    record: JobRecord
+    fence: JobFence
+    owner: str
+
+    @property
+    def document_id(self) -> DocumentId:
+        return self.record.job.document_id
+
+    @property
+    def payload(self) -> dict[str, Any]:
+        return self.record.payload
+
+    def document(self) -> DocumentRecord:
+        record = self.runtime.stores.documents.get_document(self.document_id)
+        if record is None or record.deleted_at is not None:
+            raise JobStopped(JobStatus.CANCELLED)
+        return record
+
+    def checkpoint(self, *, approval_gate: bool = True) -> DocumentRecord:
+        stores = self.runtime.stores
+        stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)
+        record = self.document()
+        processing = stores.documents.get_processing_state(self.document_id)
+        if processing is not None and processing.pause is not None:
+            raise JobStopped(JobStatus.PAUSED)
+        if approval_gate and record.document.security.approval_state in (ApprovalState.PENDING,
+                                                                         ApprovalState.REJECTED):
+            raise JobStopped(JobStatus.QUEUED)
+        return record
+
+    def finish(self, result: Mapping[str, Any] | None = None, *, phase: ProcessingPhase | None = None,
+               expected: Collection[ProcessingPhase] = (), next_jobs: Iterable[NewJob] = (),
+               quality_warnings: list[str] | None = None) -> JobRecord:
+        stores = self.runtime.stores
+        with stores.db.transaction():
+            if phase is not None:
+                stores.documents.transition(self.document_id, phase, expected=expected, fence=self.fence,
+                                            quality_warnings=quality_warnings)
+            for new in next_jobs:
+                stores.jobs.enqueue(new)
+            return stores.jobs.complete(self.fence, result)
+
+    @contextmanager
+    def source_file(self, record: DocumentRecord) -> Iterator[Path]:
+        """The stored source as a local file for libraries that need a path (deleted after use)."""
+        source = record.document.file
+        suffix = Path(source.file_name).suffix
+        with tempfile.TemporaryDirectory(prefix="ingest-") as folder:
+            path = Path(folder) / f"source{suffix}"
+            with self.runtime.stores.objects.get(source.object_key) as stream, path.open("wb") as target:
+                while chunk := stream.read(CHUNK_SIZE):
+                    target.write(chunk)
+            yield path

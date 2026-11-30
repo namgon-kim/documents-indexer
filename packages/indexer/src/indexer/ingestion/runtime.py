@@ -1,0 +1,67 @@
+"""What the ingestion services, workers and control share: stores, the security service, the model gateway and
+the operator settings (plan 2.3 진입점: the API, the CLI and `ingest-worker` build one of these)."""
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Any, Protocol
+
+from indexer.contract.common import DataPolicy, DocumentId
+from indexer.ingestion.quality import QualityPolicy
+from indexer.security import SecurityService
+from indexer.store.base import Clock, Transactional, utc_now
+from indexer.store.documents.interface import DocumentStore
+from indexer.store.jobs.interface import JobStore
+from indexer.store.lease import RetryPolicy
+from indexer.store.model.interface import ModelStore
+from indexer.store.objects.interface import ObjectStore
+from indexer.store.publication.interface import PublicationStore
+from indexer.store.security.interface import SecurityStore
+
+# Contract 10.2 / structure 1.1: the upload body is streamed to the object store up to 200 MB.
+MAX_UPLOAD_BYTES = 200 * 1024 * 1024
+
+
+class ModelInvoker(Protocol):
+    """The part of `model_gateway.ModelGateway` ingestion calls (`invoke(call, operation)`)."""
+
+    def invoke(self, call: Any, operation: Callable[[Any], Any]) -> Any: ...
+
+
+@dataclass
+class IngestionStores:
+    db: Transactional
+    documents: DocumentStore
+    security: SecurityStore
+    jobs: JobStore
+    models: ModelStore
+    publication: PublicationStore
+    objects: ObjectStore
+
+
+@dataclass(frozen=True)
+class IngestionSettings:
+    """Operator settings of the ingestion path. `quality` has no product default (group 1 I-09 확인 필요):
+    the operator states what a failed quality gate does."""
+    quality: QualityPolicy
+    retry: RetryPolicy = field(default_factory=RetryPolicy)
+    lease_ttl: timedelta = timedelta(minutes=10)
+    max_upload_bytes: int = MAX_UPLOAD_BYTES
+    operator_policy: DataPolicy | None = None  # operator default data policy combined at upload (contract 1.7)
+    parser_timeout_seconds: float | None = None
+
+
+@dataclass
+class IngestionRuntime:
+    stores: IngestionStores
+    security: SecurityService
+    settings: IngestionSettings
+    gateway: ModelInvoker | None = None
+    clock: Clock = utc_now
+
+    def source_key(self, document_id: DocumentId, sha256: str) -> str:
+        """Immutable object key of an uploaded source (4.7: found and removed per document)."""
+        return f"{document_prefix(document_id)}/source/{sha256}"
+
+
+def document_prefix(document_id: DocumentId) -> str:
+    return f"documents/{document_id}"

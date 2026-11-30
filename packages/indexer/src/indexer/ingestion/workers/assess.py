@@ -1,0 +1,131 @@
+"""`assess_security` job: upload assessment of the locally read content (contract 3.13 업로드; group 1 I-03).
+
+- The content comes from `routes.local` (source structure or text layer only; no model reads the content before
+  the approval decision). It is stored under the document's object prefix, keyed by the source hash, so a resumed
+  or retried job and the `extract` job reuse it instead of reading the source again.
+- One item per placed block (`security.make_item`: body text, or table values as markup and text), grouped by
+  source unit: each unit is one processing unit of the first assessment.
+- Units without readable content (scanned pages, images) are not assessed: `assessment_coverage` is `partial`
+  with those units as `unconfirmed_ranges` and they are assessed before provision (4.9). When nothing at all can
+  be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
+  approval (3.13 승인 필요 판정 "실패").
+- After the assessment: `not_required`/`approved` → `extract` is enqueued; `pending`/`rejected` → the job ends
+  and the document waits in `assessing_security` until the decision (`IngestionControl.on_approved`).
+"""
+import json
+from io import BytesIO
+
+from indexer.contract.common import DocumentId
+from indexer.contract.documents import Document
+from indexer.contract.errors import make_error
+from indexer.contract.ingestion import ApprovalState, ProcessingPhase
+from indexer.contract.jobs import JobStatus
+from indexer.contract.regions import SourceUnit
+from indexer.contract.source_units import EvidenceKind
+from indexer.contract.values import Completeness, CoverageGapReason, SourceLocation, SourceRange
+from indexer.element_types.identity import source_unit_id
+from indexer.ingestion.failures import JobStopped, RetryLater
+from indexer.ingestion.parser_output import ParserOutput, read_blocks
+from indexer.ingestion.routes.local import LocalContent, read_local
+from indexer.ingestion.runtime import IngestionRuntime, document_prefix
+from indexer.ingestion.scheduler.pipeline import extract_after
+from indexer.ingestion.workers.context import JobContext
+from indexer.ingestion.workers.inspect import specs_of
+from indexer.security import AssessmentItem, assessment_value, make_item
+from indexer.store.documents.interface import DocumentRecord
+from indexer.store.errors import StoreError
+
+_FIGURES = {"figure", "chart", "image"}
+
+
+def local_content_key(document: Document) -> str:
+    return f"{document_prefix(document.document_id)}/extract/local-{document.file.sha256}.json"
+
+
+def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
+    """The stored local content, or read it from the source now and store it (immutable key)."""
+    objects, key = ctx.runtime.stores.objects, local_content_key(record.document)
+    try:
+        with objects.get(key) as stream:
+            return LocalContent.from_json(json.loads(stream.read()))
+    except StoreError as error:
+        if error.code != "RESOURCE_NOT_FOUND":
+            raise
+    with ctx.source_file(record) as path:
+        content = read_local(path, record.document.format)
+    objects.put(key, BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
+    return content
+
+
+def assessment_items(document_id: DocumentId, document: Document, units: list[SourceUnit], content: LocalContent
+                     ) -> tuple[list[AssessmentItem], Completeness]:
+    output = ParserOutput(document_id, document.format, content.provider, content.elements, units=specs_of(units))
+    _, blocks = read_blocks(output)
+    items: list[AssessmentItem] = []
+    assessed_units: set[str] = set()
+    unreadable_units: set[str] = set()
+    for block in blocks:
+        unit_id = source_unit_id(document_id, block.unit.unit_kind, block.unit.ordinal)
+        if block.kind in _FIGURES and not block.text:
+            unreadable_units.add(unit_id)  # image content is read by a later route
+            continue
+        if not (block.text or block.html):
+            continue
+        location = SourceLocation(document_id=document_id, source_unit_id=unit_id, unit_kind=block.unit.unit_kind,
+                                  page_number=block.page_number, sheet_name=block.sheet_name,
+                                  a1_range=block.a1_range, slide_number=block.slide_number,
+                                  paragraph_path=block.paragraph_path)
+        source_range = SourceRange(document_id=document_id, source_unit_ids=[unit_id], source_locations=[location])
+        if block.kind == "table":
+            value = assessment_value(EvidenceKind.TABLE_VALUE, markup=block.html, text=block.text)
+            items.append(make_item(source_range, EvidenceKind.TABLE_VALUE, value))
+        else:
+            items.append(make_item(source_range, EvidenceKind.BODY_TEXT,
+                                   assessment_value(EvidenceKind.BODY_TEXT, text=block.text)))
+        assessed_units.add(unit_id)
+    unconfirmed = [unit for unit in units if unit.source_unit_id not in assessed_units
+                   or unit.source_unit_id in unreadable_units]
+    if not items:  # nothing readable: one empty item, which the assessor reports as a failed assessment
+        first = units[0]
+        items.append(make_item(SourceRange(document_id=document_id, source_unit_ids=[first.source_unit_id]),
+                               EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text="")))
+    if not unconfirmed:
+        return items, Completeness(state="complete", reasons=[])
+    return items, Completeness(state="partial", reasons=[CoverageGapReason.UNPROCESSED], unconfirmed_ranges=[
+        SourceRange(document_id=document_id, source_unit_ids=[unit.source_unit_id]) for unit in unconfirmed])
+
+
+def _decide_next(runtime: IngestionRuntime, ctx: JobContext, approval: ApprovalState, result: dict) -> None:
+    if approval in (ApprovalState.NOT_REQUIRED, ApprovalState.APPROVED):
+        ctx.finish(result, phase=ProcessingPhase.EXTRACTING,
+                   expected={ProcessingPhase.ASSESSING_SECURITY, ProcessingPhase.EXTRACTING},
+                   next_jobs=[extract_after(ctx.document_id, ctx.record.job_id)])
+    elif approval in (ApprovalState.PENDING, ApprovalState.REJECTED):
+        ctx.finish(result)  # held for the decision (3.13); no extract job before it
+    else:
+        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별이 아직 끝나지 않았습니다."))
+
+
+def run(ctx: JobContext) -> None:
+    record = ctx.checkpoint()
+    stores = ctx.runtime.stores
+    units = stores.documents.list_source_units(ctx.document_id)
+    if not units:
+        raise RetryLater(make_error("INTERNAL_ERROR", "원본 단위 목록이 없습니다."))
+    content = load_local_content(ctx, record)
+    items, coverage = assessment_items(ctx.document_id, record.document, units, content)
+    ctx.checkpoint()
+    outcome = ctx.runtime.security.assess(ctx.document_id, items, trigger="upload",
+                                          requested_by=record.document.owner, coverage=coverage)
+    if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
+        ctx.document()
+        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
+    if "incomplete" in outcome.statuses:  # another caller still runs the same unit
+        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
+    ctx.checkpoint(approval_gate=False)
+    state = outcome.state
+    if state is None:
+        raise JobStopped(JobStatus.CANCELLED)
+    _decide_next(ctx.runtime, ctx, state.approval_state,
+                 {"assessment_ids": list(outcome.recorded), "approval_state": state.approval_state.value,
+                  "item_count": len(items)})

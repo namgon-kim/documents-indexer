@@ -1,0 +1,69 @@
+"""Minimal basic-publication quality gate (group 1 I-09 step 4; contract 3.1 `held_for_review`,
+`quality_warnings`).
+
+Measured from the built model of the first pass:
+- missing source units: units whose content could not be extracted at all (failed or unavailable pages);
+- failed regions: regions the route could not process, over the regions with content;
+- source text recall: not measurable without a second text source, so it is `None`, never 0 (I-09 완료 확인).
+The thresholds and what a failure does are the operator's policy; there is no product default (I-09 확인 필요),
+so the runtime cannot be built without one.
+"""
+from dataclasses import dataclass
+from typing import Literal
+
+from indexer.contract.enums import RegionStatus
+from indexer.contract.values import CoverageGapReason
+from indexer.ingestion.model_build import ModelBuild
+
+_MISSING = frozenset({CoverageGapReason.FAILED, CoverageGapReason.UNPROCESSED})
+
+
+@dataclass(frozen=True)
+class QualityPolicy:
+    max_missing_unit_ratio: float
+    max_failed_region_ratio: float
+    on_failure: Literal["publish_with_warnings", "hold_for_review"]
+
+    def __post_init__(self):
+        for value in (self.max_missing_unit_ratio, self.max_failed_region_ratio):
+            if not 0 <= value <= 1:
+                raise ValueError("quality thresholds are ratios between 0 and 1")
+
+
+@dataclass(frozen=True)
+class QualityReport:
+    missing_unit_ratio: float | None
+    failed_region_ratio: float | None
+    source_text_recall: float | None
+    passed: bool
+    warnings: tuple[str, ...]
+    held: bool  # failed and the policy holds the document for review
+
+
+def _missing(build: ModelBuild) -> int:
+    missing = 0
+    for unit in build.source_units:
+        coverage = build.evidence_coverage.get(unit.source_unit_id, [])
+        if coverage and all(item.extracted.state != "complete" and _MISSING & set(item.extracted.reasons)
+                            for item in coverage):
+            missing += 1
+    return missing
+
+
+def evaluate(build: ModelBuild, policy: QualityPolicy) -> QualityReport:
+    units = len(build.source_units)
+    missing = _missing(build)
+    regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED]
+    failed = sum(region.status in (RegionStatus.FAILED, RegionStatus.DEFERRED) for region in regions)
+    missing_ratio = missing / units if units else None
+    failed_ratio = failed / len(regions) if regions else None
+    warnings: list[str] = []
+    if missing_ratio is not None and missing_ratio > policy.max_missing_unit_ratio:
+        warnings.append(f"원본 단위 {units}개 중 {missing}개의 내용을 추출하지 못했습니다.")
+    if failed_ratio is not None and failed_ratio > policy.max_failed_region_ratio:
+        warnings.append(f"영역 {len(regions)}개 중 {failed}개를 처리하지 못했습니다.")
+    if not build.elements:
+        warnings.append("추출한 내용이 없습니다.")
+    passed = not warnings
+    return QualityReport(missing_ratio, failed_ratio, None, passed, tuple(warnings),
+                         held=not passed and policy.on_failure == "hold_for_review")

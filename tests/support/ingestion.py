@@ -1,0 +1,154 @@
+"""Ingestion worlds over memory and PostgreSQL stores with a fake assessor and fake parser (no real providers)."""
+import io
+from dataclasses import dataclass, field
+from datetime import timedelta
+from types import SimpleNamespace
+
+from docx import Document as DocxDocument
+from indexer.contract.common import Actor, RequestContext
+from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores
+from indexer.ingestion.quality import QualityPolicy
+from indexer.ingestion.runtime import IngestionSettings
+from indexer.ingestion.upload import UploadRequest
+from indexer.parsing.contracts import ParseResult
+from indexer.security import AssessorReply, BaseInstructions
+from indexer.security.gateway_assessor import require_content
+from indexer.store.lease import RetryPolicy
+from pypdf import PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+
+from tests.support.faults import FakeClock
+from tests.support.stores import postgres_database
+
+USER = Actor(actor_type="user", user_id="u1", role="user")
+OTHER = Actor(actor_type="user", user_id="u2", role="user")
+ADMIN = Actor(actor_type="user", user_id="admin", role="admin")
+BASE = BaseInstructions(version="base-1", text="(base instructions)")
+SETTINGS = IngestionSettings(quality=QualityPolicy(0.5, 0.5, "hold_for_review"),
+                             retry=RetryPolicy(base_delay=timedelta(seconds=1), max_attempts=3),
+                             lease_ttl=timedelta(minutes=5))
+
+
+def context(actor: Actor = USER, *, collections=("c1",), policy="allowed") -> RequestContext:
+    return RequestContext.model_validate({
+        "actor": actor.to_contract(),
+        "access_scope": {"collection_ids": list(collections), "scope_version": "s1"},
+        "data_policy": {"external_transfer": policy, "policy_version": "p1"}})
+
+
+class KeywordAssessor:
+    """Fake F-06 assessor: `sensitive` when an item contains a marker word, else `general`; counts calls."""
+
+    def __init__(self, marker: str = "기밀"):
+        self.marker, self.calls = marker, []
+
+    def __call__(self, request):
+        self.calls.append(request)
+        texts = " ".join(str(value) for item in request.items for value in (item.content or {}).values())
+        if self.marker in texts:
+            return AssessorReply(status="output", output={"classification": "sensitive", "confidence": 0.9,
+                                                          "findings": [{"category": "confidential", "reason": "marker",
+                                                                        "item_indexes": [0]}]})
+        return AssessorReply(status="output", output={"classification": "general", "confidence": 0.9,
+                                                      "findings": []})
+
+
+@dataclass
+class FakeParserGateway:
+    """Stands in for the gateway's layout route: `invoke(call, operation)` hands a fake adapter whose parser
+    returns `pages` (page number → text) and fails the pages in `failed`."""
+    pages: dict[int, str] = field(default_factory=dict)
+    failed: set[int] = field(default_factory=set)
+    calls: list = field(default_factory=list)
+
+    def invoke(self, call, operation):
+        self.calls.append(call)
+        elements = [{"page": page, "category": "paragraph", "content": {"text": text, "html": f"<p>{text}</p>"},
+                     "coordinates": [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.2},
+                                     {"x": 0.1, "y": 0.2}]}
+                    for page, text in sorted(self.pages.items())]
+        parser = SimpleNamespace(parse=lambda request: ParseResult("upstage", elements, {}, failed=set(self.failed)))
+        value = operation(SimpleNamespace(parser=lambda: parser))
+        usage = SimpleNamespace(to_contract=lambda: {"model": "fake-parser"})
+        return SimpleNamespace(value=value, usage=usage)
+
+
+@dataclass
+class World:
+    ingestion: Ingestion
+    clock: FakeClock
+    assessor: KeywordAssessor
+    parser: FakeParserGateway
+
+    @property
+    def stores(self):
+        return self.ingestion.runtime.stores
+
+    def upload(self, data: bytes, name: str = "a.docx", actor: Actor = USER, **options):
+        return self.ingestion.upload.register(UploadRequest(context=context(actor), file_name=name,
+                                                            stream=io.BytesIO(data), collection_id="c1", **options))
+
+    def run(self) -> int:
+        return self.ingestion.worker(owner="worker-1").run_until_idle()
+
+    def jobs(self, document_id):
+        return [(job.job.job_kind.value, job.status.value) for job in self.stores.jobs.list_for_document(document_id)]
+
+    def phase(self, document_id):
+        return self.stores.documents.get_processing_state(document_id).phase.value
+
+
+def _world(stores, clock, settings=SETTINGS) -> World:
+    assessor, parser = KeywordAssessor(), FakeParserGateway()
+    ingestion = assemble(stores, settings, BASE, assessor=require_content(assessor), gateway=parser,
+                         clock=clock.now, wait=lambda seconds: None)
+    return World(ingestion, clock, assessor, parser)
+
+
+def memory_world(request) -> World:
+    clock = FakeClock()
+    return _world(memory_stores(request.getfixturevalue("tmp_path") / "objects", clock=clock.now), clock)
+
+
+def postgres_world(request) -> World:
+    clock = FakeClock()
+    db = postgres_database(request)
+    return _world(postgres_stores(db, request.getfixturevalue("tmp_path") / "objects", clock=clock.now), clock)
+
+
+# --- synthetic fixtures -------------------------------------------------------------------------------------
+
+
+def docx_bytes(*paragraphs: str, table: list[list[str]] | None = None) -> bytes:
+    document = DocxDocument()
+    document.add_heading("제목", level=1)
+    for text in paragraphs:
+        document.add_paragraph(text)
+    if table:
+        grid = document.add_table(rows=len(table), cols=len(table[0]))
+        for row_index, row in enumerate(table):
+            for column, value in enumerate(row):
+                grid.cell(row_index, column).text = value
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def pdf_bytes(*pages: str) -> bytes:
+    """A PDF whose pages carry the given text layer (an empty string makes an empty page)."""
+    writer = PdfWriter()
+    for text in pages:
+        page = writer.add_blank_page(612, 792)
+        if not text:
+            continue
+        font = writer._add_object(DictionaryObject({
+            NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"),
+            NameObject("/BaseFont"): NameObject("/Helvetica")}))
+        page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject(
+            {NameObject("/F1"): font})})
+        stream = DecodedStreamObject()
+        stream.set_data(f"BT /F1 12 Tf 72 400 Td ({text}) Tj ET".encode("latin-1"))
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
