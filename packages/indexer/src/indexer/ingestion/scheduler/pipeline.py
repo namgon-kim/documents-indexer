@@ -49,6 +49,12 @@ def extract_after(document_id: DocumentId, assess_job: JobId) -> NewJob:
     return _job(JobKind.EXTRACT, document_id, f"extract:{assess_job}", parent=assess_job)
 
 
+def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[str, Any]) -> NewJob:
+    """A reprocess of the whole document from `extract` (3.12); the request fields are the merge key."""
+    return _job(JobKind.EXTRACT, document_id, f"extract:{document_id}:reprocess:{event_id}",
+                priority=PRIORITY_REPROCESS, payload={"reprocess": dict(request)})
+
+
 def publish_after(document_id: DocumentId, extract_job: JobId, generation: Generation,
                   payload: Mapping[str, Any]) -> NewJob:
     return _job(JobKind.PUBLISH, document_id, f"publish:{extract_job}", parent=extract_job, generation=generation,

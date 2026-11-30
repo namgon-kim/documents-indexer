@@ -20,27 +20,48 @@ request's event is written on its own after the rolled-back attempt:
 the assessment still yields one job. Documents in other phases need nothing: their waiting jobs become leasable
 again because the lease restriction is lifted.
 """
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
+from typing import Any
 
-from indexer.access import DocumentFacts, build_status_view, check_change_request, not_found_error
+from indexer.access import (
+    ChangeAction,
+    DocumentFacts,
+    build_status_view,
+    check_change_request,
+    not_found_error,
+)
 from indexer.contract.access import DocumentStatusView
 from indexer.contract.common import DocumentId, RequestContext
-from indexer.contract.errors import Error
+from indexer.contract.errors import Error, make_error
 from indexer.contract.ingestion import (
     DocumentControlAction,
     DocumentSecurityState,
     ProcessingPause,
     ProcessingPhase,
 )
-from indexer.contract.jobs import DocumentChangeEvent, JobKind, JobStatus
+from indexer.contract.jobs import (
+    DocumentChangeEvent,
+    JobKind,
+    JobStatus,
+    ReprocessRequest,
+    ReprocessRequester,
+)
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.runtime import IngestionRuntime
-from indexer.ingestion.scheduler.pipeline import ACTIVE_PHASES, delete_document, extract_after, retry_inspect
+from indexer.ingestion.scheduler.pipeline import (
+    ACTIVE_PHASES,
+    delete_document,
+    extract_after,
+    reprocess_extract,
+    retry_inspect,
+)
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError
 
 PAUSABLE = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY,
                       ProcessingPhase.EXTRACTING, ProcessingPhase.REFINING})
+# Reprocessing starts after the first pass (3.12): from a published or held document.
+REPROCESSABLE = frozenset({ProcessingPhase.BASIC_PUBLISHED, ProcessingPhase.COMPLETED, ProcessingPhase.HELD_FOR_REVIEW})
 _WAITING = frozenset({JobStatus.QUEUED, JobStatus.RETRY_WAIT, JobStatus.PAUSED, JobStatus.LEASED})
 
 
@@ -89,33 +110,44 @@ class IngestionControl:
             return None if processing.pause is not None else _not_allowed()
         return None if processing.phase == ProcessingPhase.FAILED else _not_allowed()
 
-    def _control(self, context: RequestContext, document_id: DocumentId, action: DocumentControlAction,
-                 apply: Callable[[DocumentFacts, str], None]) -> DocumentStatusView | None:
+    def _control(self, context: RequestContext, document_id: DocumentId, action: ChangeAction,
+                 apply: Callable[[DocumentFacts, str], Any],
+                 rule: Callable[[DocumentFacts], Error | None] | None = None) -> Any:
+        """Judge (`check_change_request`, then `rule`: the 3.14 phase table by default), apply and record the
+        request in one transaction; a refused request is recorded on its own. Returns what `apply` returned."""
         stores = self.runtime.stores
         event_id = new_uuid7()
         error: Error | None = None
+        result = None
+        rule = rule or (lambda facts: self._phase_rule(action, facts))
         try:
             with stores.db.transaction():
                 stores.documents.lock_for_change(document_id)  # decide and act on the same state
                 facts = self.facts(document_id)
                 if facts is None:
                     raise IngestionError(not_found_error())
-                error = check_change_request(context, action, facts) or self._phase_rule(action, facts)
+                error = check_change_request(context, action, facts) or rule(facts)
                 if error is None:
-                    apply(facts, event_id)
+                    result = apply(facts, event_id)
                     self._record(document_id, action, context, event_id, None)  # with the change it records
         except StoreError as store_error:  # the state moved under the request (e.g. deleted meanwhile): rolled back
             if store_error.code not in {"PHASE_MISMATCH", "DOCUMENT_NOT_FOUND"}:
                 raise
             error = _not_allowed() if store_error.code == "PHASE_MISMATCH" else not_found_error()
         if error is not None:  # the refused request is recorded on its own
-            self._record(document_id, action, context, event_id, error)
+            if error.code != "DOCUMENT_NOT_FOUND" or stores.documents.get_document(document_id) is not None:
+                self._record(document_id, action, context, event_id, error)
             raise IngestionError(error)
+        return result
+
+    def _controlled(self, context: RequestContext, document_id: DocumentId, action: DocumentControlAction,
+                    apply: Callable[[DocumentFacts, str], None]) -> DocumentStatusView | None:
+        self._control(context, document_id, action, apply)
         if action == DocumentControlAction.CANCEL:
             return None  # deleted: not visible through the progress-status path any more (202)
         return self.status(context, document_id)
 
-    def _record(self, document_id: DocumentId, action: DocumentControlAction, context: RequestContext,
+    def _record(self, document_id: DocumentId, action: ChangeAction, context: RequestContext,
                 event_id: str, error: Error | None) -> None:
         values = {"event_id": event_id, "document_id": document_id, "action": action,
                   "requested_by": context.actor, "requested_at": self.runtime.clock(), "accepted": error is None}
@@ -132,7 +164,7 @@ class IngestionControl:
             stores.jobs.cancel_document(document_id)
             stores.jobs.enqueue(delete_document(document_id))
 
-        self._control(context, document_id, DocumentControlAction.CANCEL, apply)
+        self._controlled(context, document_id, DocumentControlAction.CANCEL, apply)
 
     def pause(self, context: RequestContext, document_id: DocumentId) -> DocumentStatusView:
         stores = self.runtime.stores
@@ -143,7 +175,7 @@ class IngestionControl:
                                                                         requested_at=self.runtime.clock()))
             stores.jobs.pause_document(document_id)
 
-        return self._control(context, document_id, DocumentControlAction.PAUSE, apply)
+        return self._controlled(context, document_id, DocumentControlAction.PAUSE, apply)
 
     def resume(self, context: RequestContext, document_id: DocumentId) -> DocumentStatusView:
         stores = self.runtime.stores
@@ -152,7 +184,7 @@ class IngestionControl:
             stores.documents.set_pause(document_id, None)
             stores.jobs.resume_document(document_id)
 
-        return self._control(context, document_id, DocumentControlAction.RESUME, apply)
+        return self._controlled(context, document_id, DocumentControlAction.RESUME, apply)
 
     def retry(self, context: RequestContext, document_id: DocumentId) -> DocumentStatusView:
         stores = self.runtime.stores
@@ -162,7 +194,79 @@ class IngestionControl:
                                         exact=True)
             stores.jobs.enqueue(retry_inspect(document_id, event_id))
 
-        return self._control(context, document_id, DocumentControlAction.RETRY, apply)
+        return self._controlled(context, document_id, DocumentControlAction.RETRY, apply)
+
+    # --- reprocess (3.12) ---
+
+    def reprocess(self, context: RequestContext, document_id: DocumentId, *, reason: str,
+                  region_ids: Sequence[str] | None = None, requested_route: str | None = None,
+                  from_step: str | None = None, model_selection: dict | None = None) -> dict[str, Any]:
+        """Accept a `ReprocessRequest` (3.12) as a new `extract` of the whole document into a new generation
+        that the `publish` job publishes like the first pass; the active generation stays searchable meanwhile.
+
+        Supported now: the whole document from `extract` (the default step). Region subsets, a requested route,
+        another `from_step` and a reprocess-only model selection need the region store and step-wise reruns
+        that do not exist yet: `CAPABILITY_UNAVAILABLE`, nothing enqueued. A document still in its first pass or
+        with unfinished jobs is `CONTROL_NOT_ALLOWED`. A waiting request with the same target, reason, route,
+        model selection and step is merged into (3.12): `{accepted, job_ids, merged_into}`."""
+        request = ReprocessRequest(document_id=document_id, region_ids=list(region_ids) if region_ids else None,
+                                   reason=reason, requested_by=ReprocessRequester(actor=context.actor),
+                                   requested_route=requested_route, from_step=from_step,
+                                   model_selection=model_selection or None)
+        if request.region_ids or request.requested_route or request.model_selection or (
+                request.from_step not in (None, "extract")):
+            unsupported = make_error("CAPABILITY_UNAVAILABLE",
+                                     "영역 단위·경로 지정·단계 지정·모델 지정 재처리는 아직 지원하지 않습니다.")
+        else:
+            unsupported = None
+        key = request.model_dump(mode="json", include={"region_ids", "reason", "requested_route", "model_selection",
+                                                       "from_step"})
+        stores = self.runtime.stores
+        merged: list[str] = []
+
+        def rule(facts: DocumentFacts) -> Error | None:
+            if unsupported is not None:
+                return unsupported
+            if facts.processing.phase not in REPROCESSABLE:
+                return _not_allowed()
+            jobs = stores.jobs.list_for_document(document_id)
+            waiting = [job for job in jobs if job.job.job_kind == JobKind.EXTRACT
+                       and job.status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT)
+                       and job.payload.get("reprocess") == key]
+            if waiting:
+                merged.append(waiting[0].job_id)
+                return None
+            if any(job.status in _WAITING for job in jobs):
+                return _not_allowed()
+            return None
+
+        def apply(facts: DocumentFacts, event_id: str) -> dict[str, Any]:
+            if merged:
+                return {"accepted": True, "job_ids": [merged[0]], "merged_into": merged[0]}
+            record = stores.jobs.enqueue(reprocess_extract(document_id, event_id, key))
+            return {"accepted": True, "job_ids": [record.job_id]}
+
+        return self._control(context, document_id, "reprocess", apply, rule)
+
+    # --- document attributes (10.2 tags, access tags; 4.9 변경 요청) ---
+
+    def set_tags(self, context: RequestContext, document_id: DocumentId, tags: list[str]) -> list[str]:
+        """General tags: no re-embedding, no change of the security or access state (10.2)."""
+        def apply(facts: DocumentFacts, event_id: str) -> list[str]:
+            return self.runtime.stores.documents.set_tags(document_id, tags, context.actor).document.tags
+
+        return self._control(context, document_id, "set_tags", apply, lambda facts: None)
+
+    def set_access_tags(self, context: RequestContext, document_id: DocumentId, access_tags: list[str]) -> list[str]:
+        """Access tags: accepted only when the document is not processing (4.9 처리 중 접근 권한 변경,
+        `check_change_request`); applied without re-embedding and enforced by the access judgment on the next
+        request (the index holds no access attributes, plan P-12). No child index exists yet, so there is no
+        child to propagate to."""
+        def apply(facts: DocumentFacts, event_id: str) -> list[str]:
+            return self.runtime.stores.documents.set_access_tags(document_id, access_tags,
+                                                                 context.actor).document.access_tags
+
+        return self._control(context, document_id, "set_access_tags", apply, lambda facts: None)
 
     # --- approval hook (3.13 승인 → 멈춘 단계부터 재개) ---
 

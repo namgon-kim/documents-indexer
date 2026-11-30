@@ -192,6 +192,11 @@ def run(ctx: JobContext) -> None:
     ctx.checkpoint()
     coverage = refresh_coverage(ctx, output)  # content read after the upload assessment stays unconfirmed
     result["assessment_coverage"] = coverage.state
+    if report.held and ctx.payload.get("reprocess") is not None:
+        # A reprocess does not take a published document back to review: the new generation is not published
+        # and the active one stays (the job result records why).
+        ctx.finish(result | {"held_for_review": True})
+        return
     if report.held:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
