@@ -18,7 +18,6 @@ services:
       INDEXER_DEV_AUTH: "0"
       PUBLIC_ORIGIN: "${PUBLIC_ORIGIN:?Set PUBLIC_ORIGIN to the public HTTPS origin}"
       INDEXER_ACCESS_KEY: "${INDEXER_ACCESS_KEY:?Set INDEXER_ACCESS_KEY}"
-      QDRANT_URL: "${QDRANT_URL:?Set QDRANT_URL to the existing Qdrant server}"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:

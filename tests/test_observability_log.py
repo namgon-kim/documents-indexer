@@ -11,9 +11,12 @@ from indexer.observability import (
     log_event,
     redact,
 )
-from indexer.settings import SECRET_FIELDS
 
 from tests.support.models import SECRET
+
+# Secret-holding setting names (credentials of providers and of the API itself).
+SECRET_FIELDS = ("parser_api_key", "embedding_api_key", "reranker_api_key", "llm_api_key", "qdrant_key",
+                 "access_key", "embed_secret")
 
 
 def test_f11_redact_strips_secret_keys_and_long_text():

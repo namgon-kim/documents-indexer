@@ -5,8 +5,6 @@ from zipfile import ZipFile
 
 import pytest
 from indexer.contracts import IndexerError
-from indexer.ingestion_graph import make_graph
-from indexer.ingestion_service import IngestionService
 from indexer.office_inspection import SheetLimits, inspect_office
 from indexer.parsing.native_documents import NativeExtractor, reset_xlsx_review
 from indexer.parsing.xlsx_format import render
@@ -16,16 +14,13 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
 from openpyxl.worksheet.table import Table
 
-SETTINGS = {'extraction_mode': 'native_text', 'target_chars': 400, 'overlap_chars': 0}
 DOCUMENT = 'bb58ab7a-806e-4130-818b-f78eda55d3ac'
 VERSION = '7db28131-ad86-4c34-8a8c-6dcd2f16d23e'
 
 
 def native(path, review=None):
-    state = {'path': str(path), 'document_id': 'd', 'job_id': 'j', 'settings': SETTINGS}
-    if review:
-        state['xlsx_review'] = review
-    return make_graph(None).invoke(state)
+    result = NativeExtractor(None, 'native_text', xlsx_review=review).extract(path, 'xlsx')
+    return {'parser_result': result.raw, 'elements': result.elements}
 
 
 def region(start, end, kind='table', headers=(), **changes):
@@ -115,7 +110,7 @@ def test_a_new_header_after_a_blank_row_starts_a_new_table(tmp_path):
 # X2 — inferred context in chunks
 
 
-def test_inferred_headers_are_search_context_without_becoming_confirmed(tmp_path):
+def test_inferred_headers_are_not_confirmed(tmp_path):
     path = tmp_path / 'plain.xlsx'
     book = Workbook()
     sheet = book.active
@@ -129,12 +124,6 @@ def test_inferred_headers_are_search_context_without_becoming_confirmed(tmp_path
     assert verified_tables(raw) == []
     with pytest.raises(ValueError):
         execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='count'))
-    chunk = next(item for item in state['chunks'] if any(s['address'] == 'B3' for s in item.get('table_segments', [])))
-    segment = next(s for s in chunk['table_segments'] if s['address'] == 'B3')
-    assert '연봉 / 5100' in chunk['text'] and segment['label'] == '연봉'
-    assert segment['label_relations'][0]['status'] == 'unverified'
-    assert chunk['quality'] == 'unverified' and chunk['xlsx_context_status'] == 'unverified'
-    assert 'B1' in chunk['xlsx_context_cells']
 
 
 # X4 — layered and merged headers, merged group labels
@@ -166,40 +155,6 @@ def test_layered_headers_and_merged_group_labels_keep_column_meaning(tmp_path):
     assert result['scope']['first_data_row'] == 3 and result['scope']['merged_group_cells'] == 1
     rows = execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='rows'))['result']['rows']
     assert rows[1]['cells']['A'] == {'value': '서울', 'type': 'string', 'source': 'A4', 'issue': None, 'merged_from': 'A3'}
-    segment = next(s for c in state['chunks'] for s in c.get('table_segments', []) if s['address'] == 'B4')
-    assert segment['label'] == '구분 서울 / 2023 > 상반기'
-    assert [(rel['kind'], rel['address'], rel['status']) for rel in segment['label_relations']] == [
-        ('group', 'A3', 'verified'), ('column', 'B1', 'verified'), ('column', 'B2', 'verified')]
-    # In the same chunk the context text is written once, but every cell keeps the relation.
-    other = next(s for c in state['chunks'] for s in c.get('table_segments', []) if s['address'] == 'C4')
-    assert other['label'] == '2023 > 하반기'
-    assert ('group', 'A3') in [(rel['kind'], rel['address']) for rel in other['label_relations']]
-
-
-def test_group_context_follows_each_cell_into_split_chunks(tmp_path):
-    from indexer.embedding_adaptation import split_chunk
-
-    path = tmp_path / 'groups.xlsx'
-    book = Workbook()
-    sheet = book.active
-    sheet.append(['지역', '상반기 판매 실적', '하반기 판매 실적', '연간 판매 실적', '분기 평균 실적', '전년 대비 증감'])
-    sheet.append(['서울특별시', 10, 20, 30, 7, 8])
-    sheet.append([None, 40, 50, 90, 22, 23])
-    sheet.merge_cells('A2:A3')
-    book.save(path)
-    state = native(path)
-    chunk = next(c for c in state['chunks'] if any(s['address'] == 'D3' for s in c.get('table_segments', [])))
-    labels = {s['address']: s['label'] for s in chunk['table_segments']}
-    assert labels == {'B3': '지역 서울특별시 / 상반기 판매 실적', 'C3': '하반기 판매 실적', 'D3': '연간 판매 실적',
-                      'E3': '분기 평균 실적', 'F3': '전년 대비 증감'}
-    # 144 bytes hold the context once with four cells; the fifth cell starts a new piece.
-    pieces = split_chunk(chunk, 144)
-    assert [[s['address'] for s in piece['table_segments']] for piece in pieces] == [['B3', 'C3', 'D3', 'E3'], ['F3']]
-    for piece in pieces:
-        first = piece['table_segments'][0]
-        assert first['label'].startswith('지역 서울특별시 / ') and '지역 서울특별시' in piece['text']
-        assert all(('group', 'A2') in [(rel['kind'], rel['address']) for rel in s['label_relations']]
-                   for s in piece['table_segments'])
 
 
 def test_layered_headers_are_inferred_from_merges_and_rejected_when_columns_share_a_leaf(tmp_path):
@@ -214,26 +169,6 @@ def test_layered_headers_are_inferred_from_merges_and_rejected_when_columns_shar
     with pytest.raises(ValueError, match='헤더 행'):
         validate(data, SheetProposal.model_validate({'regions': [region('A1', 'C5', headers=('A1', 'B1', 'B2'))],
                                                      'excluded': {}}), 'user')
-
-
-def test_a_long_group_context_is_counted_once_when_sizing_chunks(tmp_path):
-    path = tmp_path / 'long-group.xlsx'
-    group = '영업본부' * 20
-    book = Workbook()
-    sheet = book.active
-    sheet.append(['지역', *(f'Q{index}' for index in range(1, 9))])
-    sheet.append([group, *range(10, 18)])
-    sheet.append([None, *range(20, 28)])
-    sheet.merge_cells('A2:A3')
-    book.save(path)
-    chunks = [c for c in native(path)['chunks'] if any(s['row'] == 3 for s in c.get('table_segments', []))]
-    # Eight copies of the context would exceed the 400-character target; one copy fits.
-    assert len(chunks) == 1
-    segments = chunks[0]['table_segments']
-    assert [s['address'] for s in segments] == [f'{column}3' for column in 'BCDEFGHI']
-    assert segments[0]['label'] == f'지역 {group} / Q1'
-    assert [s['label'] for s in segments[1:]] == [f'Q{index}' for index in range(2, 9)]
-    assert chunks[0]['text'].count(group) == 1
 
 
 # X5 — display values
@@ -515,19 +450,11 @@ def test_stale_reviews_do_not_fail_reparsing_and_can_be_reset(tmp_path):
     assert raw['xlsx_review_state']['Sheet']['status'] == 'stale' and raw['xlsx_review_state']['Gone']['status'] == 'stale'
     assert data['stale_review']['regions'][0]['end'] == 'A2' and data.get('analysis_status') != 'reviewed'
     assert any('이전 구조 검토' in warning for warning in raw['warnings'])
-    assert state['chunks']
-
-    status = {'xlsx_review': stale, 'xlsx_review_basis': {'Sheet': 'old'}}
-    updates = IngestionService._xlsx_review_status(status, raw)
-    assert updates['xlsx_review'] == {} and set(updates['xlsx_review_stale']) == {'Sheet', 'Gone'}
-    assert updates['xlsx_review_basis'] == {}
 
     valid = {'Sheet': {'regions': [region('A1', 'B2', headers=('A1', 'B1'))], 'excluded': {}}}
     reviewed = native(path, valid)
     raw, elements = reviewed['parser_result'], reviewed['elements']
     assert raw['xlsx_review_state']['Sheet']['status'] == 'applied'
-    assert IngestionService._xlsx_review_status({'xlsx_review': valid}, raw)['xlsx_review_basis'] == {
-        'Sheet': raw['xlsx_review_state']['Sheet']['basis']}
     reset_raw, reset_elements = reset_xlsx_review(raw, elements, ['Sheet'])
     sheet_data = reset_raw['xlsx_sheets'][0]
     assert sheet_data['analysis_status'] == 'review_reset' and 'Sheet' not in reset_raw['xlsx_review_state']

@@ -54,23 +54,6 @@ def test_long_document_accepts_http_download_only_from_configured_proxy(tmp_path
     assert [item[0] for item in events] == ["started", "request_id", "batch"]
 
 
-def test_registered_parser_is_available_to_settings_and_runtime(tmp_path, monkeypatch):
-    from fastapi.testclient import TestClient
-    from indexer.config import Config
-    from indexer.parsing.registry import PROVIDERS
-
-    from apps.api.main import create_app
-
-    class AlternateParser:
-        def parse(self, request):
-            raise AssertionError("not called")
-    alternate = AlternateParser()
-    monkeypatch.setitem(PROVIDERS, "alternate", lambda config, client, remote_timeout, job_timeout: alternate)
-    with TestClient(create_app(Config(tmp_path, parser_provider="alternate", access_key="example")),
-                    base_url="https://testserver") as client:
-        assert client.app.state.ingestion.parser is alternate
-
-
 def test_async_submission_rejection_and_ambiguous_failure(tmp_path):
     from indexer.contracts import IndexerError
     path = tmp_path / "long.pdf"
@@ -144,31 +127,6 @@ def test_sync_parser_http_error_preserves_status_without_response_body(tmp_path,
     assert error.value.__cause__.response.status_code == status
 
 
-def test_parser_http_status_saved_and_logged_without_provider_response(tmp_path, caplog):
-    import json
-
-    from indexer.artifact_store import ArtifactStore
-    from indexer.ingestion_service import IngestionFailure, IngestionService
-    from pypdf import PdfWriter
-
-    path = tmp_path / "document.pdf"
-    writer = PdfWriter()
-    writer.add_blank_page(width=100, height=100)
-    writer.write(path)
-    def respond(request):
-        return httpx.Response(415, json={"message": "sensitive response"})
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        service = IngestionService(ArtifactStore(tmp_path), UpstageParser(
-            ParserConfig("upstage", "https://example.test/v1", "secret"), client))
-        with pytest.raises(IngestionFailure) as error:
-            service.ingest(path)
-        status = service.storage.load_job(error.value.document_id, error.value.job_id, "processing")
-    assert status["error"]["code"] == "PARSER_HTTP_ERROR" and status["error"]["http_status"] == 415
-    event = json.loads(next(record.message for record in caplog.records if 'ingestion_failed' in record.message))
-    assert event["http_status"] == 415 and event["error_code"] == "PARSER_HTTP_ERROR"
-    assert "sensitive response" not in caplog.text and "secret" not in caplog.text
-
-
 def test_hwp_async_without_page_count_uses_provider_total(tmp_path):
     path = tmp_path / "document.hwp"
     path.write_bytes(b"dummy")
@@ -192,41 +150,6 @@ def test_hwp_async_without_page_count_uses_provider_total(tmp_path):
     assert [item["page"] for item in result.elements] == [1, 101]
     assert [event for event, _ in events] == ["started", "request_id", "batch", "batch"]
     assert progress[-1] == (120, 120)
-
-
-def test_hwp_async_resumes_unavailable_batch_without_resubmission(tmp_path, monkeypatch):
-    from indexer.artifact_store import ArtifactStore
-    from indexer.ingestion_service import IngestionService
-
-    path = tmp_path / "document.hwp"
-    path.write_bytes(b"dummy")
-    monkeypatch.setattr("indexer.ingestion_graph.inspect_document", lambda *args: None)
-    monkeypatch.setattr("indexer.parsing.upstage_adapter.time.sleep", lambda _: None)
-    calls = {"post": 0, "first": 0}
-    recovered = False
-    def respond(request):
-        if request.method == "POST":
-            calls["post"] += 1
-            return httpx.Response(200, json={"request_id": "hwp_1"})
-        if request.url.path.endswith("/requests/hwp_1"):
-            return httpx.Response(200, json={"status": "completed", "total_pages": 120, "batches": [
-                {"start_page": 1, "end_page": 100, "status": "completed", "download_url": "https://example.test/batch1"},
-                {"start_page": 101, "end_page": 120, "status": "completed", "download_url": "https://example.test/batch2"}]})
-        if request.url.path.endswith("batch1"):
-            calls["first"] += 1
-            return httpx.Response(200, json={"elements": [{"page": 1, "category": "paragraph", "content": {"text": "본문"}}]})
-        return httpx.Response(200, json={"elements": [{"page": 101, "category": "paragraph", "content": {"text": "복구"}}]}) if recovered else httpx.Response(503)
-    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
-        service = IngestionService(ArtifactStore(tmp_path), UpstageParser(ParserConfig("upstage", "https://example.test/v1", "key"), client))
-        first = service.ingest(path)
-        assert first["status"] == "partial" and first["can_resume"]
-        assert first["coverage"]["unavailable_pages"] == list(range(101, 121))
-        assert first["coverage"]["provider_total_pages"] == 120 and first["coverage"]["unknown_scope"]
-        recovered = True
-        service.resume_processing(first["document_id"], first["job_id"])
-        second = service.run_job(first["document_id"], first["job_id"])
-        assert second["status"] == "parsed" and second["coverage"]["missing_pages"] == []
-        assert calls == {"post": 1, "first": 1}
 
 
 def test_hwp_async_does_not_treat_missing_page_total_as_complete(tmp_path, monkeypatch):

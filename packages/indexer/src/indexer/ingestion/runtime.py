@@ -43,8 +43,9 @@ class IngestionStores:
 @dataclass(frozen=True)
 class IngestionSettings:
     """Operator settings of the ingestion path. `quality` has no product default (group 1 I-09 확인 필요):
-    the operator states what a failed quality gate does."""
-    quality: QualityPolicy
+    the operator states what a failed quality gate does. A process that runs no jobs (the API: registration,
+    status and control only) leaves it `None`; `Ingestion.worker()` refuses to start without it."""
+    quality: QualityPolicy | None = None
     retry: RetryPolicy = field(default_factory=RetryPolicy)
     lease_ttl: timedelta = timedelta(minutes=10)
     max_upload_bytes: int = MAX_UPLOAD_BYTES

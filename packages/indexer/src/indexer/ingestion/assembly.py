@@ -29,6 +29,8 @@ class Ingestion:
         return self.runtime.security
 
     def worker(self, *, owner: str | None = None, kinds: Collection[JobKind] | None = None) -> IngestWorker:
+        if self.runtime.settings.quality is None:
+            raise ValueError("the ingestion worker needs the operator's quality policy (IngestionSettings.quality)")
         return IngestWorker(self.runtime, owner=owner, kinds=kinds)
 
 
