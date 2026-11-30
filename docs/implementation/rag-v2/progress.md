@@ -474,3 +474,64 @@
 - R21-1 수집: 머리글에만 `%`가 있는 열(`목표율(%)`의 10)은 비율 0.1의 `percent`(단위 출처 `column_header`); 셀 자체가 백분율 형식인 값은 기존대로 한 번만 비율. 같은 규칙을 질의 조건 값(`compile_plan`의 필터: 단위 `%`인 30 → 0.3)과 계산 피연산자·제시 값(`calculate._number`)에도 적용.
 - R21-2 계산: 결과 단위가 `%`이면 `percent` 타입을 유지한다(50 % × 2 = 100 %, 50 % ÷ 2 = 25 %, 백분율 합계·증감률). `%` 결과의 다른 배율 환산(`target_unit` 배율 ≠ 1)은 구조 질의와 같이 `UNIT_MISMATCH`.
 - 검증: ruff 통과, PostgreSQL 17 포함 1364 통과·1 건너뜀.
+
+## feat/api-web
+
+계약 10장(10.1 문맥, 10.2 엔드포인트, 10.3 이벤트, 10.5 오류)과 4.9·1.10·3.13의 API·웹 연결, 배포 구성(그룹 4 X-02–X-07, X-11, X-12 API 일부, X-14). 기준(사용자): 새로 구축, 기존 PoC API·데이터 호환 없음(10.4·X-01·X-08–X-10·X-15·X-16·기능 플래그 전환은 하지 않음), 새 역할·권한 없음.
+
+### HTTP 공통 경계 (X-02)
+- 오류 등록표 `apps/api/errors.py` `ERROR_REGISTRY`: 공통·저장소·수집·모델·도구 코드표와 API·파서 코드를 한 곳에서 합치고(같은 코드의 범주가 다르면 시작 시 실패) 상태는 10.5 범주표로 정한다. 유지한 예외: `AUTH_REQUIRED` 401(구현 결정 그대로), `DUPLICATE_DOCUMENT` 409, `INGESTION_FAILED` 502, 크기 상한 413. `LENGTH_REQUIRED`는 계획 표대로 411 → 422. 코드베이스에서 오류 생성자에 쓰인 모든 코드가 등록표에 있는지 구문 트리로 검사한다(`test_api_contract_boundary`).
+- 저장소 오류: 내부 신호(`STATE_VERSION_MISMATCH`, `PHASE_MISMATCH`, `STALE_WORKER` 등)와 `internal` 범주는 `INTERNAL_ERROR` 500, 그 밖의 계약 코드(`SECURITY_DECISION_STALE`, `CURSOR_INVALID`, 태그 검증 `INVALID_REQUEST` 등)는 그대로 돌려준다.
+- `X-Contract-Version`: 모든 응답에 `0.5.0`, 요청 헤더의 major가 다르면 `UNSUPPORTED_CONTRACT_VERSION` 422, 헤더가 없으면 확인하지 않는다.
+- **신뢰 경계(D-01 확인 필요, 개발용 구현):** 운영은 신뢰된 앞단이 10.1 위치에 문맥을 넣고 API는 그 앞단 뒤에서만 받는다(운영 compose는 API를 기본 loopback에 바인드). 개발용으로 `INDEXER_DEV_ACTOR`(한 줄 JSON `RequestContext`)를 두었다. `INDEXER_DEV_AUTH=1`이 아니면 앱 시작을 거부하고, loopback 요청(`Auth.local`) 중 문맥이 전혀 없는 요청에만 주입한다. 문맥을 보낸 요청은 항상 자기 문맥을 쓰므로 브라우저가 역할을 고르지 않는다. 본문 모델의 `context`는 이 주입 때문에 선택 필드가 되었고, 없으면 요청 문맥 의존성이 `INVALID_REQUEST`를 낸다.
+- `GET /v1/context`(계약 밖 추가, 의도): 받은 요청 문맥의 `actor`·권한(1.7 `permissions_for`)·`access_scope.collection_ids`·개발 주입 여부. 웹이 메뉴(보안 승인은 `document_approval`)와 업로드 컬렉션 선택지를 정하는 데만 쓰며 각 엔드포인트는 따로 판정한다.
+
+### 엔드포인트 (10.2)
+- 문서: `GET /v1/documents`(4.9 문서 목록 — 진행 상태 확인이 허용된 문서의 `DocumentStatusView`, `can_access`이거나 소유자면 컬렉션·태그·형식·크기 속성 추가; 계약 표에 없는 목록 경로를 4.9 목록 규칙으로 추가), `GET .../events`(10.3 SSE), `GET .../source-units`(`Page<SourceUnit>`, 사전 검사 원본 단위), `GET .../regions`·`.../regions/{id}/image`(내용 접근 확인 후 `CAPABILITY_UNAVAILABLE` 422 — 영역 저장소가 없어 빈 페이지로 "영역 없음"을 주장하지 않음), `GET .../elements/{element_id}`(`generation?`, `range?`=JSON `ElementRange`; 일반 경로는 `can_access` + `ensure_assessed(direct_read)`, 기본 세대는 활성 세대; `document_approval`의 승인 검토 경로는 판별 확인 없이 활성 또는 최신 세대; 요소 없음·제공 불가는 `EVIDENCE_NOT_FOUND`), `POST .../reprocess`(202), `PUT .../tags`, `PUT .../access-tags`.
+- 보안 승인: `GET /v1/security-reviews`(`approval_state` 기본 `pending`은 `SecurityStore.list_pending`, 그 밖은 문서 목록 + 같은 판정; 항목에 `file_name`을 더함 — 제목이 없는 문서가 대부분이라 의도한 추가), `GET .../security`(`SecurityService.review_history`), `POST .../security/decisions`(`SecurityService.decide`, 응답 `DocumentStatusView`; 기대 상태 버전·근거 불일치·대기 아님·삭제는 `SECURITY_DECISION_STALE`). `document_approval` 없으면 `PERMISSION_DENIED` 403, 범위 밖 문서는 미존재와 같은 404.
+- 설정(`require_settings` = 삽입 토큰 거부): `GET`·`PUT /v1/security-assessment-settings`(저장할 때마다 추가 지침 버전 증가, 빈 지침은 `null`; 저장 이력이 없으면 기본 지침 버전과 `updated_by`·`updated_at = null`을 돌려준다 — 계약은 필수 필드지만 저장한 적이 없음을 그대로 표현; 기본 지침 파일 없이 뜬 API는 `PUT`을 `DEPENDENCY_UNAVAILABLE` 503으로 거부해 `not-loaded` 버전으로 저장하지 않음), `GET /v1/model-providers`(목록, 저장소에 `list_providers` 추가)·`GET`·`PUT`·`DELETE /v1/model-providers/{id}`·`POST .../validate`, `GET /v1/models`(`model_type`·`task_type` 필터)·`GET`·`PUT`·`DELETE /v1/models/{id}`·`POST .../validate`, `GET`·`PUT /v1/task-model-defaults`(나열한 작업 유형만 바꾸고 저장된 `updated_at`으로 CAS). 쓰기는 요청 문맥을 받는다(`updated_by`). 검증 응답은 `{provider|model, validation: {ok, error, capabilities}}`.
+- `credential`은 쓰기 전용: `build_gateway`가 `--secrets-dir`/`INDEXER_SECRETS_DIR`이 있으면 같은 디렉터리를 쓰기 공급자로 넘기고, 등록에는 `credential_ref`만 남는다. 생략하면 유지. 응답·로그에 값이 없음을 테스트로 확인.
+- `GET /v1/model-options?task_type=`: `document_upload` 또는 `document_search` 권한, 1.10 선택 표의 작업 유형만(그 밖 `INVALID_REQUEST`), 사용 가능한 모델과 기본 모델(선택지에 있을 때만).
+- 기존 업로드·제어·실행 엔드포인트는 그대로(라우터 분리: `apps/api/routes/documents.py`·`security.py`·`models.py`, 공용 `deps.py`).
+
+### 문서 이벤트 (10.3, X-11 구현 결정)
+- `store/document_events.py` + 마이그레이션 `0009_document_events.sql`(`{documents}.events`): 상태 변경과 같은 트랜잭션에서 저장소가 이벤트를 추가한다. `document.phase`(`transition`에서 단계·정밀 처리 진행률이 바뀔 때), `document.control`(`record_change`의 제어·재처리 요청, `accepted`·`paused`), `document.security`(`record_assessment`·`record_decision`에서 승인·판별 상태가 바뀔 때, 분류·판별 상세·원문 없음). 문서 안 `id` 단조 증가(PostgreSQL은 생산자마다 잠그는 행이 달라 문서별 advisory lock으로 직렬화). `document.region`은 영역 저장소가 없어 만들지 않는다.
+- SSE: 연결 전 진행 상태 확인(404), `Last-Event-ID` 이후만, 묶음마다 현재 값으로 받는 사람 필터(진행 상태 확인이 더는 허용되지 않으면 종료, `document.security`는 소유자·`document_approval`만). 문서가 처리 중이 아니면 남은 이벤트를 보내고 닫고, 아니면 `INDEXER_RUN_WAIT_SECONDS` 안에서 기다리며 15초마다 SSE 주석을 보낸다(클라이언트가 이어 받음). 깨우기 신호(LISTEN/NOTIFY)는 쓰지 않고 0.5초 조회.
+
+### 재처리·태그 (3.12, 4.9)
+- `IngestionControl.reprocess`: 지원 범위는 문서 전체를 `extract`부터(기본 단계) 새 세대로 다시 만들고 `publish`가 게시하는 것뿐이다(활성 세대는 그동안 계속 검색). 같은 대상·사유·경로·모델·단계의 대기 요청은 합친다(`{accepted, job_ids, merged_into}`). 영역 지정·경로 지정·다른 `from_step`·재처리 전용 모델 선택은 `CAPABILITY_UNAVAILABLE`(영역 저장소와 단계별 재실행이 없음, 아무것도 등록하지 않음). 승인 대기·거부는 `SECURITY_APPROVAL_REQUIRED`, 첫 처리 중이거나 미완료 작업이 있으면 `CONTROL_NOT_ALLOWED`. 재처리 결과가 품질 게이트를 통과하지 못하면 게시하지 않고 문서를 검토 대기로 되돌리지 않는다(작업 결과에 기록).
+- `set_tags`(재임베딩 없음, 보안·접근 상태 불변), `set_access_tags`(처리 중이면 `CONTROL_NOT_ALLOWED`, 색인에 접근 속성이 없으므로 다음 요청부터 반영; 하위 문서 색인이 없어 전파 대상 없음). 제어·재처리·태그 요청은 모두 `DocumentChangeEvent`(거부 포함; 존재하는 문서에만).
+- `tools/read.py`의 `element_view`를 `read` 도구와 요소 열람 엔드포인트가 함께 쓴다.
+
+### 웹 (`apps/web/src`)
+- `api.ts` 재작성: 계약 응답 타입(문서 상태·목록, 보안 판별·결정·설정, 모델 등록, 실행·답변·인용), JSON 호출, 업로드(컬렉션·태그·모델 선택·외부 전송 금지·중복 재등록), 원본 다운로드, `fetch` 기반 SSE 리더(`Last-Event-ID` 이어 받기 — `EventSource`는 헤더를 못 보냄), 상태·경고·작업 유형 라벨.
+- 화면: 문서 관리(`Documents.tsx`: 업로드 카드, 문서 목록과 문서 이벤트로 실시간 갱신, `parser_unavailable_text_and_tables_only` 등 경고 배너, 실패 원인과 `UserAction`, 소유자·승인권자에게만 보이는 승인 상태, 일시 중단·재개·다시 시도·재처리·삭제(승인 대기·거부는 삭제만), 원본, 태그 편집), 문서 대화(`Chat.tsx`: `wait=false` 실행 + 실행 이벤트 진행 표시, 검색 중단, 질문 모델 선택, 문서 범위, 인용 열기, 확인 필요·미확인 범위 표시, 대화 이력은 `GET /v1/conversations/{id}`에서 — 브라우저에는 대화 ID만), 보안 승인(`SecurityReviews.tsx`: `document_approval`일 때만 메뉴, 상태별 목록, 판별 결과·보안 요소·지침 버전, 원본 열기, 사유 입력 승인·거부, `SECURITY_DECISION_STALE`이면 최신 상태 다시 표시), 설정(`Settings.tsx`: 공급자 연결(인증 정보 쓰기 전용 입력, 설정 여부만 표시), 등록 모델, 작업 유형별 기본·대체 모델, 보안 판별 추가 지침과 버전).
+- 디자인: 기존 토큰(`#3B8649` 강조는 주 동작·초점·활성 상태에만) 유지, 새 클래스는 `.list-row` 정도.
+- **삭제한 화면:** `XlsxJoin`, `XlsxStructure`, `VisualAssets`, `TableRelations`, `EmbeddingModels`, `ParserModels`, `ServerSettings`, `IngestionDocuments`, `ProcessProgress`, `DocumentChat`(새 화면으로 대체)과 그 전용 스타일(진행 그림 `pp-*`, 이미지 검토 `image-*`, XLSX 격자 `xlsx-*`). 검색 페이지(`/search`)도 없앴다(구조 12장에 별도 화면 없음, `/v1/retrieve` 삭제됨).
+
+### 배포 (X-14)
+- `docker-compose.dev.yml`: PostgreSQL 17(헬스체크), Qdrant는 `qdrant` 프로필(선택). API·작업자는 호스트에서 `make dev-db`·`run`·`ingest-worker`·`run-worker`·`web-dev`.
+- `docker-compose.prod.yml`: `postgres`, `pipeline`(API, 서비스 이름·상태 디렉터리 유지), `ingest-worker`, `run-worker`(같은 이미지, compose `command`). 공유: `INDEXER_DATABASE_URL`, `/data/objects`, `/secrets`(설정 화면에서 넣은 인증 정보), 읽기 전용 기본 판별 지침 파일(`INDEXER_BASE_INSTRUCTIONS`), 선택 `INDEXER_QDRANT_URL`. 품질 게이트 값은 필수 변수(제품 기본값 없음). API 기본 바인드 `127.0.0.1`, `INDEXER_DEV_AUTH=0`·`INDEXER_DEV_ACTOR` 비움. `docker compose config -q` 통과(두 파일).
+- `.env.example`·`.env.production.example`: 새 키만(PoC 파서·임베딩·LLM 변수 제거, 비밀값 없음). `Dockerfile` 기본 명령은 API(작업자 명령은 주석으로 안내).
+
+### 테스트
+- 새 모듈(메모리·PostgreSQL): `test_api_documents` 9(목록의 진행 상태 경로·속성 노출, SSE 순서·`Last-Event-ID` 이어 받기·접근 불가 404, 제어 이벤트, 원본 단위·요소 열람(범위 `char_span`)·접근 불가와 미존재의 동일 응답·`EVIDENCE_NOT_FOUND`, 승인 대기 문서는 승인 검토 경로만, 영역 미지원, 재처리 수락·병합·거부·새 세대 게시·변경 이력, 승인 대기·처리 중 재처리 거부, 태그·처리 중 접근 태그 거부), `test_api_security` 4(검토 목록·상세는 승인권자만, User 403, stale 결정·사유 없음·User 결정 거부, 승인 후 재개·게시와 다른 User 비공개, 앞단 범위 밖 404, 지침 저장 버전·비우기·삽입 토큰 403), `test_api_models` 3(인증 정보 쓰기 전용 — 응답·로그에 없음·생략 시 유지, 모델·기본 모델·`MODEL_TYPE_MISMATCH`·옵션·`MODEL_IN_USE`, 설정 접근 확인 403/401). `test_api_contract_boundary` 7(등록표 누락 코드 없음, 범주별 상태, 계약 버전 헤더, `/v1/context`, `LENGTH_REQUIRED` 422, 개발 문맥 주입(loopback·문맥 없음만, 보낸 문맥 우선)과 개발 외 거부).
+- 검증: ruff 통과, `import apps.api.main` 통과, 계약 대조 124개·차이 2(기존 `Document.owner`, `DocumentStatusView: extra warnings`), DB 없이 940 통과·241 건너뜀, PostgreSQL 17 포함 1180 통과·1 건너뜀, `npm run build`(tsc + Vite) 통과. 메모리 저장소 + 개발 문맥으로 API를 띄워 `/v1/context`·업로드·문서 목록·설정·검토·모델 옵션·실행 생성과 웹 경로(`/`, `/chat`, `/reviews`, `/settings`)를 확인했다(등록 모델이 없어 실행은 `internal_error`로 끝나는 것이 정상).
+
+### 남은 일
+- D-01: 실제 앞단의 문맥 구성·검증과 우회 차단 시험(운영 전). 웹은 앞단이 문맥을 넣는다고 가정하며 개발에서만 `INDEXER_DEV_ACTOR`로 동작한다.
+- 영역 저장소가 없어 `regions`·영역 이미지·`document.region` 이벤트·영역 단위 재처리가 `CAPABILITY_UNAVAILABLE`/미생성. 재처리의 `from_step`(판별·모델 구성·표현·임베딩)·경로 지정·재처리 전용 모델 선택도 같다.
+- 계약 10.2 중 이번에 열지 않은 것: `overrides`, `review-items`·`resolve`(품질 검토 대기열), `revision-candidates`·`revision`, `persist`(임시 문서 영구 전환) — 해당 저장소·기능이 아직 없다.
+- 문서 SSE는 0.5초 조회(LISTEN/NOTIFY 깨우기 없음), 실행 SSE는 기존 방식 그대로. 문서 목록은 문서마다 사실을 따로 읽는다(N회 조회).
+- 상위 → 하위 문서 색인이 없어 접근 태그 전파·포함 원본 판정이 비어 있다.
+- 모델 설정 화면은 어댑터가 허용한 설정 키를 입력 칸으로 보여 주지 않고 JSON으로 받는다(어댑터 선언을 돌려주는 엔드포인트 없음).
+- 기존 구조 문서(`docs/implementation/01-architecture-pipeline.md`·`02-contracts-api-web.md`)와 사용자 안내(`docs/user-guide`)의 PoC 화면·설정 설명 갱신.
+
+## Stacked branches summary
+
+검토 순서대로 쌓인 브랜치(각각 앞 브랜치 위):
+
+- `feat/ingestion-core` — 문서 모델 계층(계약 타입·유형 묶음·변환기·모델 저장소), 작업 큐·업로드 등록·`ingest-worker`·수집 제어·보안 판별 게이트·기본 게시, PoC 수집 경로 삭제와 최소 수집 API.
+- `feat/search-index` — 검색 표현·게시 목록·읽기 스냅샷, PostgreSQL 어휘 색인과 임베딩 공간별 Qdrant 채널, 접근 사전 필터, XLSX 데이터셋 적재·SQL 질의, PoC 검색 모듈 삭제.
+- `feat/agent-tools` — 도구 6개와 공통 실행기, LangGraph 고정 노드 위 Agent 런타임(목표·장부·선택·답변·재노출), 실행·대화·인용 API와 `run-worker`.
+- `feat/api-web` — 10장 나머지 API(문서 목록·이벤트·원본 단위·요소·재처리·태그, 보안 승인·판별 설정, 모델 설정·옵션, 오류 등록표·계약 버전·개발용 문맥 주입), 새 웹 화면(문서·대화·보안 승인·설정)과 PoC 화면 삭제, PostgreSQL·작업자 compose.
