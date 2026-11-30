@@ -23,6 +23,10 @@ SecurityAssessmentId = NewType("SecurityAssessmentId", str)
 SecurityDecisionId = NewType("SecurityDecisionId", str)
 ProviderId = NewType("ProviderId", str)
 ModelId = NewType("ModelId", str)
+AttemptId = NewType("AttemptId", str)
+OverrideId = NewType("OverrideId", str)
+CheckId = NewType("CheckId", str)
+ToolCallId = NewType("ToolCallId", str)
 
 
 class Role(StrEnum):

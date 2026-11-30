@@ -1,0 +1,46 @@
+"""Contract 4.9 access filter and document status view (types only; access judgment lives in indexer.access)."""
+from datetime import datetime
+
+from indexer.contract.base import ContractModel
+from indexer.contract.common import AccessScope, CollectionId, DocumentId, UserId
+from indexer.contract.ingestion import (
+    ApprovalState,
+    AssessmentState,
+    FailureReason,
+    ProcessingPhase,
+    UserAction,
+)
+from indexer.contract.values import Fraction
+
+
+class AccessFilterRequested(ContractModel):
+    # Field types are not written in 4.9; they follow RunRequest.requested_scope (7.1).
+    collection_ids: list[CollectionId] | None = None
+    document_ids: list[DocumentId] | None = None
+    tags: list[str] | None = None
+
+
+class AccessFilter(ContractModel):
+    scope: AccessScope
+    requested: AccessFilterRequested
+    user_id: UserId
+    can_access_other_documents: bool
+    excluded_document_ids: list[DocumentId]
+
+
+class DocumentFailureSummary(ContractModel):
+    reason: FailureReason
+    user_action: UserAction
+
+
+class DocumentStatusView(ContractModel):
+    document_id: DocumentId
+    file_name: str
+    phase: ProcessingPhase
+    refinement_progress: Fraction | None
+    searchable: bool
+    paused: bool
+    failure: DocumentFailureSummary | None
+    assessment_state: AssessmentState | None = None
+    approval_state: ApprovalState | None = None
+    updated_at: datetime

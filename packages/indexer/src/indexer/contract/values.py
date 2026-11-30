@@ -1,0 +1,285 @@
+"""Contract 1.2 element references, 1.3 source locations, 1.4 provenance, 1.5 quality and completeness,
+1.6 typed values and 1.9 pages. CellRange is defined in 2.5.2 and used by ElementRange."""
+from decimal import Decimal
+from enum import StrEnum
+from typing import Annotated, Literal
+
+from pydantic import Field, model_validator
+
+from indexer.contract.base import ContractModel
+from indexer.contract.common import (
+    AttemptId,
+    CheckId,
+    DocumentId,
+    ElementId,
+    Generation,
+    OverrideId,
+    RegionId,
+    RunId,
+    SnapshotId,
+    SourceUnitId,
+    ToolCallId,
+)
+from indexer.contract.placeholders import CheckType, ElementType, RouteId, SourceUnitKind
+
+Fraction = Annotated[float, Field(ge=0, le=1)]
+
+
+# 1.2 element references
+
+
+class CharSpan(ContractModel):
+    start: int
+    end: int
+
+
+class CellRange(ContractModel):
+    start_row: int
+    start_col: int
+    end_row: int
+    end_col: int
+
+
+class RowRange(ContractModel):
+    start_row: int
+    end_row: int
+
+
+_RANGE_FIELD = {"cell_range": "cell_range", "row_range": "row_range", "char_span": "char_span",
+                "nodes": "node_ids", "fields": "field_ids"}
+
+
+class ElementRange(ContractModel):
+    kind: Literal["cell_range", "row_range", "char_span", "nodes", "fields"]
+    cell_range: CellRange | None = None
+    row_range: RowRange | None = None
+    char_span: CharSpan | None = None
+    node_ids: list[ElementId] | None = None
+    field_ids: list[ElementId] | None = None
+
+    @model_validator(mode="after")
+    def _one_field_for_kind(self):
+        filled = {name for name in _RANGE_FIELD.values() if getattr(self, name) is not None}
+        if filled != {_RANGE_FIELD[self.kind]}:
+            raise ValueError(f"element range of kind {self.kind} must set only {_RANGE_FIELD[self.kind]}")
+        return self
+
+
+class LogicalElementRef(ContractModel):
+    document_id: DocumentId
+    element_id: ElementId
+
+
+class ElementRef(ContractModel):
+    document_id: DocumentId
+    generation: Generation
+    element_id: ElementId
+    element_type: ElementType
+    range: ElementRange | None = None
+
+
+# 1.3 source locations
+
+
+class BoundingBox(ContractModel):
+    x0: Fraction
+    y0: Fraction
+    x1: Fraction
+    y1: Fraction
+    rotation: Literal[0, 90, 180, 270] | None = None
+
+
+class SourceLocation(ContractModel):
+    document_id: DocumentId
+    source_unit_id: SourceUnitId
+    unit_kind: SourceUnitKind
+    page_number: int | None = None
+    printed_page_label: str | None = None
+    bbox: BoundingBox | None = None
+    sheet_name: str | None = None
+    a1_range: str | None = None
+    slide_number: int | None = None
+    paragraph_path: list[int] | None = None
+    attachment_path: list[str] | None = None
+    char_span: CharSpan | None = None
+
+
+# 1.4 provenance
+
+
+class Origin(StrEnum):
+    SOURCE = "source"
+    PARSER = "parser"
+    INFERRED = "inferred"
+    MODEL_GENERATED = "model_generated"
+    USER_VERIFIED = "user_verified"
+
+
+class Provenance(ContractModel):
+    origin: Origin
+    route: RouteId | None = None
+    attempt_id: AttemptId | None = None
+    converted: bool | None = None
+    override_id: OverrideId | None = None
+    confidence: Fraction | None
+
+
+# 1.5 quality and completeness
+
+
+class QualityStatus(StrEnum):
+    ACCEPTED = "accepted"
+    DEGRADED = "degraded"
+    UNPROCESSED = "unprocessed"
+    USER_VERIFIED = "user_verified"
+
+
+class CoverageGapReason(StrEnum):
+    UNPROCESSED = "unprocessed"
+    DEFERRED = "deferred"
+    FAILED = "failed"
+    DEGRADED_PROPERTY = "degraded_property"
+    NOT_CLASSIFIED = "not_classified"
+    NOT_PUBLISHED = "not_published"
+    ATTACHMENT_PENDING = "attachment_pending"
+    INDEX_PENDING = "index_pending"
+    METHOD_INCOMPLETE = "method_incomplete"
+    METHOD_FAILED = "method_failed"
+    CAPABILITY_MISSING = "capability_missing"
+    LIMIT_EXHAUSTED = "limit_exhausted"
+    AMBIGUOUS_SCOPE = "ambiguous_scope"
+    UNKNOWN = "unknown"
+
+
+class SourceRange(ContractModel):
+    document_id: DocumentId
+    source_unit_ids: list[SourceUnitId] | None = None
+    region_ids: list[RegionId] | None = None
+    source_locations: list[SourceLocation] | None = None
+
+    @model_validator(mode="after")
+    def _locations_in_document(self):
+        if any(location.document_id != self.document_id for location in self.source_locations or ()):
+            raise ValueError("source range locations must belong to the same document")
+        return self
+
+
+# SourceRange | ElementRef. ElementRef is tried first: its required fields are a superset of SourceRange's.
+CheckedRange = Annotated[ElementRef | SourceRange, Field(union_mode="left_to_right")]
+
+
+class Completeness(ContractModel):
+    state: Literal["complete", "partial", "unknown"]
+    reasons: list[CoverageGapReason]
+    unconfirmed_ranges: list[CheckedRange] | None = None
+
+    @model_validator(mode="after")
+    def _complete_has_no_reasons(self):
+        if self.state == "complete" and self.reasons:
+            raise ValueError("complete coverage must have no gap reasons")
+        return self
+
+
+# 1.6 typed values
+
+
+class ValueType(StrEnum):
+    TEXT = "text"
+    INTEGER = "integer"
+    DECIMAL = "decimal"
+    PERCENT = "percent"
+    CURRENCY = "currency"
+    DATE = "date"
+    DATETIME = "datetime"
+    TIME = "time"
+    DURATION = "duration"
+    BOOLEAN = "boolean"
+    EMPTY = "empty"
+    ERROR = "error"
+    UNKNOWN = "unknown"
+
+
+class UnitSource(ContractModel):
+    scope: Literal["cell", "row_header", "column_header", "axis", "caption", "note", "section", "document"]
+    element_ref: ElementRef | None = None
+    provenance: Provenance
+
+
+class TypedValue(ContractModel):
+    raw: str | None
+    value: str | Decimal | bool | None
+    value_type: ValueType
+    unit: str | None = None
+    scale: Annotated[Decimal, Field(gt=0)] | None = None
+    unit_state: Literal["confirmed", "unconfirmed", "not_applicable"] | None = None
+    unit_source: UnitSource | None = None
+    formula: str | None = None
+    formula_value_state: Literal["cached", "recalculated", "not_calculated"] | None = None
+    display_format: str | None = None
+    normalized_text: str | None = None
+
+
+# 1.2 evidence references (after the types they embed)
+
+
+class EvidenceCheckResult(ContractModel):
+    check_id: CheckId
+    method: CheckType
+    conditions: list[str]
+    checked_ranges: list[CheckedRange]
+    exhaustive: bool
+    tool_call_ids: list[ToolCallId]
+
+
+_EVIDENCE_REQUIRED = {
+    "element": ("element_ref",),
+    "query_result": ("run_id", "query_plan_hash", "tool_call_id"),
+    "calculation": ("run_id", "tool_call_id"),
+    "check_result": ("run_id", "check_result"),
+}
+
+
+class EvidenceRef(ContractModel):
+    kind: Literal["element", "query_result", "calculation", "check_result"]
+    document_ids: list[DocumentId]
+    run_id: RunId | None = None
+    element_ref: ElementRef | None = None
+    query_plan_hash: str | None = None
+    tool_call_id: ToolCallId | None = None
+    check_result: EvidenceCheckResult | None = None
+    inputs: list["EvidenceRef"] | None = None
+    snapshot_id: SnapshotId
+    source_locations: list[SourceLocation]
+    excerpt: str | None = None
+    values: list[TypedValue] | None = None
+    provenance: Provenance
+    quality_status: QualityStatus
+    content_hash: str
+
+    @model_validator(mode="after")
+    def _fields_for_kind(self):
+        missing = [name for name in _EVIDENCE_REQUIRED[self.kind] if getattr(self, name) is None]
+        if missing:
+            raise ValueError(f"evidence of kind {self.kind} requires {', '.join(missing)}")
+        if self.kind == "element" and (len(self.document_ids) != 1 or not self.source_locations):
+            raise ValueError("element evidence needs exactly one document and at least one source location")
+        return self
+
+
+# 1.9 lists and pages
+
+class Continuation(ContractModel):
+    has_more: bool
+    next_cursor: str | None
+
+    @model_validator(mode="after")
+    def _last_page_has_no_cursor(self):
+        if not self.has_more and self.next_cursor is not None:
+            raise ValueError("next_cursor must be null on the last page")
+        return self
+
+
+class Page[T](ContractModel):
+    items: list[T]
+    continuation: Continuation
+    total_count: int | None

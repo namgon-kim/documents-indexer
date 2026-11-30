@@ -21,3 +21,10 @@
   - `errors.py`: 1.8 `Error`·`ErrorCategory`·공통 코드, 10.5 범주별 HTTP 상태(413·409·502 예외 포함).
 - 테스트: `test_contract_common`(권한 표, 검증, 직렬화, 해시·지문 안정성, 오류 상태), `test_module_dependencies`(계약 11.2 의존 방향; `contract`는 다른 모듈에 의존하지 않음). 전체 635 통과, 1 건너뜀.
 - 다음: 계약 타입 대조 스크립트, 2·3·4장(문서 모델·수집·게시) 중 1-A·1-B에 필요한 타입, F-12 테스트 골격(PostgreSQL 고정 장치).
+
+### F-01 공통 계약 타입 — 2차 (1-A·1-B 필요 타입)
+- 추가: `contract/values.py`(1.2 참조·`EvidenceRef`, 1.3 원본 위치, 1.4 출처, 1.5 품질·완전성, 1.6 `TypedValue`, 1.9 페이지), `documents.py`(2.4), `ingestion.py`(3.1 처리 상태, 3.13 보안 판별·승인, 3.14 제어), `publication.py`(4.4 `ReadSnapshot`), `access.py`(4.9 `AccessFilter`·`DocumentStatusView`, 판정 로직 없음), `model_refs.py`(1.10 일부: `TaskType`·`ModelSelection`·`ModelRef`·`ModelUsage`), `placeholders.py`(범위 밖 참조: `ElementType`·`SourceUnitKind`·`EvidenceKind`·`RegionStatus`·`RouteId`·`CheckType`은 `str`, `CategorySegment`는 dict — 해당 절 구현 시 교체).
+- 검증 규칙은 계약 본문에 명시된 것만 둠(예: `failed`면 `failure`/`error` 필수, 업로드 판별 `generation = null`, `complete`면 `reasons` 비움).
+- `scripts/check_contract_types.py`: 계약 표와 코드 모델의 필드·필수 표기 대조. 33개 타입 차이 0건.
+- 테스트: `test_contract_types` 12개 추가. 전체 647 통과, 1 건너뜀.
+- 이후 처리할 점: 저장 기록 읽기용 열거 대체값(0.4, 예: `CoverageGapReason → unknown`) 미구현. `TypedValue.value`는 JSON에서 `value_type`으로 해석해야 함(구현 시 처리). 태그 정규화·업로드 `owner` 필수·`ModelSelection` 수신 범위는 요청 경계(F-05·X-03)에서 검사.
