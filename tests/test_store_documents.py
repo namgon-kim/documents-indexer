@@ -77,15 +77,46 @@ def test_4_5_deleted_document_rejects_meta_writes(stores):
     assert caught.value.code == "DOCUMENT_NOT_FOUND"
 
 
+def in_c1(document):
+    return document.collection_id == "c1"
+
+
 def test_4_5_list_applies_the_access_predicate_and_pages(stores):
     for index in range(5):
         register(stores, meta(f"d{index}", collection="c1" if index % 2 == 0 else "c2"))
     stores.documents.mark_deleted("d4", USER)
-    page = stores.documents.list_documents(lambda document: document.collection_id == "c1", limit=1)
+    conditions = {"access": "fingerprint-u1", "collection_ids": ["c1"]}
+    page = stores.documents.list_documents(in_c1, limit=1, conditions=conditions)
     assert [document.document_id for document in page.items] == ["d0"] and page.continuation.has_more
-    page = stores.documents.list_documents(lambda document: document.collection_id == "c1",
-                                           cursor=page.continuation.next_cursor, limit=1)
+    page = stores.documents.list_documents(in_c1, cursor=page.continuation.next_cursor, limit=1,
+                                           conditions=dict(conditions))
     assert [document.document_id for document in page.items] == ["d2"]
     assert page.continuation.has_more is False and page.total_count is None
-    with pytest.raises(StoreError):
-        stores.documents.list_documents(lambda document: True, cursor="not-a-cursor")
+    with pytest.raises(StoreError) as caught:
+        stores.documents.list_documents(lambda document: True, cursor="not-a-cursor", conditions=conditions)
+    assert caught.value.code == "CURSOR_INVALID"
+
+
+@pytest.mark.parametrize("other", [
+    {"access": "fingerprint-u1", "collection_ids": ["c2"]},  # other filter
+    {"access": "fingerprint-u2", "collection_ids": ["c1"]},  # other requester
+    {"access": "fingerprint-u1", "collection_ids": ["c1"], "snapshot_id": "s2"},  # other snapshot
+])
+def test_1_9_cursor_is_bound_to_its_conditions(stores, other):
+    for index in range(3):
+        register(stores, meta(f"d{index}"))
+    conditions = {"access": "fingerprint-u1", "collection_ids": ["c1"]}
+    cursor = stores.documents.list_documents(in_c1, limit=1, conditions=conditions).continuation.next_cursor
+    with pytest.raises(StoreError) as caught:
+        stores.documents.list_documents(in_c1, cursor=cursor, limit=1, conditions=other)
+    assert caught.value.code == "CURSOR_INVALID" and caught.value.error.category == "invalid_request"
+
+
+def test_1_9_cursor_of_one_list_is_not_valid_for_another(stores):
+    for index in range(3):
+        register(stores, meta(f"d{index}"))
+    conditions = {"access": "fingerprint-u1"}
+    cursor = stores.documents.list_documents(in_c1, limit=1, conditions=conditions).continuation.next_cursor
+    with pytest.raises(StoreError) as caught:
+        stores.security.list_pending(in_c1, cursor, conditions=conditions)
+    assert caught.value.code == "CURSOR_INVALID"

@@ -1,10 +1,13 @@
 """PostgreSQL DocumentStore (schema `documents`; reads `security.states` for `Document.security`)."""
+from typing import Any
+
 from indexer.contract.common import Actor, DocumentId
 from indexer.contract.documents import Document
 from indexer.contract.values import Continuation, Page
 from indexer.store.base import (
     AccessPredicate,
     Clock,
+    cursor_binding,
     decode_cursor,
     encode_cursor,
     ensure_not_deleted,
@@ -12,7 +15,13 @@ from indexer.store.base import (
     utc_now,
 )
 from indexer.store.db import Database, jsonb
-from indexer.store.documents.interface import DocumentMeta, DocumentRecord, normalize_tags, to_document
+from indexer.store.documents.interface import (
+    LIST_DOCUMENTS,
+    DocumentMeta,
+    DocumentRecord,
+    normalize_tags,
+    to_document,
+)
 from indexer.store.errors import store_error
 from indexer.store.security.postgres import read_state
 
@@ -73,19 +82,18 @@ class PostgresDocumentStore:
         meta = meta.model_copy(update={"tags": normalize_tags(meta.tags),
                                        "access_tags": normalize_tags(meta.access_tags)})
         with self._db.transaction() as conn:
-            existing = self._row(conn, meta.document_id, lock="FOR UPDATE")
-            if existing is not None:
-                same_or_conflict(_meta(existing, self._tags(conn, "tags", meta.document_id),
-                                       self._tags(conn, "access_tags", meta.document_id)), meta, "document")
+            if self._row(conn, meta.document_id) is not None:
+                self._same_document(conn, meta)
                 return
             if meta.parent and self._row(conn, meta.parent.document_id) is None:
                 raise store_error("DOCUMENT_NOT_FOUND", "parent document does not exist")
             owner = meta.owner
-            self._db.run(conn, """INSERT INTO {documents}.documents (document_id, collection_id, parent_document_id,
+            inserted = self._db.run(conn, """INSERT INTO {documents}.documents (document_id, collection_id, parent_document_id,
                 attachment_path, owner_user_id, owner_role, title, file_name, media_type, size_bytes, source_sha256,
                 source_object_key, format, category_segments, validity, effective_date, language, data_policy,
                 model_selection, conversation_id, retention_expires_at, legal_hold, created_at)
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (document_id) DO NOTHING""",
                          (meta.document_id, meta.collection_id, meta.parent and meta.parent.document_id,
                           jsonb(meta.parent and meta.parent.attachment_path), owner and owner.user_id,
                           owner and owner.role and owner.role.value, meta.title, meta.file.file_name,
@@ -94,17 +102,26 @@ class PostgresDocumentStore:
                           meta.language, jsonb(meta.data_policy.to_contract()),
                           jsonb(meta.to_contract().get("model_selection")), meta.conversation_id,
                           meta.retention.retention_expires_at, meta.retention.legal_hold, meta.created_at))
+            if not inserted:  # a concurrent first insert won: same metadata is the same document, else conflict
+                self._same_document(conn, meta)
+                return
             self._write_tags(conn, "tags", meta.document_id, meta.tags)
             self._write_tags(conn, "access_tags", meta.document_id, meta.access_tags)
+
+    def _same_document(self, conn, meta: DocumentMeta) -> None:
+        existing = self._row(conn, meta.document_id)
+        same_or_conflict(_meta(existing, self._tags(conn, "tags", meta.document_id),
+                               self._tags(conn, "access_tags", meta.document_id)), meta, "document")
 
     def get_document(self, document_id: DocumentId) -> DocumentRecord | None:
         with self._db.transaction() as conn:
             row = self._row(conn, document_id)
             return self._record(conn, row) if row else None
 
-    def list_documents(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100
-                       ) -> Page[Document]:
-        after = decode_cursor(cursor) or ""
+    def list_documents(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                       conditions: Any, operation: str = LIST_DOCUMENTS) -> Page[Document]:
+        binding = cursor_binding(operation, conditions)
+        after = decode_cursor(cursor, binding) or ""
         items: list[Document] = []
         with self._db.transaction() as conn:
             while True:
@@ -116,7 +133,7 @@ class PostgresDocumentStore:
                         continue
                     if len(items) == limit:
                         return Page(items=items, continuation=Continuation(
-                            has_more=True, next_cursor=encode_cursor(items[-1].document_id)), total_count=None)
+                            has_more=True, next_cursor=encode_cursor(items[-1].document_id, binding)), total_count=None)
                     items.append(document)
                 if len(rows) < _BATCH:
                     return Page(items=items, continuation=Continuation(has_more=False, next_cursor=None),

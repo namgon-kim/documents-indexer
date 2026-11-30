@@ -10,6 +10,7 @@ from indexer.store.errors import store_error
 from indexer.store.lease import LeaseState, LeaseTable, PostgresLeases
 from indexer.store.runs.interface import (
     RunEvent,
+    build_turn,
     check_finish,
     check_ledger,
     check_live_event,
@@ -20,6 +21,7 @@ from indexer.store.runs.interface import (
     require_open,
     require_run,
     same_event,
+    same_new_run,
 )
 
 RUN_LEASES = LeaseTable("{runs}.runs", ("run_id",), eligible_sql="status NOT IN ('completed', 'cancelled', 'failed')")
@@ -55,17 +57,20 @@ class PostgresRunStore:
 
     def create_run(self, run: Run) -> Run:
         with self._db.transaction() as conn:
-            if not same_or_conflict(self._run(self._row(conn, run.run_id, lock="FOR UPDATE")), run, "run"):
+            if not same_new_run(self._run(self._row(conn, run.run_id)), run):
                 check_new_run(run)
-                self._db.run(conn, """INSERT INTO {runs}.runs (run_id, conversation_id, request, snapshot_id, status,
-                    stop_reason, limits, usage, model_usages, cancel_requested, contract_version, started_at,
-                    finished_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                inserted = self._db.run(conn, """INSERT INTO {runs}.runs (run_id, conversation_id, request,
+                    snapshot_id, status, stop_reason, limits, usage, model_usages, cancel_requested, contract_version,
+                    started_at, finished_at) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                     ON CONFLICT (run_id) DO NOTHING""",
-                             (run.run_id, run.request.conversation_id, jsonb(run.request.to_contract()),
-                              run.snapshot_id, run.status.value, None, jsonb(run.limits.to_contract()),
-                              jsonb(run.usage.to_contract()), jsonb([usage.to_contract() for usage in run.model_usages]),
-                              jsonb(run.cancel_requested and run.cancel_requested.to_contract()),
-                              run.contract_version, run.started_at, None))
+                                        (run.run_id, run.request.conversation_id, jsonb(run.request.to_contract()),
+                                         run.snapshot_id, run.status.value, None, jsonb(run.limits.to_contract()),
+                                         jsonb(run.usage.to_contract()),
+                                         jsonb([usage.to_contract() for usage in run.model_usages]),
+                                         jsonb(run.cancel_requested and run.cancel_requested.to_contract()),
+                                         run.contract_version, run.started_at, None))
+                if not inserted:  # a concurrent create won: same content is this run, other content a conflict
+                    same_new_run(self._run(self._row(conn, run.run_id)), run)
             return self._run(self._row(conn, run.run_id))
 
     def get_run(self, run_id: RunId) -> Run | None:
@@ -114,21 +119,24 @@ class PostgresRunStore:
     def save_tool_result(self, run_id: RunId, result: dict, fencing_token: int) -> None:
         tool_call_id = result.get("tool_call_id")
         with self._db.transaction() as conn:
-            existing = self._db.one(conn, "SELECT result FROM {runs}.tool_results WHERE run_id = %s "
-                                          "AND tool_call_id = %s", (run_id, tool_call_id))
-            if same_or_conflict(existing and existing["result"], result, "tool result"):
+            if same_or_conflict(self._tool_result(conn, run_id, tool_call_id), result, "tool result"):
                 return
             self._writable(conn, run_id, fencing_token)
             if not tool_call_id:
                 raise store_error("INVALID_REQUEST", "tool result needs tool_call_id")
-            self._db.run(conn, """INSERT INTO {runs}.tool_results (run_id, tool_call_id, result, recorded_at)
-                VALUES (%s, %s, %s, %s)""", (run_id, tool_call_id, jsonb(result), self._clock()))
+            if not self._db.run(conn, """INSERT INTO {runs}.tool_results (run_id, tool_call_id, result, recorded_at)
+                    VALUES (%s, %s, %s, %s) ON CONFLICT (run_id, tool_call_id) DO NOTHING""",
+                                (run_id, tool_call_id, jsonb(result), self._clock())):
+                same_or_conflict(self._tool_result(conn, run_id, tool_call_id), result, "tool result")
+
+    def _tool_result(self, conn, run_id: str, tool_call_id: str | None) -> dict | None:
+        row = self._db.one(conn, "SELECT result FROM {runs}.tool_results WHERE run_id = %s AND tool_call_id = %s",
+                           (run_id, tool_call_id))
+        return row["result"] if row else None
 
     def get_tool_result(self, run_id: RunId, tool_call_id: ToolCallId) -> dict | None:
         with self._db.transaction() as conn:
-            row = self._db.one(conn, "SELECT result FROM {runs}.tool_results WHERE run_id = %s "
-                                     "AND tool_call_id = %s", (run_id, tool_call_id))
-            return row["result"] if row else None
+            return self._tool_result(conn, run_id, tool_call_id)
 
     def request_cancel(self, run_id: RunId, actor: Actor) -> Run:
         with self._db.transaction() as conn:
@@ -161,14 +169,14 @@ class PostgresRunStore:
         with self._db.transaction() as conn:
             row = self._row(conn, run_id, lock="FOR UPDATE")  # serializes event ids of the run
             run = require_run(self._run(row))
+            if fencing_token is None:
+                dedupe_key = check_recovery_event(run, row["answer"], row["ledger_state_version"], event, data)
             existing = self._db.one(conn, "SELECT * FROM {runs}.events WHERE run_id = %s AND dedupe_key = %s",
                                     (run_id, dedupe_key)) if dedupe_key else None
             known = same_event(_event(existing) if existing else None, event, data)
             if known is not None:
                 return known
-            if fencing_token is None:
-                check_recovery_event(run, row["answer"], event, data, dedupe_key)
-            else:
+            if fencing_token is not None:
                 self._writable(conn, run_id, fencing_token)
                 check_live_event(event)
             next_id = self._db.one(conn, "SELECT COALESCE(MAX(event_id), 0) + 1 AS id FROM {runs}.events "
@@ -205,28 +213,29 @@ class PostgresConversationStore:
 
     def create_conversation(self, conversation_id: ConversationId, owner: Actor) -> ConversationState:
         with self._db.transaction() as conn:
-            row = self._db.one(conn, "SELECT owner FROM {runs}.conversations WHERE conversation_id = %s FOR UPDATE",
+            self._db.run(conn, """INSERT INTO {runs}.conversations (conversation_id, owner, created_at)
+                VALUES (%s, %s, %s) ON CONFLICT (conversation_id) DO NOTHING""",
+                         (conversation_id, jsonb(owner.to_contract()), self._clock()))
+            row = self._db.one(conn, "SELECT owner FROM {runs}.conversations WHERE conversation_id = %s",
                                (conversation_id,))
-            if not same_or_conflict(row and Actor.model_validate(row["owner"]), owner, "conversation"):
-                self._db.run(conn, """INSERT INTO {runs}.conversations (conversation_id, owner, created_at)
-                    VALUES (%s, %s, %s)""", (conversation_id, jsonb(owner.to_contract()), self._clock()))
+            same_or_conflict(Actor.model_validate(row["owner"]), owner, "conversation")
             return self._state(conn, conversation_id)
 
-    def append_turn(self, conversation_id: ConversationId, turn: dict, fencing_token: int | None = None
+    def append_turn(self, conversation_id: ConversationId, run_id: RunId, fencing_token: int | None = None
                     ) -> ConversationState:
         with self._db.transaction() as conn:
             if self._db.one(conn, "SELECT 1 FROM {runs}.conversations WHERE conversation_id = %s FOR UPDATE",
                             (conversation_id,)) is None:
                 raise store_error("RESOURCE_NOT_FOUND", "conversation does not exist")
-            existing = self._db.one(conn, "SELECT turn FROM {runs}.turns WHERE run_id = %s", (turn.get("run_id"),))
+            row = self._runs._row(conn, run_id, lock="FOR SHARE")
+            run = check_turn(self._runs._run(row), conversation_id, fencing_token, row["fencing_token"] if row else 0)
+            turn = build_turn(run, row["answer"], row["ledger"])
+            existing = self._db.one(conn, "SELECT turn FROM {runs}.turns WHERE run_id = %s", (run_id,))
             if not same_or_conflict(existing and existing["turn"], turn, "conversation turn"):
-                row = self._runs._row(conn, turn.get("run_id"))
-                check_turn(self._runs._run(row), row and row["answer"], conversation_id, turn, fencing_token,
-                           row["fencing_token"] if row else 0)
                 self._db.run(conn, """INSERT INTO {runs}.turns (conversation_id, position, run_id, turn, created_at)
                     SELECT %s, COALESCE(MAX(position), 0) + 1, %s, %s, %s FROM {runs}.turns
                     WHERE conversation_id = %s""",
-                             (conversation_id, turn.get("run_id"), jsonb(turn), self._clock(), conversation_id))
+                             (conversation_id, run_id, jsonb(turn), self._clock(), conversation_id))
             return self._state(conn, conversation_id)
 
     def get_state(self, conversation_id: ConversationId) -> ConversationState | None:

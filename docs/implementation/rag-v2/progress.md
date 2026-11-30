@@ -55,3 +55,12 @@
 - 내부 오류 코드 추가(API 비노출): `STATE_VERSION_MISMATCH`, `RUN_CANCEL_REQUESTED`.
 - 테스트: `test_store_*` 60 통과. **PostgreSQL 구현 47개는 미실행**(Docker 데몬 꺼짐) — Docker 켠 뒤 `INDEXER_TEST_DATABASE_URL=... uv run pytest -q -m postgres`로 확인 필요.
 - 전체: 1148 통과, 50 건너뜀. 계약 대조 차이 0.
+
+### 1-A 검토 반영 (R01–R05)
+- 종료 후 복구(8.6): 끝난 실행의 이벤트는 토큰 없이 `run.status`·`answer.completed`만, 확정값(`{status, state_version}`·저장 답변)과 정확히 같을 때 받는다. 멱등 키는 저장소가 `final:<event>`로 정하고 호출자 `dedupe_key`는 진행 중 이벤트에만 쓴다. `append_turn(conversation_id, run_id, token?)`은 저장된 실행·답변·확정 장부로 턴을 만든다(질문, 답변 상태, 해소 질문, 인용 ID, 장부 목표의 조건·확정 출력의 개체·요소 → `focus`).
+- PostgreSQL 최초 생성·CAS 경합: 생성은 `INSERT … ON CONFLICT DO NOTHING` 후 다시 읽어 같은 내용이면 멱등 성공, 다르면 충돌(문서 등록, 초기 보안 상태, 실행, 대화, 도구 결과, 공급자·모델 최초 등록). 작업 기본 모델은 생성(`ON CONFLICT DO NOTHING`)과 교체(`UPDATE … WHERE updated_at = 기대값`)를 나누고 교체마다 `updated_at`을 앞으로 옮긴다. 실행 재생성은 생성 필드만 비교해 시작 후 재시도도 멱등.
+- 판별 임대: 대상 임대 기록이 있으면 `query`·`direct_read` 판별도 토큰이 필요하다(생략·만료 → `STALE_WORKER`). 임대 없는 질문 중 판별만 토큰 생략 가능.
+- 목록 커서(1.9): 커서에 연산과 호출자 조건(접근 지문·필터·스냅샷)의 지문을 넣고, 다르거나 형식이 깨지면 `CURSOR_INVALID`(6.9, 저장소 코드표). `list_documents`·`list_pending`은 `conditions` 키워드 인자를 받는다.
+- 파서 재처리 인증: 작업 스냅샷에 파서 연결 ID(`ParserConfig.profile_id`, 비밀 아님)를 저장하고 그 ID로 키를 찾는다. ID 없는 이전 스냅샷은 같은 제공자·주소의 키가 하나일 때만 쓰고 여럿이면 `ValueError`로 재사용을 거부한다.
+- PostgreSQL 실행에서 찾은 결함: 보안 상태 갱신이 `model_copy`로 만든 상태의 문자열 열거값에 `.value`를 호출해 실패 → 상태를 검증된 모델로 만들고 JSON 직렬화 값으로 기록.
+- 테스트: `test_store_races`(두 연결·barrier 경합 19개), 실행 종료 후 복구·턴 생성, 질문 중 판별 임대, 커서 조건 결합, 파서 연결 ID. 전체 1177 통과·77 건너뜀, PostgreSQL 포함 1252 통과·2 건너뜀(`-m postgres` 75개).

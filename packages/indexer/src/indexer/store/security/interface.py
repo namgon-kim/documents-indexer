@@ -10,11 +10,14 @@
   `assessment_ids` and `expected_state_version` equal the current values (`SECURITY_DECISION_STALE`).
   Whether the decider holds `document_approval` is checked by `indexer.access` before the call.
 - Concurrent assessments of the same document range share one lease (`assessment_leases`, keyed by
-  document and `assessment_target_key`). Worker writes (`upload`, `reprocess`) must carry its token.
+  document and `assessment_target_key`). Worker writes (`upload`, `reprocess`) must carry its token. Any
+  assessment whose target has a lease record (query-time and direct-read ones included) was run under that
+  lease and must carry its current token too (`STALE_WORKER`): the token is optional in the contract only
+  for unleased query-time writes, so omitting it never skips the check.
 """
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from datetime import datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import DocumentId, SecurityAssessmentId
@@ -36,6 +39,7 @@ from indexer.store.lease import Leases
 
 WORKER_TRIGGERS = frozenset({"upload", "reprocess"})
 INITIAL_STATE_VERSION = 1
+LIST_PENDING = "security.list_pending"
 
 
 def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
@@ -59,7 +63,8 @@ def initial_state(now: datetime) -> DocumentSecurityState:
 def check_assessment_write(assessment: SecurityAssessment, existing: SecurityAssessment | None,
                            state: DocumentSecurityState | None, deleted_at: datetime | None,
                            expected_state_version: int, next_state: DocumentSecurityState,
-                           fencing_token: int | None, verify_token) -> bool:
+                           fencing_token: int | None, verify_token: Callable[[int], None],
+                           target_leased: Callable[[], bool]) -> bool:
     """Shared write rules. True when this assessment is already recorded (idempotent retry: no change)."""
     if state is None:
         raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
@@ -70,6 +75,8 @@ def check_assessment_write(assessment: SecurityAssessment, existing: SecurityAss
         verify_token(fencing_token)
     elif assessment.trigger in WORKER_TRIGGERS:
         raise store_error("INVALID_REQUEST", "upload and reprocess assessments must carry the lease token")
+    elif target_leased():
+        raise store_error("STALE_WORKER", "the assessment target is leased; the write must carry its token")
     if state.state_version != expected_state_version:
         raise store_error("STATE_VERSION_MISMATCH", "security state changed; derive the state again")
     if next_state.latest_assessment_id != assessment.assessment_id:
@@ -78,7 +85,9 @@ def check_assessment_write(assessment: SecurityAssessment, existing: SecurityAss
 
 
 def next_version(state: DocumentSecurityState, now: datetime, **changes) -> DocumentSecurityState:
-    return state.model_copy(update=changes | {"state_version": state.state_version + 1, "updated_at": now})
+    """Validated copy (`model_copy` alone would keep raw strings for enum fields)."""
+    return DocumentSecurityState.model_validate(
+        dict(state) | changes | {"state_version": state.state_version + 1, "updated_at": now})
 
 
 def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None,
@@ -136,9 +145,10 @@ class SecurityStore(Protocol):
     def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
                     content_hash: str) -> bool: ...
 
-    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100
-                     ) -> Page[Document]:
-        """Non-deleted documents waiting for approval that `access` accepts."""
+    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                     conditions: Any) -> Page[Document]:
+        """Non-deleted documents waiting for approval that `access` accepts; the cursor is bound to
+        `conditions` as in `DocumentStore.list_documents`."""
 
     def get_settings(self) -> SecurityAssessmentSettings | None: ...
 

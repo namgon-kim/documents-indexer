@@ -37,6 +37,12 @@ def test_8_1_create_and_get_run(stores):
     assert created == run() and stores.runs.get_run("r1") == created
     assert stores.runs.create_run(run()) == created  # idempotent
     assert stores.runs.get_run("missing") is None
+    assert code(stores.runs.create_run, run().model_copy(update={"snapshot_id": "s2"})) == "INVALID_REQUEST"
+
+
+def test_8_1_create_retry_after_start_returns_the_run(stores):
+    lease = started(stores)
+    assert stores.runs.create_run(run()).lease == lease
 
 
 def test_8_6_lease_is_exclusive_until_expiry(stores):
@@ -168,17 +174,80 @@ def test_10_3_event_ids_increase_and_recovery_is_idempotent(stores):
     assert [event.event_id for event in stores.runs.list_events("r1", after_event_id=1)] == [2, 3]
 
 
-def test_7_8_turn_is_appended_once_from_a_finished_run(stores):
+def test_8_6_post_finish_events_are_keyed_by_the_store_not_the_caller(stores):
+    lease = started(stores)
+    complete(stores, lease)
+    ids = {stores.runs.append_event("r1", "answer.completed", answer(), dedupe_key=key)
+           for key in (None, "k1", "k2", "answer.completed")}
+    status = {"status": "completed", "state_version": 0}
+    ids_status = {stores.runs.append_event("r1", "run.status", status, dedupe_key=key) for key in (None, "x", "y")}
+    events = stores.runs.list_events("r1")
+    assert len(ids) == 1 and len(ids_status) == 1 and len(events) == 2
+    assert {event.dedupe_key for event in events} == {"final:answer.completed", "final:run.status"}
+
+
+@pytest.mark.parametrize("event, data", [
+    ("run.status", {"status": "completed", "state_version": 0, "extra": "late"}),  # more than the final result
+    ("run.status", {"status": "completed", "state_version": 7}),  # not the finalized ledger version
+    ("run.status", {"status": "failed", "state_version": 0}),
+    ("answer.completed", answer() | {"body": "rewritten"}),
+    ("run.action", {"action_id": "late"}),  # a late work result
+    ("run.coverage", {"requirement_id": "q1"}),
+])
+def test_8_6_finished_run_takes_only_its_finalized_result(stores, event, data):
+    lease = started(stores)
+    complete(stores, lease)
+    assert code(stores.runs.append_event, "r1", event, data, None, "recovery") == "INVALID_REQUEST"
+    assert stores.runs.list_events("r1") == []
+
+
+def test_8_6_run_without_answer_has_no_completion_event(stores):
+    lease = started(stores)
+    stores.runs.finish_run("r1", RunStatus.FAILED, StopReason.INTERNAL_ERROR, None, 0, lease.fencing_token)
+    assert code(stores.runs.append_event, "r1", "answer.completed", {}, None) == "INVALID_REQUEST"
+    assert stores.runs.append_event("r1", "run.status", {"status": "failed", "state_version": 0}) == 1
+
+
+def finished_ledger() -> dict:
+    condition = {"condition_id": "c1", "kind": "period", "value": "2024", "origin": "user_explicit",
+                 "confirmed": True}
+    ref = {"document_id": "d1", "generation": 1, "element_id": "e1"}
+    goal = {"goal_id": "g1", "conditions": [condition],
+            "outputs": [{"key": "target", "values": [], "element_refs": [ref, ref], "entity_ids": ["n1"],
+                         "evidence_ids": [], "document_ids": ["d1"]}]}
+    sub = {"goal_id": "g2", "conditions": [condition], "outputs": [{"key": "x", "values": [], "element_refs": [],
+                                                                     "entity_ids": ["n1", "n2"]}]}
+    return ledger(version=1) | {"goals": [goal, sub]}
+
+
+def test_7_8_turn_is_built_from_the_finished_run(stores):
     stores.conversations.create_conversation("cv1", USER)
     lease = started(stores, conversation_id="cv1")
-    turn = {"run_id": "r1", "question": "q", "answer_status": "answered",
-            "focus": {"entity_ids": [], "element_refs": [], "conditions": []}, "clarifications": [], "citations": []}
-    assert code(stores.conversations.append_turn, "cv1", turn) == "INVALID_REQUEST"  # run not finished
-    complete(stores, lease)
-    stores.conversations.append_turn("cv1", turn, lease.fencing_token)
-    state = stores.conversations.append_turn("cv1", turn)  # recovery retry
-    assert state.turns == [turn] and state.owner == USER
-    assert code(stores.conversations.append_turn, "cv1", turn | {"answer_status": None}) == "INVALID_REQUEST"
+    assert code(stores.conversations.append_turn, "cv1", "r1") == "INVALID_REQUEST"  # run not finished
+    stores.runs.save_ledger("r1", finished_ledger(), 0, lease.fencing_token)
+    citation = {"citation_id": "ct1", "number": 1, "evidence_ref": {}, "display": {}, "region_image_available": False}
+    clarification = {"goal_id": "g1", "question": "which year?", "candidates": []}
+    stored = answer() | {"citations": [citation], "clarifications": [clarification], "answer_status": "ambiguous"}
+    stores.runs.finish_run("r1", RunStatus.COMPLETED, StopReason.GOALS_RESOLVED, stored, 1, lease.fencing_token)
+    assert code(stores.conversations.append_turn, "cv1", "r1", lease.fencing_token + 1) == "STALE_WORKER"
+    stores.conversations.append_turn("cv1", "r1", lease.fencing_token)
+    state = stores.conversations.append_turn("cv1", "r1")  # recovery retry adds nothing
+    goal = finished_ledger()["goals"][0]
+    assert state.owner == USER and state.turns == [{
+        "run_id": "r1", "question": "q", "answer_status": "ambiguous",
+        "focus": {"entity_ids": ["n1", "n2"], "element_refs": goal["outputs"][0]["element_refs"][:1],
+                  "conditions": goal["conditions"]},
+        "clarifications": [clarification], "citations": ["ct1"]}]
     stores.conversations.create_conversation("cv2", USER)
-    assert code(stores.conversations.append_turn, "cv2", turn | {"question": "other"}) == "INVALID_REQUEST"
+    assert code(stores.conversations.append_turn, "cv2", "r1") == "INVALID_REQUEST"  # another conversation's run
+    assert code(stores.conversations.append_turn, "cv1", "missing") == "RUN_NOT_FOUND"
+    assert stores.conversations.get_state("cv2").turns == []
     assert stores.conversations.get_state("missing") is None
+
+
+def test_7_8_run_without_answer_gets_a_turn_with_null_status(stores):
+    stores.conversations.create_conversation("cv1", USER)
+    lease = started(stores, conversation_id="cv1")
+    stores.runs.finish_run("r1", RunStatus.CANCELLED, StopReason.CANCELLED, None, 0, lease.fencing_token)
+    turn = stores.conversations.append_turn("cv1", "r1").turns[0]
+    assert turn["answer_status"] is None and turn["citations"] == [] and turn["question"] == "q"

@@ -1,4 +1,6 @@
 """PostgreSQL SecurityStore (schema `security`; reads `documents.documents.deleted_at`)."""
+from typing import Any
+
 from indexer.contract.common import DocumentId, SecurityAssessmentId
 from indexer.contract.documents import Document
 from indexer.contract.ingestion import (
@@ -14,6 +16,7 @@ from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
 from indexer.store.lease import LeaseTable, PostgresLeases
 from indexer.store.security.interface import (
+    LIST_PENDING,
     apply_decision,
     assessed,
     assessment_target_key,
@@ -40,14 +43,14 @@ def read_state(db: Database, conn, document_id: str, *, lock: str = "") -> Docum
 
 
 def write_state(db: Database, conn, document_id: str, state: DocumentSecurityState, *, insert: bool = False) -> None:
-    values = (state.classification and state.classification.value,
-              jsonb(state.assessment_coverage.to_contract()), state.assessment_state, state.latest_assessment_id,
-              state.approval_state.value, jsonb(list(state.approval_basis_assessment_ids)), state.state_version,
-              state.updated_at, document_id)
+    data = state.model_dump(mode="json")
+    values = (data["classification"], jsonb(state.assessment_coverage.to_contract()), data["assessment_state"],
+              data["latest_assessment_id"], data["approval_state"], jsonb(data["approval_basis_assessment_ids"]),
+              state.state_version, state.updated_at, document_id)
     if insert:
         db.run(conn, """INSERT INTO {security}.states (classification, assessment_coverage, assessment_state,
             latest_assessment_id, approval_state, approval_basis_assessment_ids, state_version, updated_at,
-            document_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""", values)
+            document_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (document_id) DO NOTHING""", values)
     else:
         db.run(conn, """UPDATE {security}.states SET classification = %s, assessment_coverage = %s,
             assessment_state = %s, latest_assessment_id = %s, approval_state = %s,
@@ -76,12 +79,9 @@ class PostgresSecurityStore:
     def create_initial_state(self, document_id: DocumentId) -> DocumentSecurityState:
         with self._db.transaction() as conn:
             self._deleted_at(conn, document_id)
-            existing = read_state(self._db, conn, document_id)
-            if existing is not None:
-                return existing
-            state = initial_state(self._clock())
-            write_state(self._db, conn, document_id, state, insert=True)
-            return state
+            # Insert-or-keep: a concurrent registration of the same document finds the row and returns it.
+            write_state(self._db, conn, document_id, initial_state(self._clock()), insert=True)
+            return read_state(self._db, conn, document_id)
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
                           next_state: DocumentSecurityState, fencing_token: int | None = None
@@ -94,7 +94,8 @@ class PostgresSecurityStore:
             if check_assessment_write(
                     assessment, self._assessment(conn, assessment.assessment_id), state, deleted_at,
                     expected_state_version, next_state, fencing_token,
-                    lambda token: self.assessment_leases.verify(conn, (document_id, target_key), token)):
+                    lambda token: self.assessment_leases.verify(conn, (document_id, target_key), token),
+                    lambda: self.assessment_leases.current((document_id, target_key)) is not None):
                 return state
             self._db.run(conn, """INSERT INTO {security}.assessments (assessment_id, document_id, target_key,
                 execution_status, classification, record, assessed_at) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
@@ -160,13 +161,14 @@ class PostgresSecurityStore:
                         if row["approved"]}
             return assessed(candidates, approved)
 
-    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100
-                     ) -> Page[Document]:
+    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                     conditions: Any) -> Page[Document]:
         from indexer.store.documents.postgres import PostgresDocumentStore
 
         documents = PostgresDocumentStore(self._db, clock=self._clock)
         return documents.list_documents(lambda document: document.security.approval_state == "pending"
-                                        and access(document), cursor, limit)
+                                        and access(document), cursor, limit, conditions=conditions,
+                                        operation=LIST_PENDING)
 
     def get_settings(self) -> SecurityAssessmentSettings | None:
         with self._db.transaction() as conn:

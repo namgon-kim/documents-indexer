@@ -67,3 +67,40 @@ class ParserProfiles:
         atomic_json(self.path, profiles)
         if self.active_id() == profile_id:
             self.set_active(None)
+
+
+ENVIRONMENT_PROFILE_ID = "environment"
+
+
+def _connection(row):
+    return row.get("parser_provider"), row.get("parser_base_url")
+
+
+def applied_profile_id(sources, active_id, current):
+    """The profile whose connection and credential the running parser uses, or None when none matches.
+
+    `sources` maps profile ids (and `environment`) to stored parser fields; `current` holds the applied fields.
+    """
+    row = sources.get(active_id) if active_id is not None else None
+    if row is None or _connection(row) != _connection(current):
+        return None
+    return active_id if row.get("parser_api_key", "") == current.get("parser_api_key", "") else None
+
+
+def resolve_credential(sources, provider, base_url, profile_id, current=None):
+    """Credential of a saved parser connection, looked up by the profile id recorded in the job snapshot.
+
+    Snapshots without a profile id (saved before it was recorded) may use a credential only when every
+    connection with the same provider and URL has the same one; otherwise the choice would be arbitrary and
+    could send another profile's credential, so a `ValueError` asks for a new parse instead.
+    """
+    if profile_id is not None:
+        row = sources.get(profile_id)
+        if row is None or _connection(row) != (provider, base_url):
+            raise ValueError("이전 작업의 파서 연결을 찾을 수 없습니다. 원래 파서를 다시 등록하거나 새로 파싱해 주세요")
+        return row.get("parser_api_key", "")
+    rows = [*sources.values(), *([current] if current else [])]
+    keys = {row.get("parser_api_key", "") for row in rows if _connection(row) == (provider, base_url)}
+    if len(keys) > 1:
+        raise ValueError("이전 작업에 쓴 파서 연결을 하나로 정할 수 없습니다. 원래 파서를 선택하거나 새로 파싱해 주세요")
+    return next(iter(keys), "")

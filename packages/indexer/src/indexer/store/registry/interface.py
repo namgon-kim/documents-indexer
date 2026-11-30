@@ -5,10 +5,11 @@
   changes. `enabled`, `availability` and the provider's `display_name` are current values, not versions.
 - Only `credential_ref` is stored. Credentials themselves never reach this store (unknown input keys such as
   an API key are dropped by the contract model).
-- Task defaults are replaced by compare-and-swap on the `updated_at` the caller read.
+- Task defaults are created (`expected_updated_at = None`) or replaced by compare-and-swap on the
+  `updated_at` the caller read; each replacement moves `updated_at` forward.
 - Model validation (adapter registration, capability checks, policy) is `model_registry`'s job (plan F-06).
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Protocol
 
 from indexer.contract.common import ModelId, ProviderId
@@ -69,6 +70,13 @@ def check_task_default(current: TaskModelDefault | None, expected_updated_at: da
     for model_id in (default.model_id, *default.fallback_model_ids):
         if model_id not in known_models:
             raise store_error("MODEL_NOT_FOUND", "task default refers to an unregistered model")
+
+
+def next_updated_at(current: TaskModelDefault | None, now: datetime) -> datetime:
+    """`updated_at` is the compare-and-swap version of a task default, so a replacement always moves it."""
+    if current is None or now > current.updated_at:
+        return now
+    return current.updated_at + timedelta(microseconds=1)
 
 
 class ModelRegistryStore(Protocol):

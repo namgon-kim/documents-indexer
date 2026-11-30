@@ -18,6 +18,7 @@ from indexer.store.errors import store_error
 from indexer.store.lease import MemoryLeases
 from indexer.store.runs.interface import (
     RunEvent,
+    build_turn,
     check_finish,
     check_ledger,
     check_live_event,
@@ -28,6 +29,7 @@ from indexer.store.runs.interface import (
     require_open,
     require_run,
     same_event,
+    same_new_run,
 )
 
 RUNS = "runs.runs"
@@ -74,7 +76,7 @@ class MemoryRunStore:
     def create_run(self, run: Run) -> Run:
         with self._db.transaction():
             row = self._row(run.run_id)
-            if not same_or_conflict(row and row.run, run, "run"):
+            if not same_new_run(row and row.run, run):
                 check_new_run(run)
                 self._db.table(RUNS)[run.run_id] = _Row(run)
                 self.leases.ensure((run.run_id,))
@@ -177,13 +179,13 @@ class MemoryRunStore:
             row = self._row(run_id)
             require_run(row and row.run)
             events = [item for key, item in self._db.table(EVENTS).items() if key[0] == run_id]
+            if fencing_token is None:
+                dedupe_key = check_recovery_event(row.run, row.answer, row.ledger_state_version, event, data)
             existing = next((item for item in events if dedupe_key and item.dedupe_key == dedupe_key), None)
             known = same_event(existing, event, data)
             if known is not None:
                 return known
-            if fencing_token is None:
-                check_recovery_event(row.run, row.answer, event, data, dedupe_key)
-            else:
+            if fencing_token is not None:
                 self._writable(run_id, fencing_token)
                 check_live_event(event)
             event_id = max((item.event_id for item in events), default=0) + 1
@@ -198,10 +200,9 @@ class MemoryRunStore:
             return sorted(events, key=lambda item: item.event_id)
 
     # used by the conversation store (same `runs` schema)
-    def _finished(self, run_id: RunId) -> tuple[Run | None, dict | None, int]:
-        row = self._row(run_id)
+    def _finished(self, run_id: RunId) -> tuple[_Row | None, int]:
         state = self.leases.current((run_id,))
-        return (row.run if row else None, row.answer if row else None, state.fencing_token if state else 0)
+        return self._row(run_id), state.fencing_token if state else 0
 
 
 class MemoryConversationStore:
@@ -222,18 +223,18 @@ class MemoryConversationStore:
                 self._db.table(CONVERSATIONS)[conversation_id] = owner
             return self._state(conversation_id)
 
-    def append_turn(self, conversation_id: ConversationId, turn: dict, fencing_token: int | None = None
+    def append_turn(self, conversation_id: ConversationId, run_id: RunId, fencing_token: int | None = None
                     ) -> ConversationState:
         with self._db.transaction():
             if conversation_id not in self._db.table(CONVERSATIONS):
                 raise store_error("RESOURCE_NOT_FOUND", "conversation does not exist")
+            row, token = self._runs._finished(run_id)
+            run = check_turn(row and row.run, conversation_id, fencing_token, token)
+            turn = build_turn(run, row.answer, row.ledger)
             turns = self._db.table(TURNS).get(conversation_id, ())
-            existing = next((item for all_turns in self._db.table(TURNS).values() for item in all_turns
-                             if item.get("run_id") == turn.get("run_id")), None)
+            existing = next((item for item in turns if item.get("run_id") == run_id), None)
             if not same_or_conflict(existing, turn, "conversation turn"):
-                run, answer, token = self._runs._finished(turn.get("run_id"))
-                check_turn(run, answer, conversation_id, turn, fencing_token, token)
-                self._db.table(TURNS)[conversation_id] = (*turns, _copy(turn))
+                self._db.table(TURNS)[conversation_id] = (*turns, turn)
             return self._state(conversation_id)
 
     def get_state(self, conversation_id: ConversationId) -> ConversationState | None:

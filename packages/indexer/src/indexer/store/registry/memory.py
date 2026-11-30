@@ -13,6 +13,7 @@ from indexer.store.registry.interface import (
     matches,
     next_model,
     next_provider,
+    next_updated_at,
 )
 
 PROVIDERS = "registry.provider_versions"  # (provider_id, connection_version) → ModelProvider
@@ -77,8 +78,8 @@ class MemoryModelRegistryStore:
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault:
         with self._db.transaction():
-            check_task_default(self._db.table(TASK_DEFAULTS).get(default.task_type), expected_updated_at,
-                               set(self._db.table(CURRENT_MODELS)), default)
-            stored = default.model_copy(update={"updated_at": self._clock()})
+            current = self._db.table(TASK_DEFAULTS).get(default.task_type)
+            check_task_default(current, expected_updated_at, set(self._db.table(CURRENT_MODELS)), default)
+            stored = default.model_copy(update={"updated_at": next_updated_at(current, self._clock())})
             self._db.table(TASK_DEFAULTS)[default.task_type] = stored
             return stored

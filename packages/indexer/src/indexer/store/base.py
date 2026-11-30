@@ -5,6 +5,9 @@
 - Access: stores never judge access. List operations take an `AccessPredicate` built by `indexer.access`
   from the request's `AccessFilter` (contract 4.9, plan F-05) and only apply it.
 - Idempotent records: writing the same id twice with the same content is a no-op (`same_or_conflict`).
+  PostgreSQL creation inserts with `ON CONFLICT DO NOTHING` and then compares the stored row, so two first
+  inserts racing on a missing row end as one record or a conflict; updates compare a version in the `WHERE`.
+- List cursors are bound to the operation and the caller's conditions (`cursor_binding`, contract 1.9).
 """
 import base64
 import json
@@ -14,7 +17,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
-from indexer.contract.base import ContractModel
+from indexer.contract.base import ContractModel, canonical_hash
 from indexer.contract.documents import Document
 from indexer.store.errors import store_error
 
@@ -57,19 +60,28 @@ def same_or_conflict(existing: Any, candidate: Any, what: str) -> bool:
     raise store_error("INVALID_REQUEST", f"{what} already exists with different content")
 
 
-def encode_cursor(after: str) -> str:
-    return base64.urlsafe_b64encode(json.dumps({"after": after}).encode()).decode()
+def cursor_binding(operation: str, conditions: Any) -> str:
+    """Fingerprint of what a list cursor was issued for (contract 1.9): the list operation and the caller's
+    conditions (filters, the requester's access fingerprint, the snapshot id when the list reads one)."""
+    return canonical_hash({"operation": operation, "conditions": conditions})
 
 
-def decode_cursor(cursor: str | None) -> str | None:
+def encode_cursor(after: str, binding: str) -> str:
+    return base64.urlsafe_b64encode(json.dumps({"after": after, "binding": binding}).encode()).decode()
+
+
+def decode_cursor(cursor: str | None, binding: str) -> str | None:
+    """The position after which the next page starts. `CURSOR_INVALID` for a malformed cursor or one issued
+    for another operation, condition, requester or snapshot."""
     if cursor is None:
         return None
     try:
-        value = json.loads(base64.urlsafe_b64decode(cursor.encode()))["after"]
+        data = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+        value, issued_for = data["after"], data["binding"]
     except (ValueError, KeyError, TypeError) as error:
-        raise store_error("INVALID_REQUEST", "cursor is invalid") from error
-    if not isinstance(value, str):
-        raise store_error("INVALID_REQUEST", "cursor is invalid")
+        raise store_error("CURSOR_INVALID", "cursor is invalid") from error
+    if not isinstance(value, str) or issued_for != binding:
+        raise store_error("CURSOR_INVALID", "cursor was issued for other conditions")
     return value
 
 

@@ -13,6 +13,9 @@ class ParserConfig:
     mode: str = ""
     options: dict[str, str] = field(default_factory=dict)
     sync_timeout: int = 900
+    # Named parser connection the credential came from (`parser_profiles`; "environment" for the server's own
+    # settings). Not secret; stored in job snapshots so reprocessing resolves the same credential.
+    profile_id: str | None = None
 
 
 def parser_config_snapshot(config: ParserConfig) -> dict[str, Any]:
@@ -22,10 +25,16 @@ def parser_config_snapshot(config: ParserConfig) -> dict[str, Any]:
     return data
 
 
-def restore_parser_config(data: dict[str, Any], credential_for: Callable[[str, str], str]) -> ParserConfig:
-    """Rebuild a saved parser config; the credential comes from current settings, never the snapshot."""
+def restore_parser_config(data: dict[str, Any], credential_for: Callable[[str, str, str | None], str]
+                          ) -> ParserConfig:
+    """Rebuild a saved parser config; the credential comes from current settings, never the snapshot.
+
+    `credential_for(provider, base_url, profile_id)` gets the snapshot's profile id (None for snapshots saved
+    before profile ids were recorded) and raises `ValueError` when it cannot tell which credential applies.
+    """
     values = {key: value for key, value in data.items() if key != "api_key"}
-    return ParserConfig(**values, api_key=credential_for(values["provider"], values["base_url"]) or "")
+    profile_id = values.get("profile_id")
+    return ParserConfig(**values, api_key=credential_for(values["provider"], values["base_url"], profile_id) or "")
 
 
 @dataclass(frozen=True)

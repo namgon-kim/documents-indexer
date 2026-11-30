@@ -7,7 +7,13 @@ from indexer.contract.model_registry import ModelProvider, ModelType, Registered
 from indexer.store.base import Clock, utc_now
 from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
-from indexer.store.registry.interface import check_task_default, matches, next_model, next_provider
+from indexer.store.registry.interface import (
+    check_task_default,
+    matches,
+    next_model,
+    next_provider,
+    next_updated_at,
+)
 
 _PROVIDER = """SELECT p.provider_id, p.display_name, p.enabled, p.updated_at, v.connection_version, v.provider_kind,
     v.base_url, v.credential_ref, v.data_location
@@ -40,26 +46,33 @@ class PostgresModelRegistryStore:
     def put_provider(self, provider: ModelProvider) -> ModelProvider:
         with self._db.transaction() as conn:
             current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
+            if current is None:
+                stored, _ = next_provider(None, provider, self._clock())
+                if self._db.run(conn, """INSERT INTO {registry}.providers (provider_id, current_connection_version,
+                    display_name, enabled, updated_at) VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (provider_id) DO NOTHING""",
+                                (stored.provider_id, stored.connection_version, stored.display_name, stored.enabled,
+                                 stored.updated_at)):
+                    self._insert_provider_version(conn, stored)
+                    return stored
+                # A concurrent first registration won; apply this one as a change of the row it created.
+                current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
             stored, new_version = next_provider(current, provider, self._clock())
             if stored is current:
                 return current
-            if current is None:
-                self._db.run(conn, """INSERT INTO {registry}.providers (provider_id, current_connection_version,
-                    display_name, enabled, updated_at) VALUES (%s, %s, %s, %s, %s)""",
-                             (stored.provider_id, stored.connection_version, stored.display_name, stored.enabled,
-                              stored.updated_at))
-            else:
-                self._db.run(conn, """UPDATE {registry}.providers SET current_connection_version = %s,
-                    display_name = %s, enabled = %s, updated_at = %s WHERE provider_id = %s""",
-                             (stored.connection_version, stored.display_name, stored.enabled, stored.updated_at,
-                              stored.provider_id))
+            self._db.run(conn, """UPDATE {registry}.providers SET current_connection_version = %s,
+                display_name = %s, enabled = %s, updated_at = %s WHERE provider_id = %s""",
+                         (stored.connection_version, stored.display_name, stored.enabled, stored.updated_at,
+                          stored.provider_id))
             if new_version:
-                self._db.run(conn, """INSERT INTO {registry}.provider_versions (provider_id, connection_version,
-                    provider_kind, base_url, credential_ref, data_location, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                             (stored.provider_id, stored.connection_version, stored.provider_kind, stored.base_url,
-                              stored.credential_ref, stored.data_location, stored.updated_at))
+                self._insert_provider_version(conn, stored)
             return stored
+
+    def _insert_provider_version(self, conn, stored: ModelProvider) -> None:
+        self._db.run(conn, """INSERT INTO {registry}.provider_versions (provider_id, connection_version,
+            provider_kind, base_url, credential_ref, data_location, created_at) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                     (stored.provider_id, stored.connection_version, stored.provider_kind, stored.base_url,
+                      stored.credential_ref, stored.data_location, stored.updated_at))
 
     def get_provider(self, provider_id: ProviderId, connection_version: int | None = None) -> ModelProvider | None:
         with self._db.transaction() as conn:
@@ -73,24 +86,32 @@ class PostgresModelRegistryStore:
             if self._current_provider(conn, model.provider_id) is None:
                 raise store_error("PROVIDER_NOT_FOUND", "model refers to an unregistered provider")
             current = self._current_model(conn, model.model_id, "FOR UPDATE OF m")
-            stored, new_version = next_model(current, model)
-            availability = jsonb(stored.availability.to_contract())
             if current is None:
-                self._db.run(conn, """INSERT INTO {registry}.models (model_id, current_version, enabled, availability)
-                    VALUES (%s, %s, %s, %s)""", (stored.model_id, stored.model_version, stored.enabled, availability))
-            else:
-                self._db.run(conn, """UPDATE {registry}.models SET current_version = %s, enabled = %s,
-                    availability = %s WHERE model_id = %s""",
-                             (stored.model_version, stored.enabled, availability, stored.model_id))
+                stored, _ = next_model(None, model)
+                if self._db.run(conn, """INSERT INTO {registry}.models (model_id, current_version, enabled,
+                    availability) VALUES (%s, %s, %s, %s) ON CONFLICT (model_id) DO NOTHING""",
+                                (stored.model_id, stored.model_version, stored.enabled,
+                                 jsonb(stored.availability.to_contract()))):
+                    self._insert_model_version(conn, stored)
+                    return stored
+                # A concurrent first registration won; apply this one as a change of the row it created.
+                current = self._current_model(conn, model.model_id, "FOR UPDATE OF m")
+            stored, new_version = next_model(current, model)
+            self._db.run(conn, """UPDATE {registry}.models SET current_version = %s, enabled = %s,
+                availability = %s WHERE model_id = %s""",
+                         (stored.model_version, stored.enabled, jsonb(stored.availability.to_contract()),
+                          stored.model_id))
             if new_version:
-                self._db.run(conn, """INSERT INTO {registry}.model_versions (model_id, model_version, provider_id,
-                    model_type, provider_model_name, display_name, settings, capabilities, settings_hash, created_at)
-                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                             (stored.model_id, stored.model_version, stored.provider_id, stored.model_type.value,
-                              stored.provider_model_name, stored.display_name, jsonb(stored.settings),
-                              jsonb([item.value for item in stored.capabilities]), stored.settings_hash,
-                              self._clock()))
+                self._insert_model_version(conn, stored)
             return stored
+
+    def _insert_model_version(self, conn, stored: RegisteredModel) -> None:
+        self._db.run(conn, """INSERT INTO {registry}.model_versions (model_id, model_version, provider_id,
+            model_type, provider_model_name, display_name, settings, capabilities, settings_hash, created_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                     (stored.model_id, stored.model_version, stored.provider_id, stored.model_type.value,
+                      stored.provider_model_name, stored.display_name, jsonb(stored.settings),
+                      jsonb([item.value for item in stored.capabilities]), stored.settings_hash, self._clock()))
 
     def get_model(self, model_ref: ModelRef | ModelId) -> RegisteredModel | None:
         with self._db.transaction() as conn:
@@ -112,19 +133,27 @@ class PostgresModelRegistryStore:
 
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault:
+        """Create when `expected_updated_at` is None, else replace the row the caller read. The condition is
+        in the write itself, so of two writers with the same expectation exactly one succeeds."""
         with self._db.transaction() as conn:
-            row = self._db.one(conn, "SELECT * FROM {registry}.task_defaults WHERE task_type = %s FOR UPDATE",
+            row = self._db.one(conn, "SELECT * FROM {registry}.task_defaults WHERE task_type = %s",
                                (default.task_type.value,))
             ids = [default.model_id, *default.fallback_model_ids]
             known = {item["model_id"] for item in self._db.all(
-                conn, "SELECT model_id FROM {registry}.models WHERE model_id = ANY(%s)", (ids,))}
-            check_task_default(row and TaskModelDefault.model_validate(row), expected_updated_at, known, default)
-            stored = default.model_copy(update={"updated_at": self._clock()})
-            self._db.run(conn, """INSERT INTO {registry}.task_defaults (task_type, model_id, fallback_model_ids,
-                updated_by, updated_at) VALUES (%s, %s, %s, %s, %s)
-                ON CONFLICT (task_type) DO UPDATE SET model_id = EXCLUDED.model_id,
-                fallback_model_ids = EXCLUDED.fallback_model_ids, updated_by = EXCLUDED.updated_by,
-                updated_at = EXCLUDED.updated_at""",
-                         (stored.task_type.value, stored.model_id, jsonb(list(stored.fallback_model_ids)),
-                          jsonb(stored.updated_by.to_contract()), stored.updated_at))
+                conn, "SELECT model_id FROM {registry}.models WHERE model_id = ANY(%s) FOR SHARE", (ids,))}
+            current = row and TaskModelDefault.model_validate(row)
+            check_task_default(current, expected_updated_at, known, default)
+            stored = default.model_copy(update={"updated_at": next_updated_at(current, self._clock())})
+            values = (stored.model_id, jsonb(list(stored.fallback_model_ids)), jsonb(stored.updated_by.to_contract()),
+                      stored.updated_at, stored.task_type.value)
+            if expected_updated_at is None:
+                written = self._db.run(conn, """INSERT INTO {registry}.task_defaults (model_id, fallback_model_ids,
+                    updated_by, updated_at, task_type) VALUES (%s, %s, %s, %s, %s)
+                    ON CONFLICT (task_type) DO NOTHING""", values)
+            else:
+                written = self._db.run(conn, """UPDATE {registry}.task_defaults SET model_id = %s,
+                    fallback_model_ids = %s, updated_by = %s, updated_at = %s
+                    WHERE task_type = %s AND updated_at = %s""", (*values, expected_updated_at))
+            if not written:
+                raise store_error("STATE_VERSION_MISMATCH", "task default changed; read it again")
             return stored

@@ -1,6 +1,7 @@
 """In-memory DocumentStore."""
 from dataclasses import dataclass, replace
 from datetime import datetime
+from typing import Any
 
 from indexer.contract.common import Actor, DocumentId
 from indexer.contract.documents import Document
@@ -9,13 +10,20 @@ from indexer.store.base import (
     AccessPredicate,
     Clock,
     MemoryDatabase,
+    cursor_binding,
     decode_cursor,
     encode_cursor,
     ensure_not_deleted,
     same_or_conflict,
     utc_now,
 )
-from indexer.store.documents.interface import DocumentMeta, DocumentRecord, normalize_tags, to_document
+from indexer.store.documents.interface import (
+    LIST_DOCUMENTS,
+    DocumentMeta,
+    DocumentRecord,
+    normalize_tags,
+    to_document,
+)
 from indexer.store.errors import store_error
 
 DOCUMENTS = "documents.documents"
@@ -55,9 +63,10 @@ class MemoryDocumentStore:
             row = self._db.table(DOCUMENTS).get(document_id)
             return self._record(row) if row else None
 
-    def list_documents(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100
-                       ) -> Page[Document]:
-        after = decode_cursor(cursor)
+    def list_documents(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                       conditions: Any, operation: str = LIST_DOCUMENTS) -> Page[Document]:
+        binding = cursor_binding(operation, conditions)
+        after = decode_cursor(cursor, binding)
         with self._db.transaction():
             items: list[Document] = []
             for document_id in sorted(self._db.table(DOCUMENTS)):
@@ -69,7 +78,7 @@ class MemoryDocumentStore:
                     continue
                 if len(items) == limit:
                     return Page(items=items, continuation=Continuation(
-                        has_more=True, next_cursor=encode_cursor(items[-1].document_id)), total_count=None)
+                        has_more=True, next_cursor=encode_cursor(items[-1].document_id, binding)), total_count=None)
                 items.append(document)
             return Page(items=items, continuation=Continuation(has_more=False, next_cursor=None), total_count=None)
 

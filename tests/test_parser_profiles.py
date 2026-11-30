@@ -1,6 +1,7 @@
 import json
 import stat
 
+import pytest
 from fastapi.testclient import TestClient
 from indexer.config import Config
 
@@ -33,6 +34,32 @@ def test_parser_profiles_save_select_edit_and_keep_secrets(tmp_path):
         assert client.app.state.ingestion.parser.config.api_key == "existing-key"
         assert client.delete("/v1/parser-profiles/paddle").status_code == 200
     assert stat.S_IMODE((tmp_path / "parser-profiles.json").stat().st_mode) == 0o600
+
+
+def test_reprocessing_uses_the_credential_of_the_profile_that_ran_the_job(tmp_path):
+    from indexer.parsing.contracts import parser_config_snapshot
+    config = Config(tmp_path, access_key="example", parser_provider="upstage", parser_api_key="env-key")
+    with TestClient(create_app(config), base_url="https://testserver") as client:
+        login = client.post("/v1/auth/login", json={"access_key": "example"}, headers={"Origin": "https://testserver"})
+        client.headers.update({"Origin": "https://testserver", "X-CSRF-Token": login.json()["csrf_token"]})
+        same = {"parser_provider": "upstage", "parser_base_url": "https://parser.test/v1"}
+        assert client.put("/v1/parser-profiles/a", json={"name": "A", **same, "parser_api_key": "key-a"}).status_code == 200
+        assert client.put("/v1/parser-profiles/b", json={"name": "B", **same, "parser_api_key": "key-b"}).status_code == 200
+        assert client.post("/v1/parser-profiles/a/activate", json={}).status_code == 200
+        parser_config = client.app.state.ingestion.parser.config
+        assert parser_config.profile_id == "a"
+        snapshot = parser_config_snapshot(parser_config)
+        assert snapshot["profile_id"] == "a" and "key-a" not in json.dumps(snapshot)
+        assert client.post("/v1/parser-profiles/b/activate", json={}).status_code == 200
+        factory = client.app.state.ingestion.parser_factory
+        assert client.app.state.ingestion.parser.config.api_key == "key-b"
+        assert factory({"config": snapshot}).config.api_key == "key-a"
+        legacy = {key: value for key, value in snapshot.items() if key != "profile_id"}
+        with pytest.raises(ValueError):  # two credentials for the same connection: do not guess
+            factory({"config": legacy})
+        assert client.delete("/v1/parser-profiles/a").status_code == 200
+        with pytest.raises(ValueError):  # the job's profile is gone: never fall back to profile b
+            factory({"config": snapshot})
 
 
 def test_parser_profiles_require_session(tmp_path):
@@ -97,7 +124,8 @@ def test_queued_and_resumed_jobs_keep_original_parser(tmp_path):
             return ParseResult(self.config.provider, [row], {"elements": [row]})
     keys = {("upstage", "https://old.test/v1"): "old-secret"}
     def factory(snapshot):
-        return Parser(restore_parser_config(snapshot["config"], lambda provider, url: keys.get((provider, url), "")))
+        return Parser(restore_parser_config(snapshot["config"],
+                                            lambda provider, url, profile_id: keys.get((provider, url), "")))
     source = tmp_path / "source.pdf"
     writer = PdfWriter()
     writer.add_blank_page(width=100, height=100)

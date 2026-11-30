@@ -8,7 +8,7 @@ document content stays in the legacy `artifact_store` during 1-A.
 import unicodedata
 from dataclasses import dataclass
 from datetime import date, datetime
-from typing import Protocol
+from typing import Any, Protocol
 
 from pydantic import model_validator
 
@@ -89,6 +89,9 @@ def normalize_tags(tags: list[str]) -> list[str]:
     return result
 
 
+LIST_DOCUMENTS = "documents.list_documents"
+
+
 class DocumentStore(Protocol):
     def create_document(self, meta: DocumentMeta) -> None:
         """Creation operation (plan F-03). Use `store.registration.register_document`, which also creates
@@ -97,9 +100,12 @@ class DocumentStore(Protocol):
     def get_document(self, document_id: DocumentId) -> DocumentRecord | None:
         """Deleted documents are returned with `deleted_at` set; callers judge access with `indexer.access`."""
 
-    def list_documents(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100
-                       ) -> Page[Document]:
-        """Non-deleted documents that `access` accepts, in `document_id` order. `total_count` is null."""
+    def list_documents(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                       conditions: Any) -> Page[Document]:
+        """Non-deleted documents that `access` accepts, in `document_id` order. `total_count` is null.
+
+        `conditions` is what `access` was built from (the `AccessFilter` or the requester's
+        `access_fingerprint`, plus any filter); the cursor is bound to it (`CURSOR_INVALID`, contract 1.9)."""
 
     def set_tags(self, document_id: DocumentId, tags: list[str], actor: Actor) -> DocumentRecord: ...
 

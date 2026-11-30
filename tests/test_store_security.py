@@ -79,13 +79,41 @@ def test_f04_expired_assessment_lease_rejects_late_write(registered):
     record(registered, recorded, token=late.fencing_token)
 
 
-def test_4_5_worker_assessment_needs_token_and_query_assessment_does_not(registered):
+def test_4_5_worker_assessment_needs_token_and_unleased_query_assessment_does_not(registered):
     with pytest.raises(StoreError) as caught:
         state = registered.security.get_state("d1")
         registered.security.record_assessment(assessment("a1"), 1, derived(state, assessment("a1"), "pending"))
     assert caught.value.code == "INVALID_REQUEST"
-    state = record(registered, assessment("q1", trigger="query"))
+    state = record(registered, assessment("q1", trigger="query"))  # no lease was taken for this target
     assert state.latest_assessment_id == "q1"
+
+
+@pytest.mark.parametrize("trigger", ["query", "direct_read"])
+def test_4_5_leased_query_time_assessment_cannot_skip_the_token(registered, trigger):
+    recorded = assessment("q1", trigger=trigger)
+    _, lease = lease_for(registered, recorded)
+    with pytest.raises(StoreError) as caught:
+        record(registered, recorded)  # token omitted although the target is leased
+    assert caught.value.code == "STALE_WORKER"
+    with pytest.raises(StoreError) as caught:
+        record(registered, recorded, token=lease.fencing_token + 1)
+    assert caught.value.code == "STALE_WORKER"
+    assert registered.security.get_state("d1").state_version == 1
+    assert record(registered, recorded, token=lease.fencing_token).latest_assessment_id == "q1"
+
+
+def test_f04_expired_query_time_assessor_late_write_is_rejected(registered):
+    recorded = assessment("q1", trigger="query")
+    key, lease = lease_for(registered, recorded)
+    registered.clock.advance(minutes=6)
+    late = registered.security.assessment_leases.acquire(key, "w2", TTL)
+    for token in (lease.fencing_token, None):
+        with pytest.raises(StoreError) as caught:
+            record(registered, recorded, token=token)
+        assert caught.value.code == "STALE_WORKER"
+    assert registered.security.get_assessment("q1") is None
+    assert registered.security.get_state("d1").state_version == 1
+    record(registered, recorded, token=late.fencing_token)
 
 
 def test_4_5_deleted_document_rejects_assessment(registered):
@@ -150,9 +178,9 @@ def test_3_13_failed_or_undetermined_counts_as_assessed_only_after_approval(regi
 def test_3_13_list_pending_applies_access_predicate(registered):
     register_document(registered.db, registered.documents, registered.security, meta("d2"))
     make_pending(registered)
-    page = registered.security.list_pending(lambda document: True)
+    page = registered.security.list_pending(lambda document: True, conditions={"access": "admin"})
     assert [document.document_id for document in page.items] == ["d1"]
-    assert registered.security.list_pending(lambda document: False).items == []
+    assert registered.security.list_pending(lambda document: False, conditions={"access": "user"}).items == []
 
 
 def test_3_13_settings_version_changes_on_every_save(registered):

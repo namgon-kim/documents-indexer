@@ -1,4 +1,6 @@
 """In-memory SecurityStore."""
+from typing import Any
+
 from indexer.contract.common import DocumentId, SecurityAssessmentId
 from indexer.contract.documents import Document
 from indexer.contract.ingestion import (
@@ -13,6 +15,7 @@ from indexer.store.base import AccessPredicate, Clock, MemoryDatabase, utc_now
 from indexer.store.errors import store_error
 from indexer.store.lease import MemoryLeases
 from indexer.store.security.interface import (
+    LIST_PENDING,
     apply_decision,
     assessed,
     assessment_target_key,
@@ -58,7 +61,8 @@ class MemorySecurityStore:
             state = self._db.table(STATES).get(document_id)
             if check_assessment_write(assessment, self._db.table(ASSESSMENTS).get(assessment.assessment_id), state,
                                       self._deleted_at(document_id), expected_state_version, next_state,
-                                      fencing_token, lambda token: self.assessment_leases.verify(key, token)):
+                                      fencing_token, lambda token: self.assessment_leases.verify(key, token),
+                                      lambda: self.assessment_leases.current(key) is not None):
                 return state
             self._db.table(ASSESSMENTS)[assessment.assessment_id] = assessment
             new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),
@@ -101,13 +105,14 @@ class MemorySecurityStore:
                         if decision.decision == "approved" for assessment_id in decision.assessment_ids}
             return assessed(candidates, approved)
 
-    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100
-                     ) -> Page[Document]:
+    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                     conditions: Any) -> Page[Document]:
         from indexer.store.documents.memory import MemoryDocumentStore
 
         documents = MemoryDocumentStore(self._db, clock=self._clock)
         return documents.list_documents(lambda document: document.security.approval_state == "pending"
-                                        and access(document), cursor, limit)
+                                        and access(document), cursor, limit, conditions=conditions,
+                                        operation=LIST_PENDING)
 
     def get_settings(self) -> SecurityAssessmentSettings | None:
         with self._db.transaction():
