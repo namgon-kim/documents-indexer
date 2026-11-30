@@ -26,6 +26,7 @@ from indexer.store.runs.interface import (
     check_recovery_event,
     check_status_change,
     check_turn,
+    matches_finalized,
     require_open,
     require_run,
     same_event,
@@ -223,14 +224,17 @@ class MemoryConversationStore:
                 self._db.table(CONVERSATIONS)[conversation_id] = owner
             return self._state(conversation_id)
 
-    def append_turn(self, conversation_id: ConversationId, run_id: RunId, fencing_token: int | None = None
+    def append_turn(self, conversation_id: ConversationId, turn: dict, fencing_token: int | None = None
                     ) -> ConversationState:
         with self._db.transaction():
             if conversation_id not in self._db.table(CONVERSATIONS):
                 raise store_error("RESOURCE_NOT_FOUND", "conversation does not exist")
+            run_id = turn.get("run_id")
             row, token = self._runs._finished(run_id)
             run = check_turn(row and row.run, conversation_id, fencing_token, token)
-            turn = build_turn(run, row.answer, row.ledger)
+            expected = build_turn(run, row.answer, row.ledger)
+            matches_finalized(turn, expected)
+            turn = expected
             turns = self._db.table(TURNS).get(conversation_id, ())
             existing = next((item for item in turns if item.get("run_id") == run_id), None)
             if not same_or_conflict(existing, turn, "conversation turn"):

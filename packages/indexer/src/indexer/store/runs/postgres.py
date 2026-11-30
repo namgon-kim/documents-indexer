@@ -18,6 +18,7 @@ from indexer.store.runs.interface import (
     check_recovery_event,
     check_status_change,
     check_turn,
+    matches_finalized,
     require_open,
     require_run,
     same_event,
@@ -221,15 +222,18 @@ class PostgresConversationStore:
             same_or_conflict(Actor.model_validate(row["owner"]), owner, "conversation")
             return self._state(conn, conversation_id)
 
-    def append_turn(self, conversation_id: ConversationId, run_id: RunId, fencing_token: int | None = None
+    def append_turn(self, conversation_id: ConversationId, turn: dict, fencing_token: int | None = None
                     ) -> ConversationState:
         with self._db.transaction() as conn:
             if self._db.one(conn, "SELECT 1 FROM {runs}.conversations WHERE conversation_id = %s FOR UPDATE",
                             (conversation_id,)) is None:
                 raise store_error("RESOURCE_NOT_FOUND", "conversation does not exist")
+            run_id = turn.get("run_id")
             row = self._runs._row(conn, run_id, lock="FOR SHARE")
             run = check_turn(self._runs._run(row), conversation_id, fencing_token, row["fencing_token"] if row else 0)
-            turn = build_turn(run, row["answer"], row["ledger"])
+            expected = build_turn(run, row["answer"], row["ledger"])
+            matches_finalized(turn, expected)
+            turn = expected
             existing = self._db.one(conn, "SELECT turn FROM {runs}.turns WHERE run_id = %s", (run_id,))
             if not same_or_conflict(existing and existing["turn"], turn, "conversation turn"):
                 self._db.run(conn, """INSERT INTO {runs}.turns (conversation_id, position, run_id, turn, created_at)

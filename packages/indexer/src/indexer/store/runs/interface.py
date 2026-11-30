@@ -1,3 +1,5 @@
+import json
+
 """RunStore and ConversationStore (contract 4.5, 7.8, 8.1, 8.6, 10.3; plan F-09 store part, F-04 Run lease).
 
 The ledger (`EvidenceLedger` 7.7), tool results (`ToolResult` 6.1), the answer (`Answer` 9.1), conversation
@@ -180,6 +182,12 @@ def build_turn(run: Run, answer: dict | None, ledger: dict | None) -> dict:
             "citations": [citation["citation_id"] for citation in answer.get("citations") or []]}
 
 
+def matches_finalized(turn: dict, expected: dict) -> None:
+    """Reject caller content that differs from the finalized run (8.6)."""
+    if json.loads(json.dumps(turn, default=str)) != json.loads(json.dumps(expected, default=str)):
+        raise store_error("INVALID_REQUEST", "turn does not match the finalized run")
+
+
 def check_turn(run: Run | None, conversation_id: ConversationId, fencing_token: int | None,
                finished_token: int) -> Run:
     """Turns are appended from a confirmed (finished) run result, idempotently (8.6)."""
@@ -222,8 +230,8 @@ class RunStore(Protocol):
 class ConversationStore(Protocol):
     def create_conversation(self, conversation_id: ConversationId, owner: Actor) -> ConversationState:
         """Idempotent for the same owner."""
-    def append_turn(self, conversation_id: ConversationId, run_id: RunId, fencing_token: int | None = None
+    def append_turn(self, conversation_id: ConversationId, turn: dict, fencing_token: int | None = None
                     ) -> ConversationState:
-        """Append the finished run's turn (`build_turn`). Contract 4.5 names the argument `turn`; the store
-        builds it from the stored run so a caller cannot add content after the end (8.6)."""
+        """Contract 4.5. `turn` must equal the turn derived from the finished run's stored result
+        (`build_turn`, 8.6); otherwise INVALID_REQUEST. One turn per run; an identical retry adds nothing."""
     def get_state(self, conversation_id: ConversationId) -> ConversationState | None: ...

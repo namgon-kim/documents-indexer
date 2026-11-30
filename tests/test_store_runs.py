@@ -1,3 +1,5 @@
+from indexer.store.runs.interface import build_turn
+
 """Contract 4.5 / 8.6 RunStore and 7.8 ConversationStore with the F-04 Run lease, on memory and PostgreSQL."""
 import threading
 from datetime import timedelta
@@ -220,18 +222,28 @@ def finished_ledger() -> dict:
     return ledger(version=1) | {"goals": [goal, sub]}
 
 
+def turn_of(stores, run_id):
+    """The caller builds the turn from the finished run's stored result (8.6)."""
+    run = stores.runs.get_run(run_id)
+    if run is None:
+        return {"run_id": run_id}
+    return build_turn(run, stores.runs.get_answer(run_id), stores.runs.get_ledger(run_id))
+
+
 def test_7_8_turn_is_built_from_the_finished_run(stores):
     stores.conversations.create_conversation("cv1", USER)
     lease = started(stores, conversation_id="cv1")
-    assert code(stores.conversations.append_turn, "cv1", "r1") == "INVALID_REQUEST"  # run not finished
+    assert code(stores.conversations.append_turn, "cv1", {"run_id": "r1"}) == "INVALID_REQUEST"  # run not finished
     stores.runs.save_ledger("r1", finished_ledger(), 0, lease.fencing_token)
     citation = {"citation_id": "ct1", "number": 1, "evidence_ref": {}, "display": {}, "region_image_available": False}
     clarification = {"goal_id": "g1", "question": "which year?", "candidates": []}
     stored = answer() | {"citations": [citation], "clarifications": [clarification], "answer_status": "ambiguous"}
     stores.runs.finish_run("r1", RunStatus.COMPLETED, StopReason.GOALS_RESOLVED, stored, 1, lease.fencing_token)
-    assert code(stores.conversations.append_turn, "cv1", "r1", lease.fencing_token + 1) == "STALE_WORKER"
-    stores.conversations.append_turn("cv1", "r1", lease.fencing_token)
-    state = stores.conversations.append_turn("cv1", "r1")  # recovery retry adds nothing
+    assert code(stores.conversations.append_turn, "cv1", turn_of(stores, "r1"), lease.fencing_token + 1) == "STALE_WORKER"
+    altered = turn_of(stores, "r1") | {"question": "changed"}
+    assert code(stores.conversations.append_turn, "cv1", altered, lease.fencing_token) == "INVALID_REQUEST"
+    stores.conversations.append_turn("cv1", turn_of(stores, "r1"), lease.fencing_token)
+    state = stores.conversations.append_turn("cv1", turn_of(stores, "r1"))  # recovery retry adds nothing
     goal = finished_ledger()["goals"][0]
     assert state.owner == USER and state.turns == [{
         "run_id": "r1", "question": "q", "answer_status": "ambiguous",
@@ -239,8 +251,8 @@ def test_7_8_turn_is_built_from_the_finished_run(stores):
                   "conditions": goal["conditions"]},
         "clarifications": [clarification], "citations": ["ct1"]}]
     stores.conversations.create_conversation("cv2", USER)
-    assert code(stores.conversations.append_turn, "cv2", "r1") == "INVALID_REQUEST"  # another conversation's run
-    assert code(stores.conversations.append_turn, "cv1", "missing") == "RUN_NOT_FOUND"
+    assert code(stores.conversations.append_turn, "cv2", turn_of(stores, "r1")) == "INVALID_REQUEST"  # another conversation's run
+    assert code(stores.conversations.append_turn, "cv1", turn_of(stores, "missing")) == "RUN_NOT_FOUND"
     assert stores.conversations.get_state("cv2").turns == []
     assert stores.conversations.get_state("missing") is None
 
@@ -249,5 +261,5 @@ def test_7_8_run_without_answer_gets_a_turn_with_null_status(stores):
     stores.conversations.create_conversation("cv1", USER)
     lease = started(stores, conversation_id="cv1")
     stores.runs.finish_run("r1", RunStatus.CANCELLED, StopReason.CANCELLED, None, 0, lease.fencing_token)
-    turn = stores.conversations.append_turn("cv1", "r1").turns[0]
+    turn = stores.conversations.append_turn("cv1", turn_of(stores, "r1")).turns[0]
     assert turn["answer_status"] is None and turn["citations"] == [] and turn["question"] == "q"
