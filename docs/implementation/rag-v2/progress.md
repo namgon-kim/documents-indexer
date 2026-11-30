@@ -28,3 +28,11 @@
 - `scripts/check_contract_types.py`: 계약 표와 코드 모델의 필드·필수 표기 대조. 33개 타입 차이 0건.
 - 테스트: `test_contract_types` 12개 추가. 전체 647 통과, 1 건너뜀.
 - 이후 처리할 점: 저장 기록 읽기용 열거 대체값(0.4, 예: `CoverageGapReason → unknown`) 미구현. `TypedValue.value`는 JSON에서 `value_type`으로 해석해야 함(구현 시 처리). 태그 정규화·업로드 `owner` 필수·`ModelSelection` 수신 범위는 요청 경계(F-05·X-03)에서 검사.
+
+### F-12 테스트 골격
+- `tests/conftest.py`: `pg_dsn`·`pg_conn` 고정 장치. `INDEXER_TEST_DATABASE_URL`(설정값)로 연결하고 테스트마다 임시 스키마를 만든 뒤 지움. 설정값이나 `psycopg`가 없으면 건너뜀. `postgres` 마커 등록. 드라이버 의존성 추가는 F-02.
+- `tests/support/faults.py`: `FaultPlan`(지정 지점에서 지정 횟수 실패 → 작업자 중단·늦은 쓰기·게시 재시도 시험), `FakeClock`(임대 만료·백오프).
+- `tests/support/contract_suite.py`: `implementations(...)`로 같은 계약 테스트를 메모리·PostgreSQL 구현에 모두 실행(F-03).
+- 기존 자산: 의존 방향 테스트(`test_module_dependencies`), 계약 대조(`scripts/check_contract_types.py`).
+- 테스트: `test_test_support`(도우미 자체 검증, PostgreSQL 시험은 설정 시 실행). 전체 650 통과, 3 건너뜀.
+- 다음: 1-A 착수 — F-02 PostgreSQL 클라이언트·마이그레이션(설정값 연결), F-03 저장소 인터페이스.
