@@ -1,0 +1,261 @@
+"""`calculate` (6.8): values come only from ledger evidence, stored `query` results of the same run and literals
+of the question; the code computes in `Decimal` (1.6: `value × scale` once, percentages are ratios).
+
+Operations: `add`/`sum` (all operands), `subtract` (first minus the rest), `difference` (|a − b|), `multiply`,
+`divide` (first divided by the rest), `average`, `min`, `max`, `ratio` (a / b), `percent_change` ((b − a) / a,
+a percent ratio), `round` (one operand, `rounding` required), `convert_unit` (one operand to `target_unit`).
+
+Units (implementation decision, plan A-03): only the same unit at another scale converts; there is no other
+conversion table. Additive operations need one confirmed unit (`UNIT_MISMATCH` otherwise); an `unconfirmed` unit
+or an unconfirmed formula value gives a result whose `unit_state` is `unconfirmed` with a warning, which is never
+a confirmed result. Multiplication and division keep a unit only when it is determined (a dimensionless factor, or
+the same unit divided out); otherwise the result unit is `unconfirmed`.
+"""
+import re
+from dataclasses import dataclass
+from decimal import ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, DivisionByZero, InvalidOperation
+
+from indexer.contract.enums import CheckType
+from indexer.contract.query import QueryResult
+from indexer.contract.tools import (
+    CalculatedOperand,
+    CalculateInput,
+    CalculateOutput,
+    EvidenceSource,
+    Operand,
+    QueryResultSource,
+    ToolOutcome,
+)
+from indexer.contract.values import EvidenceRef, Origin, Provenance, QualityStatus, TypedValue, ValueType
+from indexer.store.model.query import is_blank, key_of
+from indexer.tools.common import Item, RunScope, ToolRun, derived_evidence, fail, performed
+
+NUMERIC = frozenset({ValueType.INTEGER, ValueType.DECIMAL, ValueType.PERCENT, ValueType.CURRENCY,
+                     ValueType.DURATION})
+ADDITIVE = frozenset({"add", "sum", "subtract", "difference", "average", "min", "max", "percent_change", "ratio"})
+_LITERAL = re.compile(r"^\s*([-+]?\d[\d,]*(?:\.\d+)?)\s*(%|[^\d\s%][^\d]*)?\s*$")
+_ROUNDING = {"half_up": ROUND_HALF_UP, "half_even": ROUND_HALF_EVEN, "down": ROUND_DOWN}
+
+
+@dataclass(frozen=True)
+class Number:
+    amount: Decimal  # value × scale
+    unit: str | None
+    unit_state: str  # confirmed | unconfirmed | not_applicable
+    percent: bool
+    unconfirmed_formula: bool
+
+
+def _number(value: TypedValue) -> Number:
+    if value.value_type not in NUMERIC or is_blank(value) or isinstance(value.value, bool):
+        raise fail("OPERAND_SOURCE_INVALID", "an operand is not a number")
+    try:
+        amount = Decimal(str(value.value)) * (value.scale or Decimal(1))
+    except InvalidOperation as error:
+        raise fail("OPERAND_SOURCE_INVALID", "an operand is not a number") from error
+    state = value.unit_state or ("confirmed" if value.unit else "not_applicable")
+    return Number(amount, value.unit, state, value.value_type == ValueType.PERCENT,
+                  value.formula_value_state in ("cached", "not_calculated"))
+
+
+def _same(given: TypedValue | None, found: TypedValue) -> bool:
+    if given is None:
+        return True
+    if given.value_type in NUMERIC and found.value_type in NUMERIC:
+        try:
+            return _number(given).amount == _number(found).amount
+        except Exception:  # noqa: BLE001 - an unreadable given value does not match
+            return False
+    return given.value == found.value and given.raw == found.raw
+
+
+def literal_value(text: str) -> TypedValue:
+    """A number written in the question: `12.5%` is the ratio 0.125; a trailing word is its unit."""
+    match = _LITERAL.match(text)
+    if not match:
+        raise fail("OPERAND_SOURCE_INVALID", "the question literal is not a number")
+    number = Decimal(match.group(1).replace(",", ""))
+    suffix = (match.group(2) or "").strip()
+    if suffix == "%":
+        return TypedValue(raw=text.strip(), value=number / 100, value_type=ValueType.PERCENT, unit="%",
+                          unit_state="confirmed")
+    if suffix:
+        return TypedValue(raw=text.strip(), value=number, value_type=ValueType.DECIMAL, unit=suffix,
+                          unit_state="confirmed")
+    return TypedValue(raw=text.strip(), value=number, value_type=ValueType.DECIMAL, unit_state="not_applicable")
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def _from_query(scope: RunScope, source: QueryResultSource) -> tuple[TypedValue, EvidenceRef]:
+    ref = source.query_result
+    if ref.run_id != scope.run_id:
+        raise fail("OPERAND_SOURCE_INVALID", "query results come from the same run")
+    stored = scope.tool_result(ref.tool_call_id)
+    evidence = scope.evidence_of_call(ref.tool_call_id)
+    if not stored or stored.get("tool") != "query" or stored.get("outcome") not in ("ok", "empty") \
+            or evidence is None:
+        raise fail("OPERAND_SOURCE_INVALID", "the query result is not a valid result of this run")
+    result = QueryResult.model_validate(stored["output"])
+    if source.group_key is not None:
+        wanted = key_of(source.group_key)
+        found = [group.value for group in result.groups or () if key_of(group.key) == wanted]
+    elif source.row_index is not None:
+        column = source.column.column_index if source.column else None
+        if column is None:
+            raise fail("TOOL_INPUT_INVALID", "a row operand names its column by column_index")
+        rows = [row for row in result.rows or () if getattr(row, "row_index", None) == source.row_index]
+        found = [rows[0].values[column]] if rows and column in rows[0].values else []
+    else:
+        found = [result.value] if result.value is not None else []
+    if not found:
+        raise fail("OPERAND_SOURCE_INVALID", "the query result has no such value")
+    return found[0], evidence.evidence_ref
+
+
+def resolve(scope: RunScope, operand: Operand) -> tuple[TypedValue, EvidenceRef | None]:
+    source = operand.source
+    if isinstance(source, EvidenceSource):
+        item = scope.evidence(source.evidence_id)
+        values = item.evidence_ref.values if item is not None else None
+        index = source.value_index or 0
+        if not values or index >= len(values):
+            raise fail("OPERAND_SOURCE_INVALID", "the operand is not a value of a ledger evidence")
+        found, ref = values[index], item.evidence_ref
+    elif isinstance(source, QueryResultSource):
+        found, ref = _from_query(scope, source)
+    else:
+        literal = source.question_literal
+        allowed = [_squash(scope.question), *(_squash(value) for value in scope.explicit_values)]
+        if not any(_squash(literal) in text for text in allowed):
+            raise fail("OPERAND_SOURCE_INVALID", "the literal does not appear in the question")
+        found, ref = literal_value(literal), None
+    if not _same(operand.value, found):
+        raise fail("OPERAND_SOURCE_INVALID", "the given value differs from its source")
+    return found, ref
+
+
+def _unit(numbers: list[Number], operation: str, warnings: list[str]) -> tuple[str | None, str]:
+    states = {number.unit_state for number in numbers}
+    if operation in ADDITIVE:
+        if "unconfirmed" in states:
+            warnings.append("unconfirmed_unit")
+            return next((number.unit for number in numbers if number.unit), None), "unconfirmed"
+        units = {number.unit for number in numbers}
+        if len(units) > 1:
+            raise fail("UNIT_MISMATCH", "operands carry different units")
+        unit = units.pop()
+        if operation == "ratio":
+            return None, "not_applicable"
+        if operation == "percent_change":
+            return "%", "confirmed"
+        return unit, "confirmed" if unit else "not_applicable"
+    # multiply / divide
+    if "unconfirmed" in states:
+        warnings.append("unconfirmed_unit")
+        return None, "unconfirmed"
+    with_unit = [number for number in numbers if number.unit]
+    if not with_unit:
+        return None, "not_applicable"
+    if len(with_unit) == 1 and (operation == "multiply" or numbers[0].unit):
+        return with_unit[0].unit, "confirmed"
+    if operation == "divide" and len(numbers) == 2 and numbers[0].unit == numbers[1].unit:
+        return None, "not_applicable"
+    warnings.append("unconfirmed_unit")
+    return None, "unconfirmed"
+
+
+def _compute(operation: str, amounts: list[Decimal]) -> Decimal:
+    first = amounts[0]
+    try:
+        if operation in ("add", "sum"):
+            return sum(amounts, Decimal(0))
+        if operation == "subtract":
+            return first - sum(amounts[1:], Decimal(0))
+        if operation == "multiply":
+            result = Decimal(1)
+            for amount in amounts:
+                result *= amount
+            return result
+        if operation == "divide":
+            result = first
+            for amount in amounts[1:]:
+                result /= amount
+            return result
+        if operation == "average":
+            return sum(amounts, Decimal(0)) / len(amounts)
+        if operation == "min":
+            return min(amounts)
+        if operation == "max":
+            return max(amounts)
+        if operation == "difference":
+            return abs(first - amounts[1])
+        if operation == "ratio":
+            return first / amounts[1]
+        if operation == "percent_change":
+            return (amounts[1] - first) / first
+    except (DivisionByZero, InvalidOperation, ZeroDivisionError) as error:
+        raise fail("TOOL_INPUT_INVALID", "the operation divides by zero") from error
+    return first  # round, convert_unit
+
+
+_ARITY = {"difference": 2, "ratio": 2, "percent_change": 2, "round": 1, "convert_unit": 1}
+
+
+def run_calculate(scope: RunScope, tool_call_id: str, request: CalculateInput) -> ToolRun:
+    operation = request.operation
+    if operation in _ARITY and len(request.operands) != _ARITY[operation]:
+        raise fail("TOOL_INPUT_INVALID", f"{operation} takes {_ARITY[operation]} operand(s)")
+    if operation in ("subtract", "divide") and len(request.operands) < 2:
+        raise fail("TOOL_INPUT_INVALID", f"{operation} takes at least two operands")
+    if operation == "round" and request.rounding is None:
+        raise fail("TOOL_INPUT_INVALID", "round needs rounding")
+    if operation == "convert_unit" and request.target_unit is None:
+        raise fail("TOOL_INPUT_INVALID", "convert_unit needs target_unit")
+    resolved = [resolve(scope, operand) for operand in request.operands]
+    numbers = [_number(value) for value, _ in resolved]
+    warnings: list[str] = []
+    if any(number.unconfirmed_formula for number in numbers):
+        warnings.append("formula_not_calculated")
+    if operation in ("round", "convert_unit"):
+        unit, state = numbers[0].unit, numbers[0].unit_state
+    else:
+        unit, state = _unit(numbers, operation, warnings)
+    amount = _compute(operation, [number.amount for number in numbers])
+    percent = operation == "percent_change" or (operation not in ("ratio", "multiply", "divide")
+                                                and all(number.percent for number in numbers))
+    scale = None
+    if request.target_unit is not None:
+        if unit != request.target_unit.unit or state != "confirmed":
+            raise fail("UNIT_MISMATCH", "only the same confirmed unit converts to another scale")
+        amount, scale = amount / request.target_unit.scale, request.target_unit.scale
+    if request.rounding is not None:
+        quantum = Decimal(1).scaleb(-request.rounding.digits)
+        amount = amount.quantize(quantum, rounding=_ROUNDING[request.rounding.mode])
+    result = TypedValue(raw=None, value=amount, value_type=ValueType.PERCENT if percent else ValueType.DECIMAL,
+                        **({"unit": unit} if unit else {}), **({"scale": scale} if scale is not None else {}),
+                        unit_state=state)
+    sources = [ref for _, ref in resolved if ref is not None]
+    expression = f"{operation}(" + ", ".join(str(number.amount) for number in numbers) + f") = {amount}"
+    quality = (QualityStatus.DEGRADED if any(ref.quality_status in (QualityStatus.DEGRADED,
+                                                                      QualityStatus.UNPROCESSED) for ref in sources)
+               else QualityStatus.ACCEPTED)
+    evidence = derived_evidence(
+        "calculation", run_id=scope.run_id, tool_call_id=tool_call_id, snapshot_id=scope.snapshot_id,
+        inputs=sources, excerpt=expression, values=[result],
+        provenance=sources[0].provenance if sources else Provenance(origin=Origin.SOURCE, confidence=None),
+        quality_status=quality,
+        source_locations=[location for ref in sources for location in ref.source_locations][:50])
+    output = CalculateOutput(
+        result=result, expression=expression,
+        operands=[CalculatedOperand(source=operand.source, value=value,
+                                    origin="question" if ref is None else "document")
+                  for operand, (value, ref) in zip(request.operands, resolved, strict=True)],
+        evidence=evidence, warnings=warnings)
+    content = {"result": result.to_contract(), "unit": unit, "operation": operation,
+               "operand_refs": [operand.source.to_contract() for operand in request.operands],
+               "warnings": warnings}
+    done = performed(CheckType.CALCULATION, conditions=[expression])
+    return ToolRun(ToolOutcome.OK, done, output.to_contract(), [Item(evidence=evidence, content=content)])
