@@ -5,7 +5,7 @@ import json
 import logging
 import re
 import shutil
-from dataclasses import asdict, is_dataclass
+from dataclasses import is_dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -17,7 +17,7 @@ from indexer.content_comparison import compare
 from indexer.contracts import IndexerError
 from indexer.documents import CHUNK_DEFAULTS, select_profile
 from indexer.ingestion_graph import make_graph
-from indexer.parsing.contracts import Parser
+from indexer.parsing.contracts import Parser, parser_config_snapshot
 from indexer.parsing.normalization import cells_from, parse_table_html
 from indexer.representation_audit import audit_representation
 from indexer.review_status import normalize_review_status
@@ -130,7 +130,7 @@ class IngestionService:
         parser_config = getattr(parser, "config", None)
         if self.parser_factory and is_dataclass(parser_config):
             self.storage.save_job(document_id, job_id, "parser_config", {
-                "config": asdict(parser_config), "remote_timeout": getattr(parser, "remote_timeout", None),
+                "config": parser_config_snapshot(parser_config), "remote_timeout": getattr(parser, "remote_timeout", None),
                 "job_timeout": getattr(parser, "job_timeout", None)})
 
     def _job_parser(self, document_id, job_id, status):

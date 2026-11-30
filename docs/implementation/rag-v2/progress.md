@@ -1,0 +1,126 @@
+# 실무 문서 RAG 개발 진행 기록
+
+기준 문서: `reports/01`·`02`(구조 방안·계약 정의), `reports/03-구현계획-*`(docs/rag-implementation-plan 브랜치). 작업 브랜치: `feat/stage0-foundation`(develop 기준).
+
+## 단계 0
+
+### F-00 즉시 수정 — 공급자 비밀값 저장 차단 (완료)
+- 변경
+  - `parsing/contracts.py`: `parser_config_snapshot`(저장용, `api_key` 제외), `restore_parser_config`(현재 설정에서 인증 정보 해석) 추가.
+  - `ingestion_service._save_parser`: `parser_config.json`에 `api_key`를 저장하지 않음.
+  - `apps/api/main.py`: `recreate_parser`가 현재 설정 → 파서 프로필 순으로 같은 공급자·주소의 키를 찾음. 예전 스냅샷의 키는 무시.
+  - `scripts/scrub_parser_secrets.py`: 저장된 `parser_config.json`의 `api_key` 제거(기본은 건수 확인만, `--apply`로 적용, 권한 유지, 값 미출력).
+- 테스트: `test_parser_profiles`(스냅샷에 키 없음·재처리 동작 유지), `test_parser_secret_scrub` 추가. 전체 629 통과, 1 건너뜀.
+- 로컬 `data/` 확인 결과: 키가 남은 스냅샷 6건(미적용).
+- 남은 일(운영): 로컬·운영 데이터에 `--apply` 실행, 노출된 공급자 키 교체 여부 결정.
+
+### F-01 공통 계약 타입 — 1차 (공통 기반)
+- 추가: `indexer/contract/`
+  - `base.py`: `ContractModel`(Y·Y?·N 직렬화, 모르는 필드 무시), `CONTRACT_VERSION = 0.4.0`, 단일 해시 함수 `canonical_hash`(정규 JSON·NFC·정규화 버전 접두, `sha256:<hex>`).
+  - `common.py`: 1.1 식별자 타입, 1.7 `Role`·`Permission`·역할→권한 단일 매핑, `Actor`·`AccessScope`·`DataPolicy`(제한 결합)·`RequestContext`·`access_fingerprint`.
+  - `errors.py`: 1.8 `Error`·`ErrorCategory`·공통 코드, 10.5 범주별 HTTP 상태(413·409·502 예외 포함).
+- 테스트: `test_contract_common`(권한 표, 검증, 직렬화, 해시·지문 안정성, 오류 상태), `test_module_dependencies`(계약 11.2 의존 방향; `contract`는 다른 모듈에 의존하지 않음). 전체 635 통과, 1 건너뜀.
+- 다음: 계약 타입 대조 스크립트, 2·3·4장(문서 모델·수집·게시) 중 1-A·1-B에 필요한 타입, F-12 테스트 골격(PostgreSQL 고정 장치).
+
+### F-01 공통 계약 타입 — 2차 (1-A·1-B 필요 타입)
+- 추가: `contract/values.py`(1.2 참조·`EvidenceRef`, 1.3 원본 위치, 1.4 출처, 1.5 품질·완전성, 1.6 `TypedValue`, 1.9 페이지), `documents.py`(2.4), `ingestion.py`(3.1 처리 상태, 3.13 보안 판별·승인, 3.14 제어), `publication.py`(4.4 `ReadSnapshot`), `access.py`(4.9 `AccessFilter`·`DocumentStatusView`, 판정 로직 없음), `model_refs.py`(1.10 일부: `TaskType`·`ModelSelection`·`ModelRef`·`ModelUsage`), `placeholders.py`(범위 밖 참조: `ElementType`·`SourceUnitKind`·`EvidenceKind`·`RegionStatus`·`RouteId`·`CheckType`은 `str`, `CategorySegment`는 dict — 해당 절 구현 시 교체).
+- 검증 규칙은 계약 본문에 명시된 것만 둠(예: `failed`면 `failure`/`error` 필수, 업로드 판별 `generation = null`, `complete`면 `reasons` 비움).
+- `scripts/check_contract_types.py`: 계약 표와 코드 모델의 필드·필수 표기 대조. 33개 타입 차이 0건.
+- 테스트: `test_contract_types` 12개 추가. 전체 647 통과, 1 건너뜀.
+- 이후 처리할 점: 저장 기록 읽기용 열거 대체값(0.4, 예: `CoverageGapReason → unknown`) 미구현. `TypedValue.value`는 JSON에서 `value_type`으로 해석해야 함(구현 시 처리). 태그 정규화·업로드 `owner` 필수·`ModelSelection` 수신 범위는 요청 경계(F-05·X-03)에서 검사.
+
+### F-12 테스트 골격
+- `tests/conftest.py`: `pg_dsn`·`pg_conn` 고정 장치. `INDEXER_TEST_DATABASE_URL`(설정값)로 연결하고 테스트마다 임시 스키마를 만든 뒤 지움. 설정값이나 `psycopg`가 없으면 건너뜀. `postgres` 마커 등록. 드라이버 의존성 추가는 F-02.
+- `tests/support/faults.py`: `FaultPlan`(지정 지점에서 지정 횟수 실패 → 작업자 중단·늦은 쓰기·게시 재시도 시험), `FakeClock`(임대 만료·백오프).
+- `tests/support/contract_suite.py`: `implementations(...)`로 같은 계약 테스트를 메모리·PostgreSQL 구현에 모두 실행(F-03).
+- 기존 자산: 의존 방향 테스트(`test_module_dependencies`), 계약 대조(`scripts/check_contract_types.py`).
+- 테스트: `test_test_support`(도우미 자체 검증, PostgreSQL 시험은 설정 시 실행). 전체 650 통과, 3 건너뜀.
+- 다음: 1-A 착수 — F-02 PostgreSQL 클라이언트·마이그레이션(설정값 연결), F-03 저장소 인터페이스.
+
+## 단계 1-A — 공통 기반
+
+### F-05 요청 문맥·권한·접근 판정
+- `indexer/access/judgment.py`(순수 로직, 저장소 없음): `can_access`(4.9 판정 1–5, 미확정 소유자 불일치, 상위 문서는 요청 범위 미적용), `can_provide_source`(개별 원본 제공, 승인·게시와 무관), `can_view_status`·`can_review_approval`·`build_status_view`(관리 경로), `check_change_request`(비노출 → 승인 대기·거부는 `cancel`만 → 처리 중 접근 권한 변경 거부, 상속 태그 전체 거부), `is_processing`(F-05 구현 결정), `build_access_filter`·`compute_excluded_document_ids`, `narrow_requested_scope`, `can_access_all`(파생 결과), 동일 미발견 오류, `visible_duplicate_candidates`(중복 업로드 비노출).
+- `apps/api/request_context.py`: 계약 10.1 문맥 수신 의존성(JSON `context`·멀티파트 `context`·`X-Request-Context`, 쿼리·이중 전달·actor 누락 거부). 기존 엔드포인트 연결은 X-03.
+- 테스트: `test_access`(구조 1.3 표 행렬 360개, 원본 제공, 변경 요청, 부록 A 1·3·6·8·9, 동일 미발견), `test_request_context`. 438개.
+- 남은 점: `SECURITY_APPROVAL_REQUIRED`·`CONTROL_NOT_ALLOWED` 등 코드→범주 등록표는 X-02. 기존 작업 상태는 호출자가 계약 `JobStatus` 값으로 변환해 넘김.
+
+### F-02·F-03·F-04 저장·실행 기반
+- 의존성: `psycopg[binary]`, `psycopg-pool`. 설정: `Config.database_url` ← `INDEXER_DATABASE_URL`(환경 변수만, 서버 설정 화면에 노출 안 함).
+- `indexer/store/db.py`: 연결 풀, 저장소 간 하나의 트랜잭션 전달, 스키마 토큰, 자체 SQL 마이그레이션 실행기(Alembic 미사용 — 사용자 결정 "클라이언트 + 설정값 연결"; 체크섬·advisory lock·재적용 멱등). `migrations/0001–0004`(documents·security·runs·registry).
+- 저장소(각 interface·memory·postgres): `DocumentStore`(메타, 생성, 삭제 표시), `SecurityStore`(추가 전용 기록, 상태 CAS, 승인 결정 STALE 규칙, `is_assessed`, 설정 버전), `RunStore`·`ConversationStore`(장부 CAS, 불변 도구 결과, 원자적 종료·중단 경합, 단조 이벤트 id, 대화 턴 1회), `ModelRegistryStore`(`credential_ref`만), 파일 시스템 `ObjectStore`(불변 키). `registration.py`: 문서 메타와 초기 보안 상태를 한 트랜잭션으로 등록.
+- `store/lease.py`(F-04): 임대·차단 토큰·만료 회수·재시도 간격·멱등 반영. 1-A 사용처는 Run 임대와 보안 판별 임대. Job 큐 표는 단계 3.
+- 계약 타입 추가: `contract/runs.py`(Run·RunRequest·실행 한도 등), `contract/model_registry.py`(1.10), `Lease`(3.12).
+- 보안 상태의 다음 값(분류 결합·승인 필요)은 저장소가 아니라 `security` 모듈이 계산해 넘김(계약 11.2). 장부·도구 결과·답변은 해당 타입 구현 전까지 JSON 객체로 저장.
+- 내부 오류 코드 추가(API 비노출): `STATE_VERSION_MISMATCH`, `RUN_CANCEL_REQUESTED`.
+- 테스트: `test_store_*` 60 통과. **PostgreSQL 구현 47개는 미실행**(Docker 데몬 꺼짐) — Docker 켠 뒤 `INDEXER_TEST_DATABASE_URL=... uv run pytest -q -m postgres`로 확인 필요.
+- 전체: 1148 통과, 50 건너뜀. 계약 대조 차이 0.
+
+### 1-A 검토 반영 (R01–R05)
+- 종료 후 복구(8.6): 끝난 실행의 이벤트는 토큰 없이 `run.status`·`answer.completed`만, 확정값(`{status, state_version}`·저장 답변)과 정확히 같을 때 받는다. 멱등 키는 저장소가 `final:<event>`로 정하고 호출자 `dedupe_key`는 진행 중 이벤트에만 쓴다. `append_turn(conversation_id, run_id, token?)`은 저장된 실행·답변·확정 장부로 턴을 만든다(질문, 답변 상태, 해소 질문, 인용 ID, 장부 목표의 조건·확정 출력의 개체·요소 → `focus`).
+- PostgreSQL 최초 생성·CAS 경합: 생성은 `INSERT … ON CONFLICT DO NOTHING` 후 다시 읽어 같은 내용이면 멱등 성공, 다르면 충돌(문서 등록, 초기 보안 상태, 실행, 대화, 도구 결과, 공급자·모델 최초 등록). 작업 기본 모델은 생성(`ON CONFLICT DO NOTHING`)과 교체(`UPDATE … WHERE updated_at = 기대값`)를 나누고 교체마다 `updated_at`을 앞으로 옮긴다. 실행 재생성은 생성 필드만 비교해 시작 후 재시도도 멱등.
+- 판별 임대: 대상 임대 기록이 있으면 `query`·`direct_read` 판별도 토큰이 필요하다(생략·만료 → `STALE_WORKER`). 임대 없는 질문 중 판별만 토큰 생략 가능.
+- 목록 커서(1.9): 커서에 연산과 호출자 조건(접근 지문·필터·스냅샷)의 지문을 넣고, 다르거나 형식이 깨지면 `CURSOR_INVALID`(6.9, 저장소 코드표). `list_documents`·`list_pending`은 `conditions` 키워드 인자를 받는다.
+- 파서 재처리 인증: 작업 스냅샷에 파서 연결 ID(`ParserConfig.profile_id`, 비밀 아님)를 저장하고 그 ID로 키를 찾는다. ID 없는 이전 스냅샷은 같은 제공자·주소의 키가 하나일 때만 쓰고 여럿이면 `ValueError`로 재사용을 거부한다.
+- PostgreSQL 실행에서 찾은 결함: 보안 상태 갱신이 `model_copy`로 만든 상태의 문자열 열거값에 `.value`를 호출해 실패 → 상태를 검증된 모델로 만들고 JSON 직렬화 값으로 기록.
+- 테스트: `test_store_races`(두 연결·barrier 경합 19개), 실행 종료 후 복구·턴 생성, 질문 중 판별 임대, 커서 조건 결합, 파서 연결 ID. 전체 1177 통과·77 건너뜀, PostgreSQL 포함 1252 통과·2 건너뜀(`-m postgres` 75개).
+
+### 대화 턴 추가 기준 정리
+- 기준: 계약 4.5 `append_turn(conversation_id, turn, fencing_token?)` 그대로 따른다. 계약 8.6 "대화 턴은 확정된 `run_id`의 결과에서 멱등하게 반영·복구"는 저장소가 확정 실행(질문·답변·장부)에서 기대 턴을 다시 만들어 받은 `turn`과 정확히 같을 때만 기록하는 방식으로 지킨다. 다르면 `INVALID_REQUEST`, 같은 턴 재요청은 멱등 성공. 호출자는 같은 생성 함수(`build_turn`)로 턴을 만든다. 계약 변경 없음.
+- `focus` 추출은 임시 해석(장부 목표의 조건·확정 출력). 7.2 목표 타입 구현 시 재확인.
+- 테스트: 확정 결과와 다른 턴 거부 추가. PostgreSQL 포함 1252 통과·2 건너뜀, DB 없이 1177 통과·77 건너뜀.
+
+### F-07·F-08·F-10, 그룹 1 I-01·I-02 식별·스냅샷·보안 판별
+- 계약 타입: `contract/source_units.py`에 `SourceUnitKind`(3.2)·`EvidenceKind`(3.4) 열거형. `placeholders`는 재노출만 한다(계약 밖 값은 거부).
+- F-07 `element_types/identity.py`(유일한 식별 함수): 기존 작업 → 세대(문서별 작업 생성 순서, `DocumentStore.assign_legacy_generations`로 영속, 삭제·재시도에도 재번호 없음, 새 작업은 최대값 다음), `source_unit_id(document_id, 종류, 순번)`, `legacy_element_ids`(2.6: 원본 단위 + 요소 유형·글 역할 + 위치 키[XLSX 범위·셀 → 정규화 좌표 → HWP 문단·DOCX 블록 → PPTX 도형 → 이미지 해시 → 글 해시], 절은 상위 경로·제목, 같은 키는 등장 순서). 기존 `e{n}`·목록 위치를 쓰지 않아 다른 요소의 삽입·삭제에도 유지. 기존 DOCX 블록·위치 없는 요소는 물리 단위 기록이 없어 `whole_file`.
+- F-08 `legacy/snapshot.py` + `store/publication`(메모리·PostgreSQL): 실행 시작 시 활성 기존 색인 버전·접근 가능 대상 상한(`access.narrow_requested_scope`)·임베딩 공간을 고정해 `snapshot_id`로 저장. 읽을 때마다 `readable_document_ids`·`can_read`가 삭제·보안 상태를 현재 값으로 다시 판정(실행 중 제외 문서는 재추가 안 함). `cleanup_orphans`는 활성 이력 밖 새 형식 빌드만 지우므로 고정 버전은 남는다(테스트로 확인). 저장소는 접근을 판정하지 않으므로 상한 계산은 `legacy/`가 한다.
+- F-10·I-01·I-02 `security/`: `rules.py`(승인 필요 표, 결합·하향 금지, 최초 판별 정산, 승인 유지·재승인, 거부 근거 유지), `items.py`(근거 종류별 해시 입력), `service.py`(`assess`: 처리 단위별 묶음·판별 임대 공유·CAS 재계산 기록, `ensure_assessed`: 제공 전 판별 결과 `provisionable`/`withheld`/`incomplete`, `decide`·`save_settings`·`review_history`). 모델 호출은 주입한 `Assessor`(F-06 게이트웨이 연결 전)이며 형식 위반 출력은 `SECURITY_OUTPUT_INVALID`(구현 오류 코드, `internal`)로 실패 기록. 요청에만 붙은 외부 전송 금지는 기록 없이 미완료.
+- 결정하지 않은 것: 소유자 미확정 문서의 `general` 결과(그룹 4 D-04)는 `ApprovalRuleUndecided`로 기록 없이 중단. 기본 판별 지침 내용·`SecurityFinding.category` 목록은 확인 필요라 `BaseInstructions`로 호출자가 넘긴다. 승인 후 재개 신호는 `on_approved` 훅만 두고 I-03에서 연결.
+- 저장소 변경: `SecurityStore.list_decisions`, `DocumentStore.assign_legacy_generations`·`max_generation`, 마이그레이션 `0005_legacy_identity_snapshots.sql`(`documents.legacy_generations`, `security.assessments.recorded_seq`로 기록 순서, `publication.legacy_snapshots`; 병행 작업과 번호 충돌을 피하려 0007). `store.base.new_uuid7`.
+- 의존 테스트: `security`·`element_types` 허용 목록, `record_assessment`·`record_decision`·`is_assessed` 호출 위치를 AST로 검사(`security`·`store` 밖 금지, `apps` 포함).
+- 테스트: `test_element_identity`, `test_security_rules`, `test_security_service`(부록 A 1–5·7, 늦은 기록·삭제 후 기록 거부, 동시 판별 1회 호출), `test_legacy_snapshot`. 호출 지점(검색·API·도구)의 연결은 I-03·I-04·P-01·X-03에서.
+
+### F-06 모델 등록·게이트웨이, F-11 관측(최소)
+- `model_registry/`: 비밀값 공급자(`env:`/`file:` 참조, 값 비노출), 어댑터 선언 카탈로그, 등록·버전·사용 중지·연결 검증·`MODEL_IN_USE`, X-06 설정→등록 모델 이전 함수(건조 실행 지원, 실제 데이터 미실행).
+- `model_gateway/`: 1.10 결정 규칙 1–5, 요청·원본 문서 `DataPolicy` 결합(정책 미확인 문서는 denied), 차단기·공급자별 고정 동시성 상한·429/시간 초과 백오프, `embedding_contract` 해시와 기존 색인 호환 판정, 버전 고정 호출, 공간별 임베딩(대체 없음), `ModelUsage`. 어댑터는 기존 파서·임베딩·재순위 클라이언트와 LLM 호출 형태를 감쌈. 기존 호출 지점 전환은 그룹 작업에서.
+- `observability/structured_log.py`: request_id·run_id·document_id·job_id 문맥, 비밀 키·긴 원문 가림. API 미들웨어가 `X-Request-ID`를 문맥에 묶음.
+- 대기 항목: `agent_reasoning`(D-06)·`security_assessment` 기본 모델 지정, 처리 이력·게시 참조 기반 `MODEL_IN_USE`(참조 저장소 생기면 연결).
+- 마이그레이션 번호: 미배포 상태라 `0007_legacy_identity_snapshots`를 `0005`로 바꿔 순번 빈칸 제거.
+- 검증: DB 없이 1282 통과·107 건너뜀, PostgreSQL 17 포함 1387 통과·2 건너뜀. 계약 대조 차이 0.
+
+### 정정: 소유자 미확정 문서의 승인 필요 판정
+- 이전 구현은 소유자 미확정 문서의 `general` 결과를 "미정"으로 보고 오류를 냈으나 잘못된 해석이었다. 계약 3.13 승인 필요 표에서 업로더 역할이 결과를 바꾸는 행은 `sensitive`뿐이고, 미확정 소유자는 승인 권한 역할과 일치하지 않으므로 표만으로 모든 행이 정해진다: `general` → `not_required`, `sensitive`·`undetermined`·실패 → `pending`. 별도 규칙 없음. 이런 문서는 승인 여부와 관계없이 판정 4로 Admin·팀장만 검색한다.
+- 구현계획 그룹 4 D-04의 "판별 성공·일반인 미확정 문서에 별도 승인 절차를 더할지" 문구는 계약 표와 맞지 않는 미결 표기이므로, 문서 정리 시 D-04를 "이행 일정"만 남기도록 고칠 대상.
+
+### 정리: 이전 데이터 이전·기존 경로 병행 코드 제거
+- 결정(사용자): 새 시스템은 새로 구축한다. 기존 문서·작업·색인·설정을 이전하지 않고 기존 PoC 경로와 병행하지 않는다. 모든 문서의 소유자는 업로드 요청 행위자이며 비어 있을 수 없다.
+- 소유자 필수: `Document.owner`·`DocumentMeta.owner`는 사용자 `Actor`(필수). `documents.documents.owner_user_id`·`owner_role`은 `NOT NULL`(미배포라 `0001`을 직접 수정). `create_document`는 소유자 없는 메타(`model_copy`로 검증을 건너뛴 경우 포함)를 `INVALID_REQUEST`로 거부. 접근 판정·보안 규칙에서 소유자 미확정 분기와 설명 제거(위 "정정" 절의 미확정 소유자 해석은 더 이상 해당 없음). 계약 본문은 아직 `owner` `Y?`이므로 계약 대조에서 이 차이 1건만 허용(`ACCEPTED_DIFFERENCES`).
+- 삭제: `legacy/`(기존 색인 읽기 스냅샷)·`store/publication/`(기존 스냅샷만 보관)·`0005_legacy_identity_snapshots.sql`·`publication` 스키마 토큰, `DocumentStore.assign_legacy_generations`·`max_generation`과 기존 작업 세대 번호, `security.items.legacy_element_item`, `model_registry/migration.py`, `model_gateway.embedding.legacy_compatibility`, `scripts/scrub_parser_secrets.py`와 각 테스트. `security.assessments.recorded_seq`(3.13 기록 순서)는 `0002_security.sql`로 옮김. F-00의 저장 차단 코드(`parsing/contracts.py`·`ingestion_service.py`·`apps/api/main.py`)는 유지.
+- F-07 `element_types/identity.py`: 기존 작업 JSON 해석(`office_location`·`xlsx_region`·`kind` 등)을 없애고 2.6 입력만 받는다. `source_unit_id` 유지, `ElementKey`(영역 키·요소 유형·글 역할·위치 키)·`SectionKey`(상위 경로·번호·제목) → `element_ids`·`element_refs`, 위치 키 도우미 `bbox_position`(1/1000 반올림)·`text_position`(글 해시). 식별 버전 상수는 `IDENTITY_VERSION`.
+- 검증: DB 없이 1262 통과·101 건너뜀, PostgreSQL 17 포함 1361 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner` `Y?≠Y`, 의도).
+
+### 정리: 구버전 중심 모듈 테스트 삭제
+- 삭제(24개 파일): 구버전 API·수집·색인 게시·채팅·진단·평가·이슈 재현 테스트(`test_chat`, `test_index_publication`, `test_ingestion_search_flow`, `test_ingestion_graph`, `test_page_quality`, `test_xlsx_structure`, `test_parser_profiles`, `test_server_settings`, `test_shutdown` 등). 새 구조는 이 경로를 쓰지 않으며, 필요한 동작은 해당 기능을 새로 만들 때 새 테스트로 작성.
+- 유지: 새 코드 테스트, 재사용 대상 말단 로직 회귀(`test_native_documents`, `test_office_inspection`, `test_chunking_regressions`, `test_xlsx_accuracy`, `test_xlsx_ranking_policy`, `test_search_engine`, `test_new_adapters`, `test_parser_contract`, `test_paddle_vl`, `test_answer_audit`, `test_visual_relations`, `test_table_expansion`, `test_pdf_page_expansion`, `test_embedding_quality`).
+- 결과: 846 통과, 101 건너뜀(PostgreSQL 미설정), 약 11초(이전 약 30초).
+
+### 리뷰 반영: R06–R15 (게이트웨이·등록·보안 판별·실행 이벤트)
+- R06 `model_gateway/gateway.py` `_verify_call`: 실제 호출 직전 입력의 원본 문서 정책을 다시 읽어 결합하고, 결정의 작업 유형과 연결 `data_location`을 확인한다. 외부 연결인데 현재 정책 또는 결정 당시 정책이 `denied`면 `EXTERNAL_PROCESSING_DISABLED`(`details.reason = call_policy_mismatch`). `store_document_policies`는 삭제 문서를 빼서 `denied`로 다룬다.
+- R07 `embed_with`: 공간별 `ValueError`(입력 한도·잘못된 벡터 응답)·`HTTPStatusError`(4xx)·기타 `httpx.HTTPError`를 계약 오류로 바꿔 그 공간만 미완료로 두고 다른 공간은 계속 호출한다.
+- R08 `security/service.py` `_reviewable`: 결정 경로는 삭제 문서를 저장소 쓰기 경계로 넘겨 `SECURITY_DECISION_STALE`, 판별 이력 조회는 삭제 문서를 `DOCUMENT_NOT_FOUND`로 막는다.
+- R09 `limits.CircuitBreaker.acquire`: 호출 허가를 잠금 안에서 한 번에 얻는다(`call`·`trial`·`refused`). 반개방 시험 호출은 하나뿐이고, 공급자와 무관한 예외로 끝나도 `finally`에서 `release`해 차단기가 계속 열려 있지 않는다(실패로 세지 않음).
+- R10 `store/runs`: 실행 중 이벤트의 호출자 `dedupe_key`가 저장소 예약 접두사 `final:`이면 `INVALID_REQUEST`.
+- R11 `SecurityService.assess(..., reassessment_id=)`: `from_step = assess_security` 재처리는 이미 판별한 내용도 현재 지침으로 다시 판별한다. 기록 ID를 (재판별 ID, 문서, 대상 키)에서 만들어 같은 재판별의 재개는 기록된 단위를 다시 호출하지 않는다.
+- R12 `ModelRegistryStore.record_validation`(메모리·PostgreSQL): 검증 결과는 읽었던 모델 버전·`enabled`와 연결 버전·`enabled`가 그대로일 때만 `availability`·확인된 `capabilities`만 갱신한다. 아니면 버린다(비활성화·삭제·설정 변경을 되돌리지 않음).
+- R13 결정 규칙 4 오류에 `details.causes`(후보별 실패 조건, `NO_TASK_DEFAULT`). `ModelGateway.request_only_restriction`은 요청 정책을 빼면 모델이 결정될 때만 참. `AssessorReply.request_only`가 참이고 요청 정책이 `denied`일 때만 미완료, 그 밖(미등록·전부 비활성·능력 부족·문서 정책)은 게이트웨이 오류로 실패 기록.
+- R14 모델 자체 설정 검증 실패는 `details.scope = model`. 연결 검증(`validate_provider`)은 이런 모델의 상태를 설정하거나 지우지 않는다.
+- R15 `assessment_target_key`: 항목을 (원본 범위 키, 근거 종류, 내용 해시)로 정렬해 해시한다. 순서만 다른 같은 항목은 임대·모델 호출 하나를 공유하고, 모델에 보내는 순서는 그대로다(미배포라 저장 키 이전 없음).
+- 테스트: `test_model_gateway`(R06·R07·R09·R13), `test_model_registry`·`test_store_registry`(R12·R14, 메모리·PostgreSQL), `test_security_service`(R08·R11·R13·R15), `test_store_runs`(R10).
+- 검증: DB 없이 868 통과·118 건너뜀, PostgreSQL 17 포함 984 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner`, 의도).
+
+### 리뷰 반영: R07-1, R12-1, R14-1 (어댑터 설정·연결 변경·동시 검증)
+- R07-1 `model_registry/catalog.py` `Setting`·`AdapterSpec.settings`(유형별 키 → 허용 값 형식·필수 여부, `bool`은 숫자로 보지 않음)·`settings_problem`: 등록(`put_model`)이 모르는 키·빠진 필수 키·형식이 다른 값을 `INVALID_REQUEST`(`details.keys`)로 거부. `openai_compatible` 임베딩은 `document_model`·`query_model`(문자열)·`dimension_count`(정수) 필수. `ModelGateway.run`은 어댑터 생성 오류(`CONSTRUCTION_ERRORS`: `ValueError`·`KeyError`·`TypeError`·`IndexerError`)를 그 모델의 `MODEL_UNAVAILABLE`(`reason = adapter_settings_rejected`)로 바꾸고 차단기에 세지 않는다. `embed_with`에서는 그 공간만 오류, 다른 공간은 계속.
+- R12-1 `ModelRegistryService._refresh_provider_models`: 연결 변경 후 모델 전체를 다시 저장하지 않고 `record_validation`(읽은 모델 버전·`enabled`, 연결 버전·`enabled` 비교)으로 `availability`만 쓴다. 그사이 바뀐 모델은 건드리지 않는다.
+- R14-1 `record_validation(..., connection_scoped=True)`(메모리·PostgreSQL `FOR UPDATE` 행에서 판단, `interface.keeps_current`): 현재 상태가 모델 범위 설정 오류(`misconfigured`·`details.scope = model`)이면 연결 범위 결과(연결 검증·연결 변경 갱신)는 `disabled`가 아닌 한 쓰지 않는다. 연결 검증이 읽은 뒤 기록된 모델 검증 실패가 `ready`로 덮이지 않는다.
+- 테스트: `test_model_registry`(등록 필수 키·형식, 연결 변경 중 설정 변경, 연결 검증 중 모델 검증), `test_store_registry`(연결 범위 결과), `test_model_gateway`(저장소에서 바뀐 설정의 공간만 오류) — 저장소 관련은 메모리·PostgreSQL.
+- 검증: DB 없이 877 통과·122 건너뜀, PostgreSQL 17 포함 997 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner`, 의도).

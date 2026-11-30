@@ -26,9 +26,15 @@ from indexer.documents import CHUNK_DEFAULTS, select_profile
 from indexer.embedding_profiles import EmbeddingProfiles
 from indexer.index_publication import IndexPublisher
 from indexer.ingestion_service import DuplicateDocument, IngestionFailure, IngestionService
+from indexer.observability import log_context
+from indexer.parser_profiles import (
+    ENVIRONMENT_PROFILE_ID,
+    ParserProfiles,
+    applied_profile_id,
+    resolve_credential,
+)
 from indexer.parser_profiles import FIELDS as PARSER_PROFILE_FIELDS
-from indexer.parser_profiles import ParserProfiles
-from indexer.parsing.contracts import ParserConfig
+from indexer.parsing.contracts import ParserConfig, restore_parser_config
 from indexer.parsing.registry import build_registry
 from indexer.parsing.settings import parse_options
 from indexer.parsing.xlsx_analysis import StructureAnalyzer
@@ -207,15 +213,32 @@ def create_app(config: Config | None = None, *, ingestion_service=None):
     def search_ranking(candidate):
         return {"retrieval_top_n": candidate.retrieval_top_n, "rerank_top_n": candidate.rerank_top_n}
 
-    def install_pipeline(app, candidate, *, recover=False):
+    def parser_sources(data_dir):
+        """Saved parser connections by profile id, with the server's own settings as `environment`."""
+        with parser_profiles_lock:
+            registry = ParserProfiles(data_dir)
+            sources, active_id = dict(registry.read()), registry.active_id()
+        if base_config.parser_provider:
+            sources[ENVIRONMENT_PROFILE_ID] = {key: getattr(base_config, key) for key in PARSER_PROFILE_FIELDS}
+        return sources, active_id
+
+    def install_pipeline(app, candidate, *, recover=False, parser_profile_id=None):
         http = app.state.http
+        current = {key: getattr(candidate, key) for key in PARSER_PROFILE_FIELDS}
+        sources, active_id = parser_sources(candidate.data_dir)
+        profile_id = applied_profile_id(sources, parser_profile_id or active_id or ENVIRONMENT_PROFILE_ID, current)
+
+        def parser_credential(provider, base_url, snapshot_profile_id):
+            sources, _ = parser_sources(candidate.data_dir)
+            return resolve_credential(sources, provider, base_url, snapshot_profile_id, current)
+
         def recreate_parser(snapshot):
-            saved_config = ParserConfig(**snapshot["config"])
+            saved_config = restore_parser_config(snapshot["config"], parser_credential)
             return build_registry(http, remote_timeout=snapshot.get("remote_timeout") or candidate.remote_timeout,
                                   job_timeout=snapshot.get("job_timeout") or candidate.job_timeout).create(saved_config)
         parser_config = ParserConfig(candidate.parser_provider, candidate.parser_base_url, candidate.parser_api_key,
                                      candidate.parser_model, candidate.parser_mode, parse_options(candidate.parser_options),
-                                     candidate.parser_sync_timeout)
+                                     candidate.parser_sync_timeout, profile_id)
         provider = build_registry(http, remote_timeout=candidate.remote_timeout, job_timeout=candidate.job_timeout).create(parser_config)
         profile = EmbeddingProfile(candidate.embedding_profile, candidate.embedding_document_model,
                                    candidate.embedding_query_model, candidate.embedding_dimensions,
@@ -391,6 +414,11 @@ def create_app(config: Config | None = None, *, ingestion_service=None):
     @app.middleware("http")
     async def request_headers(request, call_next):
         request.state.request_id = str(uuid4())
+        # Plan F-11: the response's X-Request-ID is the `request_id` field of every log record of the request.
+        with log_context(request_id=request.state.request_id):
+            return await handle_request(request, call_next)
+
+    async def handle_request(request, call_next):
         if request.method == "POST" and request.url.path == "/v1/ingest":
             length = request.headers.get("content-length", "")
             if not length.isdigit():
@@ -1301,7 +1329,8 @@ def create_app(config: Config | None = None, *, ingestion_service=None):
             converted = {**checked, "data_dir": Path(checked["data_dir"]), "web_dir": Path(checked["web_dir"]),
                          "llm_models": tuple(checked["llm_models"]), "frame_origins": tuple(checked["frame_origins"])}
             candidate = replace(base_config, **converted)
-            pipeline = install_pipeline(request.app, candidate, recover=old_service is None) if ingestion_service is None else None
+            pipeline = (install_pipeline(request.app, candidate, recover=old_service is None, parser_profile_id=profile_id)
+                        if ingestion_service is None else None)
             saved = save_overrides(base_config, changes)
             if pipeline:
                 publish_pipeline(request.app, candidate, pipeline)

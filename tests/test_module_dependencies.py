@@ -1,0 +1,107 @@
+"""Plan F-01/2.2: enforce contract 11.2 call directions. Rules grow as packages are added."""
+import ast
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1] / "packages" / "indexer" / "src" / "indexer"
+FORBIDDEN = {
+    "contract": ("indexer.",),  # contract may only import itself
+    "store": ("indexer.access", "indexer.agent", "indexer.tools", "indexer.api"),
+    "agent": ("indexer.ingestion.workers", "indexer.ingestion.routes", "indexer.ingestion.routing"),
+    "model_registry": ("indexer.model_gateway",),  # contract 11.2: model_gateway → model_registry only
+}
+
+
+def imports(path):
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            yield from (alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            yield node.module
+
+
+def test_module_dependency_directions():
+    violations = []
+    for package, prefixes in FORBIDDEN.items():
+        for path in (ROOT / package).rglob("*.py") if (ROOT / package).exists() else ():
+            for name in imports(path):
+                if package == "contract" and name.startswith("indexer.contract"):
+                    continue
+                if any(name.startswith(prefix) for prefix in prefixes):
+                    violations.append(f"{path.relative_to(ROOT)} -> {name}")
+    assert not violations, violations
+
+
+# Allow-lists for packages whose contract 11.2 edges are known in full. Own-package imports are always allowed.
+ALLOWED = {
+    "access": ("indexer.contract", "indexer.store.documents", "indexer.store.security"),
+    "model_registry": ("indexer.contract", "indexer.store.registry", "indexer.store.errors", "indexer.store.base"),
+    # Gateway: the registry and the existing provider clients its adapters wrap (plan F-06).
+    "model_gateway": ("indexer.contract", "indexer.model_registry", "indexer.parsing", "indexer.dense_index",
+                      "indexer.embedding_input", "indexer.reranker", "indexer.search_engine", "indexer.contracts"),
+    "observability": ("indexer.contract",),
+    # Contract 11.2 security → store.security, model_gateway; plus access (document_approval, plan I-02), the
+    # owner and data policy of the document (store.documents).
+    "security": ("indexer.contract", "indexer.access", "indexer.model_gateway",
+                 "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
+                 "indexer.store.lease"),
+    "element_types": ("indexer.contract",),
+}
+
+
+def test_module_dependency_allow_lists():
+    violations = []
+    for package, prefixes in ALLOWED.items():
+        own = f"indexer.{package}"
+        for path in (ROOT / package).rglob("*.py") if (ROOT / package).exists() else ():
+            for name in imports(path):
+                if name.startswith("indexer") and not name.startswith((own, *prefixes)):
+                    violations.append(f"{path.relative_to(ROOT)} -> {name}")
+    assert not violations, violations
+
+
+PROVIDER_INTERNALS = ("indexer.model_gateway.adapters", "indexer.model_registry.secrets")
+
+
+def test_provider_adapters_and_credentials_stay_in_registry_and_gateway():
+    """Plan 2.2: provider adapters and credentials are used only inside model_registry and model_gateway."""
+    violations = []
+    for path in ROOT.rglob("*.py"):
+        package = path.relative_to(ROOT).parts[0]
+        if package in {"model_registry", "model_gateway"}:
+            continue
+        violations += [f"{path.relative_to(ROOT)} -> {name}" for name in imports(path)
+                       if name.startswith(PROVIDER_INTERNALS)]
+    assert not violations, violations
+
+
+# Plan 2.2 / F-10: only `security` checks whether content was assessed and records assessments and decisions.
+# A name-based import check is not enough (any module holding a store object could call it), so every call site
+# of these store methods is located in the syntax tree.
+SECURITY_RECORD_METHODS = {"record_assessment", "record_decision", "is_assessed"}
+APPS = ROOT.parents[3] / "apps"
+
+
+def security_store_calls(path):
+    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else func.id if isinstance(func, ast.Name) else None
+            if name in SECURITY_RECORD_METHODS:
+                yield node.lineno, name
+
+
+def test_only_security_records_and_checks_assessments():
+    violations = []
+    for path in [*ROOT.rglob("*.py"), *APPS.rglob("*.py")]:
+        relative = path.relative_to(ROOT) if path.is_relative_to(ROOT) else None
+        if relative is not None and relative.parts[0] in {"security", "store"}:
+            continue
+        violations += [f"{path}:{line} {name}" for line, name in security_store_calls(path)]
+    assert not violations, violations
+
+
+def test_security_call_check_sees_calls(tmp_path):
+    sample = tmp_path / "sample.py"
+    sample.write_text("store.security.record_assessment(a, 1, s)\nstore.is_assessed(d, r, k, h)\n", encoding="utf-8")
+    assert [name for _, name in security_store_calls(sample)] == ["record_assessment", "is_assessed"]

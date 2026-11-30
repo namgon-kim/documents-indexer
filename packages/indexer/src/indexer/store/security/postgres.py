@@ -1,0 +1,192 @@
+"""PostgreSQL SecurityStore (schema `security`; reads `documents.documents.deleted_at`)."""
+from typing import Any
+
+from indexer.contract.common import DocumentId, SecurityAssessmentId
+from indexer.contract.documents import Document
+from indexer.contract.ingestion import (
+    DocumentSecurityState,
+    SecurityAssessment,
+    SecurityAssessmentSettings,
+    SecurityDecision,
+)
+from indexer.contract.placeholders import EvidenceKind
+from indexer.contract.values import Page, SourceRange
+from indexer.store.base import AccessPredicate, Clock, utc_now
+from indexer.store.db import Database, jsonb
+from indexer.store.errors import store_error
+from indexer.store.lease import LeaseTable, PostgresLeases
+from indexer.store.security.interface import (
+    LIST_PENDING,
+    apply_decision,
+    assessed,
+    assessment_target_key,
+    check_assessment_write,
+    initial_state,
+    next_version,
+    settings_revision,
+    source_range_key,
+)
+
+ASSESSMENT_LEASES = LeaseTable("{security}.assessment_leases", ("document_id", "target_key"), create_missing=True)
+
+
+def read_state(db: Database, conn, document_id: str, *, lock: str = "") -> DocumentSecurityState | None:
+    row = db.one(conn, f"SELECT * FROM {{security}}.states WHERE document_id = %s {lock}", (document_id,))
+    if row is None:
+        return None
+    return DocumentSecurityState.model_validate({
+        "classification": row["classification"], "assessment_coverage": row["assessment_coverage"],
+        "assessment_state": row["assessment_state"], "latest_assessment_id": row["latest_assessment_id"],
+        "approval_state": row["approval_state"],
+        "approval_basis_assessment_ids": row["approval_basis_assessment_ids"],
+        "state_version": row["state_version"], "updated_at": row["updated_at"]})
+
+
+def write_state(db: Database, conn, document_id: str, state: DocumentSecurityState, *, insert: bool = False) -> None:
+    data = state.model_dump(mode="json")
+    values = (data["classification"], jsonb(state.assessment_coverage.to_contract()), data["assessment_state"],
+              data["latest_assessment_id"], data["approval_state"], jsonb(data["approval_basis_assessment_ids"]),
+              state.state_version, state.updated_at, document_id)
+    if insert:
+        db.run(conn, """INSERT INTO {security}.states (classification, assessment_coverage, assessment_state,
+            latest_assessment_id, approval_state, approval_basis_assessment_ids, state_version, updated_at,
+            document_id) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s) ON CONFLICT (document_id) DO NOTHING""", values)
+    else:
+        db.run(conn, """UPDATE {security}.states SET classification = %s, assessment_coverage = %s,
+            assessment_state = %s, latest_assessment_id = %s, approval_state = %s,
+            approval_basis_assessment_ids = %s, state_version = %s, updated_at = %s WHERE document_id = %s""",
+               values)
+
+
+class PostgresSecurityStore:
+    def __init__(self, db: Database, *, clock: Clock = utc_now):
+        self._db, self._clock = db, clock
+        self.assessment_leases = PostgresLeases(db, ASSESSMENT_LEASES, clock=clock)
+
+    def _deleted_at(self, conn, document_id: str):
+        # Shared lock: deletion (UPDATE of the document row) waits for this write and vice versa.
+        row = self._db.one(conn, "SELECT deleted_at FROM {documents}.documents WHERE document_id = %s FOR SHARE",
+                           (document_id,))
+        if row is None:
+            raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+        return row["deleted_at"]
+
+    def _assessment(self, conn, assessment_id: str) -> SecurityAssessment | None:
+        row = self._db.one(conn, "SELECT record FROM {security}.assessments WHERE assessment_id = %s",
+                           (assessment_id,))
+        return SecurityAssessment.model_validate(row["record"]) if row else None
+
+    def create_initial_state(self, document_id: DocumentId) -> DocumentSecurityState:
+        with self._db.transaction() as conn:
+            self._deleted_at(conn, document_id)
+            # Insert-or-keep: a concurrent registration of the same document finds the row and returns it.
+            write_state(self._db, conn, document_id, initial_state(self._clock()), insert=True)
+            return read_state(self._db, conn, document_id)
+
+    def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
+                          next_state: DocumentSecurityState, fencing_token: int | None = None
+                          ) -> DocumentSecurityState:
+        document_id = assessment.document_id
+        target_key = assessment_target_key(document_id, assessment.target)
+        with self._db.transaction() as conn:
+            deleted_at = self._deleted_at(conn, document_id)
+            state = read_state(self._db, conn, document_id, lock="FOR UPDATE")
+            if check_assessment_write(
+                    assessment, self._assessment(conn, assessment.assessment_id), state, deleted_at,
+                    expected_state_version, next_state, fencing_token,
+                    lambda token: self.assessment_leases.verify(conn, (document_id, target_key), token),
+                    lambda: self.assessment_leases.current((document_id, target_key)) is not None):
+                return state
+            self._db.run(conn, """INSERT INTO {security}.assessments (assessment_id, document_id, target_key,
+                execution_status, classification, record, assessed_at) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
+                         (assessment.assessment_id, document_id, target_key, assessment.execution_status,
+                          assessment.classification and assessment.classification.value,
+                          jsonb(assessment.to_contract()), assessment.assessed_at))
+            for index, item in enumerate(assessment.target.items):
+                self._db.run(conn, """INSERT INTO {security}.targets (assessment_id, item_index, document_id,
+                    source_range_key, evidence_kind, content_hash) VALUES (%s, %s, %s, %s, %s, %s)""",
+                             (assessment.assessment_id, index, document_id, source_range_key(item.source_range),
+                              item.evidence_kind, item.content_hash))
+            new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),
+                                     self._clock())
+            write_state(self._db, conn, document_id, new_state)
+            return new_state
+
+    def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState:
+        with self._db.transaction() as conn:
+            deleted_at = self._deleted_at(conn, decision.document_id)
+            state = read_state(self._db, conn, decision.document_id, lock="FOR UPDATE")
+            row = self._db.one(conn, "SELECT record FROM {security}.decisions WHERE decision_id = %s",
+                               (decision.decision_id,))
+            existing = SecurityDecision.model_validate(row["record"]) if row else None
+            new_state = apply_decision(decision, existing, state, deleted_at, self._clock())
+            if new_state is None:
+                return state
+            self._db.run(conn, """INSERT INTO {security}.decisions (decision_id, document_id, decision, record,
+                decided_at) VALUES (%s, %s, %s, %s, %s)""",
+                         (decision.decision_id, decision.document_id, decision.decision,
+                          jsonb(decision.to_contract()), decision.decided_at))
+            for assessment_id in decision.assessment_ids:
+                self._db.run(conn, """INSERT INTO {security}.decision_assessments (decision_id, assessment_id)
+                    VALUES (%s, %s)""", (decision.decision_id, assessment_id))
+            write_state(self._db, conn, decision.document_id, new_state)
+            return new_state
+
+    def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None:
+        with self._db.transaction() as conn:
+            return read_state(self._db, conn, document_id)
+
+    def list_assessments(self, document_id: DocumentId) -> list[SecurityAssessment]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT record FROM {security}.assessments WHERE document_id = %s
+                ORDER BY recorded_seq""", (document_id,))
+            return [SecurityAssessment.model_validate(row["record"]) for row in rows]
+
+    def get_assessment(self, assessment_id: SecurityAssessmentId) -> SecurityAssessment | None:
+        with self._db.transaction() as conn:
+            return self._assessment(conn, assessment_id)
+
+    def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT record FROM {security}.decisions WHERE document_id = %s
+                ORDER BY decided_at, decision_id""", (document_id,))
+            return [SecurityDecision.model_validate(row["record"]) for row in rows]
+
+    def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
+                    content_hash: str) -> bool:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT a.record,
+                    EXISTS (SELECT 1 FROM {security}.decision_assessments da
+                            JOIN {security}.decisions d ON d.decision_id = da.decision_id
+                            WHERE da.assessment_id = a.assessment_id AND d.decision = 'approved') AS approved
+                FROM {security}.targets t JOIN {security}.assessments a ON a.assessment_id = t.assessment_id
+                WHERE t.document_id = %s AND t.source_range_key = %s AND t.evidence_kind = %s
+                AND t.content_hash = %s""", (document_id, source_range_key(source_range), evidence_kind, content_hash))
+            candidates = [SecurityAssessment.model_validate(row["record"]) for row in rows]
+            approved = {candidate.assessment_id for candidate, row in zip(candidates, rows, strict=True)
+                        if row["approved"]}
+            return assessed(candidates, approved)
+
+    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                     conditions: Any) -> Page[Document]:
+        from indexer.store.documents.postgres import PostgresDocumentStore
+
+        documents = PostgresDocumentStore(self._db, clock=self._clock)
+        return documents.list_documents(lambda document: document.security.approval_state == "pending"
+                                        and access(document), cursor, limit, conditions=conditions,
+                                        operation=LIST_PENDING)
+
+    def get_settings(self) -> SecurityAssessmentSettings | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, "SELECT record FROM {security}.settings_revisions ORDER BY revision DESC LIMIT 1")
+            return SecurityAssessmentSettings.model_validate(row["record"]) if row else None
+
+    def put_settings(self, settings: SecurityAssessmentSettings) -> SecurityAssessmentSettings:
+        with self._db.transaction() as conn:
+            self._db.run(conn, "LOCK TABLE {security}.settings_revisions IN SHARE ROW EXCLUSIVE MODE")
+            row = self._db.one(conn, "SELECT COALESCE(MAX(revision), 0) + 1 AS revision "
+                                     "FROM {security}.settings_revisions")
+            saved = settings_revision(settings, row["revision"], self._clock())
+            self._db.run(conn, """INSERT INTO {security}.settings_revisions (revision, record, updated_at)
+                VALUES (%s, %s, %s)""", (row["revision"], jsonb(saved.to_contract()), saved.updated_at))
+            return saved

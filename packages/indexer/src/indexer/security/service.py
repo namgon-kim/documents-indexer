@@ -1,0 +1,535 @@
+"""`security` service (plan F-10 호출 경계, group 1 I-01·I-02; contract 3.13, 4.9 공통 제공 전 판별, 11.2).
+
+Other modules call only this service to check, run and record security assessments, to decide approvals and
+to save assessment settings (the dependency test forbids calling the store's record methods elsewhere).
+
+- `assess`: ingestion assessment (upload, reprocess) and the shared runner. Items already assessed
+  (`is_assessed`) or whose exact target is already recorded are not sent again. The rest is grouped by
+  processing unit; each unit runs under the shared assessment lease (plan F-04), so a concurrent caller waits
+  for and reuses the running result instead of calling the model again. Results are recorded with the state
+  derived by `rules.derive_next_state` (compare-and-swap on `state_version`, re-derived on conflict) and the
+  lease token checked at the store's write boundary (`STALE_WORKER` for a late writer). A reprocess with
+  `from_step = assess_security` passes `reassessment_id` to assess stored content again with the current
+  instructions (3.12); its records get ids derived from that id, so a resumed call does not call again.
+- `ensure_assessed`: the pre-provision check of contract 4.9 for query and direct-read paths. Callers pass
+  content that already passed `access` and get, per item, `provisionable`, `withheld` or `incomplete`
+  (request-only policy restriction or a shared assessment still running) — never the reason (4.9 비노출).
+- `decide`, `save_settings`, `settings`, `state`, `review_history`: approval and settings (I-02).
+
+The model call goes through an injected `Assessor` (the F-06 gateway wraps `TaskType.security_assessment`;
+it combines the data policies, picks the model and retries transient failures, so a `failed` reply is final).
+"""
+import time
+import uuid
+from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import Annotated, Any, Literal
+
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
+
+from indexer.access import (
+    DocumentFacts,
+    can_review_approval,
+    has_permission,
+    not_found_error,
+    permission_denied_error,
+)
+from indexer.contract.common import (
+    Actor,
+    DataPolicy,
+    DocumentId,
+    Generation,
+    Permission,
+    RequestContext,
+    RunId,
+    SecurityAssessmentId,
+    SecurityDecisionId,
+)
+from indexer.contract.errors import Error, ErrorCategory, make_error
+from indexer.contract.ingestion import (
+    ApprovalState,
+    DocumentSecurityState,
+    SecurityAssessment,
+    SecurityAssessmentCriteria,
+    SecurityAssessmentSettings,
+    SecurityAssessmentTarget,
+    SecurityAssessmentTargetItem,
+    SecurityClassification,
+    SecurityDecision,
+    SecurityFinding,
+)
+from indexer.contract.model_refs import ModelUsage
+from indexer.contract.values import Completeness, Origin, Provenance
+from indexer.security.items import AssessmentItem
+from indexer.security.rules import derive_next_state, is_searchable, item_keys
+from indexer.store.base import Clock, new_uuid7, utc_now
+from indexer.store.documents.interface import DocumentRecord, DocumentStore
+from indexer.store.errors import StoreError, store_error
+from indexer.store.security.interface import (
+    WORKER_TRIGGERS,
+    SecurityStore,
+    assessment_target_key,
+    source_range_key,
+)
+
+Trigger = Literal["upload", "reprocess", "query", "direct_read"]
+ItemStatus = Literal["provisionable", "withheld", "incomplete"]
+PROVISION_TRIGGERS = frozenset({"query", "direct_read"})
+
+# Implementation error registry (contract 3.15: codes outside the contract tables get one category each).
+OUTPUT_INVALID = "SECURITY_OUTPUT_INVALID"
+
+
+class SecurityServiceError(Exception):
+    """A request rejected by the service (`error` is the contract `Error`). Store rejections stay `StoreError`."""
+
+    def __init__(self, error: Error):
+        super().__init__(f"{error.code}: {error.message}")
+        self.error = error
+
+    @property
+    def code(self) -> str:
+        return self.error.code
+
+
+@dataclass(frozen=True)
+class BaseInstructions:
+    """System base instructions (contract 3.13: product-defined, not a setting).
+
+    Group 1 I-02 keeps them in a versioned file of the code repository; their content and the finding
+    categories are still to be confirmed (group 1 3장 확인 필요), so the caller supplies them."""
+    version: str
+    text: str
+
+
+@dataclass(frozen=True)
+class AssessmentRequest:
+    """What the assessor receives. `request_policy` is set only for query and direct-read assessments; the
+    gateway combines it with `document_policy` (contract 1.7). Items carry stored content only."""
+    document_id: DocumentId
+    trigger: Trigger
+    items: tuple[AssessmentItem, ...]
+    document_policy: DataPolicy
+    request_policy: DataPolicy | None
+    base_instructions: BaseInstructions
+    additional_instructions: str | None
+    criteria: SecurityAssessmentCriteria
+    run_id: RunId | None = None
+
+
+@dataclass(frozen=True)
+class AssessorReply:
+    """`output`: raw model output (checked here against `AssessmentOutput`); `failed`: final failure after the
+    gateway's retries; `no_model`: no model may be selected under the combined policy and settings.
+
+    With `no_model`, `error` is the gateway's selection error (its `details.causes` name what failed) and
+    `request_only` is the gateway's `request_only_restriction`: no candidate passed only because of the
+    request policy, while the document's own policy and settings would have a model."""
+    status: Literal["output", "failed", "no_model"]
+    output: Any = None
+    model: ModelUsage | None = None
+    error: Error | None = None
+    request_only: bool = False
+
+
+Assessor = Callable[[AssessmentRequest], AssessorReply]
+
+Confidence = Annotated[float, Field(ge=0, le=1)]
+
+
+class OutputFinding(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    category: Annotated[str, Field(min_length=1)]
+    reason: str
+    item_indexes: Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=1)]
+    confidence: Confidence | None = None
+
+
+class AssessmentOutput(BaseModel):
+    """The fixed result format (contract 3.13: output outside it is a failed assessment). Findings point at
+    request items by index; excerpts are not part of the format."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    classification: SecurityClassification
+    confidence: Confidence | None = None
+    findings: list[OutputFinding]
+
+
+@dataclass(frozen=True)
+class AssessmentOutcome:
+    """Per-item result of `assess` by item index: `assessed` (recorded or reused), `incomplete` (request-only
+    policy restriction or a shared assessment still running), `withheld` (no stored content, the write was
+    rejected as stale or the document is gone)."""
+    statuses: tuple[Literal["assessed", "incomplete", "withheld"], ...]
+    recorded: tuple[SecurityAssessmentId, ...]
+    state: DocumentSecurityState | None
+
+
+@dataclass(frozen=True)
+class ProvisionCheck:
+    statuses: tuple[ItemStatus, ...]
+    state: DocumentSecurityState | None
+
+    def indexes(self, status: ItemStatus) -> list[int]:
+        return [index for index, value in enumerate(self.statuses) if value == status]
+
+
+_REASSESSMENT_NAMESPACE = uuid.UUID("0f4d3a52-6f0e-5c1a-9a59-3d0c8a6b2e71")
+
+
+def reassessment_record_id(reassessment_id: str, document_id: DocumentId, target_key: str) -> SecurityAssessmentId:
+    """Record id of one unit of an explicit re-assessment: stable per (re-assessment, document, target)."""
+    return SecurityAssessmentId(str(uuid.uuid5(_REASSESSMENT_NAMESPACE,
+                                               f"{reassessment_id}\n{document_id}\n{target_key}")))
+
+
+@dataclass
+class _Run:
+    document: DocumentRecord
+    trigger: Trigger
+    requested_by: Actor
+    request_policy: DataPolicy | None
+    generation: Generation | None
+    run_id: RunId | None
+    initial_target_keys: list[str] | None
+    coverage: Completeness | None
+    statuses: dict[int, str] = field(default_factory=dict)
+    recorded: list[SecurityAssessmentId] = field(default_factory=list)
+    reassessment_id: str | None = None
+
+
+class SecurityService:
+    def __init__(self, security: SecurityStore, documents: DocumentStore, base_instructions: BaseInstructions,
+                 assessor: Assessor | None = None, *, clock: Clock = utc_now,
+                 lease_ttl: timedelta = timedelta(minutes=5), wait: Callable[[float], None] = time.sleep,
+                 poll_seconds: float = 0.5, max_polls: int = 60, cas_attempts: int = 5,
+                 on_approved: Callable[[DocumentId, DocumentSecurityState], None] | None = None):
+        self._security, self._documents, self._base, self._assessor = security, documents, base_instructions, assessor
+        self._clock, self._ttl, self._wait, self._poll, self._max_polls = clock, lease_ttl, wait, poll_seconds, max_polls
+        self._cas_attempts, self._on_approved = cas_attempts, on_approved
+
+    # --- state and settings ------------------------------------------------------------------------------
+
+    def state(self, document_id: DocumentId) -> DocumentSecurityState | None:
+        """Current document security state (input of access judgment 3)."""
+        return self._security.get_state(document_id)
+
+    def settings(self) -> SecurityAssessmentSettings | None:
+        return self._security.get_settings()
+
+    def criteria(self) -> tuple[SecurityAssessmentCriteria, str | None]:
+        """Criteria of a new assessment: the code's base version and the saved additional instructions."""
+        saved = self._security.get_settings()
+        additional = saved.additional_instructions if saved else None
+        return (SecurityAssessmentCriteria(base_version=self._base.version,
+                                           additional_instructions_version=saved.additional_instructions_version
+                                           if saved and additional is not None else None), additional)
+
+    def save_settings(self, additional_instructions: str | None, updated_by: Actor) -> SecurityAssessmentSettings:
+        """Save a settings revision (I-02). Every save gets a new `additional_instructions_version` (an integer
+        string, by the store). Existing documents are not re-assessed (3.13). The caller has passed the
+        settings access check of contract 10.1."""
+        return self._security.put_settings(SecurityAssessmentSettings(
+            base_instructions_version=self._base.version, additional_instructions=additional_instructions,
+            additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()))
+
+    # --- recording ---------------------------------------------------------------------------------------
+
+    def _owner(self, document_id: DocumentId) -> Actor:
+        record = self._documents.get_document(document_id)
+        if record is None:
+            raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+        return record.document.owner
+
+    def record(self, assessment: SecurityAssessment, *, fencing_token: int | None = None,
+               initial_target_keys: Iterable[str] | None = None,
+               coverage: Completeness | None = None) -> DocumentSecurityState:
+        """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict)."""
+        keys = list(initial_target_keys) if initial_target_keys is not None else None
+        owner = self._owner(assessment.document_id)
+        for _ in range(self._cas_attempts):
+            state = self._security.get_state(assessment.document_id)
+            if state is None:
+                raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
+            if self._security.get_assessment(assessment.assessment_id) is not None:
+                # Idempotent retry: the store compares the record and leaves the state as it is.
+                return self._security.record_assessment(assessment, state.state_version, state, fencing_token)
+            history = self._security.list_assessments(assessment.document_id)
+            next_state = derive_next_state(state, assessment, history,
+                                           self._security.list_decisions(assessment.document_id), owner,
+                                           now=self._clock(), initial_target_keys=keys, coverage=coverage)
+            try:
+                return self._security.record_assessment(assessment, state.state_version, next_state, fencing_token)
+            except StoreError as error:
+                if error.code != "STATE_VERSION_MISMATCH":
+                    raise
+        raise store_error("STATE_VERSION_MISMATCH", "security state kept changing; retry the assessment")
+
+    # --- assessment runner -------------------------------------------------------------------------------
+
+    def assess(self, document_id: DocumentId, items: Sequence[AssessmentItem], *, trigger: Trigger,
+               requested_by: Actor, request_policy: DataPolicy | None = None, generation: Generation | None = None,
+               run_id: RunId | None = None, coverage: Completeness | None = None,
+               reassessment_id: str | None = None) -> AssessmentOutcome:
+        """Assess the items not yet assessed and record one `SecurityAssessment` per processing unit.
+
+        For a `not_evaluated` document this is the first assessment (only `upload` or `reprocess`): all its
+        processing units must be passed in this call, and approval is settled once every unit has a final
+        result (3.13 최초 판별); a crashed call is resumed by calling again with the same items.
+
+        `reassessment_id` is the explicit re-assessment of a reprocess with `from_step = assess_security`
+        (3.12, the exception to 3.13 판별 여부와 재사용): every stored item is assessed again with the current
+        instructions even when its content was assessed before. The id names that re-assessment (its job), so
+        a resumed call with the same id reuses the units it already recorded instead of calling the model
+        again; a new id assesses again."""
+        if any(item.document_id != document_id for item in items):
+            raise ValueError("items must belong to the assessed document")
+        if trigger == "query" and run_id is None:
+            raise ValueError("query-time assessments carry the run id (3.13)")
+        if reassessment_id is not None and trigger != "reprocess":
+            raise ValueError("an explicit re-assessment is a reprocess (from_step = assess_security)")
+        record = self._documents.get_document(document_id)
+        state = self._security.get_state(document_id)
+        if record is None or record.deleted_at is not None or state is None:
+            return AssessmentOutcome(tuple("withheld" for _ in items), (), state)
+        bundles: dict[tuple[str, ...], list[tuple[int, AssessmentItem]]] = {}
+        for index, item in enumerate(items):
+            bundles.setdefault(item.bundle, []).append((index, item))
+        initial = None
+        if state.approval_state == ApprovalState.NOT_EVALUATED:
+            if trigger not in WORKER_TRIGGERS:
+                raise ValueError("the first assessment of a document runs in ingestion (upload or reprocess)")
+            initial = [assessment_target_key(document_id, self._target(generation, [item for _, item in bundle]))
+                       for bundle in bundles.values()]
+        run = _Run(record, trigger, requested_by, request_policy, generation, run_id, initial, coverage,
+                   reassessment_id=reassessment_id)
+        for bundle in bundles.values():
+            self._assess_bundle(run, bundle)
+        return AssessmentOutcome(tuple(run.statuses.get(index, "assessed") for index in range(len(items))),
+                                 tuple(run.recorded), self._security.get_state(document_id))
+
+    @staticmethod
+    def _target(generation: Generation | None, items: Iterable[AssessmentItem]) -> SecurityAssessmentTarget:
+        return SecurityAssessmentTarget(generation=generation, items=[
+            SecurityAssessmentTargetItem(source_range=item.source_range, evidence_kind=item.evidence_kind,
+                                         content_hash=item.content_hash) for item in items])
+
+    def _unassessed(self, document_id: DocumentId, bundle: Sequence[tuple[int, AssessmentItem]]
+                    ) -> list[tuple[int, AssessmentItem]]:
+        return [(index, item) for index, item in bundle if not self._security.is_assessed(
+            document_id, item.source_range, item.evidence_kind, item.content_hash)]
+
+    def _recorded_target(self, document_id: DocumentId, target_key: str) -> bool:
+        return any(assessment_target_key(document_id, assessment.target) == target_key
+                   for assessment in self._security.list_assessments(document_id))
+
+    def _assess_bundle(self, run: _Run, bundle: list[tuple[int, AssessmentItem]]) -> None:
+        document_id = run.document.document.document_id
+        reassess = run.reassessment_id is not None
+        if not reassess and run.initial_target_keys is not None and self._recorded_target(
+                document_id, assessment_target_key(document_id, self._target(run.generation,
+                                                                            [item for _, item in bundle]))):
+            return  # this first-assessment unit is already settled (resumed after a crash)
+        remaining = list(bundle) if reassess else self._unassessed(document_id, bundle)
+        for index, item in remaining:
+            if item.content is None:
+                run.statuses[index] = "withheld"  # nothing stored to assess: provide nothing
+        remaining = [(index, item) for index, item in remaining if item.content is not None]
+        if not remaining:
+            return
+        target = self._target(run.generation, [item for _, item in remaining])
+        target_key = assessment_target_key(document_id, target)
+        assessment_id = None
+        if reassess:
+            # The same re-assessment and target always get the same record id: a resumed call finds it.
+            assessment_id = reassessment_record_id(run.reassessment_id, document_id, target_key)
+
+            def settled() -> bool:
+                return self._security.get_assessment(assessment_id) is not None
+        else:
+            def settled() -> bool:
+                return not self._unassessed(document_id, remaining) or self._recorded_target(document_id,
+                                                                                             target_key)
+        if settled():
+            return  # the same content was already assessed with this exact target (or by this re-assessment)
+        key = (document_id, target_key)
+        owner = f"security:{new_uuid7()}"
+        lease = None
+        for poll in range(self._max_polls + 1):
+            lease = self._security.assessment_leases.acquire(key, owner, self._ttl)
+            if lease is not None:
+                break
+            if poll == self._max_polls:
+                break
+            self._wait(self._poll)  # another caller runs the same target: share its result
+            if settled():
+                return
+        if lease is None:
+            for index, _ in remaining:
+                run.statuses[index] = "incomplete"
+            return
+        try:
+            if settled():
+                return
+            assessment = self._run_assessor(run, target, [item for _, item in remaining], assessment_id)
+            if assessment is None:  # request-only restriction: no record, the check stays incomplete
+                for index, _ in remaining:
+                    run.statuses[index] = "incomplete"
+                return
+            try:
+                self.record(assessment, fencing_token=lease.fencing_token,
+                            initial_target_keys=run.initial_target_keys, coverage=run.coverage)
+            except StoreError as error:
+                if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
+                    raise
+                for index, _ in remaining:
+                    run.statuses[index] = "withheld"
+                return
+            run.recorded.append(assessment.assessment_id)
+        finally:
+            try:
+                self._security.assessment_leases.release(key, lease.fencing_token)
+            except StoreError:
+                pass  # the lease was already reclaimed; the late write was rejected above
+
+    def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem],
+                      assessment_id: SecurityAssessmentId | None = None) -> SecurityAssessment | None:
+        if self._assessor is None:
+            raise ValueError("no assessor configured (F-06 gateway)")
+        document = run.document.document
+        criteria, additional = self.criteria()
+        reply = self._assessor(AssessmentRequest(
+            document_id=document.document_id, trigger=run.trigger, items=tuple(items),
+            document_policy=document.data_policy, request_policy=run.request_policy,
+            base_instructions=self._base, additional_instructions=additional, criteria=criteria, run_id=run.run_id))
+        if reply.status == "no_model":
+            if (reply.request_only and run.request_policy is not None
+                    and run.request_policy.external_transfer == "denied"):
+                return None  # 3.13: a request-only restriction is not the document's assessment failure
+            # Unregistered, disabled or unfit models, no default, or the document's own policy: a real failure.
+            error = reply.error
+            if error is None and document.data_policy.external_transfer == "denied":
+                error = make_error("EXTERNAL_PROCESSING_DISABLED", "문서 정책으로 사용할 수 있는 보안 판별 모델이 없습니다.")
+            elif error is None:
+                error = make_error("MODEL_UNAVAILABLE", "사용할 수 있는 보안 판별 모델이 없습니다.",
+                                   category=ErrorCategory.UNSUPPORTED)
+            return self._assessment(run, target, criteria, None, error=error, assessment_id=assessment_id)
+        if reply.status == "failed":
+            error = reply.error or make_error("INTERNAL_ERROR", "보안 판별에 실패했습니다.")
+            return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)
+        try:
+            output = AssessmentOutput.model_validate(reply.output)
+            if any(index >= len(items) for finding in output.findings for index in finding.item_indexes):
+                raise ValueError("finding points outside the request items")
+        except (ValidationError, ValueError, TypeError):
+            error = make_error(OUTPUT_INVALID, "보안 판별 결과가 정해진 형식을 벗어났습니다.",
+                               category=ErrorCategory.INTERNAL)
+            return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)
+        return self._assessment(run, target, criteria, reply.model, output=output, items=items,
+                                assessment_id=assessment_id)
+
+    def _assessment(self, run: _Run, target: SecurityAssessmentTarget, criteria: SecurityAssessmentCriteria,
+                    model: ModelUsage | None, *, output: AssessmentOutput | None = None,
+                    items: Sequence[AssessmentItem] = (), error: Error | None = None,
+                    assessment_id: SecurityAssessmentId | None = None) -> SecurityAssessment:
+        document_id = run.document.document.document_id
+        findings = [SecurityFinding(
+            category=finding.category, reason=finding.reason,
+            source_locations=[location for index in dict.fromkeys(finding.item_indexes)
+                              for location in items[index].source_range.source_locations or ()],
+            confidence=finding.confidence, provenance=Provenance(origin=Origin.MODEL_GENERATED,
+                                                                 confidence=finding.confidence))
+            for finding in (output.findings if output else ())]
+        new_keys = {(source_range_key(item.source_range), str(item.evidence_kind)) for item in target.items}
+        previous = None  # the latest record of the same range (3.13 previous_assessment_id)
+        for assessment in self._security.list_assessments(document_id):
+            if item_keys(assessment) & new_keys:
+                previous = assessment.assessment_id
+        values: dict[str, Any] = {
+            "assessment_id": assessment_id or SecurityAssessmentId(new_uuid7()), "document_id": document_id, "trigger": run.trigger,
+            "target": target, "execution_status": "failed" if error else "succeeded",
+            "classification": output.classification if output else None,
+            "provenance": Provenance(origin=Origin.MODEL_GENERATED, confidence=output.confidence if output else None),
+            "findings": findings, "criteria": criteria, "model": model, "requested_by": run.requested_by,
+            "assessed_at": self._clock()}
+        if error:
+            values["error"] = error
+        if previous:
+            values["previous_assessment_id"] = previous
+        if run.run_id is not None:
+            values["run_id"] = run.run_id
+        return SecurityAssessment(**values)
+
+    # --- pre-provision check (F-10 boundary, I-04) -------------------------------------------------------
+
+    def ensure_assessed(self, document_id: DocumentId, items: Sequence[AssessmentItem], trigger: Trigger,
+                        context: RequestContext, *, generation: Generation | None = None,
+                        run_id: RunId | None = None) -> ProvisionCheck:
+        """Contract 4.9 공통 제공 전 판별 for content the caller already passed through `access.can_access`.
+
+        Assessed items pass; unassessed items with stored content are assessed now (`trigger` `query` or
+        `direct_read`) and reused afterwards. An item is `provisionable` only when it is assessed and the
+        document is still searchable (judgment 3) after the assessment; a result that made the document
+        `pending` withholds everything of it. `incomplete` marks a request-only policy restriction (nothing
+        recorded, the document state unchanged) or a shared assessment that did not finish in time."""
+        if trigger not in PROVISION_TRIGGERS:
+            raise ValueError("pre-provision checks use the query or direct_read trigger")
+        state = self._security.get_state(document_id)
+        record = self._documents.get_document(document_id)
+        if record is None or record.deleted_at is not None or not is_searchable(state):
+            return ProvisionCheck(tuple("withheld" for _ in items), state)
+        outcome = self.assess(document_id, items, trigger=trigger, requested_by=context.actor,
+                              request_policy=context.data_policy, generation=generation, run_id=run_id)
+        state = self._security.get_state(document_id)
+        statuses: list[ItemStatus] = []
+        for status, item in zip(outcome.statuses, items, strict=True):
+            if status == "incomplete":
+                statuses.append("incomplete")
+            elif is_searchable(state) and self._security.is_assessed(document_id, item.source_range,
+                                                                     item.evidence_kind, item.content_hash):
+                statuses.append("provisionable")
+            else:
+                statuses.append("withheld")
+        return ProvisionCheck(tuple(statuses), state)
+
+    # --- approval (I-02) ---------------------------------------------------------------------------------
+
+    def _reviewable(self, context: RequestContext, document_id: DocumentId, *, deleted_is_stale: bool
+                    ) -> DocumentRecord:
+        """Scope check of the approval review path. With `deleted_is_stale` (a decision) a deleted document
+        passes here and the store's write boundary rejects it as `SECURITY_DECISION_STALE`; otherwise (reading
+        the review history) a deleted document is `DOCUMENT_NOT_FOUND` like any document outside the path."""
+        if not has_permission(context, Permission.DOCUMENT_APPROVAL):
+            raise SecurityServiceError(permission_denied_error())
+        record = self._documents.get_document(document_id)
+        if record is None:
+            raise SecurityServiceError(not_found_error())
+        facts = DocumentFacts(document=record.document,
+                              deleted_at=None if deleted_is_stale else record.deleted_at)
+        if not can_review_approval(context, facts):
+            raise SecurityServiceError(not_found_error())
+        return record
+
+    def decide(self, context: RequestContext, document_id: DocumentId, assessment_ids: Sequence[str],
+               expected_state_version: int, decision: Literal["approved", "rejected"], reason: str
+               ) -> DocumentSecurityState:
+        """Record an approval or rejection (3.13 `SecurityDecision`). The decider needs `document_approval`
+        (`PERMISSION_DENIED`); a document outside the decider's scope is `DOCUMENT_NOT_FOUND`; a deleted,
+        non-pending or changed state is `SECURITY_DECISION_STALE` from the store's write boundary.
+        Approval does not change the classification; `on_approved` signals the held work to resume (I-03)."""
+        self._reviewable(context, document_id, deleted_is_stale=True)
+        state = self._security.record_decision(SecurityDecision(
+            decision_id=SecurityDecisionId(new_uuid7()), document_id=document_id,
+            assessment_ids=list(assessment_ids), expected_state_version=expected_state_version, decision=decision,
+            reason=reason, decided_by=context.actor, decided_at=self._clock()))
+        if decision == "approved" and self._on_approved is not None:
+            self._on_approved(document_id, state)
+        return state
+
+    def review_history(self, context: RequestContext, document_id: DocumentId
+                       ) -> tuple[list[SecurityAssessment], list[SecurityDecision]]:
+        """Assessments and decisions for the approval review path (4.9 관리 경로); not search evidence.
+        A deleted document's history is not returned (`DOCUMENT_NOT_FOUND`)."""
+        self._reviewable(context, document_id, deleted_is_stale=False)
+        return self._security.list_assessments(document_id), self._security.list_decisions(document_id)
+

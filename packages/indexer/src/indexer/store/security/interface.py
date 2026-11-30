@@ -1,0 +1,164 @@
+"""SecurityStore (contract 3.13, 4.5; plan F-03 security.*, F-04 assessment lease).
+
+- Assessments, decisions and settings revisions are append-only records; the document's current
+  `DocumentSecurityState` changes only together with a new record, by compare-and-swap on `state_version`.
+- Deriving the next state from an assessment (classification combination, approval-need table, approval
+  maintenance, initial settlement) is the `security` module's rule (plan 2.2). The caller passes the state it
+  derived from `expected_state_version`; the store checks that version, the fencing token and `deleted_at`
+  and writes the record and the state in one transaction.
+- A decision is accepted only when the document is not deleted, `approval_state = pending`, and its
+  `assessment_ids` and `expected_state_version` equal the current values (`SECURITY_DECISION_STALE`).
+  Whether the decider holds `document_approval` is checked by `indexer.access` before the call.
+- Concurrent assessments of the same document range share one lease (`assessment_leases`, keyed by
+  document and `assessment_target_key`). Worker writes (`upload`, `reprocess`) must carry its token. Any
+  assessment whose target has a lease record (query-time and direct-read ones included) was run under that
+  lease and must carry its current token too (`STALE_WORKER`): the token is optional in the contract only
+  for unleased query-time writes, so omitting it never skips the check.
+"""
+from collections.abc import Callable, Iterable
+from datetime import datetime
+from typing import Any, Protocol
+
+from indexer.contract.base import canonical_hash
+from indexer.contract.common import DocumentId, SecurityAssessmentId
+from indexer.contract.documents import Document
+from indexer.contract.ingestion import (
+    ApprovalState,
+    DocumentSecurityState,
+    SecurityAssessment,
+    SecurityAssessmentSettings,
+    SecurityAssessmentTarget,
+    SecurityClassification,
+    SecurityDecision,
+)
+from indexer.contract.placeholders import EvidenceKind
+from indexer.contract.values import Completeness, CoverageGapReason, Page, SourceRange
+from indexer.store.base import AccessPredicate, ensure_not_deleted, same_or_conflict
+from indexer.store.errors import store_error
+from indexer.store.lease import Leases
+
+WORKER_TRIGGERS = frozenset({"upload", "reprocess"})
+INITIAL_STATE_VERSION = 1
+LIST_PENDING = "security.list_pending"
+
+
+def source_range_key(source_range: SourceRange) -> str:
+    return canonical_hash(source_range)
+
+
+def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
+    """Lease key of one assessment target: the same document, generation and set of items share a lease.
+
+    Items enter the key sorted by (source range key, evidence kind, content hash), so callers that list the
+    same items in another order share one lease and one model call. The target itself (and the content sent
+    to the model) keeps the caller's order."""
+    items = sorted([source_range_key(item.source_range), str(item.evidence_kind), item.content_hash]
+                   for item in target.items)
+    return canonical_hash({"document_id": document_id, "generation": target.generation, "items": items})
+
+
+def initial_state(now: datetime) -> DocumentSecurityState:
+    """`not_evaluated` state created with the document (contract 3.13, plan F-03 creation operation)."""
+    return DocumentSecurityState(
+        classification=None,
+        assessment_coverage=Completeness(state="unknown", reasons=[CoverageGapReason.NOT_CLASSIFIED]),
+        assessment_state="pending", latest_assessment_id=None, approval_state=ApprovalState.NOT_EVALUATED,
+        approval_basis_assessment_ids=[], state_version=INITIAL_STATE_VERSION, updated_at=now)
+
+
+def check_assessment_write(assessment: SecurityAssessment, existing: SecurityAssessment | None,
+                           state: DocumentSecurityState | None, deleted_at: datetime | None,
+                           expected_state_version: int, next_state: DocumentSecurityState,
+                           fencing_token: int | None, verify_token: Callable[[int], None],
+                           target_leased: Callable[[], bool]) -> bool:
+    """Shared write rules. True when this assessment is already recorded (idempotent retry: no change)."""
+    if state is None:
+        raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
+    if same_or_conflict(existing, assessment, "security assessment"):
+        return True
+    ensure_not_deleted(deleted_at)
+    if fencing_token is not None:
+        verify_token(fencing_token)
+    elif assessment.trigger in WORKER_TRIGGERS:
+        raise store_error("INVALID_REQUEST", "upload and reprocess assessments must carry the lease token")
+    elif target_leased():
+        raise store_error("STALE_WORKER", "the assessment target is leased; the write must carry its token")
+    if state.state_version != expected_state_version:
+        raise store_error("STATE_VERSION_MISMATCH", "security state changed; derive the state again")
+    if next_state.latest_assessment_id != assessment.assessment_id:
+        raise store_error("INVALID_REQUEST", "next state must point at the recorded assessment")
+    return False
+
+
+def next_version(state: DocumentSecurityState, now: datetime, **changes) -> DocumentSecurityState:
+    """Validated copy (`model_copy` alone would keep raw strings for enum fields)."""
+    return DocumentSecurityState.model_validate(
+        dict(state) | changes | {"state_version": state.state_version + 1, "updated_at": now})
+
+
+def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None,
+                   state: DocumentSecurityState | None, deleted_at: datetime | None, now: datetime
+                   ) -> DocumentSecurityState | None:
+    """New state after a decision, or None for an idempotent retry of a recorded decision (3.13)."""
+    if same_or_conflict(existing, decision, "security decision"):
+        return None
+    if state is None:
+        raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
+    if (deleted_at is not None or state.approval_state != ApprovalState.PENDING
+            or state.state_version != decision.expected_state_version
+            or sorted(decision.assessment_ids) != sorted(state.approval_basis_assessment_ids)):
+        raise store_error("SECURITY_DECISION_STALE", "the decision does not match the current pending state")
+    return next_version(state, now, approval_state=ApprovalState(decision.decision))
+
+
+CONFIRMED = frozenset({SecurityClassification.GENERAL, SecurityClassification.SENSITIVE})
+
+
+def assessed(candidates: Iterable[SecurityAssessment], approved_ids: set[str]) -> bool:
+    """3.13 판별 여부: a confirmed result for the same range, kind and hash, or an approved failed /
+    undetermined result for it."""
+    return any((candidate.execution_status == "succeeded" and candidate.classification in CONFIRMED)
+               or candidate.assessment_id in approved_ids for candidate in candidates)
+
+
+def settings_revision(settings: SecurityAssessmentSettings, revision: int, now: datetime
+                      ) -> SecurityAssessmentSettings:
+    """Every save changes `additional_instructions_version` (null when there are no additional instructions)."""
+    version = str(revision) if settings.additional_instructions is not None else None
+    return settings.model_copy(update={"additional_instructions_version": version, "updated_at": now})
+
+
+class SecurityStore(Protocol):
+    assessment_leases: Leases
+
+    def create_initial_state(self, document_id: DocumentId) -> DocumentSecurityState:
+        """Creation operation (plan F-03); called by `registration.register_document`."""
+
+    def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
+                          next_state: DocumentSecurityState, fencing_token: int | None = None
+                          ) -> DocumentSecurityState:
+        """Append the assessment and replace the state (`state_version` and `updated_at` set by the store)."""
+
+    def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState: ...
+
+    def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None: ...
+
+    def list_assessments(self, document_id: DocumentId) -> list[SecurityAssessment]:
+        """The document's assessment history in recording order (management path, 3.13)."""
+
+    def get_assessment(self, assessment_id: SecurityAssessmentId) -> SecurityAssessment | None: ...
+
+    def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
+        """The document's decisions in recording order (management path; approval rules of 3.13)."""
+
+    def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
+                    content_hash: str) -> bool: ...
+
+    def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
+                     conditions: Any) -> Page[Document]:
+        """Non-deleted documents waiting for approval that `access` accepts; the cursor is bound to
+        `conditions` as in `DocumentStore.list_documents`."""
+
+    def get_settings(self) -> SecurityAssessmentSettings | None: ...
+
+    def put_settings(self, settings: SecurityAssessmentSettings) -> SecurityAssessmentSettings: ...
