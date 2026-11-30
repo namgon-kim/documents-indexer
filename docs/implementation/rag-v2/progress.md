@@ -369,3 +369,62 @@
 - R19-1 후보 재선정: 순위 검색의 결과 경계에서 접근이 바뀐 문서가 있으면, 남은 문서로 범위를 다시 만들어 검색 전체(채널·결합·재순위)를 다시 실행한다. 이전 범위에서 자른 후보를 걸러내기만 하면 남은 문서의 후보가 빠지기 때문이다(재실행은 남은 문서가 줄어드는 동안만 반복). 정확 일치는 범위 전체를 자르지 않고 검사하므로 걸러내기로 충분하다.
 - R23-1 빈 값 정렬: PostgreSQL `rows` 정렬에서 빈 값은 타입·숫자·텍스트·기타 키를 모두 NULL로 두어 동률로 만들고 `row_index`로 정한다(메모리와 같음).
 - 검증: ruff 통과, PostgreSQL 17 포함 1179 통과·1 건너뜀(정리 후 검색 테스트 85 재확인).
+
+## feat/agent-tools
+
+도구 6개·공통 실행기·Agent 런타임·답변·재노출·최소 실행 API(그룹 3 A-01–A-12의 새 저장소 위 구현, A-14 도구 구현체, A-15 L0 범위). 기준(사용자): 새로 구축, 호환·이전 없음 — 1-A `legacy/` 어댑터는 만들지 않고 도구가 처음부터 검색 서비스·모델 저장소·데이터셋 저장소 위에서 동작한다. 성능 목표 없음, 새 역할·정책 없음.
+
+### 계약 타입
+- `contract/tools.py`(6.1–6.8: `ToolCall`·`ToolResult`(결과 상태별 `output`·`error`·`performed` 규칙을 검증)·`PerformedScope`·`ModelView`·도구별 입출력), `contract/agent.py`(7.2–7.7, 8.3–8.4: 목표·조건·근거 요구·확인 방법(7.4 전이표)·근거 항목·장부·작업·보완 요청/응답), `contract/answer.py`(9.1–9.4, 7.8 `ConversationTurn`). `CheckType`은 자리표시자에서 `enums`의 열거로 바뀌었고, 실행 내부 ID(`GoalId` 등)를 공통 식별자에 추가했다.
+- 계약 대조: 124개 타입, 차이 2(`Document.owner`, `DocumentStatusView: extra warnings`, 기존 의도). 대조 스크립트가 "**출력 — `view`**: **`ReadView`**" 같은 표 제목도 읽도록 고쳤다(이전에는 `ReadView` 표가 바로 위 `ValueCondition`으로 잘못 붙었다).
+
+### 도구 (`indexer/tools`)
+- 실행기 순서(A-01 구현 결정 그대로): 도구 이름·입력 계약(`TOOL_INPUT_INVALID`) → 실행의 스냅샷·요청 문맥과 같은지(다르면 실행기 불변식 위반 `INTERNAL_ERROR`) → 스냅샷 보존(`SNAPSHOT_EXPIRED`) → 입력이 직접 지정한 요소·문서의 현재 `can_access`(미존재와 같은 `EVIDENCE_NOT_FOUND`/`DOCUMENT_NOT_FOUND`) → 능력(`unsupported`) → 한도 예약 → 실행 → 반환 항목마다 접근 재판정과 `security.ensure_assessed(query)` → 빠진 항목이 있으면 현재 유효한 범위로 한 번 재실행, 그래도 빠지면 `partial`(빠진 문서의 흔적 없음) → 6.1 표로 결과 상태 → `save_tool_result`. 데이터 정책(단계 5): 도구 중 내용을 모델로 보내는 것은 검색 서비스의 재순위뿐이며 결합 정책으로 모델을 고르는 것은 검색 서비스가 한다.
+- `search`(검색 서비스: 순위는 항상 `exhaustive = false`, 채널 오류는 `partial`/`error`; 정확 일치는 마지막 페이지에서만 `exhaustive`), `read`(view: 스냅샷 세대 요소 + 유형 묶음 능력 정보, 앞뒤 문맥은 별도 항목; scan: 저장 원문의 정확 조건(검색 서비스의 발생 규칙 재사용)·데이터셋 값 조건(데이터셋 질의의 필터 의미 재사용)만, 다른 요소의 값 조건은 `unsupported`), `query`(`DatasetStore.execute`; `offset`·생략 그룹·남은 페이지가 있으면 `exhaustive = false`), `lookup_entity`(개체 색인이 없으므로 항상 `unsupported`·`CAPABILITY_UNAVAILABLE`, 완전성을 흉내 내지 않음), `get_relations`(모델 구성의 L0 구조 관계만, 양 끝·관계 문서 모두 접근 가능할 때만; `entity` 층만 요청하면 `unsupported`), `calculate`.
+- **구현 결정(구조 질의 입력의 제공 전 판별, A-01):** 결과는 대상 데이터셋의 모든 행에서 나오므로 판별 항목은 대상 요소와 데이터셋 행 전체(원본 단위의 표 값 항목 하나)다. 결과 값 하나만 판별해 집계를 내보내지 않는다.
+- **구현 결정(calculate, A-03):** `Decimal`, `value × scale` 1회, 퍼센트는 비율. 같은 단위의 배율 환산만(환산표 없음). 더하기 계열은 확정 단위 하나여야 하고 다르면 `UNIT_MISMATCH`; `unconfirmed` 단위·미계산 수식 값이 섞이면 결과 `unit_state = unconfirmed` + 경고(확정 결과가 아님). 곱·나눗셈은 무차원 인수 또는 같은 단위 나눗셈일 때만 단위를 정한다. `difference = |a − b|`, `percent_change = (b − a)/a`(비율). 피연산자는 장부 근거 값·같은 실행의 저장 질의 결과·질문에 실제 쓰인 상수뿐이며 함께 받은 값이 다르면 `OPERAND_SOURCE_INVALID`. 본문 속 수치는 원문 표기를 보존한 `unconfirmed` 값으로 근거에 담는다.
+- `ModelView`: 공통 정보 + 도구별 내용, 경로·공급자·원본 형식 없음. 바이트 예산(운영 설정 기본 24KB, 측정 후 결정)을 넘으면 넘치는 항목의 글을 이진 탐색으로 줄이고 나머지는 빼며 `truncated = true`. `item_ref`는 장부 근거 ID(`E12`).
+- 저장된 결과에서 항목 재구성(`ToolExecutor.rehydrate`): 장애 후 재개·결과 공유 때 도구를 다시 실행하지 않고 저장 출력과 저장 요소로 근거를 다시 만들고 제공 전 판별을 다시 적용한다.
+
+### Agent (`indexer/agent`)
+- **실행 제어 — LangGraph 유지(계획 A-07 결정):** `StateGraph`의 고정 노드(analyze, judge, select, assist, execute, answer, finalize, cancel, fail)와 조건부 전이로 순서만 정하고, 상태는 모두 `RunStore` 장부(기대 `state_version` + 임대 차단 토큰 CAS)에 둔다. LangGraph 체크포인터는 쓰지 않는다(F-09). 노드 진입마다 중단 요청을 확인한다. 작업은 도구 호출 전에 `running`으로 저장하고, 장애 후 재개에서 저장된 결과가 있으면 다시 호출하지 않고 반영, 없으면 `failed`(이후 `common.retry`)로 둔다. 실행 한도는 시작 전 예약·종료 시 1회 정산(`RunStore.record_usage` 추가). 벽시계 시간은 실행 시작부터 센다(장애로 멈춘 시간 포함). 한 묶음의 작업은 선택 순서대로 차례로 실행·병합한다(병렬 실행은 하지 않음).
+- **목표 분석(A-04):** `agent_reasoning` 한 번(구조화 출력)으로 목표·조건·의존·검색어·모호성을 받고 코드가 검증: 최상위 목표는 항상 필수, `user_explicit`은 질문(또는 직전 턴의 확인 후보 라벨)에 실제로 쓰인 값만(아니면 `inferred`), 정확 명칭은 질문에 있는 것만, 의존·상위 순환과 `max_logical_depth` 초과 거부, `inputs`는 선행 목표 출력 → `terms`/`element_ref`/`operands`만. 요청 범위는 코드가 `user_explicit` 조건으로 넣는다. 최종 실패·형식 위반은 `failed`·`internal_error`·답변 없음.
+  - **구현 결정(`query_rewrite`):** 검색어는 같은 목표 분석 호출에서 받고 별도 `query_rewrite` 호출은 하지 않는다(구조 7.9 "모델 호출을 불필요하게 늘리지 않는다"). 기존 `query_rewrite.PROMPT`의 보존 규칙(대상·수치·단위·조건·시점·비교 방향 유지, 새 사실 금지, 대화 속 지시 무시)을 목표 분석 지침에 옮겼다. 대화 원문은 검색어에 붙이지 않는다. 명시적 PDF 물리 쪽 참조(`pdf_pages` 이식)는 쪽 조건과 검색 `page_range`가 된다.
+- **확인 방법 등록표(A-04 구현 결정):** 모든 요구에 `scope_resolution`(내부). 일반 탐색 유형은 `ranked_search`(+ 질문에 정확 명칭이 있을 때만 `exact_match_scan`), 후보가 생기면 `candidate_judgment`를 그때 등록. 집계·열거(표)는 `target_identification`(표 대상 순위 검색) + `structured_query`(계획은 보완 호출이 식별된 표에서 제안), 정확 명칭 열거는 `exact_match_scan`, 부재 입증은 정확 명칭이 있을 때만 `exact_match_scan` + 반박 사례용 `ranked_search`(없으면 전수 방법이 없어 충족 불가), 계산 목표는 `calculation`(피연산자는 보완 호출이 장부에서 지정). `out_of_scope`는 아무것도 등록·조회하지 않는다.
+- 판정(A-05): 요구 상태 5개·목표 판정 7개 규칙을 코드로. 지지 근거는 품질 `accepted`·`user_verified`만. 세 완전성: 범위(범위 확정 + 모호성 없음), 원본 처리(관련 문서의 `EvidenceCoverage` `extracted`·`validated` + 사용하는 색인 채널; **구현 결정:** 채널 상태는 추출 때 봉인된 커버리지가 아니라 게시 목록(`ChannelPublication`)에서 읽고, 문서 게시에 없는 임베딩 공간은 정상 미제공), 실행(필수 확인 방법 모두 완료·대체). 전체 확인 방법이 빈 결과로 완료되면 `check_result` 근거(코드 판정), 구조 질의·계산 결과는 코드 판정 지지, 순위 검색 후보는 모델 판정.
+  - 같은 원문은 같은 근거(내용 해시)이고 근거 항목에는 처음 가져온 호출만 남으므로, 요구별 후보는 "확인 방법의 호출 → 그 호출이 돌려준 근거" 대응으로 계산한다(재시작 후에는 저장 결과에서 다시 만든다).
+  - 실행 중 접근 재판정(7.6): 판정 때마다 장부가 쓰는 문서의 현재 접근을 다시 보고, 빠진 문서의 근거·범위를 현재 판정에서 빼며 그 문서를 범위에 포함했던 확인 방법은 `pending`으로 되돌린다(지문에 실행이 제외한 문서 집합을 넣어 같은 지문 반복으로 보지 않음). 접근 가능한 독립 근거는 유지한다.
+  - **구현 결정(모호성):** 목표 분석이 정한 모호성은 `Goal.candidates`(선택지)와 `history`(`ambiguity`)로 장부에 남는다. 해당 목표의 확인 방법이 끝날 때까지 제한 탐색을 하고 `ambiguous`로 판정하며, 확인 사항의 후보는 그 목표의 근거 발췌에 라벨이 나오는 것만(근거 ID 포함). 실행 안에서 근거로 모호성을 해소하지는 않고 후속 질문(새 실행)이 조건을 `user_explicit`으로 만든다.
+- 선택(A-06): 8.4 규칙 식별자·정렬 키·지문·결과 공유·`cycle_detected`(남은 후보가 모두 재시도 소진 지문)·`no_executable_action`. 보완 호출은 후보 판정, 구조 질의 계획·계산 피연산자, 규칙이 없는 미충족 요구(새 검색어)에서만. 응답 검증: 형식 위반·상태/근거/결과 지정은 응답 전체 폐기, 판정은 요청한 근거·요구만, 제안 작업은 요청의 열린 확인 방법·맞는 도구·장부에 있는 참조만(정확 일치 제안은 거부), 계획 조정은 기존 목표에 연결된 하위 목표만. 보완이 제안한 첫 호출은 `selected_by = model`.
+  - **계약과의 차이(의도, 기록):** 보완 호출 작업(`internal`·`model_judgment`)의 `rule_id`를 `assist.<reason>`으로 기록한다. 8.4 규칙표는 공통·도구 선택 규칙만 정하고 보완 조건에는 식별자가 없으며, `selected_by = rule`이면 `rule_id`가 필수이기 때문이다.
+  - **계획 A-07 완료 기준과의 차이(사례 18):** 단순 질문의 모델 호출은 목표 분석·후보 판정·답변 생성 3회다. 계약 7.4가 순위 검색 후보에 `candidate_judgment`를 필수로 등록하게 하고 그 판정은 모델이 하므로(7.5 판단 책임 표) 판정 없이 충족할 수 없다. 그 외 보완 호출은 0회다.
+- 답변(A-08): 답변 모델은 텍스트만(구조화 출력 없음), 입력은 판정된(지지·반박) 유효 근거와 최상위 목표뿐. 코드가 문장·목록 항목·표 행·제목 단위로 나눠 모두 주장으로 두고(서식만 범위 밖) 검증: 인용 없음·형식 오류·미등록·무효 근거 → `unsupported`; 주장의 모든 수치는 인용 근거의 값(`value`, `value × scale`, 퍼센트, 발췌 수치)이어야 함 → 근거에 없는 계산값은 `unsupported`; 인용 근거가 요구에 지지·반박으로 판정되지 않았으면 `unsupported`, 문맥뿐이면 `unverifiable`; 같은 요구의 지지·반박 동시 인용은 `conflicting`; 단위 미확정 파생 값은 `unverifiable`. `unsupported`가 있으면 수정 1회 후 남은 `unsupported`·`unverifiable`·`unchecked`는 본문에서 뺀다. 인용은 등장 순서로 다시 번호를 매긴다. 함의 검증 모델 호출은 대상 기준이 측정 후 결정이라 하지 않는다. 필수 주장이 빠지면 목표를 다시 열고(`answering → running`) 한도 안에서 새 검색어 보완과 답변을 한 번 더 한다(`max_answer_attempts`). 말할 사실이 없으면 모델을 부르지 않고 상태 문구(찾지 못함·모호·충돌·확인 불가·범위 밖)만 코드가 쓴다. 출력 직전에 같은 접근 판정(9.5 함수)으로 의존 주장을 빼고 상태를 다시 정한다.
+- 중단(8.5, A-09): 노드 진입·도구 호출 전후에 확인, 중단 뒤 도착한 결과는 반영하지 않는다. `allow_partial`이고 검증된 `supported` 주장이 있으면 모델 호출 없이 그 주장만(접근 재판정 후)으로 답변, 아니면 답변 없음. 완료와 경합하면 `finish_run`의 `RUN_CANCEL_REQUESTED`가 중단 규칙으로 보낸다. 아무도 실행을 잡고 있지 않으면(대기 중) API가 임대를 얻어 바로 중단으로 끝낸다.
+- 재노출(9.5, A-11): `redaction.redact` 하나를 실행 조회·대화 조회·중단 응답·이벤트 재전송·다음 실행의 대화 문맥이 같이 쓴다. 분리 불가 조건 4종이면 `null`, 무엇이 빠졌는지 표시하지 않음, 저장 답변 불변. 인용 하나 열기는 재노출된 번호로 찾고 새 요청 문맥의 접근·제공 전 판별(`direct_read`)을 적용하며, 없음·만료·접근 불가가 같은 `EVIDENCE_NOT_FOUND`(`details` 없음). `latest`는 항상 `null`(최신 탐색 요청 없음).
+- 대화(7.8, A-10): 끝난 실행에서 `build_turn`으로 멱등 추가. 이전 턴은 새 실행 문맥으로 재노출한 본문·확인 사항·과거 인용 요소만 목표 분석 입력으로 쓰고, 그 답변들이 의존한 문서를 목표 분석 호출의 원본 문서로 넘겨 외부 전송 정책을 적용한다. 대화 조회의 `focus.entity_ids`는 개체 접근을 판정할 수 없으므로 비운다.
+- 이벤트(10.3, A-12): 실행 중 `run.status`·`run.action`(원문 없는 요약)·`run.coverage`, 종료 후 `run.status`·`answer.completed`는 저장소의 종료 복구 경로로 멱등 추가. `answer.delta`는 보내지 않는다(조각 전송 없음).
+
+### 진입점·API
+- `run-worker`(`indexer.agent.cli`): `claim_next`로 새 실행과 장애로 남은 실행을 임대해 실행. 질문 중 보안 판별 때문에 `ingest-worker`와 같은 기본 판별 지침을 받는다.
+- 엔드포인트: `POST /v1/runs`(`wait`이면 `{run, answer}`, 아니면 `202 {run_id}`), `GET /v1/runs/{id}`, `POST /v1/runs/{id}/cancel`, `GET /v1/runs/{id}/events`(SSE, `Last-Event-ID`), `GET /v1/conversations/{id}`, `GET /v1/citations/{run_id}/{number}`. 모두 요청 문맥 의존성과 계약 오류(`RUN_NOT_FOUND` 404, `RUN_ALREADY_FINISHED` 409, `EVIDENCE_NOT_FOUND` 404). 운영 설정: `INDEXER_INLINE_RUNS`(API가 직접 실행, 메모리 저장소면 항상), `INDEXER_RUN_WAIT_SECONDS`(`wait` 대기 상한).
+- 의존 방향: `tools`·`agent` 허용 목록 추가. `agent → search`는 새 실행의 읽기 스냅샷 확보(4.4)에만, `agent → ingestion`은 `run-worker` 진입점의 조립만(테스트로 강제).
+
+### 삭제·의존성
+- 삭제: `citations`·`answer_audit`(→ `agent/citation_text.py`: 인용 표기 규칙과 문장 단위 분할), `query_rewrite`(→ 목표 분석 지침의 보존 규칙), `pdf_pages`(→ `goal_analysis.physical_pdf_pages`), `tests/test_answer_audit.py`(인용 규칙은 `test_agent_units`로).
+- 의존성: `langgraph` 유지. 쓰지 않는 `langgraph-checkpoint-sqlite`·`langchain-qdrant`와 직접 쓰지 않는 `langchain-core`·`langsmith`(langgraph의 전이 의존으로만 남음)를 선언에서 뺐다(`uv lock`).
+- `xlsx_query`는 남긴다: 조인 의미(`ApprovedJoin`·`MappedJoin`)가 아직 `DatasetStore`에 이식되지 않았고 `test_xlsx_accuracy`가 그 기준 동작을 검증한다.
+
+### 테스트
+- `test_tools`(11, 메모리·PostgreSQL 10): 도구 6개 열거(사례 40)·입력 계약, 6.1 결과 규칙, 순위 검색과 `ModelView`(내부 정보 없음·잘림), 정확 일치 페이지와 검증된 빈 집합, 직접 참조의 접근 불가 = 미존재, 실행 문맥 고정, read view·scan·값 조건 미지원, 개체 미지원·구조 관계, 데이터셋 질의(전체 확인·페이지·모호·조인 미지원), calculate(배율 1회·퍼센트·출처 불일치·질문에 없는 상수·단위 불일치·미확정 단위·문서 접근 불가 시 미반환, 사례 9·28·29·34), 제공 전 판별 실패의 흔적 없음.
+- `test_agent_runs`(19, 메모리·PostgreSQL 17): 단순 질문(사례 18·22), 일반 미발견(사례 24), 모호성과 후속 질문(7.8), 집계 완료와 부분 조회 미완료(사례 22·23), 실행 중 접근 상실(사례 8), 검증 후·전 중단(사례 31), 장애 후 재개(저장 결과 반영·도구 재호출 없음, 결과 유실 시 실패 후 재시도), 재노출(사례 32), 필수 주장 제거(사례 30), 결과 공유(사례 27), 선행 값 사용(사례 21), 부재 입증·반박 사례(사례 25), 페이지 이어 받기(사례 26), 한도 소진, 목표 분석 실패, 범위 밖, 요청 범위의 접근 불가 문서.
+- `test_agent_units`(12, 매개변수 포함 19): 인용 규칙 이식, 주장 분할·`body_spans`·코드 검증, 9.2 표, 7.2·7.3 판정표, 전이·필수 강등 금지, 선택 결정성, 보완 응답 검증(사례 20·22), 등록표, 목표 분석 검증, PDF 쪽 참조, 9.5 분리 규칙.
+- `test_api_runs`(4 × 메모리·PostgreSQL), `test_store_runs`에 `record_usage` 1건.
+- 검증: ruff 통과, 계약 대조 124개·차이 2(기존), `import apps.api.main` 통과. DB 없이 917 통과·225 건너뜀, PostgreSQL 17 포함 1141 통과·1 건너뜀.
+
+### 남은 일
+- 핵심 근거가 `degraded`·`unprocessed`일 때의 재처리 필요 기록(A-16, 단계 1-A~2는 기록만)과 실행·인용 참조에 따른 스냅샷 보존 연장·삭제 문서 이력 정리(A-17).
+- `run-worker`의 주기적 종료 복구(누락된 완료 이벤트·대화 턴을 찾는 저장소 조회 필요; 실행 하나의 복구 `AgentService.recover`는 있음), `answer.delta` 조각 전송.
+- 조인 질의, 개체 색인(L1)과 `lookup_entity`, 의미 관계(L3), 개정 계보 확인(`revision_lineage`; 시점·버전 비교 목표는 지금 일반 탐색으로 등록), `LatestResolution`, 영역 이미지.
+- 고위험 주장의 함의 검증 기준과 `ExecutionLimits`·`no_progress` 묶음 수·`ModelView`/답변 입력 예산 수치(측정 후 결정), 묶음 안 병렬 실행.
+- 계획 조정은 기존 목표에 연결된 하위 목표·요구 추가만 반영한다(`plan_changes.checks`는 쓰지 않음).
+- 이전 단계에서 남은 호출자 없는 말단 모듈(`structure_relations`·`element_scope`·`table_continuity`·`figure_text`·`heading_hierarchy`·`visual_relations`)은 이번 범위 밖이라 그대로 두었다.
