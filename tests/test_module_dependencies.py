@@ -29,3 +29,20 @@ def test_module_dependency_directions():
                 if any(name.startswith(prefix) for prefix in prefixes):
                     violations.append(f"{path.relative_to(ROOT)} -> {name}")
     assert not violations, violations
+
+
+# Allow-lists for packages whose contract 11.2 edges are known in full. Own-package imports are always allowed.
+ALLOWED = {
+    "access": ("indexer.contract", "indexer.store.documents", "indexer.store.security"),
+}
+
+
+def test_module_dependency_allow_lists():
+    violations = []
+    for package, prefixes in ALLOWED.items():
+        own = f"indexer.{package}"
+        for path in (ROOT / package).rglob("*.py") if (ROOT / package).exists() else ():
+            for name in imports(path):
+                if name.startswith("indexer") and not name.startswith((own, *prefixes)):
+                    violations.append(f"{path.relative_to(ROOT)} -> {name}")
+    assert not violations, violations
