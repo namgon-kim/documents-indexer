@@ -5,9 +5,11 @@ from datetime import timedelta
 
 from indexer.contract.common import Actor, ConversationId, RunId, ToolCallId
 from indexer.contract.ingestion import Lease
+from indexer.contract.model_refs import ModelUsage
 from indexer.contract.runs import (
     TERMINAL_RUN_STATUSES,
     ConversationState,
+    ExecutionUsage,
     Run,
     RunCancelRequest,
     RunStatus,
@@ -126,6 +128,14 @@ class MemoryRunStore:
             check_ledger(run_id, ledger, row.ledger_state_version, expected_state_version)
             self._db.table(RUNS)[run_id] = replace(row, ledger=_copy(ledger),
                                                    ledger_state_version=expected_state_version + 1)
+
+    def record_usage(self, run_id: RunId, usage: ExecutionUsage, model_usages: list[ModelUsage],
+                     fencing_token: int) -> Run:
+        with self._db.transaction():
+            row = self._writable(run_id, fencing_token)
+            row = replace(row, run=row.run.model_copy(update={"usage": usage, "model_usages": list(model_usages)}))
+            self._db.table(RUNS)[run_id] = row
+            return self._view(row)
 
     def get_ledger(self, run_id: RunId) -> dict | None:
         with self._db.transaction():

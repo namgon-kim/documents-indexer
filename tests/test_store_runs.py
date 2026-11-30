@@ -81,6 +81,20 @@ def test_f04_expired_run_lease_rejects_late_writes(stores):
     stores.runs.save_ledger("r1", ledger(), 0, new.lease.fencing_token)
 
 
+def test_8_2_usage_is_recorded_under_the_lease(stores):
+    from indexer.contract.runs import ExecutionLimits, ExecutionUsage
+
+    lease = started(stores)
+    zero = ExecutionLimits(**dict.fromkeys(ExecutionLimits.model_fields, 0))
+    used = zero.model_copy(update={"max_tool_calls": 2, "max_model_calls": 1})
+    usage = ExecutionUsage(used=used, reserved=zero)
+    recorded = stores.runs.record_usage("r1", usage, [], lease.fencing_token)
+    assert recorded.usage == usage and stores.runs.get_run("r1").usage == usage
+    assert code(stores.runs.record_usage, "r1", usage, [], lease.fencing_token + 1) == "STALE_WORKER"
+    complete(stores, lease)
+    assert code(stores.runs.record_usage, "r1", usage, [], lease.fencing_token) == "RUN_ALREADY_FINISHED"
+
+
 def test_6_1_tool_results_are_immutable_and_idempotent(stores):
     lease = started(stores)
     result = {"tool_call_id": "t1", "tool": "search", "outcome": "empty", "performed": {}, "elapsed_ms": 3}

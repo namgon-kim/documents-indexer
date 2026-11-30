@@ -3,7 +3,15 @@ from datetime import timedelta
 
 from indexer.contract.common import Actor, ConversationId, RunId, ToolCallId
 from indexer.contract.ingestion import Lease
-from indexer.contract.runs import ConversationState, Run, RunCancelRequest, RunStatus, StopReason
+from indexer.contract.model_refs import ModelUsage
+from indexer.contract.runs import (
+    ConversationState,
+    ExecutionUsage,
+    Run,
+    RunCancelRequest,
+    RunStatus,
+    StopReason,
+)
 from indexer.store.base import Clock, same_or_conflict, utc_now
 from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
@@ -112,6 +120,14 @@ class PostgresRunStore:
             check_ledger(run_id, ledger, row["ledger_state_version"], expected_state_version)
             self._db.run(conn, "UPDATE {runs}.runs SET ledger = %s, ledger_state_version = %s WHERE run_id = %s",
                          (jsonb(ledger), expected_state_version + 1, run_id))
+
+    def record_usage(self, run_id: RunId, usage: ExecutionUsage, model_usages: list[ModelUsage],
+                     fencing_token: int) -> Run:
+        with self._db.transaction() as conn:
+            self._writable(conn, run_id, fencing_token)
+            self._db.run(conn, "UPDATE {runs}.runs SET usage = %s, model_usages = %s WHERE run_id = %s",
+                         (jsonb(usage.to_contract()), jsonb([item.to_contract() for item in model_usages]), run_id))
+            return self._run(self._row(conn, run_id))
 
     def get_ledger(self, run_id: RunId) -> dict | None:
         with self._db.transaction() as conn:
