@@ -17,6 +17,7 @@ from indexer.contract.ingestion import (
 from indexer.contract.jobs import DocumentChangeEvent
 from indexer.contract.regions import SourceUnit
 from indexer.contract.values import Continuation, Page
+from indexer.store import document_events
 from indexer.store.base import (
     AccessPredicate,
     Clock,
@@ -242,6 +243,8 @@ class PostgresDocumentStore:
             if state is None:
                 return current
             self._save_processing(conn, state, row["state_version"] + 1)
+            document_events.append_postgres(self._db, conn, document_id, "document.phase",
+                                            document_events.phase_data(current, state), self._clock())
             return state
 
     def lock_for_change(self, document_id: DocumentId) -> None:
@@ -290,12 +293,22 @@ class PostgresDocumentStore:
                 row = self._db.one(conn, """SELECT record FROM {documents}.change_events
                     WHERE document_id = %s AND event_id = %s""", (event.document_id, event.event_id))
                 same_or_conflict(DocumentChangeEvent.model_validate(row["record"]), event, "change event")
+                return
+            processing = self._db.one(conn, "SELECT paused FROM {documents}.processing WHERE document_id = %s",
+                                      (event.document_id,))
+            document_events.append_postgres(
+                self._db, conn, event.document_id, "document.control",
+                document_events.control_data(event.action, event.accepted, bool(processing and processing["paused"])),
+                self._clock())
 
     def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]:
         with self._db.transaction() as conn:
             rows = self._db.all(conn, """SELECT record FROM {documents}.change_events WHERE document_id = %s
                 ORDER BY recorded_seq""", (document_id,))
             return [DocumentChangeEvent.model_validate(row["record"]) for row in rows]
+
+    def list_events(self, document_id: DocumentId, after_event_id: int = 0) -> list[document_events.DocumentEvent]:
+        return document_events.list_postgres(self._db, document_id, after_event_id)
 
     def lock_source_hash(self, sha256: str) -> None:
         with self._db.transaction() as conn:

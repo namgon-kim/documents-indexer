@@ -5,13 +5,14 @@
   names them with `{documents}`-style tokens so tests can give every run its own prefixed schemas.
 - `Database.transaction()` passes one connection through every store call made inside it, so a business
   operation that spans stores (document registration + initial security state) commits or rolls back as one.
+  `before_commit` defers a statement to the end of the transaction (document progress events).
 - Migrations are ordered `NNNN_name.sql` files in `store/migrations`, applied forward only and recorded in
   `{meta}.schema_migrations` with a checksum. Re-running applies nothing; an edited applied file is an error.
 """
 import contextvars
 import hashlib
 import re
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -52,6 +53,8 @@ class Database:
         self.schemas = {name: f"{schema_prefix}{name}" for name in SCHEMAS}
         self._current: contextvars.ContextVar[psycopg.Connection | None] = contextvars.ContextVar(
             f"indexer_db_{id(self)}", default=None)
+        self._pending: contextvars.ContextVar[list[Callable[[psycopg.Connection], None]] | None] = \
+            contextvars.ContextVar(f"indexer_db_pending_{id(self)}", default=None)
 
     @classmethod
     def from_url(cls, url: str, *, schema_prefix: str = "", min_size: int = 1, max_size: int = 10) -> "Database":
@@ -89,10 +92,13 @@ class Database:
                 conn.execute("SET LOCAL TIME ZONE 'UTC'")
                 if left is not None:
                     conn.execute(f"SET LOCAL statement_timeout = {max(1, int(left * 1000))}")
-                token = self._current.set(conn)
+                token, pending = self._current.set(conn), self._pending.set([])
                 try:
                     yield conn
+                    for action in self._pending.get():  # last statements before the commit (`before_commit`)
+                        action(conn)
                 finally:
+                    self._pending.reset(pending)
                     self._current.reset(token)
         except psycopg.errors.QueryCanceled as error:
             if left is None:
@@ -107,6 +113,15 @@ class Database:
         with self._lock_connect() as conn, conn.transaction():
             conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (name,))
             yield
+
+    def before_commit(self, action: Callable[[psycopg.Connection], None]) -> None:
+        """Run `action` at the end of the current transaction, after every other statement of it (in the order
+        registered; not at all when the transaction fails). A lock that only such actions take is the last lock
+        of every transaction: whoever holds it never waits for a row lock, so it cannot close a lock cycle."""
+        pending = self._pending.get()
+        if pending is None:
+            raise RuntimeError("before_commit needs an open transaction")
+        pending.append(action)
 
     def one(self, conn: psycopg.Connection, text: str, params: Sequence | Mapping | None = None) -> dict | None:
         with conn.cursor(row_factory=dict_row) as cursor:

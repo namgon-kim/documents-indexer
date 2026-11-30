@@ -12,6 +12,7 @@ from indexer.contract.ingestion import (
 )
 from indexer.contract.placeholders import EvidenceKind
 from indexer.contract.values import Page, SourceRange
+from indexer.store import document_events
 from indexer.store.base import AccessPredicate, Clock, utc_now
 from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
@@ -114,6 +115,8 @@ class PostgresSecurityStore:
             new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),
                                      self._clock())
             write_state(self._db, conn, document_id, new_state)
+            document_events.append_postgres(self._db, conn, document_id, "document.security",
+                                            document_events.security_data(state, new_state), self._clock())
             return new_state
 
     def widen_coverage(self, document_id: DocumentId, unconfirmed: Sequence[SourceRange], fence: JobFence
@@ -147,6 +150,8 @@ class PostgresSecurityStore:
                 self._db.run(conn, """INSERT INTO {security}.decision_assessments (decision_id, assessment_id)
                     VALUES (%s, %s)""", (decision.decision_id, assessment_id))
             write_state(self._db, conn, decision.document_id, new_state)
+            document_events.append_postgres(self._db, conn, decision.document_id, "document.security",
+                                            document_events.security_data(state, new_state), self._clock())
             return new_state
 
     def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None:
