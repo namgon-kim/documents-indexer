@@ -28,7 +28,7 @@ from indexer.index_publication import IndexPublisher
 from indexer.ingestion_service import DuplicateDocument, IngestionFailure, IngestionService
 from indexer.parser_profiles import FIELDS as PARSER_PROFILE_FIELDS
 from indexer.parser_profiles import ParserProfiles
-from indexer.parsing.contracts import ParserConfig
+from indexer.parsing.contracts import ParserConfig, restore_parser_config
 from indexer.parsing.registry import build_registry
 from indexer.parsing.settings import parse_options
 from indexer.parsing.xlsx_analysis import StructureAnalyzer
@@ -209,8 +209,16 @@ def create_app(config: Config | None = None, *, ingestion_service=None):
 
     def install_pipeline(app, candidate, *, recover=False):
         http = app.state.http
+        def parser_credential(provider, base_url):
+            if (provider, base_url) == (candidate.parser_provider, candidate.parser_base_url):
+                return candidate.parser_api_key
+            with parser_profiles_lock:
+                rows = ParserProfiles(candidate.data_dir).read().values()
+            return next((row.get("parser_api_key", "") for row in rows
+                         if (row.get("parser_provider"), row.get("parser_base_url")) == (provider, base_url)), "")
+
         def recreate_parser(snapshot):
-            saved_config = ParserConfig(**snapshot["config"])
+            saved_config = restore_parser_config(snapshot["config"], parser_credential)
             return build_registry(http, remote_timeout=snapshot.get("remote_timeout") or candidate.remote_timeout,
                                   job_timeout=snapshot.get("job_timeout") or candidate.job_timeout).create(saved_config)
         parser_config = ParserConfig(candidate.parser_provider, candidate.parser_base_url, candidate.parser_api_key,

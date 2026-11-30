@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -13,6 +13,19 @@ class ParserConfig:
     mode: str = ""
     options: dict[str, str] = field(default_factory=dict)
     sync_timeout: int = 900
+
+
+def parser_config_snapshot(config: ParserConfig) -> dict[str, Any]:
+    """Serializable parser settings without the credential (contract 4.7)."""
+    data = asdict(config)
+    data.pop("api_key", None)
+    return data
+
+
+def restore_parser_config(data: dict[str, Any], credential_for: Callable[[str, str], str]) -> ParserConfig:
+    """Rebuild a saved parser config; the credential comes from current settings, never the snapshot."""
+    values = {key: value for key, value in data.items() if key != "api_key"}
+    return ParserConfig(**values, api_key=credential_for(values["provider"], values["base_url"]) or "")
 
 
 @dataclass(frozen=True)

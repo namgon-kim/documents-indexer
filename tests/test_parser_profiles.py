@@ -84,7 +84,7 @@ def test_environment_parser_can_be_reselected_and_current_connection_is_preserve
 def test_queued_and_resumed_jobs_keep_original_parser(tmp_path):
     from indexer.artifact_store import ArtifactStore
     from indexer.ingestion_service import IngestionService
-    from indexer.parsing.contracts import ParserConfig, ParseResult
+    from indexer.parsing.contracts import ParserConfig, ParseResult, restore_parser_config
     from pypdf import PdfWriter
 
     calls = []
@@ -95,8 +95,9 @@ def test_queued_and_resumed_jobs_keep_original_parser(tmp_path):
             calls.append(self.config.base_url)
             row = {"page": 1, "category": "paragraph", "content": {"text": "본문"}}
             return ParseResult(self.config.provider, [row], {"elements": [row]})
+    keys = {("upstage", "https://old.test/v1"): "old-secret"}
     def factory(snapshot):
-        return Parser(ParserConfig(**snapshot["config"]))
+        return Parser(restore_parser_config(snapshot["config"], lambda provider, url: keys.get((provider, url), "")))
     source = tmp_path / "source.pdf"
     writer = PdfWriter()
     writer.add_blank_page(width=100, height=100)
@@ -112,7 +113,7 @@ def test_queued_and_resumed_jobs_keep_original_parser(tmp_path):
     listed = store.list_jobs(job['document_id'])[0]
     assert listed['parser_provider'] == 'upstage'
     assert 'old-secret' not in json.dumps(listed)
-    assert snapshot["config"]["api_key"] == "old-secret"
+    assert "api_key" not in snapshot["config"] and "old-secret" not in json.dumps(snapshot)
     assert "old-secret" not in json.dumps(result)
     status = store.load_job(job["document_id"], job["job_id"], "processing")
     store.save_provider_event(job["document_id"], job["job_id"], "initial", "request_id", {"request_id": "saved-request"})
