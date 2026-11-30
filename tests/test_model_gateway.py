@@ -12,6 +12,7 @@ from indexer.model_gateway.gateway import ModelCall
 from indexer.model_gateway.limits import CircuitBreaker
 from indexer.model_gateway.policy import combine_input_policy, store_document_policies
 from indexer.model_registry.errors import ModelError
+from indexer.model_registry.service import ModelRegistryService
 from indexer.store.registration import register_document
 
 from tests.support.contract_suite import implementations
@@ -384,3 +385,30 @@ def test_1_10_rule4_error_names_the_causes_and_request_only_restriction(world):
         gateway.decide(call(S, ALLOWED, source_document_ids=("doc",)))
     assert caught.value.error.details["causes"] == "MODEL_TYPE_MISMATCH,MODEL_UNAVAILABLE"
     assert not gateway.request_only_restriction(query)
+
+
+def test_1_10_rule5_adapter_construction_failure_is_that_spaces_error(stores, tmp_path):
+    """R07-1: settings the adapter cannot be built from (e.g. changed in the store, bypassing registration)
+    are that space's contract error; the other spaces still run."""
+    world = make_world(tmp_path)
+    service = ModelRegistryService(stores.registry, world.adapters, world.service.secrets,
+                                   secret_writer=world.service.secret_writer, clock=world.clock.now)
+    service.put_provider(provider("ext"), credential=SECRET)
+    service.put_provider(provider("loc", data_location="local", base_url="http://llm.internal/v1"))
+    service.put_model(model("emb-ext", "ext", "embedding"))
+    good = service.put_model(model("emb-loc", "loc", "embedding"))
+    world.service = service
+    gateway = world.gateway()
+    world.http.responses["/embeddings"] = [(200, {"model": "query", "data": [{"index": 0, "embedding": [0, 1, 0]}]})]
+    for broken in ({k: v for k, v in good.settings.items() if k != "dimension_count"},  # KeyError
+                   good.settings | {"dimension_count": "three"}):  # ValueError
+        stores.registry.put_model(good.model_copy(update={"settings": broken}))
+        decisions = gateway.decide_embeddings(call(E, request_selection={E: ["emb-ext", "emb-loc"]}))
+        results = gateway.embed_with(decisions, call(E), ["질문"], query=True)
+        ext, loc = (results[gateway.embedding_contract(item)] for item in decisions)
+        assert ext.value == [[0, 1, 0]]
+        assert isinstance(loc, ModelError) and loc.code == "MODEL_UNAVAILABLE"
+        assert loc.error.details == {"model_id": "emb-loc", "reason": "adapter_settings_rejected"}
+        with pytest.raises(ModelError) as caught:  # the single-model path converts it the same way
+            gateway.run(decisions[1], call(E), lambda adapter: adapter.embed(["질문"]))
+        assert caught.value.code == "MODEL_UNAVAILABLE"

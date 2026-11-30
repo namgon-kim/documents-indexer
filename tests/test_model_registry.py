@@ -240,3 +240,79 @@ def test_1_10_provider_validation_keeps_a_models_own_misconfiguration(stores, wo
         "batch_size": 8}))
     assert service.validate_model("bad").ok  # only the model's own validation clears it
     assert stores.registry.get_model("bad").availability.state == "ready"
+
+
+# Follow-up review fixes R07-1, R12-1, R14-1 ------------------------------------------------------------------
+
+EMBEDDING = {"document_model": "doc", "query_model": "query", "dimension_count": 3}
+
+
+@pytest.mark.parametrize("settings, message, keys", [
+    ({"document_model": "doc", "query_model": "query"}, "requires", "dimension_count"),
+    ({}, "requires", "dimension_count,document_model,query_model"),
+    (EMBEDDING | {"dimension_count": "3"}, "type", "dimension_count"),
+    (EMBEDDING | {"dimension_count": True}, "type", "dimension_count"),
+    (EMBEDDING | {"document_model": 1, "batch_size": 8.5}, "type", "batch_size,document_model"),
+])
+def test_1_10_registration_checks_required_settings_and_types(world, settings, message, keys):
+    """R07-1: the adapter's declared required keys and value types are checked when the model is registered."""
+    world.service.put_provider(provider("ext"))
+    with pytest.raises(ModelError) as caught:
+        world.service.put_model(model("e1", model_type="embedding", settings=settings))
+    assert caught.value.code == "INVALID_REQUEST" and message in caught.value.error.message
+    assert caught.value.error.details["keys"] == keys and world.service.store.get_model("e1") is None
+    with pytest.raises(ModelError) as caught:
+        world.service.put_model(model("l1", settings={"context_tokens": "8192"}))
+    assert caught.value.code == "INVALID_REQUEST" and caught.value.error.details["keys"] == "context_tokens"
+    assert world.service.put_model(model("e1", model_type="embedding", settings=EMBEDDING)).model_version == 1
+
+
+class _ChangeAfterRead:
+    """Runs `change` right after the service reads the model list, before it writes anything back."""
+
+    def __init__(self, store, change):
+        self.store, self.change = store, change
+
+    def __getattr__(self, name):
+        return getattr(self.store, name)
+
+    def list_models(self, *args, **kwargs):
+        models = self.store.list_models(*args, **kwargs)
+        change, self.change = self.change, None
+        if change:
+            change()
+        return models
+
+
+def test_1_10_connection_change_writes_availability_only_on_what_it_read(stores, world):
+    """R12-1: a connection change does not re-save a model it read before a concurrent settings change."""
+    direct = _service_on(stores, world)
+    direct.put_provider(provider("ext"))
+    direct.put_model(model("m1"))
+    direct.put_model(model("m2"))
+    service = ModelRegistryService(_ChangeAfterRead(stores.registry, lambda: direct.put_model(
+        model("m1", provider_model_name="m1-new"))), world.adapters, world.service.secrets, clock=world.clock.now)
+    service.set_provider_enabled("ext", False)
+    changed, other = stores.registry.get_model("m1"), stores.registry.get_model("m2")
+    assert changed.model_version == 2 and changed.provider_model_name == "m1-new"  # not reverted
+    assert changed.availability.state == "disabled"  # the concurrent change computed it itself
+    assert other.model_version == 1 and other.availability.state == "disabled"  # availability only
+
+
+def test_1_10_model_validation_during_a_connection_check_is_kept(stores, world):
+    """R14-1: a model's own failure recorded after the connection check read the models stays."""
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"), credential=SECRET)
+    service.put_model(model("good"))
+    service.put_model(model("bad", model_type="embedding", settings=EMBEDDING | {"dimension_count": 0}))
+    validated = []
+
+    def handler(request):
+        if not validated:  # the connection check is in flight: the model check finishes first
+            validated.append(service.validate_model("bad"))
+        return httpx.Response(200, json={"data": []})
+    world.adapters.client = httpx.Client(transport=httpx.MockTransport(handler))
+    assert service.validate_provider("ext").ok and not validated[0].ok
+    bad = stores.registry.get_model("bad")
+    assert bad.availability.state == "misconfigured" and bad.availability.error.details["scope"] == "model"
+    assert stores.registry.get_model("good").availability.state == "ready"

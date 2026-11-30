@@ -17,7 +17,7 @@ import httpx
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.model_refs import ModelRef, ModelSelection, ModelUsage, TaskType
 from indexer.contract.model_registry import ModelType
-from indexer.model_gateway.adapters.catalog import ProviderAdapters
+from indexer.model_gateway.adapters.catalog import CONSTRUCTION_ERRORS, ProviderAdapters
 from indexer.model_gateway.decision import Decision, Phase, RegistryView, check, decide, decide_all
 from indexer.model_gateway.embedding import embedding_contract
 from indexer.model_gateway.limits import CircuitBreaker, ProviderLimiter
@@ -135,7 +135,8 @@ class ModelGateway:
                               model_id=decision.model.model_id, reason="call_policy_mismatch")
 
     def run(self, decision: Decision, call: ModelCall, operation: Callable[[object], T]) -> GatewayResult[T]:
-        """Call the decided model. The input's policy is checked again first (`_verify_call`). Throttling (429,
+        """Call the decided model. The input's policy is checked again first (`_verify_call`); settings the
+        adapter cannot be built from become `MODEL_UNAVAILABLE` for this model. Throttling (429,
         timeout) is retried with backoff under the provider's cap; a failure that remains counts for the
         circuit breaker and becomes `DEPENDENCY_UNAVAILABLE` or `DEADLINE_EXCEEDED`. Other errors (rejected
         request, invalid response) reach the caller unchanged and say nothing about the provider's health."""
@@ -145,7 +146,11 @@ class ModelGateway:
         except SecretUnavailable:
             raise model_error("MODEL_UNAVAILABLE", "the model's credential is not available",
                               model_id=decision.model.model_id) from None
-        adapter = self.adapters.create(decision.provider, decision.model, secret)
+        try:
+            adapter = self.adapters.create(decision.provider, decision.model, secret)
+        except CONSTRUCTION_ERRORS:  # stored settings the adapter cannot use: this model's error, not the call's
+            raise model_error("MODEL_UNAVAILABLE", "the model's settings are not accepted by its adapter",
+                              model_id=decision.model.model_id, reason="adapter_settings_rejected") from None
         key = decision.breaker_key
         permit = self.breaker.acquire(key)
         if permit == "refused":

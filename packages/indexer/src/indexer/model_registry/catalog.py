@@ -13,18 +13,44 @@ from indexer.model_registry.secrets import Secret
 
 
 @dataclass(frozen=True)
+class Setting:
+    """One accepted `settings` key: the JSON value types it takes and whether the adapter needs it."""
+    types: tuple[type, ...]
+    required: bool = False
+
+    def accepts(self, value: object) -> bool:
+        # JSON booleans are not numbers here, although Python's bool is an int.
+        return isinstance(value, self.types) and not (isinstance(value, bool) and bool not in self.types)
+
+
+@dataclass(frozen=True)
 class AdapterSpec:
     """An adapter's declaration: model types it serves, capabilities it can provide per type, the non-secret
-    `settings` keys it accepts per type (contract 13.1: the adapter decides the allowed keys) and whether a
-    credential is required."""
+    `settings` keys it accepts per type with their types and whether they are required (contract 13.1: the
+    adapter decides the allowed keys) and whether a credential is required."""
     provider_kind: str
     capabilities: Mapping[ModelType, frozenset[ModelCapability]]
-    settings_keys: Mapping[ModelType, frozenset[str]] = field(default_factory=dict)
+    settings: Mapping[ModelType, Mapping[str, Setting]] = field(default_factory=dict)
     requires_credential: bool = True
 
     @property
     def model_types(self) -> frozenset[ModelType]:
         return frozenset(self.capabilities)
+
+    def settings_problem(self, model_type: ModelType, settings: Mapping[str, object]) -> tuple[str, list[str]] | None:
+        """The first problem of `settings` for the model type against this declaration — unknown keys,
+        missing required keys or values of the wrong type — as (message, sorted keys); None when accepted."""
+        declared = self.settings.get(model_type, {})
+        unknown = sorted(set(settings) - set(declared))
+        if unknown:
+            return "settings has keys the adapter does not accept", unknown
+        missing = sorted(key for key, item in declared.items() if item.required and key not in settings)
+        if missing:
+            return "settings lacks keys the adapter requires", missing
+        mistyped = sorted(key for key, value in settings.items() if not declared[key].accepts(value))
+        if mistyped:
+            return "settings has values of a type the adapter does not accept", mistyped
+        return None
 
 
 @dataclass(frozen=True)

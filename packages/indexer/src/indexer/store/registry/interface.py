@@ -72,6 +72,21 @@ def validation_applies(read: RegisteredModel, provider: ModelProvider, current: 
             and current_provider.enabled == provider.enabled)
 
 
+def model_scoped_failure(availability: ModelAvailability) -> bool:
+    """The availability records a failed validation of the model's own settings (`details.scope = model`),
+    not of its connection."""
+    error = availability.error
+    return (availability.state == "misconfigured" and error is not None
+            and (error.details or {}).get("scope") == "model")
+
+
+def keeps_current(current: RegisteredModel, availability: ModelAvailability, connection_scoped: bool) -> bool:
+    """A connection-scoped result (connection check, connection change) neither sets nor clears a model's own
+    settings failure; only `disabled` (the model cannot be called at all) replaces it. Decided on the current
+    row inside the locked update, so a model validation recorded after the caller read is kept."""
+    return connection_scoped and model_scoped_failure(current.availability) and availability.state != "disabled"
+
+
 def validated(current: RegisteredModel, availability: ModelAvailability,
               capabilities: list[ModelCapability] | None) -> RegisteredModel:
     """The current model with only the validation fields replaced."""
@@ -118,10 +133,13 @@ class ModelRegistryStore(Protocol):
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         """`model_version` is assigned by the store. `PROVIDER_NOT_FOUND` for an unknown provider."""
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None) -> RegisteredModel | None:
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
+                          ) -> RegisteredModel | None:
         """Store a validation result (availability, and confirmed capabilities when given) on the current model
         only, compare-and-swap on what the validation read (`validation_applies`). Returns None, writing
-        nothing, when the model was deleted, disabled or changed or its connection changed meanwhile."""
+        nothing, when the model was deleted, disabled or changed or its connection changed meanwhile. Also the
+        only way to change `availability` alone (a connection change, R12-1). `connection_scoped` results keep
+        a current model-scoped failure (`keeps_current`, R14-1) and also return None."""
     def get_model(self, model_ref: ModelRef | ModelId) -> RegisteredModel | None:
         """A `ModelRef` reads that version; a bare id reads the current version."""
     def list_models(self, model_type: ModelType | None = None, task_type: TaskType | None = None

@@ -18,6 +18,7 @@ from indexer.store.registry.interface import (
     CURRENT_PROVIDER_FIELDS,
     check_task_default,
     default_refers,
+    keeps_current,
     matches,
     next_model,
     next_provider,
@@ -66,11 +67,14 @@ class MemoryModelRegistryStore:
             return stored
 
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None) -> RegisteredModel | None:
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
+                          ) -> RegisteredModel | None:
         with self._db.transaction():
             current = self._db.table(CURRENT_MODELS).get(read.model_id)
             if not validation_applies(read, provider, current,
                                       self._db.table(CURRENT_PROVIDERS).get(read.provider_id)):
+                return None
+            if keeps_current(current, availability, connection_scoped):
                 return None
             return self.put_model(validated(current, availability, capabilities))
 

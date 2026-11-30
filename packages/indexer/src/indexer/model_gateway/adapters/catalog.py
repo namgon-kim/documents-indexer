@@ -1,9 +1,12 @@
 """Adapter catalog: declarations (`AdapterSpec`), connection validation and adapter construction.
 
-Allowed `settings` keys per adapter (contract 13.1, decided while porting):
-- `openai_compatible` llm: `context_tokens`; embedding: `document_model`, `query_model`, `dimension_count`,
-  `max_input_bytes`, `batch_size` (the existing `EmbeddingProfile` fields)
-- `upstage`, `paddle_vl` document_parser: `mode`, `options` (the existing `key=value;...` text), `sync_timeout`
+Allowed `settings` keys per adapter (contract 13.1, decided while porting); `SPECS` declares their types and
+which are required, and registration refuses settings that do not match:
+- `openai_compatible` llm: `context_tokens` (int); embedding: `document_model`, `query_model` (str, required),
+  `dimension_count` (int, required), `max_input_bytes`, `batch_size` (int) (the existing `EmbeddingProfile`
+  fields)
+- `upstage`, `paddle_vl` document_parser: `mode` (str), `options` (str, the existing `key=value;...` text),
+  `sync_timeout` (int)
 - `cohere` reranker: none
 """
 from collections.abc import Callable
@@ -15,7 +18,7 @@ from indexer.contract.model_registry import ModelCapability as Cap
 from indexer.contract.model_registry import ModelProvider, ModelType, RegisteredModel
 from indexer.contracts import IndexerError
 from indexer.dense_index import EmbeddingClient, EmbeddingProfile
-from indexer.model_registry.catalog import AdapterSpec, ValidationOutcome
+from indexer.model_registry.catalog import AdapterSpec, Setting, ValidationOutcome
 from indexer.model_registry.errors import model_error
 from indexer.model_registry.secrets import Secret
 from indexer.parsing.contracts import Parser, ParserConfig
@@ -25,22 +28,28 @@ from indexer.reranker import CohereReranker
 from indexer.search_engine import SearchHit
 
 _PARSER_CAPS = frozenset({Cap.LAYOUT_ANALYSIS, Cap.TEXT_RECOGNITION})
-_PARSER_KEYS = frozenset({"mode", "options", "sync_timeout"})
-EMBEDDING_KEYS = frozenset({"document_model", "query_model", "dimension_count", "max_input_bytes", "batch_size"})
+_INT, _STR = Setting((int,)), Setting((str,))
+_PARSER_SETTINGS = {"mode": _STR, "options": _STR, "sync_timeout": _INT}
+EMBEDDING_SETTINGS = {"document_model": Setting((str,), required=True), "query_model": Setting((str,), required=True),
+                      "dimension_count": Setting((int,), required=True), "max_input_bytes": _INT, "batch_size": _INT}
 
 SPECS: dict[str, AdapterSpec] = {
     "openai_compatible": AdapterSpec(
         "openai_compatible",
         {ModelType.LLM: frozenset({Cap.TEXT_GENERATION, Cap.STRUCTURED_OUTPUT}),
          ModelType.EMBEDDING: frozenset({Cap.DOCUMENT_EMBEDDING, Cap.QUERY_EMBEDDING})},
-        {ModelType.LLM: frozenset({"context_tokens"}), ModelType.EMBEDDING: EMBEDDING_KEYS},
+        {ModelType.LLM: {"context_tokens": _INT}, ModelType.EMBEDDING: EMBEDDING_SETTINGS},
         requires_credential=False),
     "upstage": AdapterSpec("upstage", {ModelType.DOCUMENT_PARSER: _PARSER_CAPS},
-                           {ModelType.DOCUMENT_PARSER: _PARSER_KEYS}),
+                           {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS}),
     "paddle_vl": AdapterSpec("paddle_vl", {ModelType.DOCUMENT_PARSER: _PARSER_CAPS},
-                             {ModelType.DOCUMENT_PARSER: _PARSER_KEYS}, requires_credential=False),
+                             {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS}, requires_credential=False),
     "cohere": AdapterSpec("cohere", {ModelType.RERANKER: frozenset({Cap.RERANKING})}),
 }
+
+# Errors an adapter raises when the stored settings do not fit it (registration checks the declared keys and
+# types, but values can still be out of range, or a stored row may predate or bypass that check).
+CONSTRUCTION_ERRORS = (ValueError, KeyError, TypeError, IndexerError)
 
 
 def _bearer(secret: Secret | None) -> dict[str, str]:
@@ -123,7 +132,7 @@ class ProviderAdapters:
                 adapter = self.create(provider, model, credential)
                 if isinstance(adapter, RegistryParser):
                     adapter.parser()
-            except (ValueError, KeyError, TypeError, IndexerError):
+            except CONSTRUCTION_ERRORS:
                 return ValidationOutcome(False, error=model_error(
                     "PROVIDER_VALIDATION_FAILED", "model settings are not accepted by the adapter",
                     scope="model").error)

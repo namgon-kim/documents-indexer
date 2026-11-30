@@ -142,3 +142,21 @@ def test_1_10_validation_result_is_stored_only_on_what_it_read(stores):
     assert stores.registry.record_validation(disabled, stores.registry.get_provider("p1"),
                                              ModelAvailability.model_validate(checked)) is None
     assert stores.registry.get_model("m1") is None
+
+
+def test_1_10_connection_scoped_result_keeps_a_model_scoped_failure(stores):
+    """R14-1: decided on the current row inside the locked update, not on what the caller read."""
+    stores.registry.put_provider(provider())
+    read = stores.registry.put_model(model())
+    connection = stores.registry.get_provider("p1")
+    failed = ModelAvailability.model_validate({"state": "misconfigured", "checked_at": TS, "error": {
+        "code": "PROVIDER_VALIDATION_FAILED", "category": "invalid_request", "message": "bad settings",
+        "retryable": False, "details": {"scope": "model"}}})
+    assert stores.registry.record_validation(read, connection, failed) is not None
+    ready = ModelAvailability.model_validate({"state": "ready", "checked_at": TS})
+    assert stores.registry.record_validation(read, connection, ready, connection_scoped=True) is None
+    assert stores.registry.get_model("m1").availability == failed
+    disabled = ModelAvailability.model_validate({"state": "disabled", "checked_at": TS})
+    assert stores.registry.record_validation(read, connection, disabled, connection_scoped=True).availability == disabled
+    stores.registry.record_validation(read, connection, failed)
+    assert stores.registry.record_validation(read, connection, ready).availability == ready  # model validation

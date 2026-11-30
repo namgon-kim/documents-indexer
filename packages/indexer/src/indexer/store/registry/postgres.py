@@ -16,6 +16,7 @@ from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
 from indexer.store.registry.interface import (
     check_task_default,
+    keeps_current,
     matches,
     next_model,
     next_provider,
@@ -118,13 +119,17 @@ class PostgresModelRegistryStore:
         return stored
 
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None) -> RegisteredModel | None:
-        """The model row is locked and the provider row shared-locked, so a concurrent disable, change or
-        deletion either happens before (the result is discarded) or waits for this write."""
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
+                          ) -> RegisteredModel | None:
+        """The model row is locked and the provider row shared-locked, so a concurrent disable, change,
+        deletion or model validation either happens before (the result is discarded or, for a model-scoped
+        failure, kept) or waits for this write."""
         with self._db.transaction() as conn:
             current = self._current_model(conn, read.model_id, "FOR UPDATE OF m")
             current_provider = self._current_provider(conn, read.provider_id, "FOR SHARE OF p")
             if not validation_applies(read, provider, current, current_provider):
+                return None
+            if keeps_current(current, availability, connection_scoped):
                 return None
             return self._update_model(conn, current, validated(current, availability, capabilities))
 

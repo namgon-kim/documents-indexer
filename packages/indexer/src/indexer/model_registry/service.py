@@ -28,7 +28,7 @@ from indexer.model_registry.errors import ModelError, model_error
 from indexer.model_registry.secrets import NAME, Secret, SecretProvider, SecretUnavailable, SecretWriter
 from indexer.store.base import utc_now
 from indexer.store.errors import StoreError
-from indexer.store.registry.interface import ModelRegistryStore
+from indexer.store.registry.interface import ModelRegistryStore, model_scoped_failure
 
 
 class ModelReferences(Protocol):
@@ -79,9 +79,7 @@ def effective_availability(model: RegisteredModel, provider: ModelProvider | Non
 def model_misconfigured(model: RegisteredModel) -> bool:
     """The stored availability is a failed validation of the model itself (its settings), not of the
     connection: the adapter marks those errors with `details.scope = model`."""
-    error = model.availability.error
-    return (model.availability.state == "misconfigured" and error is not None
-            and (error.details or {}).get("scope") == "model")
+    return model_scoped_failure(model.availability)
 
 
 def meets_task(model: RegisteredModel, task_type: TaskType) -> bool:
@@ -138,10 +136,13 @@ class ModelRegistryService:
         return [model for model in self.store.list_models() if model.provider_id == provider_id]
 
     def _refresh_provider_models(self, provider: ModelProvider) -> None:
+        """Availability after a connection change. Only `availability` is written, compare-and-swap on the
+        model and connection read here (`record_validation`), so a model changed meanwhile is never re-saved
+        from this stale read (R12-1); a model's own settings failure is kept unless it is now disabled."""
         for model in self._provider_models(provider.provider_id):
             refreshed = self._availability_after_change(model, model, provider)
             if refreshed != model.availability:
-                self.store.put_model(model.model_copy(update={"availability": refreshed}))
+                self.store.record_validation(model, provider, refreshed, connection_scoped=True)
 
     def delete_provider(self, provider_id: ProviderId) -> None:
         self._provider(provider_id)
@@ -179,10 +180,9 @@ class ModelRegistryService:
         spec = self._spec(provider)
         if model.model_type not in spec.model_types:
             raise model_error("MODEL_TYPE_MISMATCH", "the provider's adapter does not serve this model type")
-        unknown = set(model.settings) - spec.settings_keys.get(model.model_type, frozenset())
-        if unknown:
-            raise model_error("INVALID_REQUEST", "settings has keys the adapter does not accept",
-                              keys=",".join(sorted(unknown)))
+        problem = spec.settings_problem(model.model_type, model.settings)
+        if problem:
+            raise model_error("INVALID_REQUEST", problem[0], keys=",".join(problem[1]))
         declared = spec.capabilities[model.model_type]
         capabilities = list(model.capabilities) or sorted(declared)
         if not set(capabilities) <= declared:
@@ -257,7 +257,7 @@ class ModelRegistryService:
         return self.catalog.validate(provider, secret, model)
 
     def _record(self, model: RegisteredModel, provider: ModelProvider, outcome: ValidationOutcome,
-                now: datetime) -> RegisteredModel | None:
+                now: datetime, *, connection_scoped: bool = False) -> RegisteredModel | None:
         """Store the validation result on the model and connection it checked. Only the validation fields
         (`availability`, confirmed `capabilities`) are written, and only while the model still exists with the
         version and `enabled` read before the call and its connection is unchanged; otherwise the result is
@@ -272,18 +272,20 @@ class ModelRegistryService:
         if effective_availability(model.model_copy(update={"availability": result}), provider,
                                   spec).state == "disabled":
             result = availability("disabled", now)
-        return self.store.record_validation(model, provider, result, capabilities)
+        return self.store.record_validation(model, provider, result, capabilities,
+                                            connection_scoped=connection_scoped)
 
     def validate_provider(self, provider_id: ProviderId) -> ValidationOutcome:
         """Connection check; the models of the connection get the result as their availability. A model's own
         misconfiguration (a failed `validate_model`, `details.scope = model`) is not a connection result: the
-        connection check neither sets nor clears it, only `validate_model` does."""
+        connection check neither sets nor clears it, only `validate_model` does. The store decides that again on
+        the current row (`connection_scoped`), so a model validation recorded during the check is kept (R14-1)."""
         provider = self._provider(provider_id)
         models = self._provider_models(provider_id)
         outcome, now = self._validate(provider, None), self.clock()
         for model in models:
             if not model_misconfigured(model):
-                self._record(model, provider, outcome, now)
+                self._record(model, provider, outcome, now, connection_scoped=True)
         return outcome
 
     def validate_model(self, model_id: ModelId) -> ValidationOutcome:

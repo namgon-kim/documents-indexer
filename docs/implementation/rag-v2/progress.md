@@ -117,3 +117,10 @@
 - R15 `assessment_target_key`: 항목을 (원본 범위 키, 근거 종류, 내용 해시)로 정렬해 해시한다. 순서만 다른 같은 항목은 임대·모델 호출 하나를 공유하고, 모델에 보내는 순서는 그대로다(미배포라 저장 키 이전 없음).
 - 테스트: `test_model_gateway`(R06·R07·R09·R13), `test_model_registry`·`test_store_registry`(R12·R14, 메모리·PostgreSQL), `test_security_service`(R08·R11·R13·R15), `test_store_runs`(R10).
 - 검증: DB 없이 868 통과·118 건너뜀, PostgreSQL 17 포함 984 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner`, 의도).
+
+### 리뷰 반영: R07-1, R12-1, R14-1 (어댑터 설정·연결 변경·동시 검증)
+- R07-1 `model_registry/catalog.py` `Setting`·`AdapterSpec.settings`(유형별 키 → 허용 값 형식·필수 여부, `bool`은 숫자로 보지 않음)·`settings_problem`: 등록(`put_model`)이 모르는 키·빠진 필수 키·형식이 다른 값을 `INVALID_REQUEST`(`details.keys`)로 거부. `openai_compatible` 임베딩은 `document_model`·`query_model`(문자열)·`dimension_count`(정수) 필수. `ModelGateway.run`은 어댑터 생성 오류(`CONSTRUCTION_ERRORS`: `ValueError`·`KeyError`·`TypeError`·`IndexerError`)를 그 모델의 `MODEL_UNAVAILABLE`(`reason = adapter_settings_rejected`)로 바꾸고 차단기에 세지 않는다. `embed_with`에서는 그 공간만 오류, 다른 공간은 계속.
+- R12-1 `ModelRegistryService._refresh_provider_models`: 연결 변경 후 모델 전체를 다시 저장하지 않고 `record_validation`(읽은 모델 버전·`enabled`, 연결 버전·`enabled` 비교)으로 `availability`만 쓴다. 그사이 바뀐 모델은 건드리지 않는다.
+- R14-1 `record_validation(..., connection_scoped=True)`(메모리·PostgreSQL `FOR UPDATE` 행에서 판단, `interface.keeps_current`): 현재 상태가 모델 범위 설정 오류(`misconfigured`·`details.scope = model`)이면 연결 범위 결과(연결 검증·연결 변경 갱신)는 `disabled`가 아닌 한 쓰지 않는다. 연결 검증이 읽은 뒤 기록된 모델 검증 실패가 `ready`로 덮이지 않는다.
+- 테스트: `test_model_registry`(등록 필수 키·형식, 연결 변경 중 설정 변경, 연결 검증 중 모델 검증), `test_store_registry`(연결 범위 결과), `test_model_gateway`(저장소에서 바뀐 설정의 공간만 오류) — 저장소 관련은 메모리·PostgreSQL.
+- 검증: DB 없이 877 통과·122 건너뜀, PostgreSQL 17 포함 997 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner`, 의도).
