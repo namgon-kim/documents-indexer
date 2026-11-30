@@ -25,7 +25,7 @@ def test_role_permissions_contract_1_7():
     assert permissions_for(Actor(actor_type="user", user_id="m", role="manager")) == frozenset(Permission)
     assert permissions_for(Actor(actor_type="user", user_id="u", role="user")) == {
         Permission.DOCUMENT_UPLOAD, Permission.DOCUMENT_SEARCH}
-    assert permissions_for(Actor(actor_type="system", system_component="migration")) == frozenset()
+    assert permissions_for(Actor(actor_type="system", system_component="indexer")) == frozenset()
 
 
 def test_actor_and_context_validation():

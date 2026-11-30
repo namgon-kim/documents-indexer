@@ -91,3 +91,10 @@
 ### 정정: 소유자 미확정 문서의 승인 필요 판정
 - 이전 구현은 소유자 미확정 문서의 `general` 결과를 "미정"으로 보고 오류를 냈으나 잘못된 해석이었다. 계약 3.13 승인 필요 표에서 업로더 역할이 결과를 바꾸는 행은 `sensitive`뿐이고, 미확정 소유자는 승인 권한 역할과 일치하지 않으므로 표만으로 모든 행이 정해진다: `general` → `not_required`, `sensitive`·`undetermined`·실패 → `pending`. 별도 규칙 없음. 이런 문서는 승인 여부와 관계없이 판정 4로 Admin·팀장만 검색한다.
 - 구현계획 그룹 4 D-04의 "판별 성공·일반인 미확정 문서에 별도 승인 절차를 더할지" 문구는 계약 표와 맞지 않는 미결 표기이므로, 문서 정리 시 D-04를 "이행 일정"만 남기도록 고칠 대상.
+
+### 정리: 이전 데이터 이전·기존 경로 병행 코드 제거
+- 결정(사용자): 새 시스템은 새로 구축한다. 기존 문서·작업·색인·설정을 이전하지 않고 기존 PoC 경로와 병행하지 않는다. 모든 문서의 소유자는 업로드 요청 행위자이며 비어 있을 수 없다.
+- 소유자 필수: `Document.owner`·`DocumentMeta.owner`는 사용자 `Actor`(필수). `documents.documents.owner_user_id`·`owner_role`은 `NOT NULL`(미배포라 `0001`을 직접 수정). `create_document`는 소유자 없는 메타(`model_copy`로 검증을 건너뛴 경우 포함)를 `INVALID_REQUEST`로 거부. 접근 판정·보안 규칙에서 소유자 미확정 분기와 설명 제거(위 "정정" 절의 미확정 소유자 해석은 더 이상 해당 없음). 계약 본문은 아직 `owner` `Y?`이므로 계약 대조에서 이 차이 1건만 허용(`ACCEPTED_DIFFERENCES`).
+- 삭제: `legacy/`(기존 색인 읽기 스냅샷)·`store/publication/`(기존 스냅샷만 보관)·`0005_legacy_identity_snapshots.sql`·`publication` 스키마 토큰, `DocumentStore.assign_legacy_generations`·`max_generation`과 기존 작업 세대 번호, `security.items.legacy_element_item`, `model_registry/migration.py`, `model_gateway.embedding.legacy_compatibility`, `scripts/scrub_parser_secrets.py`와 각 테스트. `security.assessments.recorded_seq`(3.13 기록 순서)는 `0002_security.sql`로 옮김. F-00의 저장 차단 코드(`parsing/contracts.py`·`ingestion_service.py`·`apps/api/main.py`)는 유지.
+- F-07 `element_types/identity.py`: 기존 작업 JSON 해석(`office_location`·`xlsx_region`·`kind` 등)을 없애고 2.6 입력만 받는다. `source_unit_id` 유지, `ElementKey`(영역 키·요소 유형·글 역할·위치 키)·`SectionKey`(상위 경로·번호·제목) → `element_ids`·`element_refs`, 위치 키 도우미 `bbox_position`(1/1000 반올림)·`text_position`(글 해시). 식별 버전 상수는 `IDENTITY_VERSION`.
+- 검증: DB 없이 1262 통과·101 건너뜀, PostgreSQL 17 포함 1361 통과·2 건너뜀. 계약 대조 차이 1(`Document.owner` `Y?≠Y`, 의도).

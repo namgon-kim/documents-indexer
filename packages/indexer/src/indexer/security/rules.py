@@ -12,10 +12,6 @@ Terms used below
   the current approval (3.13 결합 4 "새 판별로 대체된 근거와 기존 이력은 구분").
 - needs approval: the approval-needed table row of the result alone (failed and `undetermined` always;
   `sensitive` when the owner has no `document_approval`).
-
-Unknown owner (`owner = null`, legacy documents, contract 2.4): the table's role column only matters for
-`sensitive`, and an unknown owner never has `document_approval`, so the table itself decides every row
-(`general` → not_required, others → pending). Such documents stay searchable only by Admin·팀장 (4.9 판정 4).
 """
 from collections.abc import Iterable, Sequence
 from datetime import datetime
@@ -48,22 +44,19 @@ def most_restrictive(values: Iterable[SecurityClassification | None]) -> Securit
     return max(present, key=_RESTRICTIVENESS.__getitem__) if present else None
 
 
-def owner_can_approve(owner: Actor | None) -> bool:
+def owner_can_approve(owner: Actor) -> bool:
     """`Document.owner.role` (upload-time role) has `document_approval` (contract 1.7, 3.13)."""
-    return owner is not None and Permission.DOCUMENT_APPROVAL in permissions_for(owner)
+    return Permission.DOCUMENT_APPROVAL in permissions_for(owner)
 
 
-def approval_needed(classification: SecurityClassification, owner: Actor | None) -> ApprovalState:
+def approval_needed(classification: SecurityClassification, owner: Actor) -> ApprovalState:
     """3.13 승인 필요 판정. `classification` is an effective classification (failure = `undetermined`).
 
-    | result        | owner with document_approval | owner without (User) or unknown owner |
-    | general       | not_required                 | not_required                          |
-    | sensitive     | not_required                 | pending                               |
-    | undetermined  | pending                      | pending                               |
-    | failed        | pending                      | pending                               |
-
-    Only `sensitive` depends on the uploader role, so an unknown owner (legacy migration) needs no extra rule:
-    it never matches an approval-capable role.
+    | result        | owner with document_approval | owner without (User) |
+    | general       | not_required                 | not_required         |
+    | sensitive     | not_required                 | pending              |
+    | undetermined  | pending                      | pending              |
+    | failed        | pending                      | pending              |
     """
     classification = SecurityClassification(classification)
     if classification == UNDETERMINED:
@@ -73,7 +66,7 @@ def approval_needed(classification: SecurityClassification, owner: Actor | None)
     return ApprovalState.NOT_REQUIRED
 
 
-def needs_approval(assessment: SecurityAssessment, owner: Actor | None) -> bool:
+def needs_approval(assessment: SecurityAssessment, owner: Actor) -> bool:
     classification = effective_classification(assessment)
     return classification == UNDETERMINED or (classification == SENSITIVE and not owner_can_approve(owner))
 
@@ -121,7 +114,7 @@ def _ids(assessments: Iterable[SecurityAssessment]) -> list[str]:
 
 
 def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, history: Sequence[SecurityAssessment],
-                      decisions: Sequence[SecurityDecision], owner: Actor | None, *, now: datetime,
+                      decisions: Sequence[SecurityDecision], owner: Actor, *, now: datetime,
                       initial_target_keys: Iterable[str] | None = None,
                       coverage: Completeness | None = None) -> DocumentSecurityState:
     """The state to record with `new` (3.13 분류 결합과 승인 유지, 최초 판별).

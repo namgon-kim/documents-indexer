@@ -35,16 +35,14 @@ def test_module_dependency_directions():
 # Allow-lists for packages whose contract 11.2 edges are known in full. Own-package imports are always allowed.
 ALLOWED = {
     "access": ("indexer.contract", "indexer.store.documents", "indexer.store.security"),
-    # Registry: its store, plus the legacy settings/profile modules read by the one-time migration (X-06).
-    "model_registry": ("indexer.contract", "indexer.store.registry", "indexer.store.errors", "indexer.store.base",
-                       "indexer.parser_profiles", "indexer.settings", "indexer.embedding_profiles"),
+    "model_registry": ("indexer.contract", "indexer.store.registry", "indexer.store.errors", "indexer.store.base"),
     # Gateway: the registry and the existing provider clients its adapters wrap (plan F-06).
     "model_gateway": ("indexer.contract", "indexer.model_registry", "indexer.parsing", "indexer.dense_index",
                       "indexer.embedding_input", "indexer.reranker", "indexer.search_engine", "indexer.contracts"),
     "observability": ("indexer.contract",),
     # Contract 11.2 security → store.security, model_gateway; plus access (document_approval, plan I-02), the
-    # owner and data policy of the document (store.documents) and the shared F-07 identification.
-    "security": ("indexer.contract", "indexer.access", "indexer.element_types", "indexer.model_gateway",
+    # owner and data policy of the document (store.documents).
+    "security": ("indexer.contract", "indexer.access", "indexer.model_gateway",
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
                  "indexer.store.lease"),
     "element_types": ("indexer.contract",),

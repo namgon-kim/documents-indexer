@@ -1,10 +1,9 @@
 """In-memory DocumentStore."""
-from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
-from indexer.contract.common import Actor, DocumentId, Generation
+from indexer.contract.common import Actor, DocumentId
 from indexer.contract.documents import Document
 from indexer.contract.values import Continuation, Page
 from indexer.store.base import (
@@ -22,15 +21,14 @@ from indexer.store.documents.interface import (
     LIST_DOCUMENTS,
     DocumentMeta,
     DocumentRecord,
-    extend_generations,
     normalize_tags,
+    require_owner,
     to_document,
 )
 from indexer.store.errors import store_error
 
 DOCUMENTS = "documents.documents"
 SECURITY_STATES = "security.states"  # read join: the security store's current-state rows
-GENERATIONS = "documents.legacy_generations"
 
 
 @dataclass(frozen=True)
@@ -51,6 +49,7 @@ class MemoryDocumentStore:
         return DocumentRecord(to_document(row.meta, state), row.deleted_at, row.meta_version)
 
     def create_document(self, meta: DocumentMeta) -> None:
+        require_owner(meta)
         with self._db.transaction():
             meta = meta.model_copy(update={"tags": normalize_tags(meta.tags),
                                            "access_tags": normalize_tags(meta.access_tags)})
@@ -110,19 +109,3 @@ class MemoryDocumentStore:
                 row = replace(row, deleted_at=self._clock(), meta_version=row.meta_version + 1)
                 self._db.table(DOCUMENTS)[document_id] = row
             return self._record(row)
-
-    def assign_legacy_generations(self, document_id: DocumentId, job_ids: Sequence[str]) -> dict[str, Generation]:
-        with self._db.transaction():
-            row = self._db.table(DOCUMENTS).get(document_id)
-            if row is None:
-                raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
-            recorded = self._db.table(GENERATIONS).get(document_id, {})
-            result = extend_generations(recorded, job_ids)
-            if len(result) != len(recorded):
-                ensure_not_deleted(row.deleted_at)
-                self._db.table(GENERATIONS)[document_id] = dict(result)
-            return result
-
-    def max_generation(self, document_id: DocumentId) -> Generation | None:
-        with self._db.transaction():
-            return max(self._db.table(GENERATIONS).get(document_id, {}).values(), default=None)

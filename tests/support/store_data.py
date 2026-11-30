@@ -32,7 +32,7 @@ def meta(document_id="d1", *, owner=USER, parent=None, tags=("a",), access_tags=
         "format": "pdf", "category_segments": None, "validity": "unknown", "effective_date": None,
         "language": None, "access_tags": list(access_tags),
         "data_policy": {"external_transfer": "allowed", "policy_version": "p1"},
-        "owner": owner and owner.to_contract(), "created_at": TS,
+        "owner": owner.to_contract(), "created_at": TS,
         "retention": {"retention_expires_at": None, "legal_hold": False},
     }
     if parent:

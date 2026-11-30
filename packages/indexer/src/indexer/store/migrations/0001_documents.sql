@@ -7,8 +7,8 @@ CREATE TABLE {documents}.documents (
     collection_id text NOT NULL,
     parent_document_id text REFERENCES {documents}.documents (document_id),
     attachment_path jsonb,
-    owner_user_id text,
-    owner_role text,
+    owner_user_id text NOT NULL,
+    owner_role text NOT NULL,
     title text,
     file_name text NOT NULL,
     media_type text NOT NULL,
@@ -28,7 +28,6 @@ CREATE TABLE {documents}.documents (
     created_at timestamptz NOT NULL,
     deleted_at timestamptz,
     meta_version integer NOT NULL DEFAULT 1,
-    CHECK ((owner_user_id IS NULL) = (owner_role IS NULL)),
     CHECK ((parent_document_id IS NULL) = (attachment_path IS NULL))
 );
 -- No unique constraint on the source hash: inaccessible duplicates still get their own DocumentId (plan F-03).

@@ -2,6 +2,8 @@
 from datetime import date, datetime
 from enum import StrEnum
 
+from pydantic import field_validator
+
 from indexer.contract.base import ContractModel
 from indexer.contract.common import Actor, CollectionId, ConversationId, DataPolicy, DocumentId
 from indexer.contract.ingestion import DocumentSecurityState
@@ -72,9 +74,17 @@ class Document(ContractModel):
     language: str | None
     access_tags: list[str]
     data_policy: DataPolicy
-    owner: Actor | None
+    owner: Actor
     security: DocumentSecurityState
     model_selection: ModelSelection | None = None
     created_at: datetime
     retention: DocumentRetention
     conversation_id: ConversationId | None = None
+
+    @field_validator("owner")
+    @classmethod
+    def _owner_is_user(cls, owner: Actor) -> Actor:
+        """The uploader (request actor) owns every document; the role is fixed at upload (contract 2.4)."""
+        if owner.actor_type != "user":
+            raise ValueError("document owner must be a user actor")
+        return owner

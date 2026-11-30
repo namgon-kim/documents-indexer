@@ -6,7 +6,7 @@ import pytest
 from indexer.contract.common import DataPolicy
 from indexer.contract.model_refs import ModelRef, TaskType
 from indexer.model_gateway.decision import validate_selection
-from indexer.model_gateway.embedding import embedding_contract, legacy_compatibility
+from indexer.model_gateway.embedding import embedding_contract
 from indexer.model_gateway.gateway import ModelCall
 from indexer.model_gateway.policy import combine_input_policy
 from indexer.model_registry.errors import ModelError
@@ -250,18 +250,3 @@ def test_1_10_search_embeds_each_space_separately_without_substitution(world):
     ext, loc = (results[gateway.embedding_contract(item)] for item in decisions)
     assert ext.value == [[0, 1, 0]] and isinstance(loc, ModelError) and loc.code == "DEPENDENCY_UNAVAILABLE"
 
-
-def test_1_10_legacy_embedding_profile_compatibility(world):
-    decision = world.gateway().decide_embeddings(call(E))[0]
-    import hashlib
-
-    from indexer.embedding_input import PREPROCESSING_VERSION
-    legacy = {"profile_id": "old-id", "document_model": "doc", "query_model": "query", "dimensions": 3,
-              "endpoint_sha256": hashlib.sha256(b"https://ext.example/v1").hexdigest(),
-              "adapter": "indexer.dense_index.EmbeddingClient", "representation": "chunk-text-v1",
-              "preprocessing": PREPROCESSING_VERSION, "distance": "cosine"}
-    assert legacy_compatibility(legacy, decision.provider, decision.model) == ("unknown", ["max_input_bytes"])
-    assert legacy_compatibility(legacy, decision.provider, decision.model, max_input_bytes_used=3800) == (
-        "compatible", [])
-    assert legacy_compatibility(legacy | {"dimensions": 4}, decision.provider, decision.model,
-                                max_input_bytes_used=3800) == ("incompatible", ["dimensions"])

@@ -39,8 +39,7 @@ class DocumentFacts:
 
     `deleted_at` is `DocumentGenerationState.deleted_at` (contract 4.1). `processing`, `active_generation`
     and `job_statuses` are needed only by the status view and the change-request rules.
-    `job_statuses` are the `JobStatus` values (contract 3.12) of the document's ingestion jobs; legacy job
-    states must be mapped to the corresponding value by the caller.
+    `job_statuses` are the `JobStatus` values (contract 3.12) of the document's ingestion jobs.
     """
 
     document: Document
@@ -89,9 +88,7 @@ def has_permission(context: RequestContext, permission: Permission) -> bool:
 
 
 def _is_owner(context: RequestContext, document: Document) -> bool:
-    # An unknown owner (None) never matches (contract 2.4, 4.9 판정 4).
-    owner = document.owner
-    return owner is not None and owner.user_id is not None and owner.user_id == context.actor.user_id
+    return document.owner.user_id == context.actor.user_id
 
 
 # Judgments 1-5 (contract 4.9)
@@ -327,7 +324,7 @@ def is_processing(facts: DocumentFacts) -> bool:
     """Plan F-05 처리 중 판정: an unfinished phase or an unfinished ingestion job.
 
     `failed` with no unfinished job is finished; `basic_published`/`completed` with a queued refinement job is
-    processing. Unknown job statuses are rejected so that unmapped legacy states cannot pass silently.
+    processing. Unknown job statuses are rejected so that unmapped states cannot pass silently.
     """
     unknown = set(facts.job_statuses) - UNFINISHED_JOB_STATUSES - _FINISHED_JOB_STATUSES
     if unknown:

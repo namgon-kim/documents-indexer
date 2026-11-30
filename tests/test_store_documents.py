@@ -1,7 +1,10 @@
 """Contract 4.5 DocumentStore and plan F-03 registration, on memory and PostgreSQL."""
 import pytest
+from indexer.contract.common import Actor
+from indexer.store.documents.interface import DocumentMeta
 from indexer.store.errors import StoreError
 from indexer.store.registration import register_document
+from pydantic import ValidationError
 
 from tests.support.contract_suite import implementations
 from tests.support.faults import FaultPlan, InjectedFault
@@ -25,9 +28,16 @@ def test_2_4_registration_creates_meta_and_not_evaluated_state(stores):
     assert "parent" not in record.document.to_contract()
 
 
-def test_2_4_owner_may_be_null_for_migrated_documents(stores):
-    register(stores, meta("d1", owner=None))
-    assert stores.documents.get_document("d1").document.owner is None
+def test_2_4_owner_is_required(stores):
+    with pytest.raises(ValidationError):
+        DocumentMeta.model_validate({**meta("d1").model_dump(), "owner": None})
+    with pytest.raises(ValidationError):
+        meta("d1", owner=Actor(actor_type="system", system_component="indexer"))
+    unvalidated = meta("d1").model_copy(update={"owner": None})
+    with pytest.raises(StoreError) as caught:
+        register(stores, unvalidated)
+    assert caught.value.code == "INVALID_REQUEST"
+    assert stores.documents.get_document("d1") is None
 
 
 def test_f03_registration_retry_is_idempotent_and_conflicting_content_is_rejected(stores):

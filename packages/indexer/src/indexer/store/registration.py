@@ -1,9 +1,9 @@
 """Document registration in one transaction (plan F-03 구현 결정 — 생성 연산).
 
 Registers the document metadata and its initial security state (`not_evaluated`, contract 3.13) together;
-a failure in between leaves neither. Upload and legacy-document migration both call this through the one
-ingestion service function (group 1). The source must already be stored under its immutable object key;
-an object left unreferenced by a failed registration is cleaned up or reused by the retry (plan F-03).
+a failure in between leaves neither. Upload calls this through the ingestion service function (group 1).
+The source must already be stored under its immutable object key; an object left unreferenced by a failed
+registration is cleaned up or reused by the retry (plan F-03).
 Ingestion jobs start only after this returns.
 """
 from indexer.contract.ingestion import DocumentSecurityState

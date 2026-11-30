@@ -57,9 +57,6 @@ class SecretProvider(Protocol):
 
 
 class SecretWriter(Protocol):
-    def reference(self, name: str) -> str:
-        """The `credential_ref` that `store(name, ...)` returns, without storing anything (dry runs)."""
-
     def store(self, name: str, value: str) -> str:
         """Store `value` under `name` and return its `credential_ref`. Storing the same value again is a no-op."""
 
@@ -88,7 +85,8 @@ class EnvironmentSecretProvider:
 
 
 class MountedFileSecretProvider:
-    """`file:NAME` → the file `root/NAME` (for example a mounted secret volume). Also writable for migration."""
+    """`file:NAME` → the file `root/NAME` (for example a mounted secret volume). Also writable for
+    credentials entered through the registry."""
 
     scheme = "file"
 

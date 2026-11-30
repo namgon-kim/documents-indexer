@@ -57,7 +57,7 @@ def make_doc(doc_id="d1", *, owner="u1", owner_role="user", approval="not_requir
         parent=DocumentParent(document_id=parent, attachment_path=["a.pdf"]) if parent else None,
         category_segments=None, validity="unknown", effective_date=None, language=None,
         access_tags=list(access_tags), data_policy=POLICY,
-        owner=Actor(actor_type="user", user_id=owner, role=owner_role) if owner else None,
+        owner=Actor(actor_type="user", user_id=owner, role=owner_role),
         security=DocumentSecurityState(
             classification=classification, assessment_coverage=Completeness(state="complete", reasons=[]),
             assessment_state="succeeded", latest_assessment_id=None, approval_state=approval,
@@ -109,16 +109,6 @@ def test_structure_1_3_role_matrix(role, own, approval, deleted, in_scope, famil
     assert can_view_status(requester, doc, parent) is (present and (own or managing or expected_access))
     # 승인 검토: Admin·팀장 only, no team restriction.
     assert can_review_approval(requester, doc) is (present and managing)
-
-
-def test_owner_unknown_never_matches():
-    legacy = facts(owner=None)
-    context = ctx("user", "u1")
-    assert not can_access(context, None, legacy)
-    assert not can_provide_source(context, legacy)
-    assert not can_view_status(context, legacy)
-    assert can_access(ctx("admin", "a1"), None, legacy)
-    assert can_provide_source(ctx("manager", "m1"), legacy)
 
 
 def test_owner_match_ignores_classification():

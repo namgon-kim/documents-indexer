@@ -23,9 +23,12 @@ CREATE TABLE {security}.assessments (
     execution_status text NOT NULL,
     classification text,
     record jsonb NOT NULL,
-    assessed_at timestamptz NOT NULL
+    assessed_at timestamptz NOT NULL,
+    -- Recording order the 3.13 rules read (`assessed_at` alone does not order records of one instant).
+    recorded_seq bigserial
 );
 CREATE INDEX assessments_document ON {security}.assessments (document_id, assessed_at);
+CREATE INDEX assessments_document_order ON {security}.assessments (document_id, recorded_seq);
 
 CREATE TABLE {security}.targets (
     assessment_id text NOT NULL REFERENCES {security}.assessments (assessment_id),

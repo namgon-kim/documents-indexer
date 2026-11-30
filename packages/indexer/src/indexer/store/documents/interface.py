@@ -3,10 +3,9 @@
 1-A scope: owner, collection, tags, access tags, data policy, retention, parent and `deleted_at`, with the
 document's current security state joined in from the security store's table. Source units, processing state
 and change events (`list_source_units`, `get_processing_state`, `record_change`) come with their stages;
-document content stays in the legacy `artifact_store` during 1-A.
+document content is not stored here.
 """
 import unicodedata
-from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from typing import Any, Protocol
@@ -14,7 +13,7 @@ from typing import Any, Protocol
 from pydantic import model_validator
 
 from indexer.contract.base import ContractModel
-from indexer.contract.common import Actor, CollectionId, ConversationId, DataPolicy, DocumentId, Generation
+from indexer.contract.common import Actor, CollectionId, ConversationId, DataPolicy, DocumentId
 from indexer.contract.documents import (
     Document,
     DocumentFormat,
@@ -36,8 +35,7 @@ MAX_TAG_LENGTH = 64
 class DocumentMeta(ContractModel):
     """`Document` (2.4) without `security`: what the creation operation stores.
 
-    `owner` is null only for migrated documents whose uploader cannot be confirmed (2.4); new uploads are
-    rejected by the ingestion service before they reach the store.
+    `owner` is the uploading user (the request actor) with the role at upload time; it is always present.
     """
     document_id: DocumentId
     collection_id: CollectionId
@@ -52,7 +50,7 @@ class DocumentMeta(ContractModel):
     language: str | None
     access_tags: list[str]
     data_policy: DataPolicy
-    owner: Actor | None
+    owner: Actor
     model_selection: ModelSelection | None = None
     created_at: datetime
     retention: DocumentRetention
@@ -60,9 +58,17 @@ class DocumentMeta(ContractModel):
 
     @model_validator(mode="after")
     def _owner_is_user(self):
-        if self.owner is not None and self.owner.actor_type != "user":
+        if self.owner.actor_type != "user":
             raise ValueError("document owner must be the uploading user (contract 2.4)")
         return self
+
+
+def require_owner(meta: DocumentMeta) -> None:
+    """Creation check: every document has its uploading user as owner (contract 2.4). Also covers copies made
+    without validation (`model_copy`)."""
+    owner = meta.owner
+    if owner is None or owner.actor_type != "user" or not owner.user_id or owner.role is None:
+        raise store_error("INVALID_REQUEST", "document owner must be the uploading user (contract 2.4)")
 
 
 def to_document(meta: DocumentMeta, security: DocumentSecurityState, **changes) -> Document:
@@ -93,22 +99,10 @@ def normalize_tags(tags: list[str]) -> list[str]:
 LIST_DOCUMENTS = "documents.list_documents"
 
 
-def extend_generations(recorded: Mapping[str, int], job_ids: Sequence[str]) -> dict[str, Generation]:
-    """Plan F-07: keep recorded numbers and give unseen jobs the next numbers after the recorded maximum, in
-    the given (creation) order. Never renumbers, so deleting or retrying a job leaves every number in place."""
-    result = {job_id: Generation(number) for job_id, number in recorded.items()}
-    following = max(result.values(), default=0)
-    for job_id in job_ids:
-        if job_id not in result:
-            following += 1
-            result[job_id] = Generation(following)
-    return result
-
-
 class DocumentStore(Protocol):
     def create_document(self, meta: DocumentMeta) -> None:
         """Creation operation (plan F-03). Use `store.registration.register_document`, which also creates
-        the initial security state in the same transaction."""
+        the initial security state in the same transaction. `INVALID_REQUEST` without a user owner."""
 
     def get_document(self, document_id: DocumentId) -> DocumentRecord | None:
         """Deleted documents are returned with `deleted_at` set; callers judge access with `indexer.access`."""
@@ -127,12 +121,3 @@ class DocumentStore(Protocol):
 
     def mark_deleted(self, document_id: DocumentId, actor: Actor) -> DocumentRecord:
         """First step of deletion (4.6): record `deleted_at`. Idempotent."""
-
-    def assign_legacy_generations(self, document_id: DocumentId, job_ids: Sequence[str]) -> dict[str, Generation]:
-        """Legacy job → generation numbers (plan F-07; use `element_types.identity.legacy_generations`).
-
-        Returns every recorded number of the document. New numbers follow `extend_generations` and are not
-        given to a deleted document (`DOCUMENT_NOT_FOUND`); reading the recorded numbers is always allowed."""
-
-    def max_generation(self, document_id: DocumentId) -> Generation | None:
-        """Highest recorded generation; a new publication generation starts after it (plan F-07)."""

@@ -32,13 +32,6 @@ def test_3_13_approval_needed_table(result, approver, user, owner_kind):
     assert approval_needed(effective_classification(recorded), owner) == expected
 
 
-def test_3_13_unknown_owner_follows_the_table_without_extra_rule():
-    """Only `sensitive` depends on the role; an unknown owner never has `document_approval`."""
-    for classification in ("sensitive", "undetermined"):
-        assert approval_needed(classification, None) == ApprovalState.PENDING
-    assert approval_needed("general", None) == ApprovalState.NOT_REQUIRED
-
-
 def test_3_13_combination_is_most_restrictive_and_failure_is_undetermined():
     assert most_restrictive(["general", "undetermined"]) == "undetermined"
     assert most_restrictive(["sensitive", "undetermined", None]) == "sensitive"
@@ -85,11 +78,6 @@ def test_3_13_first_assessment_settles_only_after_every_unit():
 def test_3_13_first_settlement_combines_all_units(owner, results, approval, classification):
     state, _ = settled(owner, *results)
     assert (state.approval_state, state.classification) == (approval, classification)
-
-
-def test_3_13_unknown_owner_first_settlement():
-    assert settled(None, "general", "sensitive")[0].approval_state == "pending"
-    assert settled(None, "general", "general")[0].approval_state == "not_required"
 
 
 def later(state, history, new, owner=USER, decisions=()):

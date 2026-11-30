@@ -33,6 +33,8 @@ from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-정의.md"
+# Decided ahead of the contract text: every document has its uploader as owner (the text still says `Y?`).
+ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)"]
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": 0.9}
@@ -209,9 +211,12 @@ def test_document_roundtrip_and_omitted_fields():
     assert out["title"] is None and out["category_segments"] is None and out["effective_date"] == "2026-01-01"
     assert "parent" not in out and "conversation_id" not in out
     assert Document.model_validate(document()).model_selection[TaskType.EMBEDDING] == ["emb.a", "emb.b"]
-    child = roundtrip(Document, document(owner=None, parent={"document_id": "d0", "attachment_path": ["a.zip"]}))
-    assert child["owner"] is None and child["parent"]["attachment_path"] == ["a.zip"]
-    with pytest.raises(ValidationError):  # owner is Y?: must be present even when unknown
+    child = roundtrip(Document, document(parent={"document_id": "d0", "attachment_path": ["a.zip"]}))
+    assert child["owner"] == USER and child["parent"]["attachment_path"] == ["a.zip"]
+    for owner in (None, {"actor_type": "system", "system_component": "indexer"}):  # owner is the uploading user
+        with pytest.raises(ValidationError):
+            Document.model_validate(document(owner=owner))
+    with pytest.raises(ValidationError):
         Document.model_validate({k: v for k, v in document().items() if k != "owner"})
 
 
@@ -276,5 +281,7 @@ def test_check_script_matches_contract(tmp_path):
     contract = tmp_path / "contract.md"
     contract.write_bytes(shown.stdout)
     result = run_check(contract)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert "differences: 0" in result.stdout
+    reported = [line for line in result.stdout.splitlines()
+                if ": " in line and not line.startswith(("checked ", "code types ", "differences: "))]
+    assert sorted(reported) == sorted(ACCEPTED_DIFFERENCES), result.stdout + result.stderr
+    assert f"differences: {len(ACCEPTED_DIFFERENCES)}" in result.stdout

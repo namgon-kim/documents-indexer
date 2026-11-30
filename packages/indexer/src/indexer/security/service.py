@@ -217,7 +217,7 @@ class SecurityService:
 
     # --- recording ---------------------------------------------------------------------------------------
 
-    def _owner(self, document_id: DocumentId) -> Actor | None:
+    def _owner(self, document_id: DocumentId) -> Actor:
         record = self._documents.get_document(document_id)
         if record is None:
             raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
