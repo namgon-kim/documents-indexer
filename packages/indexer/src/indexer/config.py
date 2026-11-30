@@ -81,6 +81,9 @@ class Config:
     default_ocr_policy: str = "automatic"
     default_dpi: int | None = None
     web_dir: Path = Path("apps/web/dist")
+    # PostgreSQL connection (plan F-02). Operator setting from the environment only; it may hold a password,
+    # so it is not part of the editable server settings.
+    database_url: str = ""
 
     @classmethod
     def from_env(cls):
@@ -133,4 +136,5 @@ class Config:
             default_ocr_policy=os.getenv("DEFAULT_OCR_POLICY", "automatic"),
             default_dpi=int(os.environ["DEFAULT_DPI"]) if os.getenv("DEFAULT_DPI") else None,
             web_dir=Path(os.getenv("WEB_DIR", "apps/web/dist")).resolve(),
+            database_url=os.getenv("INDEXER_DATABASE_URL", ""),
         )

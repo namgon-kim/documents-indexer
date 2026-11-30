@@ -1,4 +1,4 @@
-"""Contract 3.1 document processing state, 3.13 security assessment and approval, 3.14 control actions."""
+"""Contract 3.1 document processing state, 3.12 lease, 3.13 security assessment and approval, 3.14 control actions."""
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
@@ -85,6 +85,15 @@ class DocumentProcessingState(ContractModel):
         if self.phase == ProcessingPhase.FAILED and self.failure is None:
             raise ValueError("failed phase requires failure")
         return self
+
+
+# 3.12 jobs: the lease shape shared by Job.lease and Run.lease (8.1)
+
+
+class Lease(ContractModel):
+    owner: str
+    expires_at: datetime
+    fencing_token: int
 
 
 # 3.13 security assessment and approval

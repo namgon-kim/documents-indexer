@@ -1,6 +1,6 @@
 """Contract 1.10 model references used by other contract types (TaskType, ModelSelection, ModelRef, ModelUsage).
 
-Model registration types (ModelProvider, RegisteredModel, TaskModelDefault ...) are not implemented here.
+Model registration types (ModelProvider, RegisteredModel, TaskModelDefault ...) live in model_registry.py.
 """
 from enum import StrEnum
 from typing import Literal

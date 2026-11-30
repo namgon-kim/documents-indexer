@@ -36,3 +36,22 @@
 - 기존 자산: 의존 방향 테스트(`test_module_dependencies`), 계약 대조(`scripts/check_contract_types.py`).
 - 테스트: `test_test_support`(도우미 자체 검증, PostgreSQL 시험은 설정 시 실행). 전체 650 통과, 3 건너뜀.
 - 다음: 1-A 착수 — F-02 PostgreSQL 클라이언트·마이그레이션(설정값 연결), F-03 저장소 인터페이스.
+
+## 단계 1-A — 공통 기반
+
+### F-05 요청 문맥·권한·접근 판정
+- `indexer/access/judgment.py`(순수 로직, 저장소 없음): `can_access`(4.9 판정 1–5, 미확정 소유자 불일치, 상위 문서는 요청 범위 미적용), `can_provide_source`(개별 원본 제공, 승인·게시와 무관), `can_view_status`·`can_review_approval`·`build_status_view`(관리 경로), `check_change_request`(비노출 → 승인 대기·거부는 `cancel`만 → 처리 중 접근 권한 변경 거부, 상속 태그 전체 거부), `is_processing`(F-05 구현 결정), `build_access_filter`·`compute_excluded_document_ids`, `narrow_requested_scope`, `can_access_all`(파생 결과), 동일 미발견 오류, `visible_duplicate_candidates`(중복 업로드 비노출).
+- `apps/api/request_context.py`: 계약 10.1 문맥 수신 의존성(JSON `context`·멀티파트 `context`·`X-Request-Context`, 쿼리·이중 전달·actor 누락 거부). 기존 엔드포인트 연결은 X-03.
+- 테스트: `test_access`(구조 1.3 표 행렬 360개, 원본 제공, 변경 요청, 부록 A 1·3·6·8·9, 동일 미발견), `test_request_context`. 438개.
+- 남은 점: `SECURITY_APPROVAL_REQUIRED`·`CONTROL_NOT_ALLOWED` 등 코드→범주 등록표는 X-02. 기존 작업 상태는 호출자가 계약 `JobStatus` 값으로 변환해 넘김.
+
+### F-02·F-03·F-04 저장·실행 기반
+- 의존성: `psycopg[binary]`, `psycopg-pool`. 설정: `Config.database_url` ← `INDEXER_DATABASE_URL`(환경 변수만, 서버 설정 화면에 노출 안 함).
+- `indexer/store/db.py`: 연결 풀, 저장소 간 하나의 트랜잭션 전달, 스키마 토큰, 자체 SQL 마이그레이션 실행기(Alembic 미사용 — 사용자 결정 "클라이언트 + 설정값 연결"; 체크섬·advisory lock·재적용 멱등). `migrations/0001–0004`(documents·security·runs·registry).
+- 저장소(각 interface·memory·postgres): `DocumentStore`(메타, 생성, 삭제 표시), `SecurityStore`(추가 전용 기록, 상태 CAS, 승인 결정 STALE 규칙, `is_assessed`, 설정 버전), `RunStore`·`ConversationStore`(장부 CAS, 불변 도구 결과, 원자적 종료·중단 경합, 단조 이벤트 id, 대화 턴 1회), `ModelRegistryStore`(`credential_ref`만), 파일 시스템 `ObjectStore`(불변 키). `registration.py`: 문서 메타와 초기 보안 상태를 한 트랜잭션으로 등록.
+- `store/lease.py`(F-04): 임대·차단 토큰·만료 회수·재시도 간격·멱등 반영. 1-A 사용처는 Run 임대와 보안 판별 임대. Job 큐 표는 단계 3.
+- 계약 타입 추가: `contract/runs.py`(Run·RunRequest·실행 한도 등), `contract/model_registry.py`(1.10), `Lease`(3.12).
+- 보안 상태의 다음 값(분류 결합·승인 필요)은 저장소가 아니라 `security` 모듈이 계산해 넘김(계약 11.2). 장부·도구 결과·답변은 해당 타입 구현 전까지 JSON 객체로 저장.
+- 내부 오류 코드 추가(API 비노출): `STATE_VERSION_MISMATCH`, `RUN_CANCEL_REQUESTED`.
+- 테스트: `test_store_*` 60 통과. **PostgreSQL 구현 47개는 미실행**(Docker 데몬 꺼짐) — Docker 켠 뒤 `INDEXER_TEST_DATABASE_URL=... uv run pytest -q -m postgres`로 확인 필요.
+- 전체: 1148 통과, 50 건너뜀. 계약 대조 차이 0.
