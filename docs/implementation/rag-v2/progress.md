@@ -236,3 +236,64 @@
 - R13: `enqueue`가 문서 행을 `FOR SHARE`로 먼저 잠근 뒤 처리 상태 행(`FOR SHARE`)을 읽고 작업을 넣는다. 외래 키 검사가 처리 상태 행 뒤에 문서 행을 잡던 역순이 없어져 문서 행 → 처리 상태 행 → 작업 행 순서를 지킨다.
 - R11-1: `transition(exact=True)`가 공통 판정 `next_processing`까지 전달된다(메모리·PostgreSQL).
 - 검증: ruff 통과, PostgreSQL 17 포함 1071 통과·1 건너뜀, 동시성 테스트 2회 반복 통과.
+
+## feat/search-index
+
+검색 색인·게시 채널·검색 서비스·데이터셋 질의(그룹 2 P-06–P-12, P-13 기본, P-14, P-15, P-17 저장 측, P-18 색인 측). 기준(사용자): 새로 구축, 기존 코드·데이터 호환과 이전 없음(1-A `LegacySnapshot`·P-01·P-02 변환기·기존 산출물 이전은 해당 없음).
+
+### 계약 타입
+- `contract/search.py`: 5.1 `Representation`·`RepresentationMembership`·`EmbeddingRecord`, 5.2 `ChannelExecution`, 5.3 `SearchRequest`(순위 검색 `limit` ≤ 20, 모드별 필수 필드)·`SearchFilter`·`ExactMatchCondition`·`Normalization`, 5.4 `SearchResponse`(순위 검색은 이어 받기·총수 없음)·`SearchHit`·`Occurrence`·`SearchCounts`·`ExactMatchCoverage`. `contract/query.py`: 6.5 `QueryPlan`·`ColumnRef`·`TableFilter`·`FilterOperator`·조인 타입·`QueryResult`·`QueryWarning`. `contract/publication.py`: 4.4 `DocumentVisibility`.
+- `TypedValue`: 숫자 값 유형(`integer`·`decimal`·`percent`·`currency`·`duration`)의 문자열 값(JSON 직렬화된 decimal)을 읽을 때 `Decimal`로 되돌린다(저장 왕복 일치).
+- 계약 대조: 95개 타입, 차이 2(`Document.owner`, `DocumentStatusView: extra warnings`, 기존 의도). 새 차이 없음. `QueryPlan`·`QueryResult`는 계약 표 머리 형식이 달라 스크립트가 대조하지 않으므로 필드·필수 표시를 수동 대조했다.
+
+### 결정 (측정·근거)
+측정 환경: 로컬 Docker `qdrant/qdrant:v1.19.1`, `postgres:17`, 합성 데이터(문서 내용 없음). 목표 수치 없이 가능 여부와 경향만 본다.
+
+- **P-11 벡터 저장 방식 → 임베딩 공간별 컬렉션.** 실측(v1.19.1): 생성 후 이름 있는 벡터 추가는 `update_collection`·`update_vectors` 모두 `400 Not existing vector name`으로 거부된다. 이름 있는 벡터로는 신규 공간 추가 때 컬렉션 재생성(전 점 재기록)이 필요하므로 구조 5.1 "신규 모델 추가"(기존 점 재기록 없음)를 만족하지 못한다. 일부 이름 벡터만 가진 점은 해당 이름 검색에서만 빠지는 것은 확인했으나 위 조건으로 제외. 공간별 컬렉션(`<prefix><embedding_contract 앞 40자>`)은 새 공간이 새 컬렉션이고, 그 공간으로 색인되지 않은 문서는 그 컬렉션에 없어 그 공간 검색에서만 빠지며, 공간 간 벡터가 섞이지 않는다. 대가: 접근 속성을 점에 복사했다면 공간 수만큼 갱신해야 하지만, 아래 결정으로 점에 접근 속성을 두지 않아 해당 없음.
+- **P-08 게시 스냅샷 필터 → 후보 A(세대 소속 표식).** 점(표현 하나)마다 `publication_ids`(소속 게시 목록)를 두고, 스냅샷은 문서별 보이는 게시 ID를 PostgreSQL에 고정한다. 검색은 접근 판정을 통과한 문서의 보이는 게시 ID 집합으로 `MatchAny` 사전 필터를 건다.
+  - 실측(5,000문서 × 10점, 64차원): A `MatchAny` k=10/100/1,000/5,000 게시 → 중앙값 1.8/1.8/3.4/11.3ms(필터 크기 ~0/4/35/176KiB). B(전역 순번 구간 `seq_from ≤ S < seq_to`) S=10/1,000/5,000 → 2.1/2.8/4.8ms, B + 접근 문서 집합 k=1,000 → 5.1ms. A의 재사용 표현 소속 추가(`set_payload`) 100건 224ms.
+  - 결정 근거: (1) 비노출 준비가 구조적으로 성립 — 확정되지 않은 게시 ID가 붙은 점은 어떤 스냅샷에도 매칭되지 않으므로, 중단·늦은 쓰기가 활성 스냅샷을 오염시키지 않는다(P-08 항목 2·7). B는 순번 발급 후 외부 색인 반영·연속 확정 경계(`committing`)와 복구 절차가 필요하다. (2) 접근 사전 필터를 문서 집합으로 걸어야 하는 이상(아래) B도 결국 문서·게시 집합 필터가 붙어 필터 크기 이점이 줄어든다(B+집합 5.1ms ≈ A 3.4ms). (3) 스냅샷의 실행 시작 상한(항목 9)이 문서별 고정 행으로 자연스럽게 표현된다. 대가: 필터 크기가 접근 가능 게시 문서 수에 비례(5,000개 176KiB), 재사용 표현 소속 추가에 점 쓰기가 생긴다. 채택하지 않은 B는 구현하지 않았다(측정 스크립트만).
+- **P-10 어휘 색인 제품 → PostgreSQL.** SQLite FTS5(`bm25_index`)는 프로세스 로컬 파일이라 여러 무상태 작업자·API가 같은 색인을 쓰는 조건(구조 1.1-3)과 PostgreSQL 사전 필터 조인을 만족하지 못한다. PostgreSQL `{search}.lexical`: `tsvector`(`simple` 구성, NFKC·소문자) — 실측: 한국어 어절이 단어 토큰으로 분리됨(`'교육혁신'`, `'대학'`); 식별자 `ABC-123`은 `'abc'`,`'-123'`로 분리되어 구문 질의가 약하므로 식별자는 접힌 원문(`folded`)의 부분 문자열 채널과 `identifiers` 배열로 찾는다. 질의는 게시 소속·표현 속성과 같은 SQL에서 조인해 후보 생성 전에 범위를 적용한다. 순위 규칙은 PoC `bm25_index`를 엔진 독립 모듈 `search/lexical_rules.py`로 옮겼다(어절·식별자 구문·식별자/긴 어절 부분 문자열·짧은 어절 접두·한국어 부분 일치 trigram → RRF → 질의 포함 정도 재채점 → 식별자 우선). 메모리 저장소는 같은 규칙을 SQLite FTS5(인메모리, 범위 표 조인)로 실행한다(테스트·개발). 실측(5만 항목): 어절 질의 문서 범위 10/1,000/5,000 → 9/140/396ms, 부분 문자열 17–24ms(성능 목표 없음; 넓은 범위에서 `ts_rank` 정렬 비용이 커짐 — 기록만).
+- **P-12 접근 사전 필터·즉시 차단 → 색인에 접근 속성을 복사하지 않음.** 매 검색 호출에서 스냅샷 문서를 현재 값으로 `access.filter_allows`(새 함수, `AccessFilter` 적용: 삭제·앞단 범위·승인·소유자/타 문서 권한·상위 문서·제외 ID는 현재 값, 질문 범위 태그·컬렉션은 스냅샷 값)로 거른 뒤 남은 문서의 보이는 게시 ID 집합이 모든 채널의 후보 생성 조건이 된다. 근거: 반영 지연이 없으므로 삭제·승인 대기 전환·접근 태그 변경이 다음 호출부터 즉시 차단되고(색인 쓰기 없음), "반영 버전" 관리와 `excluded_document_ids`의 색인 지연분이 필요 없다(실행 중 제외분만 남음). 대가: 호출마다 스냅샷 문서 수에 비례하는 PostgreSQL 읽기와 필터 크기.
+- **C-4 기본 게시:** 어휘 채널은 필수(`required = true`), 임베딩 공간별 Dense 채널은 선택. 임베딩 모델이 결정되지 않으면(기본 모델 없음 등) BM25만으로 게시한다.
+- **기본 유효본 필터(구현 결정):** `include_validity` 생략 시 `effective`와 `unknown`. 개정 계보가 아직 없어 모든 업로드가 `unknown`이고, `unknown` 문서에는 대체할 다른 유효본이 없기 때문이다(5.1 "기본 검색은 effective만"과의 차이, 개정 관리 도입 때 재검토).
+
+### 표현(P-06)
+- `element_types/represent.py`: `TypeBundle.represent`(필수 메서드로 등록 검사에 추가)와 문서 단위 `represent_elements`(섹션 경로·캡션 해석). `RepresentationId` = 5.1 불변 필드의 `canonical_hash`, `content_hash` = 본문·종류·규칙 버전. 규칙(`rep-1`): 본문은 제목 경로 접두(입력 예산의 1/3) + 1,000자·100자 겹침 분할(`split_text_ranges`, `MAX_INPUT_BYTES` 이내), 머리글·바닥글·쪽 번호는 표현하지 않고 목차는 `excluded_from_fact_search`, 섹션은 제목, 격자 표는 `table_summary`(캡션·열 라벨·크기) + `table_row`(행을 `라벨: 값`으로, 1,000자 단위 묶음), 데이터셋 표는 `table_summary` + `dataset_schema`, 그림은 캡션+그림 글자. 요소 하나당 표현(문단 병합 없음). 모델 생성 종류는 만들지 않는다.
+- 임베딩 입력(`search/embedding.py`): 표현 텍스트(NFC)를 공간의 `max_input_bytes`로 양끝 보존 절단, `embedding_input_hash` = 규칙(`EMBEDDING_INPUT_RULE`) + 입력의 해시. 규칙 버전은 `model_gateway.embedding_contract`에 들어간다(어댑터 이름도 이동한 클래스로 갱신 → 새 계약 해시).
+
+### 게시(P-07, P-12, P-18 색인 측)
+- 마이그레이션 `0008_search.sql`: `{model}.representations`(불변), `{model}.embedding_records`(표현 × 공간), `{publication}.memberships`(게시 × 표현, 품질·유효본), `{publication}.snapshots`·`snapshot_documents`(문서별 보이는 게시 ID와 `DocumentVisibility`), 스키마 토큰 `search`와 `{search}.lexical`.
+- `PublicationStore` 확장(메모리·PostgreSQL): `record_representations`(멱등, `preparing`에서만 — 내부 신호 `PUBLICATION_NOT_PREPARING`, `representation_count` = 실제 구성원 수), `record_embedding_space`, `record_channel`(채널·공간 키로 교체), `record_embeddings`, `embedding_records`, `list_memberships`·`memberships_of`·`get_representations`, `verify_components`(봉인·근거 범위·구성원 수·필수 채널을 저장 결과로 확인, `mark_ready`가 같은 검사), 스냅샷(`capture_snapshot`·`get_snapshot`(`SNAPSHOT_EXPIRED`)·`snapshot_documents`·`visible_generation`), 보존(`retire_unreferenced`: 살아 있는 스냅샷이 보지 않는 `superseded` → `retired`; `release_publication`: 구성원 삭제 후 아무 구성원도 쓰지 않는 표현 삭제·ID 반환; `remove_document`).
+- `search/indexing.py` `IndexWriter`(publish 작업이 호출): 표현·구성원 기록 → 어휘 채널(저장 항목 수 검증 후 `ready`) → 문서에 결정된 임베딩 공간마다(1.10 규칙 5: 문서의 선택 모델, 없으면 기본 모델) 기존 기록·점 재사용 → 같은 입력 해시의 벡터 복사 → 나머지만 게이트웨이 `embed_documents`(어댑터 배치 크기)로 임베딩 → 점 쓰기(게시 ID 추가) → 게시 ID별 점 수 검증. 공간 실패는 그 공간만 `failed`(오류 포함)로 기록하고 게시는 계속. 모든 쓰기가 멱등이라 재시도·재개에서 임베딩을 다시 호출하지 않는다.
+- 게이트웨이: `embedding_space(decision)`(공간 계약·모델 참조·연결 버전·차원·입력 한도 — 공급자 정보는 내보내지 않음), `embed_documents`, `ModelError` 재노출.
+- `delete_document` 작업: 법적 보존이 아니면 문서의 어휘·벡터 항목, 표현·구성원 삭제 후 객체 정리.
+- 조립: `IngestionStores.indexes`(`SearchIndexes`: 어휘 + 선택 벡터), `datasets`; `vector_index(url)`(서버 또는 Qdrant 로컬 메모리 모드). 운영 설정 `INDEXER_QDRANT_URL`(API `Config.qdrant_url`, `ingest-worker --qdrant-url`) — 없고 PostgreSQL이면 어휘 채널만.
+
+### 검색(P-09, P-14, P-15)
+- `search/service.py` `SearchService`(내부 서비스, `Ingestion.search`; 10.2에 별도 엔드포인트가 없어 API를 추가하지 않음 — 다음 단계 `search` 도구가 사용).
+  - `capture_snapshot(context, embedding_model_ids?)`: `document_search` 권한, 접근 가능 문서 전체(`access.can_access`)를 상한으로 저장소가 한 트랜잭션에서 활성 게시·스냅샷 시점 값을 고정, 질문 모델(또는 기본 모델)의 공간과 질의 인코더 버전.
+  - 순위 검색: 위 사전 필터 → 어휘 1회 + 서로 다른 `embedding_contract`마다 스냅샷의 질의 인코더(`gateway.pinned`, 버전 고정)로 1회 → RRF(k=60) → 요소 단위 묶음 → 식별자 우선 → 선택적 재순위(후보 내용을 `security.ensure_assessed`(`query`, `run_id` 필요)로 판별해 제공 가능한 것만 `TaskType.reranking` 모델로; 모델이 없거나 정책상 불가, `run_id` 없음이면 건너뛰고 `reranked_count = null`). 기본값 25/5, 단일 XLSX 문서 범위 50/10. 공간 장애는 해당 `ChannelExecution.error`, 다른 채널 결과 유지. `SearchCounts`는 사전 필터 이후 후보만 센다. 섹션 필터는 같은 문서·세대의 하위 섹션까지.
+  - 정확 일치: 범위 안 표현 중 글자·숫자 골격에 값이 포함된 것(식별자 `exact`는 정규 식별자 일치까지)을 순위 없이 전부 후보로 → 요소 텍스트(격자 표는 셀, 직렬화 텍스트와 중복 집계 없음)에서 정규화별 문자 대응으로 발생 위치·횟수 → `document`/`element`/`occurrence` 결과 단위, 스냅샷·조건·단위·요청자에 묶인 커서로 끝까지(`exhausted`). `expansion_values`는 세지 않는다.
+
+### 데이터셋(P-17 저장 측)
+- `ingestion/datasets.py`: 확정된 XLSX 표 영역(Excel 표 또는 사용자 확인, 머리글 있음) → `Dataset`(열 = 영역 열, 이름 = 머리글, 머리글 끝의 `(원)`·`[천원]` 등 알려진 단위만 `unit`·`scale`·`unit_source = column_header`, 아니면 숫자는 `unconfirmed`), 행 = 머리글 띠 다음(선언된 합계 행 `total`, 선언 없는 수는 `uncertain_total`, 숨김 행 표시). `extract`가 세대 임대 토큰으로 500행 묶음(`rows:<첫>-<끝>`) 적재 → `ready`, 표 요소는 `representation = dataset`(격자 셀 없음, 텍스트 = 열 구성 요약)로 바뀌고 능력 정보 재계산. 원본 추출(`native_documents`)의 영역 셀 조각에 타입 값·수식 상태와 영역 숨김 행을 추가했다.
+- `DatasetStore.execute(snapshot_id, plan)`: `store/model/query.py`(계획 검사·열 해석 `QUERY_AMBIGUOUS`·결과 구성, 메모리 평가기 = 기준 의미), `store/model/query_sql.py`(PostgreSQL: 필터·집계·그룹·분포·날짜 범위·정렬·페이지를 매개변수 SQL로, 서수는 데이터셋 열 정수만). 의미: 확정 합계 제외, 숨김 행 선택, `uncertain_total` 경고, 빈 값은 `blanks`로, 숫자는 `value × scale` 1회, 단위 미확정 숫자 집계는 `QUERY_AMBIGUOUS`, 단위 혼합 `UNIT_MISMATCH`, 빈 집합은 값 없음(`count`만 0), 계산값 없는 수식은 누락 + 경고, `target_unit` 같은 단위 배율 환산, 커서(계획 해시·스냅샷에 묶임, offset 상한 없음). 스냅샷이 대상 세대를 보이지 않으면 `DOCUMENT_NOT_FOUND`, 만료 `SNAPSHOT_EXPIRED`.
+
+### 삭제·이동한 기존 모듈
+- 삭제: `bm25_index`(→ `search/lexical_rules.py`·`lexical_index.py`), `search_engine`(→ `search/fusion.py`), `dense_index`(`EmbeddingClient` → `model_gateway/adapters/clients.py`, `DenseIndex` → `search/vector_index.py`), `reranker`(→ `adapters/clients.CohereReranker`, 재순위 어댑터는 `(후보 순번, 점수)`를 돌려줌), `diagnostics`(호출자 없음), `embedding_adaptation`·`representation`·`table_evidence`(기존 청크 사전 전용, 새 표현이 대체). `embedding_input`은 말단 규칙 모듈로 유지(`render_embedding` 삭제, `EMBEDDING_INPUT_RULE` 추가).
+- 테스트: `test_search_engine`·`test_search_limits` 삭제(새 `test_representation`·`test_search`가 대체), `test_new_adapters`의 Dense 색인 사례 삭제·이동 클래스로 갱신, `test_split_and_parser_regressions`의 `split_cell_source` 사례 삭제. 의존 허용 목록에 `search`(contract·element_types·embedding_input·store·access·security·model_gateway), `ingestion → search·xlsx_structure`, `element_types → embedding_input` 추가, `model_gateway`에서 삭제 모듈 제거.
+
+### 테스트
+- `test_representation`(5): ID 결정성·다른 문서·내용 변경, 목차·쪽 장식, 긴 본문 분할·겹침·예산, 격자 표 요약·행 묶음, 임베딩 입력 절단·해시, 식별자·RRF·어휘 순위(전각 식별자, 한국어 부분 일치, 범위 밖 제외).
+- `test_search`(12 × 메모리·PostgreSQL, 실제 게이트웨이 + 결정적 가짜 임베딩/재순위 공급자 + Qdrant 로컬 모드 또는 `INDEXER_TEST_QDRANT_URL` 서버): 게시 → 채널·기록·검색, 같은 입력 벡터 재사용(임베딩 호출 0), 승인 대기·타 사용자 문서 비노출과 건수, Manager 열람, 스냅샷 요청자 고정, 삭제·승인 변경 즉시 차단(색인 그대로) 후 삭제 작업 정리, 스냅샷 세대·상한 고정(재처리 세대 2), 보존 정리, 정확 일치(문서 1·요소 1·발생 2, 커서·`CURSOR_INVALID`, 문서 단위), 식별자 우선, 공간 격리·공간 장애 `error` + 어휘 유지, 게시 중 공간 실패 기록, 재순위 전 판별·모델 없음 생략, 요청 검증.
+- `test_dataset_query`(4 × 메모리·PostgreSQL, 실제 XLSX 업로드): 적재·타입 값·합계/숨김 행·`ready` 이후 쓰기 거부·표현 종류, count/sum/filter/blanks/average/group/단위 미확정 `QUERY_AMBIGUOUS`/단위 환산/plan_hash 재현, distribution·date_range·rows 정렬·커서, 열 모호성·스냅샷 밖 세대·조인 미지원.
+- 검증: ruff 통과, 계약 대조 차이 2(기존 의도), `import apps.api.main` 통과. DB 없이 864 통과·193 건너뜀, PostgreSQL 17 포함 1056 통과·1 건너뜀, `test_search` 실제 Qdrant v1.19.1 서버 + PostgreSQL 24 통과.
+
+### 남은 일
+- 조인 질의(`ApprovedJoin`·`MappedJoin`)와 격자 표 대상 질의(`CAPABILITY_UNAVAILABLE`), 질의 입력의 제공 전 판별(실행기, 그룹 3), 열 머리글 외 단위 출처(캡션·주석), `is_identifier` 판정.
+- 문서 개요의 능력 정보(`search_channels`)는 추출 때 봉인되어 `index_pending`으로 남는다 — 채널 상태의 원천은 게시 목록이며, 능력 정보를 게시 시점 값으로 읽는 경로는 도구 단계에서 정한다.
+- 개체(`entity`) 채널·L1 개체 색인(P-16), 일반 태그의 색인 측 갱신은 색인에 속성을 두지 않으므로 해당 없음(스냅샷 값 사용).
+- 판별 항목 일치: 질문 중 재순위 판별 항목(요소 단위)이 업로드 판별 항목(블록 단위, 위치 필드 차이)과 키가 달라 이미 판별된 내용도 질문 때 다시 판별된다(정확하지만 모델 호출 증가). 항목 키 규칙 통일은 보안 판별 쪽 후속.
+- 보존 작업의 주기 실행(재시도 작업 종류)과 스냅샷 보존 기간 값(C-5 확인 필요; `expires_at` 없는 스냅샷은 계속 참조로 남음), 컬렉션 접두어별 Qdrant 운영 배포(compose).
+- 넓은 문서 범위에서 PostgreSQL 어절 순위 질의 비용(측정 기록만), 공간별 컬렉션의 payload 색인 외 튜닝.
