@@ -199,6 +199,9 @@ class ValueType(StrEnum):
     UNKNOWN = "unknown"
 
 
+_NUMERIC_VALUE_TYPES = frozenset({"integer", "decimal", "percent", "currency", "duration"})
+
+
 class UnitSource(ContractModel):
     scope: Literal["cell", "row_header", "column_header", "axis", "caption", "note", "section", "document"]
     element_ref: ElementRef | None = None
@@ -217,6 +220,19 @@ class TypedValue(ContractModel):
     formula_value_state: Literal["cached", "recalculated", "not_calculated"] | None = None
     display_format: str | None = None
     normalized_text: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _numbers_read_as_decimals(cls, data):
+        """A numeric value serialized as a JSON string (decimals are strings, contract 0.3) reads back as a
+        decimal, so a stored value equals the value that was written."""
+        if (isinstance(data, dict) and isinstance(data.get("value"), str)
+                and data.get("value_type") in _NUMERIC_VALUE_TYPES):
+            try:
+                return {**data, "value": Decimal(data["value"])}
+            except ArithmeticError:
+                return data
+        return data
 
 
 # 1.2 evidence references (after the types they embed)
