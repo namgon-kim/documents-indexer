@@ -275,14 +275,38 @@ def test_parts_of_another_split_plan_are_replaced_not_mixed():
         (digest, 4) for digest, _, _ in plan]
 
 
-def test_recorded_split_plan_is_kept_after_the_space_limit_is_lowered(world):
+def test_recorded_split_plan_is_kept_after_the_space_limit_is_lowered(world, monkeypatch):
+    """T01: an indexing interrupted after its records keeps the recorded plan on retry, even after the space's
+    limit was lowered, with the plan's input hashes and the publication's membership."""
     _small_space_limit(world, 300)
     words = " ".join(f"항목{index:03d}" for index in range(120))
-    document_id = _publish(world, words, model_selection={"embedding": ["emb-a"]})
+    vectors = world.ingestion.search.indexes.vectors
+    upsert = vectors.upsert
+
+    def interrupted(space, publication_id, points, members, **options):  # part 0 only, then the worker dies
+        from indexer.store.errors import store_error
+        upsert(space, publication_id, [point for point in points if point.part_index == 0], members, **options)
+        raise store_error("STALE_WORKER", "the worker stopped")  # nothing more is written; the lease expires
+
+    monkeypatch.setattr(vectors, "upsert", interrupted)
+    document_id = world.upload(docx_bytes(words), model_selection={"embedding": ["emb-a"]}).document_id
+    world.run()
+    monkeypatch.setattr(vectors, "upsert", upsert)
+    snapshot_space = next(space for space in world.ingestion.search.capture_snapshot(
+        context(), ["emb-a"]).embedding_spaces)
+    space = snapshot_space.embedding_contract
+    world.stores.publication.lower_space_input_limit(space, 120)  # another job learned a lower limit
+    world.clock.advance(minutes=30)  # the lease expired: the publish job is reclaimed and retried
+    world.stores.jobs.reclaim_expired()
+    world.run()
     manifest = _manifest(world, document_id)
     keys = [item.representation_id for item in world.stores.publication.list_memberships(manifest.publication_id)]
-    space = next(item.embedding_contract for item in manifest.channels if item.channel == SearchChannel.DENSE)
     assert set(world.stores.publication.embedding_splits(space, keys).values()) == {300}
+    from indexer.search.embedding import embedding_parts
+    representations = world.stores.publication.get_representations(keys)
+    for key, stored in vectors.stored(space, keys).items():
+        plan = [(part.input_hash, part.start, part.end) for part in embedding_parts(representations[key], 300)]
+        assert stored.matches(plan) and manifest.publication_id in stored.publications
 
 
 def _small_space_limit(w, limit):
@@ -331,3 +355,110 @@ def test_limit_learned_after_the_snapshot_does_not_change_its_query_split(world)
     search.search(ranked(snapshot, query, channels=["dense"]))
     [(model_name, inputs)] = world.embeddings.calls[before:]
     assert model_name == "q-a" and inputs == 1  # the snapshot's limit (none learned before it): the query whole
+
+
+# --- R11-2: a rewritten point keeps its unreleased publications ------------------------------------------------
+
+
+def test_rewritten_part_keeps_the_publications_it_belongs_to():
+    client, space = QdrantClient(":memory:"), "sha256:space"
+    index = QdrantVectorIndex(client)
+    index.ensure_space(space, 2)
+    index.upsert(space, "P1", [_part("r1", 0, 1, "old", 0, 10)], [])
+    index.upsert(space, "P3", [_part("r1", 0, 1, "new", 0, 10)], [],
+                 memberships=lambda keys: {"r1": {"P1", "P2"}})  # P2 unreleased member too; P4 retired is absent
+    assert index.stored(space, ["r1"])["r1"].publications == {"P1", "P2", "P3"}
+
+
+# --- R18: cleanup checks the representation is still unused at the deletion ------------------------------------
+
+
+def test_cleanup_keeps_a_representation_a_newer_publication_uses():
+    client, space = QdrantClient(":memory:"), "sha256:space"
+    index = QdrantVectorIndex(client)
+    index.ensure_space(space, 2)
+    index.upsert(space, "P2", [_point("r1")], [])  # the newer publication brought r1 back
+    index.remove(["r1"], unused=lambda keys: set())  # judged unused earlier, used again now
+    assert index.stored(space, ["r1"])
+
+
+def test_lexical_cleanup_keeps_a_representation_in_use(world):
+    document_id = _publish(world, "교육혁신 전략 문서")
+    manifest = _manifest(world, document_id)
+    keys = [item.representation_id for item in world.stores.publication.list_memberships(manifest.publication_id)]
+    world.stores.indexes.remove(keys, unused=world.stores.publication.unused_representations)
+    assert world.stores.indexes.lexical.count(keys) == len(keys)
+
+
+# --- R19: the result boundary judges access again ------------------------------------------------------------
+
+
+def test_document_deleted_during_a_search_is_not_returned(world):
+    kept = _publish(world, "코드 XYZ-777 첫 문서")
+    lost = _publish(world, "코드 XYZ-777 둘째 문서", name="b.docx")
+    search = world.ingestion.search
+    snapshot = search.capture_snapshot(context())
+    scan = search._scan
+
+    def scan_then_delete(target, *args):  # the document is deleted while the search runs
+        found = scan(target, *args)
+        if target.document_id == lost:
+            world.ingestion.control.cancel(context(USER), lost)
+        return found
+
+    search._scan = scan_then_delete
+    response = search.search(exact(snapshot, ["XYZ-777"], result_unit="document"))
+    assert {hit.element_ref.document_id for hit in response.hits.items} == {kept}
+    assert response.exact_coverage.matched_document_count == 1 and response.exact_coverage.scanned_document_count == 1
+
+
+# --- R20: the snapshot's upper bound is judged at the capture --------------------------------------------------
+
+
+def test_document_that_lost_access_before_the_capture_is_not_in_the_snapshot(world):
+    kept = _publish(world, "교육혁신 첫 문서")
+    lost = _publish(world, "교육혁신 둘째 문서", name="b.docx")
+    search = world.ingestion.search
+    capture = world.stores.publication.capture_snapshot
+
+    def capture_after_a_change(*args, **kwargs):  # access changes between the listing and the capture
+        world.ingestion.control.cancel(context(USER), lost)
+        return capture(*args, **kwargs)
+
+    world.stores.publication.capture_snapshot = capture_after_a_change
+    snapshot = search.capture_snapshot(context())
+    ids = {row.visibility.document_id for row in world.stores.publication.snapshot_documents(snapshot.snapshot_id)}
+    assert ids == {kept}
+
+
+# --- R21: waiters of one process do not hold database connections ---------------------------------------------
+
+
+def test_in_process_lock_is_taken_before_the_database_lock():
+    client, order = QdrantClient(":memory:"), []
+    index = QdrantVectorIndex(client)
+    local = index._local
+
+    def database_lock(name):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def held():
+            order.append("database")
+            yield
+        return held()
+
+    def local_lock(name):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def held():
+            order.append("local")
+            with local(name):
+                yield
+        return held()
+
+    index.use_membership_lock(database_lock)
+    index._local = local_lock
+    index.ensure_space("sha256:space", 2)
+    assert order == ["local", "database"]

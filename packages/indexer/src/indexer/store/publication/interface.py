@@ -37,7 +37,7 @@ Retention (4.6; plan P-13)
   membership uses any more (their ids are returned so the search indexes drop them); `remove_document` removes
   the memberships and representations of a deleted document.
 """
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
@@ -250,6 +250,15 @@ class PublicationStore(Protocol):
 
     def lower_snapshot_input_limit(self, snapshot_id: str, embedding_contract: str, max_input_bytes: int) -> int: ...
 
+    def member_publications(self, representation_ids: Collection[RepresentationId]
+                            ) -> dict[RepresentationId, set[PublicationId]]:
+        """The publications each representation is a member of, released ones (`aborted`, `retired`) excluded:
+        the authoritative membership an index entry is rebuilt from."""
+
+    def unused_representations(self, representation_ids: Collection[RepresentationId]) -> set[RepresentationId]:
+        """Those of the representations no unreleased publication uses now (checked at the index cleanup
+        boundary: a representation a newer publication brought back is not removed)."""
+
     def write_guard(self, publication_id: PublicationId, fence: JobFence) -> AbstractContextManager:
         """A transaction in which index entries of the publication are written: it checks first, with the rows
         locked until it ends, that the document is not deleted, the publication is still `preparing` and the job
@@ -285,7 +294,10 @@ class PublicationStore(Protocol):
     def generation_state(self, document_id: DocumentId) -> DocumentGenerationState | None: ...
 
     def capture_snapshot(self, request_context: RequestContext, embedding_spaces: Sequence[EmbeddingSpace],
-                         document_ids: Collection[DocumentId], expires_at: datetime | None) -> ReadSnapshot: ...
+                         document_ids: Collection[DocumentId], expires_at: datetime | None,
+                         accessible: Callable[[DocumentId], bool] | None = None) -> ReadSnapshot:
+        """`accessible` judges each document again inside the capture transaction, with its document and security
+        rows locked until it ends: the upper bound is fixed at one consistent point (4.4)."""
 
     def get_snapshot(self, snapshot_id: SnapshotId) -> ReadSnapshot | None:
         """`SNAPSHOT_EXPIRED` past `expires_at`."""

@@ -7,7 +7,7 @@ attributes; the memory index fills a scope table it joins.
 """
 import sqlite3
 import threading
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -44,7 +44,10 @@ class LexicalIndex(Protocol):
 
     def count(self, representation_ids: Collection[str]) -> int: ...
 
-    def remove(self, representation_ids: Collection[str]) -> None: ...
+    def remove(self, representation_ids: Collection[str],
+               unused: Callable[[Collection[str]], set[str]] | None = None) -> None:
+        """Delete entries; with `unused` (cleanup of a released publication) only those no unreleased publication
+        uses at the deletion itself — a representation a newer publication brought back keeps its entry."""
 
     def remove_document(self, document_id: str) -> None: ...
 
@@ -85,9 +88,10 @@ class MemoryLexicalIndex:
         with self._lock:
             return sum(1 for key in set(representation_ids) if key in self._entries)
 
-    def remove(self, representation_ids: Collection[str]) -> None:
+    def remove(self, representation_ids: Collection[str],
+               unused: Callable[[Collection[str]], set[str]] | None = None) -> None:
         with self._db.transaction(), self._lock:
-            for key in representation_ids:
+            for key in (unused(representation_ids) if unused is not None else representation_ids):
                 if self._entries.pop(key, None) is not None:
                     self._sql.execute("DELETE FROM words WHERE k = ?", (key,))
 
@@ -172,9 +176,19 @@ class PostgresLexicalIndex:
             return self._db.one(conn, "SELECT count(*) AS n FROM {search}.lexical WHERE representation_id = ANY(%s)",
                                 (list(set(representation_ids)),))["n"]
 
-    def remove(self, representation_ids: Collection[str]) -> None:
+    def remove(self, representation_ids: Collection[str],
+               unused: Callable[[Collection[str]], set[str]] | None = None) -> None:
         with self._db.transaction() as conn:
-            self._db.run(conn, "DELETE FROM {search}.lexical WHERE representation_id = ANY(%s)",
+            if unused is None:
+                self._db.run(conn, "DELETE FROM {search}.lexical WHERE representation_id = ANY(%s)",
+                             (list(representation_ids),))
+                return
+            # Checked in the deleting statement itself: an entry whose representation an unreleased publication
+            # uses (brought back by a newer one) stays.
+            self._db.run(conn, """DELETE FROM {search}.lexical l WHERE l.representation_id = ANY(%s)
+                AND NOT EXISTS (SELECT 1 FROM {publication}.memberships m JOIN {publication}.manifests p
+                    ON p.publication_id = m.publication_id
+                    WHERE m.representation_id = l.representation_id AND p.status NOT IN ('aborted', 'retired'))""",
                          (list(representation_ids),))
 
     def remove_document(self, document_id: str) -> None:

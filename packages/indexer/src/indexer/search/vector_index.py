@@ -124,8 +124,9 @@ class QdrantVectorIndex:
 
     @contextmanager
     def _changing(self, name: str) -> Iterator[None]:
-        """Membership changes of one collection: the cross-process lock, then the in-process one."""
-        with self._membership(name), self._local(name), self._lock:
+        """Membership changes of one collection: the in-process lock first (waiters of this process hold no
+        database connection), then the cross-process lock."""
+        with self._local(name), self._membership(name), self._lock:
             yield
 
     def collection(self, embedding_contract: str) -> str:
@@ -218,13 +219,16 @@ class QdrantVectorIndex:
                 for key, entry in self.stored(embedding_contract, representation_ids).items() if entry.complete}
 
     def upsert(self, embedding_contract: str, publication_id: str, points: Sequence[VectorPoint],
-               members: Collection[str], *, accepts: Callable[[], bool] | None = None) -> bool:
+               members: Collection[str], *, accepts: Callable[[], bool] | None = None,
+               memberships: Callable[[Collection[str]], dict[str, set[str]]] | None = None) -> bool:
         """Write the new points with this publication, and add the publication to every point of the existing
         member representations (`members`: stored complete and reused). Idempotent.
 
         `accepts` is checked under the membership lock right before writing: a late writer whose publication was
         aborted or retired meanwhile (and released, `remove` under the same lock) writes nothing. Returns
-        whether it wrote."""
+        whether it wrote. A point written again (a part of another split plan replaced) keeps the publications
+        it belongs to: `memberships` gives the authoritative unreleased ones (`PublicationStore.member_publications`),
+        released ones are not restored."""
         name = self.collection(embedding_contract)
         with self._changing(name):
             if accepts is not None and not accepts():
@@ -246,6 +250,7 @@ class QdrantVectorIndex:
                      for index, part in current[key].parts.items() if index >= count]
             if extra:
                 self._client.delete(name, models.PointIdsList(points=extra), wait=True)
+            owners = memberships([point.representation_id for point in new]) if memberships and new else {}
             for start in range(0, len(new), _BATCH):
                 self._client.upsert(name, [models.PointStruct(
                     id=point_id(point.representation_id, point.part_index), vector=point.vector,
@@ -255,7 +260,9 @@ class QdrantVectorIndex:
                              "excluded_from_fact_search": point.excluded_from_fact_search,
                              "part_index": point.part_index, "part_count": point.part_count,
                              "char_start": point.char_start, "char_end": point.char_end,
-                             "publication_ids": [publication_id]}) for point in new[start:start + _BATCH]],
+                             "publication_ids": sorted({publication_id,
+                                                        *owners.get(point.representation_id, ())})})
+                    for point in new[start:start + _BATCH]],
                     wait=True)
             for start in range(0, len(keys), _BATCH):
                 batch = sorted(keys)[start:start + _BATCH]
@@ -330,12 +337,17 @@ class QdrantVectorIndex:
                     else:
                         self._client.delete(name, models.PointIdsList(points=[point.id]), wait=True)
 
-    def remove(self, representation_ids: Collection[str]) -> None:
-        ids = list(set(representation_ids))
-        if not ids:
+    def remove(self, representation_ids: Collection[str],
+               unused: Callable[[Collection[str]], set[str]] | None = None) -> None:
+        """Delete the representations' points. `unused` (cleanup of released publications) is asked again under
+        each space's membership lock, at the deletion: a representation a newer publication brought back is kept
+        (its vector write waits for this lock and is not deleted afterwards)."""
+        wanted = list(set(representation_ids))
+        if not wanted:
             return
         for name in self._collections():
             with self._changing(name):
+                ids = sorted(unused(wanted)) if unused is not None else wanted
                 for start in range(0, len(ids), _BATCH):
                     self._client.delete(name, models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(
                         key="representation_id", match=models.MatchAny(any=ids[start:start + _BATCH]))])), wait=True)

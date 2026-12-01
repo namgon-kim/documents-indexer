@@ -1,5 +1,5 @@
 """In-memory PublicationStore (reads the document, processing, security and model memory tables)."""
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
@@ -196,6 +196,20 @@ class MemoryPublicationStore:
             table[key] = min(table.get(key, max_input_bytes), max_input_bytes)
             return table[key]
 
+    def member_publications(self, representation_ids: Collection[RepresentationId]
+                            ) -> dict[RepresentationId, set[PublicationId]]:
+        with self._db.transaction():
+            wanted, manifests = set(representation_ids), self._db.table(MANIFESTS)
+            found: dict[RepresentationId, set[PublicationId]] = {}
+            for publication_id, representation_id in self._db.table(MEMBERSHIPS):
+                manifest = manifests.get(publication_id)
+                if representation_id in wanted and manifest is not None and manifest.status not in RELEASED:
+                    found.setdefault(representation_id, set()).add(publication_id)
+            return found
+
+    def unused_representations(self, representation_ids: Collection[RepresentationId]) -> set[RepresentationId]:
+        return set(representation_ids) - set(self.member_publications(representation_ids))
+
     @contextmanager
     def write_guard(self, publication_id: PublicationId, fence: JobFence) -> Iterator[None]:
         with self._db.transaction():  # memory transactions run one at a time
@@ -309,7 +323,8 @@ class MemoryPublicationStore:
     # --- read snapshots (4.4) ------------------------------------------------------------------------------
 
     def capture_snapshot(self, request_context: RequestContext, embedding_spaces: Sequence[EmbeddingSpace],
-                         document_ids: Collection[DocumentId], expires_at: datetime | None) -> ReadSnapshot:
+                         document_ids: Collection[DocumentId], expires_at: datetime | None,
+                         accessible: Callable[[DocumentId], bool] | None = None) -> ReadSnapshot:
         from indexer.store.documents.memory import MemoryDocumentStore
 
         documents = MemoryDocumentStore(self._db, clock=self._clock)
@@ -323,6 +338,8 @@ class MemoryPublicationStore:
                 processing = documents.get_processing_state(document_id)
                 if record is None or record.deleted_at is not None or processing is None:
                     continue
+                if accessible is not None and not accessible(document_id):
+                    continue  # judged again at the capture: the upper bound is this point's
                 generation, publication_id = active_pointer(self._db, document_id)
                 self._db.table(SNAPSHOT_DOCUMENTS)[(snapshot.snapshot_id, document_id)] = SnapshotDocument(
                     snapshot_visibility(record.document, generation, processing.phase), publication_id)

@@ -49,10 +49,13 @@ class SearchIndexes:
     lexical: LexicalIndex
     vectors: QdrantVectorIndex | None = None  # no vector store configured: BM25 only
 
-    def remove(self, representation_ids) -> None:
-        self.lexical.remove(representation_ids)
+    def remove(self, representation_ids, unused=None) -> None:
+        """Drop index entries. For a released publication's representations pass `unused`
+        (`PublicationStore.unused_representations`): each index asks it again at its deletion boundary, so a
+        representation a newer publication uses again keeps its entries."""
+        self.lexical.remove(representation_ids, unused)
         if self.vectors is not None:
-            self.vectors.remove(representation_ids)
+            self.vectors.remove(representation_ids, unused)
 
     def remove_document(self, document_id: DocumentId) -> None:
         self.lexical.remove_document(document_id)
@@ -232,5 +235,6 @@ class IndexWriter:
         def accepts() -> bool:  # a late write (deleted document, released publication, lost lease) writes nothing
             return self.publication.writable(publication_id, fence)
 
-        vectors.upsert(space, publication_id, new_points, reused, accepts=accepts)
+        vectors.upsert(space, publication_id, new_points, reused, accepts=accepts,
+                       memberships=self.publication.member_publications)
         return vectors.count(space, publication_id)

@@ -207,7 +207,11 @@ class SearchService:
             if not page.continuation.has_more:
                 break
             cursor = page.continuation.next_cursor
-        return self.publication.capture_snapshot(context, spaces, ids, expires_at)
+        def still_accessible(document_id: DocumentId) -> bool:  # inside the capture transaction (4.4)
+            facts = self._facts(document_id)
+            return facts is not None and can_access(context, None, facts, self._parent(facts))
+
+        return self.publication.capture_snapshot(context, spaces, ids, expires_at, still_accessible)
 
     # --- common pre-filter -------------------------------------------------------------------------------------
 
@@ -464,7 +468,7 @@ class SearchService:
             wanted)[:retrieval_top_n]
         elements = {handle: self.models.get_element(*handle) for handle in ordered}
         ordered = [handle for handle in ordered if elements[handle] is not None]
-        retrieved = len(ordered)
+        retrieved_handles = list(ordered)
         reranked_count, rerank_error = None, None
         if request.rerank and ordered:
             protected = [handle for handle in ordered
@@ -475,6 +479,14 @@ class SearchService:
             # the checks stay first, whatever the reranker ranked or cut.
             first = [handle for handle in protected if handle in allowed]
             ordered = first + [handle for handle in ordered if handle not in first]
+        # The result boundary (4.9): documents judged again with current values; a document no longer allowed
+        # leaves the result, the counts and the channels' ranges.
+        allowed = {target.document_id for target in self._current(request, targets)}
+        ordered = [handle for handle in ordered if handle[0] in allowed]
+        retrieved = sum(1 for handle in retrieved_handles if handle[0] in allowed)
+        if reranked_count is not None:
+            reranked_count = min(reranked_count, len(ordered))
+        executions = [_within(item, allowed) for item in executions]
         # The reranking size limits the result only when reranking actually ran (5.5).
         result_limit = min(request.limit, rerank_top_n if reranked_count is not None else retrieval_top_n)
         hits = []
@@ -549,6 +561,9 @@ class SearchService:
             candidates[handle]["score"] = candidates[handle].pop("rerank_score")
         return chosen, len(chosen), None, set(allowed)
 
+    def _current(self, request: SearchRequest, targets: list[Target]) -> list[Target]:
+        return [target for target in targets if self._still_allowed(request, target.document_id)]
+
     def _still_allowed(self, request: SearchRequest, document_id: str) -> bool:
         """The pre-filter of `_targets` on current values for one document (deletion, scope, approval, owner,
         parent; the requested scope on the snapshot's values is unchanged and not re-read)."""
@@ -583,6 +598,12 @@ class SearchService:
             found, missing = self._scan(target, scope, conditions)
             matched += found
             gaps += missing
+        # The result boundary (4.9): documents judged again with current values before anything is counted or
+        # returned; a document no longer allowed leaves the matches, the gaps and the scanned count.
+        targets = self._current(request, targets)
+        allowed = {target.document_id for target in targets}
+        matched = [item for item in matched if item[0].document_id in allowed]
+        gaps = [item for item in gaps if item.document_id in allowed]
         matched.sort(key=lambda item: _row_key(item[0], "element"))
         if unit == "document":
             firsts: dict[str, tuple] = {}
@@ -680,6 +701,14 @@ class SearchService:
                    and item.extracted.state != "complete" for item in items):
                 gaps.append(SourceRange(document_id=target.document_id, source_unit_ids=[unit_id]))
         return gaps
+
+
+def _within(execution: ChannelExecution, allowed: set[str]) -> ChannelExecution:
+    """A channel execution limited to the documents still allowed at the result boundary."""
+    def keep(ranges):
+        return [item for item in ranges if item.document_id in allowed]
+    return execution.model_copy(update={"target_ranges": keep(execution.target_ranges),
+                                        "completed_ranges": keep(execution.completed_ranges)})
 
 
 def _holds(wanted: Sequence[str], texts: Sequence[str]) -> bool:

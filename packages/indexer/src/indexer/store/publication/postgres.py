@@ -6,7 +6,7 @@ then the active pointer row (`FOR UPDATE`; for a first publication the pointer i
 the manifests, then the job row of the fence; the publish worker changes the processing phase in the same
 transaction first.
 """
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -207,6 +207,21 @@ class PostgresPublicationStore:
                 RETURNING max_input_bytes""", (snapshot_id, embedding_contract, max_input_bytes))
             return row["max_input_bytes"]
 
+    def member_publications(self, representation_ids: Collection[RepresentationId]
+                            ) -> dict[RepresentationId, set[PublicationId]]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT m.representation_id, m.publication_id FROM {publication}.memberships m
+                JOIN {publication}.manifests p ON p.publication_id = m.publication_id
+                WHERE m.representation_id = ANY(%s) AND p.status NOT IN ('aborted', 'retired')""",
+                                (list(representation_ids),))
+        found: dict[RepresentationId, set[PublicationId]] = {}
+        for row in rows:
+            found.setdefault(row["representation_id"], set()).add(row["publication_id"])
+        return found
+
+    def unused_representations(self, representation_ids: Collection[RepresentationId]) -> set[RepresentationId]:
+        return set(representation_ids) - set(self.member_publications(representation_ids))
+
     @contextmanager
     def write_guard(self, publication_id: PublicationId, fence: JobFence) -> Iterator[None]:
         with self._db.transaction() as conn:
@@ -371,7 +386,8 @@ class PostgresPublicationStore:
     # --- read snapshots (4.4) ------------------------------------------------------------------------------
 
     def capture_snapshot(self, request_context: RequestContext, embedding_spaces: Sequence[EmbeddingSpace],
-                         document_ids: Collection[DocumentId], expires_at: datetime | None) -> ReadSnapshot:
+                         document_ids: Collection[DocumentId], expires_at: datetime | None,
+                         accessible: Callable[[DocumentId], bool] | None = None) -> ReadSnapshot:
         from indexer.store.documents.postgres import PostgresDocumentStore
 
         documents = PostgresDocumentStore(self._db, clock=self._clock)
@@ -383,6 +399,9 @@ class PostgresPublicationStore:
                 VALUES (%s, %s, %s, %s)""", (snapshot.snapshot_id, snapshot.captured_at, expires_at,
                                              jsonb(snapshot.to_contract())))
             ids = sorted(set(document_ids))
+            # The document and security rows stay as judged until the snapshot commits (4.4 upper bound).
+            self._db.run(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = ANY(%s) FOR SHARE", (ids,))
+            self._db.run(conn, "SELECT 1 FROM {security}.states WHERE document_id = ANY(%s) FOR SHARE", (ids,))
             active = {row["document_id"]: row for row in self._db.all(conn, """SELECT document_id,
                 active_generation, active_publication_id FROM {publication}.document_state
                 WHERE document_id = ANY(%s) FOR SHARE""", (ids,))}
@@ -391,6 +410,8 @@ class PostgresPublicationStore:
                 processing = documents.get_processing_state(document_id)
                 if record is None or record.deleted_at is not None or processing is None:
                     continue
+                if accessible is not None and not accessible(document_id):
+                    continue  # judged again at the capture: the upper bound is this point's
                 pointer = active.get(document_id)
                 visibility = snapshot_visibility(record.document, pointer["active_generation"] if pointer else None,
                                                  processing.phase)
