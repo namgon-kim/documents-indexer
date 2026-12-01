@@ -155,7 +155,8 @@ def test_numbers_group_and_sort_numerically_on_both_stores(loaded):
     assert not groups.warnings and not buckets.warnings
     for direction, expected in (("asc", [0, 1, 2, 3, 4]), ("desc", [4, 3, 2, 0, 1])):
         page = run(loaded, operation="rows", sort=[{"column": col("번호"), "direction": direction}])
-        assert [row.row_index for row in page.rows] == expected and not page.warnings  # 1 and 1.0 tie: row order
+        assert [row.row_index for row in page.rows] == expected  # 1 and 1.0 tie: row order
+        assert page.warnings == ["unconfirmed_unit"]  # the rows return 코드·혼합 values (unit unconfirmed)
 
 
 # --- R09 --------------------------------------------------------------------------------------------------------
@@ -231,3 +232,63 @@ def test_ranges_are_table_coordinates_not_dataset_rows(world):
                                              ((4, 5), (1, 1))]
     page = run(loaded, operation="rows", sort=[{"column": col("번호"), "direction": "desc"}], limit=1)
     assert [row.source_row for row in page.rows] == [8] and _cells(page.source_ranges) == [((5, 5), None)]
+
+
+# --- R22–R24 ----------------------------------------------------------------------------------------------------
+
+# 이름: text needing one normalization rule (ß, dotted İ, a tab and a no-break space that are blank, hyphen order)
+# and a blank cell. 수량: plain numbers (unit unconfirmed).
+TEXTS = [["이름", "수량"], ["Straße", 1], ["\t", 2], [None, 3], [" ", 4], ["a-c", 5], ["ab", 6], ["İ", 7]]
+
+
+@pytest.fixture
+def texts(world):
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "텍스트"
+    for row in TEXTS:
+        sheet.append(row)
+    sheet.add_table(Table(displayName="Texts", ref="A1:B8"))
+    buffer = io.BytesIO()
+    book.save(buffer)
+    document_id = world.upload(buffer.getvalue(), name="texts.xlsx").document_id
+    world.run()
+    tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
+    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"]
+    rows = world.stores.datasets.list_rows(table.extension.data["dataset_id"])
+    assert [row.values[0].value for row in rows] == ["Straße", "\t", None, " ", "a-c", "ab", "İ"]
+    assert rows[0].values[1].unit_state == "unconfirmed"
+    return world, element_ref(table), world.ingestion.search.capture_snapshot(context())
+
+
+def test_both_stores_fold_text_and_test_blanks_by_one_rule(texts):
+    def count(operator, value=None):
+        rule = {"column": col("이름"), "operator": operator, "blanks": "exclude"}
+        return run(texts, operation="count", filters=[rule | ({"value": text(value)} if value else {})]).value.value
+
+    assert (count("eq", "STRASSE"), count("eq", "straße"), count("eq", "i"), count("eq", " AB ")) == (0, 1, 1, 1)
+    assert (count("is_blank"), count("not_blank"), count("contains", "-")) == (3, 4, 1)
+    page = run(texts, operation="rows", sort=[{"column": col("이름"), "direction": "asc"}],
+               filters=[{"column": col("이름"), "operator": "not_blank", "blanks": "exclude"}])
+    assert [row.values[0].value for row in page.rows] == ["a-c", "ab", "İ", "Straße"]  # code point order
+    assert [row.row_index for row in run(texts, operation="rows", filters=where("이름", "lt", text("ab"))).rows] == [4]
+
+
+def test_blank_values_form_one_group_on_both_stores(texts):
+    groups = run(texts, operation="count", group_by=col("이름"))
+    assert sorted((group.key.value_type, group.row_count) for group in groups.groups) == [
+        ("empty", 3), ("text", 1), ("text", 1), ("text", 1), ("text", 1)]
+    buckets = run(texts, operation="distribution", column=col("이름"), limit=1)
+    assert [(bucket.value.value_type, bucket.count) for bucket in buckets.buckets] == [("empty", 3)]
+    assert buckets.omitted_count == 4
+
+
+def test_unit_independent_operations_on_unconfirmed_values_warn(texts):
+    assert run(texts, operation="rows").warnings == ["unconfirmed_unit"]  # returned 수량 values
+    assert run(texts, operation="rows", filters=where("이름", "eq", text("x"))).warnings == []  # nothing returned
+    assert run(texts, operation="count").warnings == []  # no value read
+    read = run(texts, operation="count", filters=[{"column": col("수량"), "operator": "not_blank",
+                                                   "blanks": "exclude"}])
+    assert read.value.value == 7 and read.warnings == ["unconfirmed_unit"]
+    assert run(texts, operation="count", filters=[{"column": col("이름"), "operator": "not_blank",
+                                                   "blanks": "exclude"}]).warnings == []

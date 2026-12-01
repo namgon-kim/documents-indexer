@@ -6,9 +6,15 @@ Semantics (from the PoC `xlsx_query`, restated over typed dataset rows):
   `include_hidden_rows` (default true), hidden rows. `uncertain_total` rows stay in range with the
   `ambiguous_total_rows` warning when matched.
 - Filters (AND): a blank value (missing, `empty`, blank text) passes a comparison only with `blanks = include`;
-  `is_blank`/`not_blank` test blankness. Numbers compare as `value × scale` (percentages as ratios), text as
-  NFKC + case-folded strings (`contains` is a substring test), dates and times as ISO strings of the same type,
-  booleans with `eq`/`ne` only. A value of another type does not match.
+  `is_blank`/`not_blank` test blankness. Numbers compare as `value × scale` (percentages as ratios), text by its
+  key (`fold`), ordered by code point (`contains` is a substring test), dates and times as ISO strings of the
+  same type, booleans with `eq`/`ne` only. A value of another type does not match.
+- Text rule, one for both stores (PostgreSQL 17 computes it exactly — checked over every code point): the key is
+  NFKC, then trimmed of `WHITESPACE` (the characters `str.isspace` accepts, given to `btrim` explicitly), then
+  lowercased by the Unicode simple case mapping (`lower(… COLLATE pg_c_utf8)`, independent of the server
+  locale; Python's `str.lower` per character, with the one full-mapping exception U+0130 → `i`). Not
+  `casefold`: PostgreSQL 17 has no full case folding, so `ß` and `ss` are different keys in both stores. A text
+  value is blank when only `WHITESPACE` remains after trimming; every blank value has the one `empty` key.
 - Unit basis (6.5 "수치 분포 및 수치 그룹·필터·정렬"): numbers are compared only on one unit basis — their unit
   or none (`unit_state = not_applicable`: identifiers and years, see `ingestion.datasets`). A numeric filter
   checks every numeric value of its column in range (and the operand's unit when it carries one; a unitless
@@ -74,8 +80,14 @@ DEFAULT_LIMIT = 100
 EXECUTE = "model.dataset_execute"
 
 
+WHITESPACE = "".join(chr(code) for code in range(0x110000) if chr(code).isspace())
+_SIMPLE_LOWER = {"\u0130": "i"}  # the only character whose full lowercase (SpecialCasing) differs from the simple
+
+
 def fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).strip().casefold()
+    """The text comparison key (module doc "Text rule"); the PostgreSQL form is `query_sql.txt`."""
+    trimmed = unicodedata.normalize("NFKC", text).strip(WHITESPACE)
+    return "".join(_SIMPLE_LOWER.get(char) or char.lower() for char in trimmed)
 
 
 @dataclass(frozen=True)
@@ -153,7 +165,7 @@ def compile_plan(plan: QueryPlan, dataset: Dataset, snapshot_id: str) -> Compile
 
 def is_blank(value: TypedValue | None) -> bool:
     return (value is None or value.value_type == ValueType.EMPTY or value.value is None
-            or (value.value_type == ValueType.TEXT and not str(value.value).strip()))
+            or (value.value_type == ValueType.TEXT and not str(value.value).strip(WHITESPACE)))
 
 
 def number(value: TypedValue) -> Decimal:
@@ -289,6 +301,7 @@ class Summary:
     numbers: Numbers = field(default_factory=Numbers)
     units: set[str | None] = field(default_factory=set)
     unconfirmed: int = 0
+    unconfirmed_read: bool = False  # a filter read a value whose unit is unconfirmed (rows in range)
     not_calculated: int = 0
     missing: int = 0
     temporal: tuple[str, str] | None = None
@@ -312,6 +325,8 @@ def evaluate_rows(compiled: Compiled, rows: Iterable[DatasetRow]) -> Summary:
             summary.hidden_excluded += 1
             continue
         checked.append(row.source_row)
+        summary.unconfirmed_read |= any(basis(row.values.get(rule.ordinal)) == UNCONFIRMED_BASIS
+                                        for rule in compiled.filters)
         for ordinal in compared:
             found = basis(row.values.get(ordinal))
             summary.filter_bases.setdefault(ordinal, set()).update(() if found is None else (found,))
@@ -490,6 +505,11 @@ def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> Query
         has_more = compiled.start + page_size < total_items
     else:
         has_more = False
+    # 6.5: a unit-independent operation that reads (filters) or returns a value whose unit is unconfirmed runs
+    # and warns; unit-dependent uses of such values failed above.
+    if summary.unconfirmed_read or any(basis(value) == UNCONFIRMED_BASIS for row in values.get("rows", ())
+                                       for value in row.values.values()):
+        warnings.append(QueryWarning.UNCONFIRMED_UNIT)
     next_position = compiled.start + page_size
     continuation = Continuation(has_more=has_more,
                                 next_cursor=encode_cursor(str(next_position), compiled.binding) if has_more else None)

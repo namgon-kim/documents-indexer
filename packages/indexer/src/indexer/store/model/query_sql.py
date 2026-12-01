@@ -2,7 +2,10 @@
 distribution and page is one parameterized statement over `{model}.dataset_rows` (values are JSONB maps of
 ordinal → `TypedValue`); the meaning is `query.evaluate_rows`. Ordinals come from the dataset's own columns
 (integers), never from request text; operands are bound parameters. Numbers group and sort as `numeric`
-(`1` and `1.0` are one key, as in memory); unit bases are collected here and checked in `query.result_of`."""
+(`1` and `1.0` are one key, as in memory); unit bases are collected here and checked in `query.result_of`. Text
+keys and blankness follow `query.fold` exactly (`query` module doc "Text rule"): NFKC, `btrim` of
+`query.WHITESPACE`, `lower` under the builtin `pg_c_utf8` collation (Unicode simple case mapping, code point
+order), so comparisons and sorts do not depend on the server locale."""
 from decimal import Decimal
 
 from indexer.contract.model import DatasetRow
@@ -10,6 +13,7 @@ from indexer.contract.query import NUMERIC_OPERATIONS, FilterOperator
 from indexer.contract.values import TypedValue
 from indexer.store.model.query import (
     UNCONFIRMED_BASIS,
+    WHITESPACE,
     Compiled,
     Filter,
     Numbers,
@@ -23,6 +27,10 @@ _OPS = {FilterOperator.EQ: "=", FilterOperator.NE: "<>", FilterOperator.LT: "<",
         FilterOperator.GT: ">", FilterOperator.GTE: ">="}
 
 
+assert all(ord(char) <= 0xFFFF for char in WHITESPACE)
+_WHITESPACE = "U&'" + "".join(f"\\{ord(char):04X}" for char in WHITESPACE) + "'"  # a literal: no request text
+
+
 def _v(ordinal: int) -> str:
     return f"\"values\"->'{int(ordinal)}'"
 
@@ -31,7 +39,7 @@ def blank(ordinal: int) -> str:
     v = _v(ordinal)
     return (f"({v} IS NULL OR {v}->>'value_type' = 'empty' OR {v}->'value' IS NULL"
             f" OR jsonb_typeof({v}->'value') = 'null'"
-            f" OR ({v}->>'value_type' = 'text' AND btrim({v}->>'value') = ''))")
+            f" OR ({v}->>'value_type' = 'text' AND btrim({v}->>'value', {_WHITESPACE}) = ''))")
 
 
 def num(ordinal: int) -> str:
@@ -42,7 +50,8 @@ def num(ordinal: int) -> str:
 
 def txt(ordinal: int) -> str:
     v = _v(ordinal)
-    return f"(CASE WHEN {v}->>'value_type' = 'text' THEN lower(normalize(btrim({v}->>'value'), NFKC)) END)"
+    return (f"(CASE WHEN {v}->>'value_type' = 'text'"
+            f" THEN lower(btrim(normalize({v}->>'value', NFKC), {_WHITESPACE}) COLLATE pg_c_utf8) END)")
 
 
 def kind(ordinal: int) -> str:
@@ -59,10 +68,12 @@ def basis(ordinal: int) -> str:
 
 
 def keyed(ordinal: int) -> str:
-    """Group/bucket key columns `class, nkey, key`: numbers by their numeric value, other values by text."""
+    """Group/bucket key columns `class, nkey, key`: numbers by their numeric value, other values by text; every
+    blank value has the one key (`empty`, NULL, '')."""
     v = _v(ordinal)
     return (f"{kind(ordinal)} AS class, {num(ordinal)} AS nkey,"
-            f" (CASE WHEN {num(ordinal)} IS NULL THEN coalesce({txt(ordinal)}, {v}->>'value', '') END) AS key")
+            f" (CASE WHEN {blank(ordinal)} THEN '' WHEN {num(ordinal)} IS NULL"
+            f" THEN coalesce({txt(ordinal)}, {v}->>'value', '') END) AS key")
 
 
 def condition(rule: Filter) -> tuple[str, list]:
@@ -130,6 +141,10 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
     bases = "".join(
         [f", array_agg(DISTINCT {basis(o)}) FILTER (WHERE in_range) AS f{o}" for o in compared]
         + [f", array_agg(DISTINCT {basis(o)}) FILTER (WHERE in_range AND ok) AS k{o}" for o in keys])
+    read = sorted({rule.ordinal for rule in compiled.filters})
+    if read:  # `Summary.unconfirmed_read`
+        bases += (", coalesce(bool_or(" + " OR ".join(f"{basis(o)} = '{UNCONFIRMED_BASIS}'" for o in read)
+                  + ") FILTER (WHERE in_range), FALSE) AS unconfirmed_read")
     row = db.one(conn, cte + f""" SELECT count(*) FILTER (WHERE row_kind = 'total') AS totals,
         count(*) FILTER (WHERE row_kind <> 'total' AND NOT in_range) AS hidden,
         count(*) FILTER (WHERE in_range AND NOT ok) AS filtered,
@@ -146,7 +161,8 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
                       checked_rows=[(item["low"], item["high"]) for item in spans if not item["matched"]],
                       matched_rows=[(item["low"], item["high"]) for item in spans if item["matched"]],
                       filter_bases={o: _bases(row[f"f{o}"]) for o in compared},
-                      key_bases={o: _bases(row[f"k{o}"]) for o in keys})
+                      key_bases={o: _bases(row[f"k{o}"]) for o in keys},
+                      unconfirmed_read=bool(read) and row["unconfirmed_read"])
     operation, column = compiled.plan.operation, compiled.column
     if column is not None and operation in NUMERIC_OPERATIONS:
         v = _v(column)
