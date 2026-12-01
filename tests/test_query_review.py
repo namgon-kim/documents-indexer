@@ -292,3 +292,12 @@ def test_unit_independent_operations_on_unconfirmed_values_warn(texts):
     assert read.value.value == 7 and read.warnings == ["unconfirmed_unit"]
     assert run(texts, operation="count", filters=[{"column": col("이름"), "operator": "not_blank",
                                                    "blanks": "exclude"}]).warnings == []
+
+
+# --- R23-1: blanks tie on every sort key and keep row order ----------------------------------------------------
+
+
+def test_blank_values_keep_row_order_when_sorted(texts):
+    page = run(texts, operation="rows", sort=[{"column": col("이름"), "direction": "asc"}])
+    blanks = [row.row_index for row in page.rows if row.values[0].value is None or not str(row.values[0].value).strip()]
+    assert blanks == [1, 2, 3]  # tab, empty cell, no-break space: row order, as in memory

@@ -462,3 +462,30 @@ def test_in_process_lock_is_taken_before_the_database_lock():
     index._local = local_lock
     index.ensure_space("sha256:space", 2)
     assert order == ["local", "database"]
+
+
+# --- R19-1: candidates are chosen again from the documents still allowed ---------------------------------------
+
+
+def test_candidates_are_reselected_when_documents_leave_during_a_search(world):
+    crowded = _publish(world, *[f"교육혁신 전략 교육혁신 실행 {index}" for index in range(40)])
+    quiet = _publish(world, "교육혁신 계획 문서", name="b.docx")
+    search = world.ingestion.search
+    snapshot = search.capture_snapshot(context())
+    import indexer.search.service as service_module
+    lexical = service_module.lexical_search
+    calls = []
+
+    def search_then_delete(*args, **kwargs):  # the crowded document is deleted while the search runs
+        hits = lexical(*args, **kwargs)
+        calls.append(len(hits))
+        if len(calls) == 1:
+            world.ingestion.control.cancel(context(USER), crowded)
+        return hits
+
+    service_module.lexical_search = search_then_delete
+    try:
+        response = search.search(ranked(snapshot, "교육혁신 전략 실행", channels=["lexical"]))
+    finally:
+        service_module.lexical_search = lexical
+    assert {hit.element_ref.document_id for hit in response.hits.items} == {quiet}

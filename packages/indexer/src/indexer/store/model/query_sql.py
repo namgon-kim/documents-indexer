@@ -210,11 +210,14 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
         for ordinal, descending in compiled.sort:
             direction = "DESC" if descending else "ASC"
             # Strings compare by code point (`pg_c_utf8`, as Python does in memory), not the server's collation.
-            other = (f"(CASE WHEN {kind(ordinal)} NOT IN ('number', 'text') THEN {_v(ordinal)}->>'value' END)"
-                     f" COLLATE pg_c_utf8 {direction}")  # numbers and folded text tie on equal keys, as in memory
-            order += [f"{blank(ordinal)} ASC", f"{kind(ordinal)} COLLATE pg_c_utf8 {direction}",
-                      f"{num(ordinal)} {direction}",
-                      f"{txt(ordinal)} {direction}", other]
+            # A blank value has no further key: blanks tie and keep row order, as in memory.
+            def unless_blank(expression: str, ordinal: int = ordinal) -> str:
+                return f"(CASE WHEN {blank(ordinal)} THEN NULL ELSE {expression} END)"
+            other_value = f"(CASE WHEN {kind(ordinal)} NOT IN ('number', 'text') THEN {_v(ordinal)}->>'value' END)"
+            other = f"{unless_blank(other_value)} COLLATE pg_c_utf8 {direction}"  # numbers and text tie as in memory
+            order += [f"{blank(ordinal)} ASC", f"{unless_blank(kind(ordinal))} COLLATE pg_c_utf8 {direction}",
+                      f"{unless_blank(num(ordinal))} {direction}",
+                      f"{unless_blank(txt(ordinal))} {direction}", other]
         order.append("row_index ASC")
         rows = db.all(conn, cte + f""" SELECT row_index, source_row, row_kind, hidden, "values" FROM m
             ORDER BY {', '.join(order)} OFFSET %s LIMIT %s""", [*params, compiled.start, compiled.limit + 1])

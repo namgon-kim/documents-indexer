@@ -468,7 +468,7 @@ class SearchService:
             wanted)[:retrieval_top_n]
         elements = {handle: self.models.get_element(*handle) for handle in ordered}
         ordered = [handle for handle in ordered if elements[handle] is not None]
-        retrieved_handles = list(ordered)
+        retrieved = len(ordered)
         reranked_count, rerank_error = None, None
         if request.rerank and ordered:
             protected = [handle for handle in ordered
@@ -479,14 +479,13 @@ class SearchService:
             # the checks stay first, whatever the reranker ranked or cut.
             first = [handle for handle in protected if handle in allowed]
             ordered = first + [handle for handle in ordered if handle not in first]
-        # The result boundary (4.9): documents judged again with current values; a document no longer allowed
-        # leaves the result, the counts and the channels' ranges.
-        allowed = {target.document_id for target in self._current(request, targets)}
-        ordered = [handle for handle in ordered if handle[0] in allowed]
-        retrieved = sum(1 for handle in retrieved_handles if handle[0] in allowed)
-        if reranked_count is not None:
-            reranked_count = min(reranked_count, len(ordered))
-        executions = [_within(item, allowed) for item in executions]
+        # The result boundary (4.9): documents judged again with current values; when any is no longer allowed the
+        # search runs again over the rest (results, counts and channel ranges then cover only allowed documents).
+        current = self._current(request, targets)
+        if len(current) < len(targets):
+            # Documents left during the search: the candidates are chosen again from those still allowed (the
+            # channels' cut was taken over the old scope, so filtering it would lose candidates of the rest).
+            return self._ranked(request, snapshot, current, self._scope(request, current), run_id)
         # The reranking size limits the result only when reranking actually ran (5.5).
         result_limit = min(request.limit, rerank_top_n if reranked_count is not None else retrieval_top_n)
         hits = []
@@ -701,14 +700,6 @@ class SearchService:
                    and item.extracted.state != "complete" for item in items):
                 gaps.append(SourceRange(document_id=target.document_id, source_unit_ids=[unit_id]))
         return gaps
-
-
-def _within(execution: ChannelExecution, allowed: set[str]) -> ChannelExecution:
-    """A channel execution limited to the documents still allowed at the result boundary."""
-    def keep(ranges):
-        return [item for item in ranges if item.document_id in allowed]
-    return execution.model_copy(update={"target_ranges": keep(execution.target_ranges),
-                                        "completed_ranges": keep(execution.completed_ranges)})
 
 
 def _holds(wanted: Sequence[str], texts: Sequence[str]) -> bool:
