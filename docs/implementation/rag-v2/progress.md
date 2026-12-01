@@ -202,3 +202,15 @@
 - 화면(`apps/web`): 이번에 고치지 않는다. `npm run build`(TypeScript 검사 + Vite)는 통과하지만 api-web 단계까지 다음 화면은 동작하지 않는다(엔드포인트 404 또는 문맥 없음 422): 문서 업로드·목록·작업 진행(`IngestionDocuments`·`ProcessProgress`, `/v1/ingest`는 `context`·`collection_id` 필요, `/v1/ingestion-documents`·`/v1/ingest/{d}/jobs/*`·`/v1/processing-options` 삭제), 원본 열기·문서 삭제(`X-Request-Context` 필요), 이미지 검토(`VisualAssets`), XLSX 구조·조인·질의(`XlsxStructure`·`XlsxJoin`·`TableRelations`), 검색·답변(`DocumentChat`, `/v1/retrieve`·`/v1/ingest-chat`·`/v1/chat/options`·`/v1/ingest-index-versions`), 서버 설정·파서/임베딩 모델(`ServerSettings`·`ParserModels`·`EmbeddingModels`, `/v1/settings`·`/v1/parser-profiles`·`/v1/embedding-profiles`·`/v1/ingest-index-*`). 로그인·삽입 토큰 교환은 동작한다.
 - 검증: ruff 통과, `import apps.api.main` 통과, 계약 대조 차이 2(`Document.owner`, `DocumentStatusView: extra warnings`, 의도). DB 없이 853 통과·177 건너뜀, PostgreSQL 17 포함 1029 통과·1 건너뜀. `npm run build` 통과.
 - 남은 일: 화면 연결과 문서 목록·승인 검토·재처리 API(api-web 단계), `DocumentChangeEvent`의 `reason`, 상위 → 하위 문서 색인과 포함 원본 판정, 운영 compose의 PostgreSQL·`ingest-worker` 서비스, 쓰이지 않게 된 의존성(`langgraph`·`langgraph-checkpoint-sqlite`·`langchain-core`·`langchain-qdrant`·`langsmith`) 정리, 기존 구조 문서(`docs/implementation/01-architecture-pipeline.md`·`02-contracts-api-web.md`)의 삭제 모듈 설명 갱신.
+
+### 리뷰 반영: R01–R07 (승인 재개·판별 재시도·판별 범위·일시 중단 경합·게시 확정·파서 결과·제어 이력)
+- 모두 재현 테스트(`tests/test_ingestion_recovery.py`, 메모리·PostgreSQL)로 실패를 확인한 뒤 고쳤다.
+- R01 승인 재개 신호: `SecurityService(transaction=...)`(조립 시 `stores.db.transaction`). `decide`가 승인 기록과 `on_approved`(`extracting` 전환·`extract` 등록)를 한 트랜잭션에 쓴다. 재개 신호 실패 시 승인도 남지 않아 같은 요청을 다시 받을 수 있다.
+- R02 판별의 일시 오류: `AssessmentRequest.defer_transient`·`SecurityService.assess(defer_transient=)`. 업로드 판별 작업이 마지막 시도가 아니면(`RetryPolicy.next_available_at`이 남음) `GatewayAssessor`가 재시도 가능한 오류(모델 결정·호출)를 기록하지 않고 작업에 올려 작업 재시도(3.12)로 다시 실행한다. 마지막 시도만 최종 판별 실패를 기록해 승인 대기가 된다. 이미 기록한 단위는 재사용한다. 질문·직접 열람 판별은 그대로 게이트웨이 재시도 후 최종 실패.
+- R03 판별 범위: PDF 텍스트 계층 읽기가 이미지 객체를 그리는 쪽을 `notes.image_pages`로 남기고, 그 쪽과 그림 블록이 있는 단위는 `unconfirmed_ranges`(이미지 자체는 판별하지 않음). `extract`가 추출한 내용으로 범위를 다시 계산한다(`SecurityService.refresh_coverage`: 같은 범위·근거 종류·내용 해시로 판별되지 않은 항목의 단위는 미확인, 새 저장소 연산 `SecurityStore.set_coverage`). `partial`은 기본 게시를 막지 않는다.
+- R04 일시 중단·재개 경합: 작업자가 `paused`/`queued`로 작업을 내려놓을 때 처리 상태 행을 잠그고(`get_processing_state(lock=True)`) 그때의 일시 중단 여부로 상태를 정한다. `set_pause`는 같은 행을 잠그므로 재개와 직렬화된다.
+- R05 게시 확정: `PostgresPublicationStore.commit`이 보안 상태 행을 `FOR SHARE`로 잠가 확정이 끝날 때까지 판별·결정 기록이 기다린다. 최초 게시는 활성 포인터 `INSERT ... ON CONFLICT DO NOTHING`이 비교 후 교체 역할을 하며, 동시에 확정한 쪽은 `GENERATION_MISMATCH`.
+- R06 파서 결과: 시도별 불변 키(`raw/{job}/attempt-{fencing_token}/layout.json`)에 저장하고 임대 확인과 함께 작업의 `progress`(새 열, `JobStore.save_progress`)에 참조를 확정한다. 다음 시도는 확정된 참조만 재사용한다. 파서 호출 중에는 `JobContext.keep_alive()`가 임대를 갱신한다.
+- R07 제어 이력: 받아들인 제어 요청의 `DocumentChangeEvent`를 상태 변경과 같은 트랜잭션에 기록한다. 거부된 요청은 기존처럼 따로 기록한다.
+- 검증: ruff 통과. PostgreSQL 17 포함 1047 통과·1 건너뜀.
+- 남은 점: 최초 게시 동시 확정은 전용 동시성 테스트가 없다(코드 경로만 확인). 보안 결정(`states` → `processing` 잠금)과 게시 확정(`processing` → `states`)의 잠금 순서가 반대지만, 결정의 처리 상태 잠금은 `assessing_security`일 때만 생기고 그때는 게시 작업이 돌지 않는다.

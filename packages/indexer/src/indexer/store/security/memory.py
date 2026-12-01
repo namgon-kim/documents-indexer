@@ -10,7 +10,7 @@ from indexer.contract.ingestion import (
     SecurityDecision,
 )
 from indexer.contract.placeholders import EvidenceKind
-from indexer.contract.values import Page, SourceRange
+from indexer.contract.values import Completeness, Page, SourceRange
 from indexer.store.base import AccessPredicate, Clock, MemoryDatabase, utc_now
 from indexer.store.errors import store_error
 from indexer.store.lease import MemoryLeases
@@ -20,6 +20,7 @@ from indexer.store.security.interface import (
     assessed,
     assessment_target_key,
     check_assessment_write,
+    coverage_changed,
     initial_state,
     next_version,
     settings_revision,
@@ -80,6 +81,15 @@ class MemorySecurityStore:
             self._db.table(DECISIONS)[decision.decision_id] = decision
             self._db.table(STATES)[decision.document_id] = new_state
             return new_state
+
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness) -> DocumentSecurityState:
+        with self._db.transaction():
+            state = self._db.table(STATES).get(document_id)
+            if not coverage_changed(state, coverage, self._deleted_at(document_id)):
+                return state
+            state = next_version(state, self._clock(), assessment_coverage=coverage)
+            self._db.table(STATES)[document_id] = state
+            return state
 
     def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None:
         with self._db.transaction():

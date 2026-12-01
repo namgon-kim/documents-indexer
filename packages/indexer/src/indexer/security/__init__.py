@@ -7,6 +7,7 @@ from indexer.security.items import (
     AssessmentItem,
     assessment_value,
     content_hash,
+    coverage_of,
     make_item,
 )
 from indexer.security.rules import approval_needed, derive_next_state, is_searchable
@@ -25,6 +26,6 @@ from indexer.security.service import (
 __all__ = [
     "AssessmentItem", "AssessmentOutcome", "AssessmentOutput", "AssessmentRequest",
     "Assessor", "AssessorReply", "BaseInstructions", "ProvisionCheck", "SecurityService", "SecurityServiceError",
-    "approval_needed", "assessment_value", "content_hash", "derive_next_state", "is_searchable",
+    "approval_needed", "assessment_value", "content_hash", "coverage_of", "derive_next_state", "is_searchable",
     "make_item",
 ]

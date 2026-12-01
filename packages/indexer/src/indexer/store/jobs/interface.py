@@ -65,6 +65,7 @@ class JobRecord:
     job: Job
     payload: dict[str, Any]
     result: dict[str, Any] | None
+    progress: dict[str, Any] | None = None  # outputs confirmed by an attempt that held the lease (`save_progress`)
 
     @property
     def job_id(self) -> JobId:
@@ -114,6 +115,10 @@ class JobStore(Protocol):
         """`STALE_WORKER` unless the fence's job is leased with this token and the lease has not expired."""
 
     def renew(self, fence: JobFence, ttl: timedelta) -> None: ...
+
+    def save_progress(self, fence: JobFence, progress: Mapping[str, Any]) -> JobRecord:
+        """Replace the job's `progress` under the fence (`STALE_WORKER` otherwise): a later attempt reuses only
+        outputs whose reference was written while their attempt held the lease."""
 
     def complete(self, fence: JobFence, result: Mapping[str, Any] | None = None) -> JobRecord: ...
 

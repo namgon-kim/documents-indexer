@@ -60,7 +60,7 @@ class PostgresJobStore:
         error = Error.model_validate(row["error"]) if row["error"] is not None else None
         job = to_job(row["job_id"], fields, JobStatus(row["status"]), _lease(row), error, row["created_at"],
                      row["updated_at"], self._clock())
-        return JobRecord(job, row["payload"], row["result"])
+        return JobRecord(job, row["payload"], row["result"], row["progress"])
 
     def _row(self, conn, job_id: JobId, lock: str = "") -> dict | None:
         return self._db.one(conn, f"SELECT * FROM {{jobs}}.jobs WHERE job_id = %s {lock}", (job_id,))
@@ -166,6 +166,13 @@ class PostgresJobStore:
             row = self._held(conn, fence)
             self._store(conn, fence.job_id, JobStatus.LEASED, renew(_lease(row), fence.fencing_token, ttl,
                                                                      self._clock()))
+
+    def save_progress(self, fence: JobFence, progress: Mapping[str, Any]) -> JobRecord:
+        with self._db.transaction() as conn:
+            self._held(conn, fence)
+            row = self._db.one(conn, "UPDATE {jobs}.jobs SET progress = %s, updated_at = %s WHERE job_id = %s RETURNING *",
+                               (Jsonb(dict(progress)), self._clock(), fence.job_id))
+            return self._record(row)
 
     def complete(self, fence: JobFence, result: Mapping[str, Any] | None = None) -> JobRecord:
         with self._db.transaction() as conn:

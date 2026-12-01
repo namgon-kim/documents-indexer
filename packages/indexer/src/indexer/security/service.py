@@ -22,6 +22,7 @@ it combines the data policies, picks the model and retries transient failures, s
 import time
 import uuid
 from collections.abc import Callable, Iterable, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Annotated, Any, Literal
@@ -61,7 +62,7 @@ from indexer.contract.ingestion import (
 )
 from indexer.contract.model_refs import ModelUsage
 from indexer.contract.values import Completeness, Origin, Provenance
-from indexer.security.items import AssessmentItem
+from indexer.security.items import AssessmentItem, coverage_of
 from indexer.security.rules import derive_next_state, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
 from indexer.store.documents.interface import DocumentRecord, DocumentStore
@@ -116,6 +117,9 @@ class AssessmentRequest:
     additional_instructions: str | None
     criteria: SecurityAssessmentCriteria
     run_id: RunId | None = None
+    # Upload/reprocess attempt that the job queue can still retry (3.13: transient errors use the job retry,
+    # 3.12): the assessor raises a retryable error instead of replying `failed`, so nothing is recorded.
+    defer_transient: bool = False
 
 
 @dataclass(frozen=True)
@@ -196,6 +200,7 @@ class _Run:
     statuses: dict[int, str] = field(default_factory=dict)
     recorded: list[SecurityAssessmentId] = field(default_factory=list)
     reassessment_id: str | None = None
+    defer_transient: bool = False
 
 
 class SecurityService:
@@ -203,10 +208,13 @@ class SecurityService:
                  assessor: Assessor | None = None, *, clock: Clock = utc_now,
                  lease_ttl: timedelta = timedelta(minutes=5), wait: Callable[[float], None] = time.sleep,
                  poll_seconds: float = 0.5, max_polls: int = 60, cas_attempts: int = 5,
-                 on_approved: Callable[[DocumentId, DocumentSecurityState], None] | None = None):
+                 on_approved: Callable[[DocumentId, DocumentSecurityState], None] | None = None,
+                 transaction: Callable[[], AbstractContextManager] = nullcontext):
+        """`transaction` is the stores' transaction (`Database.transaction`): an approval and its `on_approved`
+        resume signal are written in it together, so a crash between them leaves neither (I-02 재개 신호)."""
         self._security, self._documents, self._base, self._assessor = security, documents, base_instructions, assessor
         self._clock, self._ttl, self._wait, self._poll, self._max_polls = clock, lease_ttl, wait, poll_seconds, max_polls
-        self._cas_attempts, self._on_approved = cas_attempts, on_approved
+        self._cas_attempts, self._on_approved, self._transaction = cas_attempts, on_approved, transaction
 
     # --- state and settings ------------------------------------------------------------------------------
 
@@ -232,6 +240,18 @@ class SecurityService:
         return self._security.put_settings(SecurityAssessmentSettings(
             base_instructions_version=self._base.version, additional_instructions=additional_instructions,
             additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()))
+
+    def refresh_coverage(self, document_id: DocumentId, unit_ids: Sequence[str], items: Sequence[AssessmentItem],
+                         unreadable_unit_ids: Iterable[str] = ()) -> DocumentSecurityState:
+        """Set `assessment_coverage` from the document's current content (3.13: content read after the upload
+        assessment is not assessed). A unit (of `unit_ids`, in order) is confirmed when it holds no unreadable
+        content and every item of it was assessed with the same range, evidence kind and content hash."""
+        missing = set(unreadable_unit_ids)
+        for item in items:
+            if not self._security.is_assessed(document_id, item.source_range, item.evidence_kind, item.content_hash):
+                missing.update(item.source_range.source_unit_ids)
+        return self._security.set_coverage(document_id, coverage_of(
+            document_id, [unit_id for unit_id in unit_ids if unit_id in missing]))
 
     # --- recording ---------------------------------------------------------------------------------------
 
@@ -270,7 +290,7 @@ class SecurityService:
     def assess(self, document_id: DocumentId, items: Sequence[AssessmentItem], *, trigger: Trigger,
                requested_by: Actor, request_policy: DataPolicy | None = None, generation: Generation | None = None,
                run_id: RunId | None = None, coverage: Completeness | None = None,
-               reassessment_id: str | None = None) -> AssessmentOutcome:
+               reassessment_id: str | None = None, defer_transient: bool = False) -> AssessmentOutcome:
         """Assess the items not yet assessed and record one `SecurityAssessment` per processing unit.
 
         For a `not_evaluated` document this is the first assessment (only `upload` or `reprocess`): all its
@@ -281,9 +301,15 @@ class SecurityService:
         (3.12, the exception to 3.13 판별 여부와 재사용): every stored item is assessed again with the current
         instructions even when its content was assessed before. The id names that re-assessment (its job), so
         a resumed call with the same id reuses the units it already recorded instead of calling the model
-        again; a new id assesses again."""
+        again; a new id assesses again.
+
+        `defer_transient` (an upload/reprocess job attempt that is not the last one): a transient provider error
+        is raised to the job, which retries it; units already recorded are reused by the retry. The last attempt
+        records the final failure (3.13 "최종 실패" is the failure after the retries)."""
         if any(item.document_id != document_id for item in items):
             raise ValueError("items must belong to the assessed document")
+        if defer_transient and trigger not in WORKER_TRIGGERS:
+            raise ValueError("only upload and reprocess assessments are retried by the job queue")
         if trigger == "query" and run_id is None:
             raise ValueError("query-time assessments carry the run id (3.13)")
         if reassessment_id is not None and trigger != "reprocess":
@@ -302,7 +328,7 @@ class SecurityService:
             initial = [assessment_target_key(document_id, self._target(generation, [item for _, item in bundle]))
                        for bundle in bundles.values()]
         run = _Run(record, trigger, requested_by, request_policy, generation, run_id, initial, coverage,
-                   reassessment_id=reassessment_id)
+                   reassessment_id=reassessment_id, defer_transient=defer_transient)
         for bundle in bundles.values():
             self._assess_bundle(run, bundle)
         return AssessmentOutcome(tuple(run.statuses.get(index, "assessed") for index in range(len(items))),
@@ -401,7 +427,8 @@ class SecurityService:
         reply = self._assessor(AssessmentRequest(
             document_id=document.document_id, trigger=run.trigger, items=tuple(items),
             document_policy=document.data_policy, request_policy=run.request_policy,
-            base_instructions=self._base, additional_instructions=additional, criteria=criteria, run_id=run.run_id))
+            base_instructions=self._base, additional_instructions=additional, criteria=criteria, run_id=run.run_id,
+            defer_transient=run.defer_transient))
         if reply.status == "no_model":
             if (reply.request_only and run.request_policy is not None
                     and run.request_policy.external_transfer == "denied"):
@@ -516,14 +543,16 @@ class SecurityService:
         """Record an approval or rejection (3.13 `SecurityDecision`). The decider needs `document_approval`
         (`PERMISSION_DENIED`); a document outside the decider's scope is `DOCUMENT_NOT_FOUND`; a deleted,
         non-pending or changed state is `SECURITY_DECISION_STALE` from the store's write boundary.
-        Approval does not change the classification; `on_approved` signals the held work to resume (I-03)."""
+        Approval does not change the classification; `on_approved` signals the held work to resume (I-03) in the
+        same transaction as the decision."""
         self._reviewable(context, document_id, deleted_is_stale=True)
-        state = self._security.record_decision(SecurityDecision(
-            decision_id=SecurityDecisionId(new_uuid7()), document_id=document_id,
-            assessment_ids=list(assessment_ids), expected_state_version=expected_state_version, decision=decision,
-            reason=reason, decided_by=context.actor, decided_at=self._clock()))
-        if decision == "approved" and self._on_approved is not None:
-            self._on_approved(document_id, state)
+        with self._transaction():
+            state = self._security.record_decision(SecurityDecision(
+                decision_id=SecurityDecisionId(new_uuid7()), document_id=document_id,
+                assessment_ids=list(assessment_ids), expected_state_version=expected_state_version,
+                decision=decision, reason=reason, decided_by=context.actor, decided_at=self._clock()))
+            if decision == "approved" and self._on_approved is not None:
+                self._on_approved(document_id, state)
         return state
 
     def review_history(self, context: RequestContext, document_id: DocumentId

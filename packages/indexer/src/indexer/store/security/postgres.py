@@ -10,7 +10,7 @@ from indexer.contract.ingestion import (
     SecurityDecision,
 )
 from indexer.contract.placeholders import EvidenceKind
-from indexer.contract.values import Page, SourceRange
+from indexer.contract.values import Completeness, Page, SourceRange
 from indexer.store.base import AccessPredicate, Clock, utc_now
 from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
@@ -21,6 +21,7 @@ from indexer.store.security.interface import (
     assessed,
     assessment_target_key,
     check_assessment_write,
+    coverage_changed,
     initial_state,
     next_version,
     settings_revision,
@@ -111,6 +112,16 @@ class PostgresSecurityStore:
                                      self._clock())
             write_state(self._db, conn, document_id, new_state)
             return new_state
+
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness) -> DocumentSecurityState:
+        with self._db.transaction() as conn:
+            deleted_at = self._deleted_at(conn, document_id)
+            state = read_state(self._db, conn, document_id, lock="FOR UPDATE")
+            if not coverage_changed(state, coverage, deleted_at):
+                return state
+            state = next_version(state, self._clock(), assessment_coverage=coverage)
+            write_state(self._db, conn, document_id, state)
+            return state
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState:
         with self._db.transaction() as conn:

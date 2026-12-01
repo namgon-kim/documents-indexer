@@ -157,7 +157,7 @@ class MemoryDocumentStore:
                 self._db.table(PROCESSING)[document_id] = row
             return row.state
 
-    def get_processing_state(self, document_id: DocumentId) -> DocumentProcessingState | None:
+    def get_processing_state(self, document_id: DocumentId, *, lock: bool = False) -> DocumentProcessingState | None:
         with self._db.transaction():
             row = self._db.table(PROCESSING).get(document_id)
             return row.state if row else None

@@ -1,7 +1,9 @@
 """PostgreSQL PublicationStore (schema `publication`; reads documents, processing, security and model rows).
 
-`commit` locks the document row (`FOR SHARE`), then the active pointer row (`FOR UPDATE`) and the manifests,
-then the job row of the fence; the publish worker changes the processing phase in the same transaction first.
+`commit` locks the document row (`FOR SHARE`), the security state (`FOR SHARE`: assessments and decisions wait),
+then the active pointer row (`FOR UPDATE`; for a first publication the pointer insert is the compare-and-set) and
+the manifests, then the job row of the fence; the publish worker changes the processing phase in the same
+transaction first.
 """
 from indexer.contract.common import DocumentId, Generation, PublicationId
 from indexer.contract.ingestion import ApprovalState
@@ -103,8 +105,9 @@ class PostgresPublicationStore:
                fence: JobFence) -> PublicationManifest:
         with self._db.transaction() as conn:
             document = self._document(conn, document_id)
-            security = self._db.one(conn, "SELECT approval_state FROM {security}.states WHERE document_id = %s",
-                                    (document_id,))
+            # Shared lock: an assessment or decision (`FOR UPDATE` of the state) waits until this commit ends.
+            security = self._db.one(conn, """SELECT approval_state FROM {security}.states WHERE document_id = %s
+                FOR SHARE""", (document_id,))
             active = self._active(conn, document_id, "FOR UPDATE")
             manifest = self._manifest(conn, publication_id, "FOR UPDATE")
             verify_fence(self._db, conn, fence, self._clock())
@@ -117,13 +120,19 @@ class PostgresPublicationStore:
             if active is not None:
                 previous = self._manifest(conn, active["active_publication_id"], "FOR UPDATE")
                 self._save(conn, with_status(previous, PublicationStatus.SUPERSEDED, now))
-            manifest = self._save(conn, with_status(manifest, PublicationStatus.ACTIVE, now))
-            self._db.run(conn, """INSERT INTO {publication}.document_state (document_id, active_generation,
-                active_publication_id) VALUES (%s, %s, %s) ON CONFLICT (document_id) DO UPDATE
-                SET active_generation = EXCLUDED.active_generation,
-                    active_publication_id = EXCLUDED.active_publication_id""",
-                         (document_id, manifest.generation, publication_id))
-            return manifest
+            if active is None:
+                # First publication: no pointer row to lock, so the insert is the compare-and-set. A concurrent
+                # first commit waits on the key and then finds the row (`GENERATION_MISMATCH`, rolled back).
+                inserted = self._db.run(conn, """INSERT INTO {publication}.document_state (document_id,
+                    active_generation, active_publication_id) VALUES (%s, %s, %s) ON CONFLICT (document_id) DO NOTHING""",
+                                        (document_id, manifest.generation, publication_id))
+                if not inserted:
+                    raise store_error("GENERATION_MISMATCH", "the active generation changed")
+            else:
+                self._db.run(conn, """UPDATE {publication}.document_state SET active_generation = %s,
+                    active_publication_id = %s WHERE document_id = %s""",
+                             (manifest.generation, publication_id, document_id))
+            return self._save(conn, with_status(manifest, PublicationStatus.ACTIVE, now))
 
     def abort(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest:
         with self._db.transaction() as conn:

@@ -1,4 +1,5 @@
 """In-memory JobStore (reads `documents.documents`, `documents.processing` and `security.states`)."""
+import copy
 from collections.abc import Collection, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
@@ -39,6 +40,7 @@ class _Job:
     seq: int
     result: dict[str, Any] | None = None
     error: Error | None = None
+    progress: dict[str, Any] | None = None
 
 
 def verify_fence(db: MemoryDatabase, fence: JobFence, now: datetime) -> None:
@@ -68,7 +70,7 @@ class MemoryJobStore:
             fields["region_ids"] = new.region_ids
         job = to_job(row.job_id, fields, row.status, row.lease, row.error, row.created_at, row.updated_at,
                      self._clock())
-        return JobRecord(job, dict(new.payload), row.result)
+        return JobRecord(job, dict(new.payload), row.result, copy.deepcopy(row.progress))
 
     def _save(self, row: _Job, **changes) -> _Job:
         row = replace(row, **changes, updated_at=self._clock())
@@ -162,6 +164,10 @@ class MemoryJobStore:
         with self._db.transaction():
             row = self._held(fence)
             self._save(row, lease=renew(row.lease, fence.fencing_token, ttl, self._clock()))
+
+    def save_progress(self, fence: JobFence, progress: Mapping[str, Any]) -> JobRecord:
+        with self._db.transaction():
+            return self._record(self._save(self._held(fence), progress=copy.deepcopy(dict(progress))))
 
     def complete(self, fence: JobFence, result: Mapping[str, Any] | None = None) -> JobRecord:
         with self._db.transaction():

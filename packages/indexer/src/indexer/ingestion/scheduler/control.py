@@ -3,7 +3,8 @@
 Judgment order of a control request: `access.check_change_request` (not visible → `DOCUMENT_NOT_FOUND`;
 approval `pending`/`rejected` and pause/resume/retry → `SECURITY_APPROVAL_REQUIRED`), then the accepting states
 of the 3.14 table (`CONTROL_NOT_ALLOWED`). Every request is recorded as a `DocumentChangeEvent`, refused ones
-too. Accepted requests change the document and its jobs in one transaction:
+too. Accepted requests change the document and its jobs and record their event in one transaction; a refused
+request's event is written on its own after the rolled-back attempt:
 
 - `cancel` = deletion (4.6): `deleted_at`, phase `deleting`, every unfinished job of the document and below it
   cancelled (running leases revoked: their late results are `STALE_WORKER`), then the `delete_document` job.
@@ -98,6 +99,7 @@ class IngestionControl:
                 error = check_change_request(context, action, facts) or self._phase_rule(action, facts)
                 if error is None:
                     apply(facts, event_id)
+                    self._record(document_id, action, context, event_id, None)  # with the change it records
         except StoreError as store_error:  # the state moved under the request (e.g. deleted meanwhile): rolled back
             if store_error.code not in {"PHASE_MISMATCH", "DOCUMENT_NOT_FOUND"}:
                 raise
@@ -105,7 +107,6 @@ class IngestionControl:
         if error is not None:  # the refused request is recorded on its own
             self._record(document_id, action, context, event_id, error)
             raise IngestionError(error)
-        self._record(document_id, action, context, event_id, None)
         if action == DocumentControlAction.CANCEL:
             return None  # deleted: not visible through the progress-status path any more (202)
         return self.status(context, document_id)
@@ -161,16 +162,17 @@ class IngestionControl:
     # --- approval hook (3.13 승인 → 멈춘 단계부터 재개) ---
 
     def on_approved(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
+        """Runs inside the decision's transaction (`SecurityService.decide`)."""
         stores = self.runtime.stores
-        processing = stores.documents.get_processing_state(document_id)
-        if processing is None or processing.phase != ProcessingPhase.ASSESSING_SECURITY:
-            return
-        assessments = [job for job in stores.jobs.list_for_document(document_id)
-                       if job.job.job_kind == JobKind.ASSESS_SECURITY
-                       and job.status not in (JobStatus.FAILED, JobStatus.CANCELLED)]
-        if not assessments:
-            return
         with stores.db.transaction():
+            processing = stores.documents.get_processing_state(document_id)
+            if processing is None or processing.phase != ProcessingPhase.ASSESSING_SECURITY:
+                return
+            assessments = [job for job in stores.jobs.list_for_document(document_id)
+                           if job.job.job_kind == JobKind.ASSESS_SECURITY
+                           and job.status not in (JobStatus.FAILED, JobStatus.CANCELLED)]
+            if not assessments:
+                return
             stores.documents.transition(document_id, ProcessingPhase.EXTRACTING,
                                         expected={ProcessingPhase.ASSESSING_SECURITY})
             stores.jobs.enqueue(extract_after(document_id, assessments[-1].job_id))

@@ -2,7 +2,8 @@
 
 Outcomes
 - handler returned: it completed the job itself (`JobContext.finish`).
-- `JobStopped`: parked `paused`/`cancelled`/`queued` at the checkpoint.
+- `JobStopped`: parked `paused`/`cancelled`/`queued` at the checkpoint; `paused` and `queued` follow the pause as
+  it is at the park (a resume between the checkpoint and the park leaves the job `queued`).
 - `DocumentFailed`: phase `failed` with its `DocumentFailure` and the job `failed`, in one transaction.
 - `RetryLater`, a gateway error (`.error` with `retryable`) or any other exception: the job goes to
   `retry_wait` with backoff; once attempts are exhausted it fails, and a first-pass job fails the document
@@ -63,7 +64,7 @@ class IngestWorker:
             self.handlers[record.job.job_kind](ctx)
         except JobStopped as stop:
             status = stop.status
-            self._quietly(lambda: self.runtime.stores.jobs.park(fence, status))
+            self._quietly(lambda: self._park(ctx, status))
         except DocumentFailed as failed:
             self._fail(ctx, failed.error, retryable=False,
                        failure=DocumentFailure(reason=failed.reason, error=failed.error,
@@ -104,6 +105,17 @@ class IngestWorker:
                 ran = None
             if ran is None:
                 stop.wait(idle_seconds)
+
+    def _park(self, ctx: JobContext, status: JobStatus) -> None:
+        """Park the job by the pause as it is when the job row is written: a resume (or pause) that landed after
+        the checkpoint is not overwritten, since `set_pause` waits for the locked processing row."""
+        stores = self.runtime.stores
+        with stores.db.transaction():
+            if status in (JobStatus.PAUSED, JobStatus.QUEUED):
+                processing = stores.documents.get_processing_state(ctx.document_id, lock=True)
+                paused = processing is not None and processing.pause is not None
+                status = JobStatus.PAUSED if paused else JobStatus.QUEUED
+            stores.jobs.park(ctx.fence, status)
 
     @staticmethod
     def _quietly(action: Callable[[], object]) -> None:

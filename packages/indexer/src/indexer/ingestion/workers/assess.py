@@ -5,17 +5,22 @@
   or retried job and the `extract` job reuse it instead of reading the source again.
 - One item per placed block (`security.make_item`: body text, or table values as markup and text), grouped by
   source unit: each unit is one processing unit of the first assessment.
-- Units without readable content (scanned pages, images) are not assessed: `assessment_coverage` is `partial`
-  with those units as `unconfirmed_ranges` and they are assessed before provision (4.9). When nothing at all can
+- Units without readable content (scanned pages, images) and units that draw images (PDF image objects, figure
+  blocks) are not fully assessed: `assessment_coverage` is `partial` with those units as `unconfirmed_ranges`,
+  and their content is assessed before provision (4.9). `extract` sets the coverage again from the content it
+  extracted (`refresh_coverage`). When nothing at all can
   be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
   approval (3.13 승인 필요 판정 "실패").
 - Nothing readable and no parser the document can use (`routes.layout.parser_available`): the approval rule above
   is unchanged, and `PARSER_UNAVAILABLE_WARNING` is set on the processing state so the status shows why nothing
   will be extracted after the decision (the `extract` job sets the warnings again).
+- A transient provider error is retried by the job (3.13, 3.12); only the job's last attempt records the final
+  assessment failure, which needs approval. Units recorded by an earlier attempt are not assessed again.
 - After the assessment: `not_required`/`approved` → `extract` is enqueued; `pending`/`rejected` → the job ends
   and the document waits in `assessing_security` until the decision (`IngestionControl.on_approved`).
 """
 import json
+from collections.abc import Collection
 from io import BytesIO
 
 from indexer.contract.common import DocumentId
@@ -24,8 +29,8 @@ from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobStatus
 from indexer.contract.regions import SourceUnit
-from indexer.contract.source_units import EvidenceKind
-from indexer.contract.values import Completeness, CoverageGapReason, SourceLocation, SourceRange
+from indexer.contract.source_units import EvidenceKind, SourceUnitKind
+from indexer.contract.values import Completeness, SourceLocation, SourceRange
 from indexer.element_types.identity import source_unit_id
 from indexer.ingestion.failures import JobStopped, RetryLater
 from indexer.ingestion.parser_output import ParserOutput, read_blocks
@@ -35,7 +40,7 @@ from indexer.ingestion.runtime import IngestionRuntime, document_prefix
 from indexer.ingestion.scheduler.pipeline import extract_after
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
-from indexer.security import AssessmentItem, assessment_value, make_item
+from indexer.security import AssessmentItem, assessment_value, coverage_of, make_item
 from indexer.security.gateway_assessor import items_have_content
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
@@ -62,18 +67,21 @@ def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
     return content
 
 
-def assessment_items(document_id: DocumentId, document: Document, units: list[SourceUnit], content: LocalContent
-                     ) -> tuple[list[AssessmentItem], Completeness]:
-    output = ParserOutput(document_id, document.format, content.provider, content.elements, units=specs_of(units))
+def content_items(document_id: DocumentId, units: list[SourceUnit], output: ParserOutput,
+                  image_unit_ids: Collection[str] = ()) -> tuple[list[AssessmentItem], list[SourceUnit]]:
+    """Assessment items of the content in `output` (one per placed block: body text, or table values as markup and
+    text) and the units holding content that no item covers: units without readable content, units with
+    figures (the image itself is read by a later route, 3.13 이미지 속 글자) and `image_unit_ids`."""
     _, blocks = read_blocks(output)
     items: list[AssessmentItem] = []
     assessed_units: set[str] = set()
-    unreadable_units: set[str] = set()
+    unreadable_units: set[str] = set(image_unit_ids)
     for block in blocks:
         unit_id = source_unit_id(document_id, block.unit.unit_kind, block.unit.ordinal)
-        if block.kind in _FIGURES and not block.text:
-            unreadable_units.add(unit_id)  # image content is read by a later route
-            continue
+        if block.kind in _FIGURES:
+            unreadable_units.add(unit_id)
+            if not block.text:
+                continue
         if not (block.text or block.html):
             continue
         location = SourceLocation(document_id=document_id, source_unit_id=unit_id, unit_kind=block.unit.unit_kind,
@@ -90,14 +98,31 @@ def assessment_items(document_id: DocumentId, document: Document, units: list[So
         assessed_units.add(unit_id)
     unconfirmed = [unit for unit in units if unit.source_unit_id not in assessed_units
                    or unit.source_unit_id in unreadable_units]
+    return items, unconfirmed
+
+
+def assessment_items(document_id: DocumentId, document: Document, units: list[SourceUnit], content: LocalContent
+                     ) -> tuple[list[AssessmentItem], Completeness]:
+    """Items and coverage of the upload assessment over the locally read content."""
+    output = ParserOutput(document_id, document.format, content.provider, content.elements, units=specs_of(units))
+    image_pages = set(content.notes.get("image_pages", ()))
+    image_units = [unit.source_unit_id for unit in units
+                   if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in image_pages]
+    items, unconfirmed = content_items(document_id, units, output, image_units)
     if not items:  # nothing readable: one empty item, which the assessor reports as a failed assessment
         first = units[0]
         items.append(make_item(SourceRange(document_id=document_id, source_unit_ids=[first.source_unit_id]),
                                EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text="")))
-    if not unconfirmed:
-        return items, Completeness(state="complete", reasons=[])
-    return items, Completeness(state="partial", reasons=[CoverageGapReason.UNPROCESSED], unconfirmed_ranges=[
-        SourceRange(document_id=document_id, source_unit_ids=[unit.source_unit_id]) for unit in unconfirmed])
+    return items, coverage_of(document_id, [unit.source_unit_id for unit in unconfirmed])
+
+
+def refresh_coverage(ctx: JobContext, output: ParserOutput) -> Completeness:
+    """Coverage of the content the first pass extracted (`extract`), set on the security state."""
+    units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
+    items, unconfirmed = content_items(ctx.document_id, units, output)
+    state = ctx.runtime.security.refresh_coverage(ctx.document_id, [unit.source_unit_id for unit in units], items,
+                                                  [unit.source_unit_id for unit in unconfirmed])
+    return state.assessment_coverage
 
 
 def _warn(ctx: JobContext, warnings: list[str]) -> None:
@@ -132,8 +157,11 @@ def run(ctx: JobContext) -> None:
     content = load_local_content(ctx, record)
     items, coverage = assessment_items(ctx.document_id, record.document, units, content)
     ctx.checkpoint()
+    retry = ctx.runtime.settings.retry
+    last_attempt = retry.next_available_at(ctx.record.job.attempt_count, ctx.runtime.clock()) is None
     outcome = ctx.runtime.security.assess(ctx.document_id, items, trigger="upload",
-                                          requested_by=record.document.owner, coverage=coverage)
+                                          requested_by=record.document.owner, coverage=coverage,
+                                          defer_transient=not last_attempt)
     if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
         ctx.document()
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))

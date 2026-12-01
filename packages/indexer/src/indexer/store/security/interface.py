@@ -96,6 +96,15 @@ def next_version(state: DocumentSecurityState, now: datetime, **changes) -> Docu
         dict(state) | changes | {"state_version": state.state_version + 1, "updated_at": now})
 
 
+def coverage_changed(state: DocumentSecurityState | None, coverage: Completeness, deleted_at: datetime | None
+                     ) -> bool:
+    if state is None:
+        raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
+    if deleted_at is not None:
+        raise store_error("DOCUMENT_NOT_FOUND", "document is deleted")
+    return state.assessment_coverage.to_contract() != coverage.to_contract()
+
+
 def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None,
                    state: DocumentSecurityState | None, deleted_at: datetime | None, now: datetime
                    ) -> DocumentSecurityState | None:
@@ -140,6 +149,10 @@ class SecurityStore(Protocol):
         """Append the assessment and replace the state (`state_version` and `updated_at` set by the store)."""
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState: ...
+
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness) -> DocumentSecurityState:
+        """Replace `assessment_coverage` only (content read after the upload assessment, 3.13); no change when
+        it is the same. A deleted document is `DOCUMENT_NOT_FOUND`."""
 
     def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None: ...
 

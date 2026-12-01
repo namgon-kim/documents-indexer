@@ -2,8 +2,10 @@
 group 1 I-09 minimal gate, plan P-02 model build).
 
 - Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`); page formats
-  go through the layout route (`routes.layout`, model gateway). The raw parser result is stored under the job's
-  key before the model is built, so a retried job does not call the parser again.
+  go through the layout route (`routes.layout`, model gateway). The raw parser result is stored under the
+  attempt's own key and confirmed in the job's `progress` under the lease before the model is built, so a retried
+  job does not call the parser again, and a result written after the lease was lost is never reused. The lease
+  is renewed in the background while the parser runs.
 - No usable parser for the document (no gateway, or the gateway decides none under the document's policy and
   settings; contract 1.10 rule 4): the model is built from the same local content (PDF text layer; nothing for
   images), pages without a text layer and the images of text pages become `deferred` regions (3.5), and
@@ -11,6 +13,9 @@ group 1 I-09 minimal gate, plan P-02 model build).
   transient and retried as before.
 - Every attempt builds into a newly issued generation under that generation's lease (`ModelStore`), seals it
   and only then completes the job; an abandoned attempt leaves a `preparing` generation nobody publishes.
+- `assessment_coverage` is set from the extracted content: units whose content was not assessed with the same
+  range, kind and hash (text the layout parser read differently, images) stay unconfirmed (3.13; not a reason to
+  hold the basic publication).
 - Quality gate: a failed gate either holds the document for review (`held_for_review`, no publication) or
   publishes with `quality_warnings`, as the operator's policy says.
 """
@@ -37,34 +42,37 @@ from indexer.ingestion.routes.layout import (
 from indexer.ingestion.routes.local import pdf_image_pages
 from indexer.ingestion.runtime import document_prefix
 from indexer.ingestion.scheduler.pipeline import publish_after
-from indexer.ingestion.workers.assess import load_local_content
+from indexer.ingestion.workers.assess import load_local_content, refresh_coverage
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
-from indexer.store.errors import StoreError
 
 # Gateway error that ends the document's first pass: a request the gateway cannot take at all.
 _PERMANENT_MODEL_ERRORS = {"INVALID_REQUEST"}
 _WHOLE_PAGE = [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}]
 
 
-def _raw_key(ctx: JobContext) -> str:
-    return f"{document_prefix(ctx.document_id)}/raw/{ctx.record.job_id}/layout.json"
+_RAW_PROGRESS = "layout_raw_key"
+
+
+def _attempt_raw_key(ctx: JobContext) -> str:
+    """Immutable key of this attempt's raw parser result (one per fencing token: attempts never share a key)."""
+    return f"{document_prefix(ctx.document_id)}/raw/{ctx.record.job_id}/attempt-{ctx.fence.fencing_token}/layout.json"
 
 
 def _layout_output(ctx: JobContext, record: DocumentRecord, page_count: int) -> dict[str, Any] | str:
-    """The stored or new raw parser result, or the gateway's cause (a code) when no parser can be used."""
-    objects, key = ctx.runtime.stores.objects, _raw_key(ctx)
-    try:
-        with objects.get(key) as stream:
+    """The confirmed or new raw parser result, or the gateway's cause (a code) when no parser can be used.
+
+    A result is reused only through the job's `progress`, which an attempt writes under its fence after storing
+    the result: the output of an attempt whose lease was reclaimed is never picked up by the next one."""
+    objects, progress = ctx.runtime.stores.objects, ctx.record.progress or {}
+    if confirmed := progress.get(_RAW_PROGRESS):
+        with objects.get(confirmed) as stream:
             return json.loads(stream.read())
-    except StoreError as error:
-        if error.code != "RESOURCE_NOT_FOUND":
-            raise
     if ctx.runtime.gateway is None:
         return "NO_GATEWAY"
-    with ctx.source_file(record) as path:
+    with ctx.source_file(record) as path, ctx.keep_alive():
         try:
             raw = parse_layout(ctx.runtime.gateway, record.document, path, page_count,
                                timeout_seconds=ctx.runtime.settings.parser_timeout_seconds)
@@ -78,7 +86,8 @@ def _layout_output(ctx: JobContext, record: DocumentRecord, page_count: int) -> 
                 raise DocumentFailed(FailureReason.PROVIDER_UNAVAILABLE, error.error,
                                      UserAction.CONTACT_OPERATOR) from error
             raise RetryLater(error.error) from error
-    objects.put(key, BytesIO(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()))
+    key = objects.put(_attempt_raw_key(ctx), BytesIO(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()))
+    ctx.runtime.stores.jobs.save_progress(ctx.fence, progress | {_RAW_PROGRESS: key})
     return raw
 
 
@@ -153,6 +162,8 @@ def run(ctx: JobContext) -> None:
     if no_parser:
         result["parser_unavailable"] = no_parser
     ctx.checkpoint()
+    coverage = refresh_coverage(ctx, output)  # content read after the upload assessment stays unconfirmed
+    result["assessment_coverage"] = coverage.state
     if report.held:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)

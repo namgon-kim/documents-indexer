@@ -16,6 +16,7 @@ CREATE TABLE {jobs}.jobs (
     expected_generation integer,
     payload jsonb NOT NULL,
     result jsonb,
+    progress jsonb,  -- outputs a running job confirmed under its fence (`save_progress`), reused by later attempts
     error jsonb,
     lease_owner text,
     lease_expires_at timestamptz,

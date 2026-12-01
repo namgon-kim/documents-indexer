@@ -3,12 +3,14 @@
 - `checkpoint()` renews the lease (`STALE_WORKER` once the lease was revoked or reclaimed) and stops the job at a
   job boundary (group 1 I-05 구현 결정) when the document was deleted (`cancelled`), paused (`paused`) or its
   approval became `pending`/`rejected` (`queued` again: it waits for the decision, contract 3.12 임대 조건).
+- `keep_alive()` renews the lease in the background around one long call (a parser run).
 - `finish()` changes the processing phase, enqueues the successors and completes the job in one transaction,
   in the lock order of the stores (document rows, then job rows). Every write carries the fence.
 Handlers raise `failures.DocumentFailed` for a document failure before the basic publication (3.1 `failed`)
 and `failures.RetryLater` for transient conditions; the runner records both.
 """
 import tempfile
+import threading
 from collections.abc import Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -21,6 +23,7 @@ from indexer.contract.jobs import JobStatus
 from indexer.ingestion.failures import JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.store.documents.interface import DocumentRecord
+from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobFence, JobRecord, NewJob
 from indexer.store.objects.interface import CHUNK_SIZE
 
@@ -69,6 +72,29 @@ class JobContext:
             for new in next_jobs:
                 stores.jobs.enqueue(new)
             return stores.jobs.complete(self.fence, result)
+
+    @contextmanager
+    def keep_alive(self) -> Iterator[None]:
+        """Renew the lease in the background during one long call (a parser run longer than the lease TTL).
+        A lost lease stops the renewal; the next checkpoint or fenced write reports `STALE_WORKER`."""
+        stop = threading.Event()
+        ttl = self.runtime.settings.lease_ttl
+        interval = max(ttl.total_seconds() / 3, 1.0)
+
+        def renew() -> None:
+            while not stop.wait(interval):
+                try:
+                    self.runtime.stores.jobs.renew(self.fence, ttl)
+                except StoreError:
+                    return
+
+        thread = threading.Thread(target=renew, name=f"lease-{self.record.job_id}", daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
 
     @contextmanager
     def source_file(self, record: DocumentRecord) -> Iterator[Path]:

@@ -3,8 +3,9 @@
 - DOCX/PPTX/XLSX/HWP/HWPX: the PoC `NativeExtractor` in `native_text` mode (no image analysis, no XLSX structure
   model). The same elements are the first-pass model input, so `extract` reuses them (I-03 구현 결정).
 - TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings.
-- PDF: the text layer per page (`pypdf`), for the security assessment; the model comes from the layout route, or
-  from this text layer when no parser can be used (`extract`, contract 1.10 rule 4).
+- PDF: the text layer per page (`pypdf`), for the security assessment, and the pages drawing images
+  (`notes.image_pages`: their images are not assessed); the model comes from the layout route, or from this text
+  layer when no parser can be used (`extract`, contract 1.10 rule 4).
 - PNG/JPEG: nothing is read locally.
 Elements have the shape of the parsing adapters' `ParseResult.elements`, the input of `parser_output`.
 """
@@ -97,7 +98,7 @@ def _pdf_text_layer(path: Path) -> LocalContent:
                              make_error("INVALID_DOCUMENT", "PDF를 읽을 수 없습니다.",
                                         category=ErrorCategory.INVALID_REQUEST),
                              UserAction.CONVERT_FORMAT) from error
-    return LocalContent("pdf_text_layer", elements, False)
+    return LocalContent("pdf_text_layer", elements, False, {"image_pages": sorted(pdf_image_pages(path))})
 
 
 def pdf_image_pages(path: Path) -> set[int]:

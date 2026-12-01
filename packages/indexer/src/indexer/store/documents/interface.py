@@ -143,7 +143,9 @@ class DocumentStore(Protocol):
     def create_processing_state(self, document_id: DocumentId) -> DocumentProcessingState:
         """`uploaded` state created with the document (idempotent); called by `register_document`."""
 
-    def get_processing_state(self, document_id: DocumentId) -> DocumentProcessingState | None: ...
+    def get_processing_state(self, document_id: DocumentId, *, lock: bool = False) -> DocumentProcessingState | None:
+        """`lock` (inside the caller's transaction): hold the processing row until the transaction ends, so a
+        pause or resume (`set_pause`) waits for what the caller writes from the state it read."""
 
     def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
                    fence: JobFence | None = None, failure: DocumentFailure | None = None,

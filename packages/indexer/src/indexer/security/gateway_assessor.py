@@ -6,7 +6,8 @@
 - The request carries the base instructions, then the additional instructions as criteria only, then the
   items; the model must answer the fixed JSON format (`service.AssessmentOutput`), which the service checks.
 - A call failure after the gateway's retries is a final `failed` reply (the service records it; the approval
-  table makes it `pending`).
+  table makes it `pending`), except for a request with `defer_transient` (an upload/reprocess job attempt that
+  is not the last): a retryable error is raised to the job, which retries it (3.13, 3.12).
 - `require_content`: items without any content (nothing readable at upload) are a failed assessment without a
   model call, since there is nothing to send.
 """
@@ -75,6 +76,12 @@ class GatewayAssessor:
                              {"role": "user", "content": json.dumps({"items": items}, ensure_ascii=False)}],
                 **self._options()}
 
+    @staticmethod
+    def _defer(request: AssessmentRequest, error: Exception) -> None:
+        """Raise a retryable error to the job when the request leaves transient errors to the job retry."""
+        if request.defer_transient and _contract_error(error, "").retryable:
+            raise error
+
     def __call__(self, request: AssessmentRequest) -> AssessorReply:
         if not _has_content(request):
             return _no_content()
@@ -85,13 +92,15 @@ class GatewayAssessor:
         try:
             decision = self._gateway.decide(call)
         except Exception as error:  # noqa: BLE001 - the gateway's decision error (contract 1.10 rules 3-4)
+            self._defer(request, error)
             return AssessorReply(status="no_model", error=_contract_error(error, "보안 판별 모델을 고르지 못했습니다."),
                                  request_only=self._gateway.request_only_restriction(call))
         payload = self._payload(request)
         try:
             result = self._gateway.run(decision, call, lambda adapter: adapter.complete(payload,
                                                                                          timeout=self._timeout))
-        except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries are final
+        except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries
+            self._defer(request, error)
             return AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))
         try:
             content = result.value["choices"][0]["message"]["content"]

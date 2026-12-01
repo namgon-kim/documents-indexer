@@ -40,6 +40,7 @@ def assemble(stores: IngestionStores, settings: IngestionSettings, base_instruct
     control: list[IngestionControl] = []
     security = SecurityService(stores.security, stores.documents, base_instructions, assessor, clock=clock,
                                on_approved=lambda document_id, state: control[0].on_approved(document_id, state),
+                               transaction=stores.db.transaction,
                                **security_options)
     runtime = IngestionRuntime(stores, security, settings, gateway, clock)
     control.append(IngestionControl(runtime))

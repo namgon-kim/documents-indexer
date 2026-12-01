@@ -219,10 +219,13 @@ class PostgresDocumentStore:
                          (document_id, state.phase.value, jsonb(state.to_contract())))
             return DocumentProcessingState.model_validate(self._processing(conn, document_id)["record"])
 
-    def get_processing_state(self, document_id: DocumentId) -> DocumentProcessingState | None:
+    def get_processing_state(self, document_id: DocumentId, *, lock: bool = False) -> DocumentProcessingState | None:
         with self._db.transaction() as conn:
-            row = self._db.one(conn, "SELECT record FROM {documents}.processing WHERE document_id = %s",
-                               (document_id,))
+            if lock:  # the lock order of a processing change: document row, then processing row
+                self._db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR SHARE",
+                             (document_id,))
+            row = self._db.one(conn, "SELECT record FROM {documents}.processing WHERE document_id = %s"
+                               + (" FOR UPDATE" if lock else ""), (document_id,))
             return DocumentProcessingState.model_validate(row["record"]) if row else None
 
     def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
