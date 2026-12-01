@@ -149,10 +149,16 @@ class DocumentStore(Protocol):
 
     def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
                    fence: JobFence | None = None, failure: DocumentFailure | None = None,
-                   quality_warnings: list[str] | None = None) -> DocumentProcessingState:
+                   quality_warnings: list[str] | None = None, exact: bool = False) -> DocumentProcessingState:
         """Move to `phase` from one of `expected` (no-op when already there, except that other
         `quality_warnings` replace the warnings). `failure` is required for `failed` and cleared otherwise;
-        `quality_warnings` replaces the warnings when given."""
+        `quality_warnings` replaces the warnings when given. `exact` (a user request, not a worker retry): being
+        in `phase` already is no success unless it is one of `expected` (`PHASE_MISMATCH`)."""
+
+    def lock_for_change(self, document_id: DocumentId) -> None:
+        """Inside the caller's transaction: lock the document row (`FOR UPDATE`) and its processing row, so a
+        user request decides on the state it read and runs alone against other requests and worker writes of
+        the document (lock order: document row, processing row, job rows). A missing document is no error."""
 
     def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState: ...
 
@@ -184,12 +190,15 @@ DELETION_PHASES = frozenset({ProcessingPhase.DELETING, ProcessingPhase.DELETED})
 
 def next_processing(state: DocumentProcessingState, phase: ProcessingPhase, expected: Collection[ProcessingPhase],
                     deleted_at: datetime | None, now: datetime, failure: DocumentFailure | None,
-                    quality_warnings: list[str] | None) -> DocumentProcessingState | None:
-    """Shared phase-change rule; None when the state is already `phase` (idempotent retry) with the same
-    warnings. Already in `phase` with other `quality_warnings` given, only the warnings are replaced."""
+                    quality_warnings: list[str] | None, exact: bool = False) -> DocumentProcessingState | None:
+    """Shared phase-change rule; None when the state is already `phase` (a worker's idempotent retry) with the
+    same warnings. Already in `phase` with other `quality_warnings` given, only the warnings are replaced. With
+    `exact` (user requests) the current phase must be one of `expected`."""
     phase = ProcessingPhase(phase)
     if phase not in DELETION_PHASES:
         ensure_not_deleted(deleted_at)
+    if exact and state.phase not in set(expected):
+        raise store_error("PHASE_MISMATCH", f"document is {state.phase}, not one of the expected phases")
     if state.phase == phase and (phase != ProcessingPhase.FAILED or failure is None or state.failure == failure):
         if quality_warnings is None or list(quality_warnings) == state.quality_warnings:
             return None

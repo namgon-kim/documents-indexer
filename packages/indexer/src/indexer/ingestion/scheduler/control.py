@@ -3,7 +3,10 @@
 Judgment order of a control request: `access.check_change_request` (not visible → `DOCUMENT_NOT_FOUND`;
 approval `pending`/`rejected` and pause/resume/retry → `SECURITY_APPROVAL_REQUIRED`), then the accepting states
 of the 3.14 table (`CONTROL_NOT_ALLOWED`). Every request is recorded as a `DocumentChangeEvent`, refused ones
-too. Accepted requests change the document and its jobs and record their event in one transaction; a refused
+too. A request locks the document and processing rows first (`lock_for_change`), so concurrent requests and
+worker writes of the document wait and the request acts on the state it judged; user transitions are `exact`
+(already being in the target phase is no success). Accepted requests change the document and its jobs and
+record their event in one transaction; a refused
 request's event is written on its own after the rolled-back attempt:
 
 - `cancel` = deletion (4.6): `deleted_at`, phase `deleting`, every unfinished job of the document and below it
@@ -93,6 +96,7 @@ class IngestionControl:
         error: Error | None = None
         try:
             with stores.db.transaction():
+                stores.documents.lock_for_change(document_id)  # decide and act on the same state
                 facts = self.facts(document_id)
                 if facts is None:
                     raise IngestionError(not_found_error())
@@ -124,7 +128,7 @@ class IngestionControl:
 
         def apply(facts: DocumentFacts, event_id: str) -> None:
             stores.documents.mark_deleted(document_id, context.actor)
-            stores.documents.transition(document_id, ProcessingPhase.DELETING, expected=ACTIVE_PHASES)
+            stores.documents.transition(document_id, ProcessingPhase.DELETING, expected=ACTIVE_PHASES, exact=True)
             stores.jobs.cancel_document(document_id)
             stores.jobs.enqueue(delete_document(document_id))
 
@@ -154,7 +158,8 @@ class IngestionControl:
         stores = self.runtime.stores
 
         def apply(facts: DocumentFacts, event_id: str) -> None:
-            stores.documents.transition(document_id, ProcessingPhase.INSPECTING, expected={ProcessingPhase.FAILED})
+            stores.documents.transition(document_id, ProcessingPhase.INSPECTING, expected={ProcessingPhase.FAILED},
+                                        exact=True)
             stores.jobs.enqueue(retry_inspect(document_id, event_id))
 
         return self._control(context, document_id, DocumentControlAction.RETRY, apply)
@@ -165,7 +170,7 @@ class IngestionControl:
         """Runs inside the decision's transaction (`SecurityService.decide`)."""
         stores = self.runtime.stores
         with stores.db.transaction():
-            processing = stores.documents.get_processing_state(document_id)
+            processing = stores.documents.get_processing_state(document_id, lock=True)
             if processing is None or processing.phase != ProcessingPhase.ASSESSING_SECURITY:
                 return
             assessments = [job for job in stores.jobs.list_for_document(document_id)
@@ -174,5 +179,5 @@ class IngestionControl:
             if not assessments:
                 return
             stores.documents.transition(document_id, ProcessingPhase.EXTRACTING,
-                                        expected={ProcessingPhase.ASSESSING_SECURITY})
+                                        expected={ProcessingPhase.ASSESSING_SECURITY}, exact=True)
             stores.jobs.enqueue(extract_after(document_id, assessments[-1].job_id))

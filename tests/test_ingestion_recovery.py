@@ -1,4 +1,4 @@
-"""Failure, retry and race paths of the ingestion core (review R01–R07).
+"""Failure, retry and race paths of the ingestion core (review R01–R11).
 
 - R01: an approval and the resume signal (`extract`) are one transaction.
 - R02: a transient provider error of an upload assessment is retried by the job; only the last attempt records
@@ -9,18 +9,27 @@
 - R05: the publication commit holds the security state, so a concurrent assessment waits for it.
 - R06: a parser result of a worker whose lease was reclaimed is not reused by the next worker.
 - R07: an accepted control request and its change event are one transaction.
+- R03-1: the coverage refresh after extraction keeps the earlier unconfirmed units and adds failed pages.
+- R08: the coverage refresh writes under the job's fence.
+- R09: a generation write that waited for the seal sees the seal.
+- R10: an omitted upload collection is the single allowed one (D-10); anything else is `INVALID_REQUEST`.
+- R11: concurrent retries of a failed document enqueue one `inspect`.
 """
 import io
 import json
+import threading
+import zipfile
 from types import SimpleNamespace
 
 import psycopg
 import pytest
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState
-from indexer.contract.jobs import JobKind
+from indexer.contract.jobs import JobKind, JobStatus
+from indexer.ingestion.errors import IngestionError
 from indexer.ingestion.failures import JobStopped
-from indexer.ingestion.workers import extract
+from indexer.ingestion.upload import UploadRequest
+from indexer.ingestion.workers import assess, extract
 from indexer.ingestion.workers.context import JobContext
 from indexer.security.gateway_assessor import GatewayAssessor, require_content
 from indexer.store.errors import StoreError
@@ -277,3 +286,171 @@ def test_accepted_control_and_its_event_are_one_transaction(world, monkeypatch):
     monkeypatch.undo()
     world.ingestion.control.pause(context(USER), document_id)
     assert [(event.action, event.accepted) for event in documents.list_changes(document_id)] == [("pause", True)]
+
+
+# --- R03-1 ------------------------------------------------------------------------------------------------
+
+
+def test_parser_missing_an_image_keeps_the_page_unconfirmed(world):
+    world.parser.pages = {1: "Quarterly report", 2: "Annex", 3: "Budget"}  # the parser reports no figure
+    world.parser.failed = {3}
+    data = _with_image(pdf_bytes("Quarterly report", "Annex", "Budget"), 1)
+    document_id = world.upload(data, name="r.pdf").document_id
+    world.run()
+    assert _unconfirmed_pages(world, document_id) == {1, 3}  # the image page stays, the failed page is added
+
+
+# --- R08 --------------------------------------------------------------------------------------------------
+
+
+def test_coverage_write_needs_the_job_lease(world):
+    world.parser.pages = {1: "Quarterly report, parsed differently"}
+    document_id = world.upload(pdf_bytes("Quarterly report"), name="r.pdf").document_id
+    run_jobs(world, 2)
+    stores, settings = world.stores, world.ingestion.runtime.settings
+    record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
+    ctx = JobContext(world.ingestion.runtime, record, fence, "old")
+    output, _ = extract.parser_output(ctx, ctx.checkpoint())
+    world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
+    stores.jobs.reclaim_expired()
+    before = stores.security.get_state(document_id)
+    with pytest.raises(StoreError) as stale:
+        assess.refresh_coverage(ctx, output)
+    assert stale.value.code == "STALE_WORKER"
+    assert stores.security.get_state(document_id) == before
+
+
+# --- R09 --------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.postgres
+def test_generation_write_waiting_on_the_seal_sees_the_seal(request):
+    from tests.support.stores import postgres_stores
+    from tests.test_store_model import model, prepared, write_all
+
+    s = postgres_stores(request)
+    build = model()
+    generation, token = prepared(s)
+    write_all(s, build, generation, token)
+    extra = model(extra=[{"id": 9, "page": 2, "category": "paragraph", "content": {"html": "", "text": "추가"},
+                          "coordinates": [{"x": 0.1, "y": 0.7}, {"x": 0.9, "y": 0.8}]}])
+    known = {element.element_id for element in build.elements}
+    added = [element for element in extra.elements if element.element_id not in known][:1]
+    outcome = {}
+
+    def late_write():
+        try:
+            s.models.write_generation("d1", generation, fencing_token=token, elements=added)
+            outcome["result"] = "written"
+        except StoreError as error:
+            outcome["result"] = error.code
+
+    with s.db.transaction():
+        s.models.seal_generation("d1", generation, token)
+        thread = threading.Thread(target=late_write)
+        thread.start()
+        thread.join(0.5)
+        assert thread.is_alive()  # waits for the seal's lease lock
+    thread.join(10)
+    assert outcome["result"] == "GENERATION_NOT_PREPARING"
+
+
+# --- R10 --------------------------------------------------------------------------------------------------
+
+
+def _upload_to(w, collection_id, collections):
+    return w.ingestion.upload.register(UploadRequest(
+        context=context(USER, collections=collections), file_name="a.docx", stream=io.BytesIO(docx_bytes("본문")),
+        collection_id=collection_id))
+
+
+def test_omitted_collection_uses_the_single_allowed_one(world):
+    result = _upload_to(world, None, ("c7",))
+    assert world.stores.documents.get_document(result.document_id).document.collection_id == "c7"
+
+
+@pytest.mark.parametrize(("collection_id", "collections"), [(None, ("c1", "c2")), (None, ()), ("c9", ("c1",))])
+def test_ambiguous_or_outside_collection_is_an_invalid_request(world, collection_id, collections):
+    with pytest.raises(IngestionError) as error:
+        _upload_to(world, collection_id, collections)
+    assert error.value.code == "INVALID_REQUEST"
+
+
+# --- R11 --------------------------------------------------------------------------------------------------
+
+
+def _failed_document(w) -> str:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("[Content_Types].xml", "<Types/>")
+        archive.writestr("word/document.xml", "not xml")
+    document_id = w.upload(buffer.getvalue(), name="broken.docx").document_id
+    w.run()
+    assert w.phase(document_id) == "failed"
+    return document_id
+
+
+@pytest.mark.postgres
+def test_concurrent_retries_enqueue_one_inspect(request):
+    w = postgres_world(request)
+    document_id = _failed_document(w)
+    refused = []
+
+    def second_retry():
+        try:
+            w.ingestion.control.retry(context(USER), document_id)
+        except IngestionError as error:
+            refused.append(error.code)
+
+    with w.stores.db.transaction():
+        w.ingestion.control.retry(context(USER), document_id)
+        thread = threading.Thread(target=second_retry)
+        thread.start()
+        thread.join(0.5)
+    thread.join(10)
+    assert refused == ["CONTROL_NOT_ALLOWED"]
+    assert [kind for kind, _ in w.jobs(document_id)].count("inspect") == 2  # the first pass and one retry
+
+
+# --- worker audit: objects after deletion, enqueue during a pause -----------------------------------------
+
+
+def test_parser_result_written_after_deletion_is_removed(world):
+    world.parser.pages = {1: "Quarterly report"}
+    document_id = world.upload(pdf_bytes("Quarterly report"), name="r.pdf").document_id
+    run_jobs(world, 2)
+    stores, settings = world.stores, world.ingestion.runtime.settings
+    record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
+    parse = world.parser.invoke
+
+    def parse_while_deleted(call, operation):  # the user deletes and the delete job finishes meanwhile
+        world.ingestion.control.cancel(context(USER), document_id)
+        world.ingestion.worker(owner="deleter").run_until_idle()
+        assert world.phase(document_id) == "deleted"
+        return parse(call, operation)
+
+    world.parser.invoke = parse_while_deleted
+    with pytest.raises((StoreError, JobStopped)):
+        extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
+    assert stores.objects.list_keys(f"documents/{document_id}") == []
+
+
+@pytest.mark.postgres
+def test_job_enqueued_while_a_pause_commits_is_paused(request):
+    from indexer.ingestion.scheduler.pipeline import extract_after
+
+    w = postgres_world(request)
+    document_id = w.upload(docx_bytes("일반 본문")).document_id
+    [inspect_job] = w.stores.jobs.list_for_document(document_id)
+    created = {}
+
+    def enqueue():
+        created["status"] = w.stores.jobs.enqueue(extract_after(document_id, inspect_job.job_id)).status
+
+    with w.stores.db.transaction():
+        w.ingestion.control.pause(context(USER), document_id)
+        thread = threading.Thread(target=enqueue)
+        thread.start()
+        thread.join(0.5)
+    thread.join(10)
+    assert created["status"] == JobStatus.PAUSED

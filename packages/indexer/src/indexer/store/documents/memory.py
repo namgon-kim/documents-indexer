@@ -164,7 +164,7 @@ class MemoryDocumentStore:
 
     def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
                    fence: JobFence | None = None, failure: DocumentFailure | None = None,
-                   quality_warnings: list[str] | None = None) -> DocumentProcessingState:
+                   quality_warnings: list[str] | None = None, exact: bool = False) -> DocumentProcessingState:
         with self._db.transaction():
             document, row = self._document(document_id), self._processing(document_id)
             if fence is not None:
@@ -175,6 +175,9 @@ class MemoryDocumentStore:
                 return row.state
             self._db.table(PROCESSING)[document_id] = _Processing(state, row.version + 1)
             return state
+
+    def lock_for_change(self, document_id: DocumentId) -> None:
+        """Memory transactions already run one at a time."""
 
     def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState:
         with self._db.transaction():

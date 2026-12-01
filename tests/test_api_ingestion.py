@@ -34,6 +34,7 @@ class Api:
 
     def upload(self, data: bytes, name: str = "a.docx", actor: Actor | None = USER, **fields):
         form = {"collection_id": "c1", **fields}
+        form = {key: value for key, value in form.items() if value is not None}  # None leaves the part out
         if actor is not None:
             form["context"] = json.dumps(context(actor).model_dump(mode="json"))
         return self.client.post("/v1/ingest", headers=self._headers(), files={"file": (name, data)}, data=form)
@@ -90,6 +91,13 @@ def test_upload_with_context_registers_and_shows_processing(api, world):
     world.run()
     view = api.processing(document_id).json()
     assert view["phase"] == "basic_published" and view["searchable"] and view["approval_state"] == "not_required"
+
+
+def test_omitted_collection_is_the_single_allowed_one_and_outside_is_invalid(api, world):
+    response = api.upload(docx_bytes("컬렉션 생략"), collection_id=None)  # the context allows only `c1` (D-10)
+    assert response.status_code == 202, response.text
+    assert world.stores.documents.get_document(response.json()["document_id"]).document.collection_id == "c1"
+    error_of(api.upload(docx_bytes("다른 컬렉션"), collection_id="c9"), 422, "INVALID_REQUEST")
 
 
 def test_missing_or_invalid_context_is_invalid_request(api):

@@ -108,12 +108,16 @@ class PostgresModelStore:
         ensure_not_deleted(row["deleted_at"])
 
     def _preparing(self, conn, document_id: DocumentId, generation: Generation, fencing_token: int) -> dict:
+        """Write boundary of a generation: the lease row is locked first and the generation status is read after
+        it, so a write that waited for a seal (which holds the same lease row) sees `sealed`."""
         self._live_document(conn, document_id)
-        row = self._db.one(conn, """SELECT status, model_version, overview FROM {model}.generations
-            WHERE document_id = %s AND generation = %s""", (document_id, generation))
-        if row is None:
+        exists = self._db.one(conn, "SELECT 1 FROM {model}.generations WHERE document_id = %s AND generation = %s",
+                              (document_id, generation))
+        if exists is None:
             raise store_error("RESOURCE_NOT_FOUND", "generation was not issued")
         self.generation_leases.verify(conn, (document_id, generation), fencing_token)
+        row = self._db.one(conn, """SELECT status, model_version, overview FROM {model}.generations
+            WHERE document_id = %s AND generation = %s FOR UPDATE""", (document_id, generation))
         if row["status"] != "preparing":
             raise store_error("GENERATION_NOT_PREPARING", "the generation is sealed")
         return row

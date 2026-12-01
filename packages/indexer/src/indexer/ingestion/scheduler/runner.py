@@ -61,7 +61,8 @@ class IngestWorker:
         record, fence = claimed
         ctx = JobContext(self.runtime, record, fence, self.owner)
         try:
-            self.handlers[record.job.job_kind](ctx)
+            with ctx.keep_alive():  # the lease is renewed for as long as the handler runs
+                self.handlers[record.job.job_kind](ctx)
         except JobStopped as stop:
             status = stop.status
             self._quietly(lambda: self._park(ctx, status))

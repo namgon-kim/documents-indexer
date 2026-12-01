@@ -8,7 +8,7 @@
 - Units without readable content (scanned pages, images) and units that draw images (PDF image objects, figure
   blocks) are not fully assessed: `assessment_coverage` is `partial` with those units as `unconfirmed_ranges`,
   and their content is assessed before provision (4.9). `extract` sets the coverage again from the content it
-  extracted (`refresh_coverage`). When nothing at all can
+  extracted, adding units it could not confirm and keeping the earlier ones (`refresh_coverage`). When nothing at all can
   be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
   approval (3.13 승인 필요 판정 "실패").
 - Nothing readable and no parser the document can use (`routes.layout.parser_available`): the approval rule above
@@ -63,7 +63,7 @@ def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
             raise
     with ctx.source_file(record) as path:
         content = read_local(path, record.document.format)
-    objects.put(key, BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
+    ctx.put_object(key, BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
     return content
 
 
@@ -117,11 +117,15 @@ def assessment_items(document_id: DocumentId, document: Document, units: list[So
 
 
 def refresh_coverage(ctx: JobContext, output: ParserOutput) -> Completeness:
-    """Coverage of the content the first pass extracted (`extract`), set on the security state."""
+    """Add what the first pass extracted but nobody assessed to the coverage (`extract`), under the job's fence:
+    units without an assessed item, units with figures, and pages the parser failed or could not read."""
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     items, unconfirmed = content_items(ctx.document_id, units, output)
+    unread_pages = set(output.failed_pages) | set(output.unavailable_pages)
+    unreadable = [unit.source_unit_id for unit in unconfirmed] + [
+        unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in unread_pages]
     state = ctx.runtime.security.refresh_coverage(ctx.document_id, [unit.source_unit_id for unit in units], items,
-                                                  [unit.source_unit_id for unit in unconfirmed])
+                                                  unreadable, ctx.fence)
     return state.assessment_coverage
 
 

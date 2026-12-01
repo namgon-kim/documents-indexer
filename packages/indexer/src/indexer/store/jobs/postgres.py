@@ -85,8 +85,9 @@ class PostgresJobStore:
                     raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
                 if new.parent_job_id is not None and self._row(conn, new.parent_job_id) is None:
                     raise store_error("RESOURCE_NOT_FOUND", "parent job does not exist")
-                paused = self._db.one(conn, "SELECT paused FROM {documents}.processing WHERE document_id = %s",
-                                      (new.document_id,))
+                # Shared lock: a pause or resume in flight (`set_pause` holds the row) is seen, not missed.
+                paused = self._db.one(conn, """SELECT paused FROM {documents}.processing WHERE document_id = %s
+                    FOR SHARE""", (new.document_id,))
                 status = JobStatus.PAUSED if paused and paused["paused"] else JobStatus.QUEUED
                 now = self._clock()
                 existing = self._db.one(conn, """INSERT INTO {jobs}.jobs (job_id, job_kind, document_id,
@@ -118,11 +119,15 @@ class PostgresJobStore:
     # --- leasing ---
 
     def _housekeeping(self, conn, now: datetime) -> int:
+        # Rows another transaction holds (a cancel or pause of the document's job tree) are skipped, not waited
+        # for: housekeeping never takes part in a lock cycle, and the next claim picks them up.
         reclaimed = self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'queued', lease_owner = NULL,
             lease_expires_at = NULL, fencing_token = fencing_token + 1, updated_at = %s
-            WHERE status = 'leased' AND lease_expires_at <= %s""", (now, now))
+            WHERE job_id IN (SELECT job_id FROM {jobs}.jobs WHERE status = 'leased' AND lease_expires_at <= %s
+                             ORDER BY job_id FOR UPDATE SKIP LOCKED)""", (now, now))
         self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'queued', updated_at = %s
-            WHERE status = 'retry_wait' AND available_at <= %s""", (now, now))
+            WHERE job_id IN (SELECT job_id FROM {jobs}.jobs WHERE status = 'retry_wait' AND available_at <= %s
+                             ORDER BY job_id FOR UPDATE SKIP LOCKED)""", (now, now))
         return reclaimed
 
     def claim(self, owner: str, ttl: timedelta, kinds: Collection[JobKind] | None = None

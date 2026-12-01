@@ -230,7 +230,7 @@ class PostgresDocumentStore:
 
     def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
                    fence: JobFence | None = None, failure: DocumentFailure | None = None,
-                   quality_warnings: list[str] | None = None) -> DocumentProcessingState:
+                   quality_warnings: list[str] | None = None, exact: bool = False) -> DocumentProcessingState:
         with self._db.transaction() as conn:
             document = self._live(conn, document_id)
             row = self._processing(conn, document_id, "FOR UPDATE")
@@ -243,6 +243,12 @@ class PostgresDocumentStore:
                 return current
             self._save_processing(conn, state, row["state_version"] + 1)
             return state
+
+    def lock_for_change(self, document_id: DocumentId) -> None:
+        with self._db.transaction() as conn:
+            self._db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR UPDATE", (document_id,))
+            self._db.one(conn, "SELECT 1 FROM {documents}.processing WHERE document_id = %s FOR UPDATE",
+                         (document_id,))
 
     def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState:
         with self._db.transaction() as conn:

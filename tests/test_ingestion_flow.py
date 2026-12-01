@@ -246,11 +246,11 @@ def test_duplicate_upload_is_limited_to_visible_documents(world):
     assert error.value.error.details["document_ids"] == again.document_id
 
 
-def test_upload_checks_permission_scope_size_and_format(world):
+def test_upload_checks_collection_scope_size_and_format(world):
     with pytest.raises(IngestionError) as error:
         world.ingestion.upload.register(UploadRequest(context=context(USER, collections=("c9",)), file_name="a.txt",
                                                       stream=io.BytesIO(b"x"), collection_id="c1"))
-    assert error.value.code == "PERMISSION_DENIED"
+    assert error.value.code == "INVALID_REQUEST"
     for data, name, code in ((b"%PDF-1.4", "a.docx", "INVALID_FORMAT"), (b"", "a.txt", "INVALID_FORMAT"),
                              (b"x", "a.exe", "INVALID_FORMAT"), (b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "a.doc",
                                                                  "INVALID_FORMAT")):

@@ -4,8 +4,8 @@ group 1 I-09 minimal gate, plan P-02 model build).
 - Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`); page formats
   go through the layout route (`routes.layout`, model gateway). The raw parser result is stored under the
   attempt's own key and confirmed in the job's `progress` under the lease before the model is built, so a retried
-  job does not call the parser again, and a result written after the lease was lost is never reused. The lease
-  is renewed in the background while the parser runs.
+  job does not call the parser again, and a result written after the lease was lost is never reused (nor kept,
+  when the document was deleted meanwhile).
 - No usable parser for the document (no gateway, or the gateway decides none under the document's policy and
   settings; contract 1.10 rule 4): the model is built from the same local content (PDF text layer; nothing for
   images), pages without a text layer and the images of text pages become `deferred` regions (3.5), and
@@ -47,6 +47,7 @@ from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
+from indexer.store.errors import StoreError
 
 # Gateway error that ends the document's first pass: a request the gateway cannot take at all.
 _PERMANENT_MODEL_ERRORS = {"INVALID_REQUEST"}
@@ -72,7 +73,7 @@ def _layout_output(ctx: JobContext, record: DocumentRecord, page_count: int) -> 
             return json.loads(stream.read())
     if ctx.runtime.gateway is None:
         return "NO_GATEWAY"
-    with ctx.source_file(record) as path, ctx.keep_alive():
+    with ctx.source_file(record) as path:
         try:
             raw = parse_layout(ctx.runtime.gateway, record.document, path, page_count,
                                timeout_seconds=ctx.runtime.settings.parser_timeout_seconds)
@@ -86,8 +87,12 @@ def _layout_output(ctx: JobContext, record: DocumentRecord, page_count: int) -> 
                 raise DocumentFailed(FailureReason.PROVIDER_UNAVAILABLE, error.error,
                                      UserAction.CONTACT_OPERATOR) from error
             raise RetryLater(error.error) from error
-    key = objects.put(_attempt_raw_key(ctx), BytesIO(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()))
-    ctx.runtime.stores.jobs.save_progress(ctx.fence, progress | {_RAW_PROGRESS: key})
+    key = ctx.put_object(_attempt_raw_key(ctx), BytesIO(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()))
+    try:
+        ctx.runtime.stores.jobs.save_progress(ctx.fence, progress | {_RAW_PROGRESS: key})
+    except StoreError:
+        objects.delete(key)  # this attempt's own key: nobody else references it
+        raise
     return raw
 
 
@@ -152,6 +157,7 @@ def run(ctx: JobContext) -> None:
                             elements=build.elements, relations=build.relations, source_units=build.source_units,
                             evidence_coverage=build.evidence_coverage, overview=build.overview,
                             model_version=build.model_version)
+    ctx.checkpoint()  # a worker that lost the job lease does not seal a generation
     models.seal_generation(ctx.document_id, generation, lease.fencing_token)
     models.generation_leases.release((ctx.document_id, generation), lease.fencing_token)
     report = evaluate(build, ctx.runtime.settings.quality)

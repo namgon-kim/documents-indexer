@@ -257,13 +257,14 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
 
     @app.post("/v1/ingest", status_code=202, dependencies=signed_in)
     async def ingest(context: RequestContextDep, file: Annotated[UploadFile, File()],
-                     collection_id: Annotated[str, Form(min_length=1, max_length=256)],
+                     collection_id: Annotated[str | None, Form(min_length=1, max_length=256)] = None,
                      tags: Annotated[str | None, Form()] = None,
                      model_selection: Annotated[str | None, Form()] = None,
                      document_policy: Annotated[str | None, Form()] = None,
                      conversation_id: Annotated[str | None, Form(min_length=1, max_length=256)] = None,
                      allow_duplicate: Annotated[bool, Form()] = False):
-        """Multipart: `file`, `context` (JSON), `collection_id`, optional `tags` (JSON array),
+        """Multipart: `file`, `context` (JSON), optional `collection_id` (omitted: the single allowed collection,
+        D-10), `tags` (JSON array),
         `model_selection` (JSON object, 1.10), `document_policy` (JSON `{external_transfer?: "denied"}`),
         `conversation_id`, `allow_duplicate` (10.4)."""
         policy = _parse_json_part(document_policy, _DOCUMENT_POLICY, "document_policy")

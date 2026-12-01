@@ -61,14 +61,15 @@ from indexer.contract.ingestion import (
     SecurityFinding,
 )
 from indexer.contract.model_refs import ModelUsage
-from indexer.contract.values import Completeness, Origin, Provenance
-from indexer.security.items import AssessmentItem, coverage_of
+from indexer.contract.values import Completeness, Origin, Provenance, SourceRange
+from indexer.security.items import AssessmentItem
 from indexer.security.rules import derive_next_state, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
 from indexer.store.documents.interface import DocumentRecord, DocumentStore
 from indexer.store.errors import StoreError, store_error
 from indexer.store.security.interface import (
     WORKER_TRIGGERS,
+    JobFence,
     SecurityStore,
     assessment_target_key,
     source_range_key,
@@ -242,16 +243,19 @@ class SecurityService:
             additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()))
 
     def refresh_coverage(self, document_id: DocumentId, unit_ids: Sequence[str], items: Sequence[AssessmentItem],
-                         unreadable_unit_ids: Iterable[str] = ()) -> DocumentSecurityState:
-        """Set `assessment_coverage` from the document's current content (3.13: content read after the upload
-        assessment is not assessed). A unit (of `unit_ids`, in order) is confirmed when it holds no unreadable
-        content and every item of it was assessed with the same range, evidence kind and content hash."""
+                         unreadable_unit_ids: Iterable[str], fence: JobFence) -> DocumentSecurityState:
+        """Add the units of the document's current content that are not assessed to `assessment_coverage`
+        (3.13: content read after the upload assessment is not assessed). A unit is unconfirmed when it holds
+        unreadable content or an item not assessed with the same range, evidence kind and content hash. Ranges
+        that were unconfirmed stay so: a reader that found nothing there is no proof there is nothing. The write
+        is fenced by the job (`STALE_WORKER`)."""
         missing = set(unreadable_unit_ids)
         for item in items:
             if not self._security.is_assessed(document_id, item.source_range, item.evidence_kind, item.content_hash):
                 missing.update(item.source_range.source_unit_ids)
-        return self._security.set_coverage(document_id, coverage_of(
-            document_id, [unit_id for unit_id in unit_ids if unit_id in missing]))
+        ranges = [SourceRange(document_id=document_id, source_unit_ids=[unit_id])
+                  for unit_id in unit_ids if unit_id in missing]
+        return self._security.widen_coverage(document_id, ranges, fence)
 
     # --- recording ---------------------------------------------------------------------------------------
 

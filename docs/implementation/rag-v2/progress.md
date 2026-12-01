@@ -207,10 +207,25 @@
 - 모두 재현 테스트(`tests/test_ingestion_recovery.py`, 메모리·PostgreSQL)로 실패를 확인한 뒤 고쳤다.
 - R01 승인 재개 신호: `SecurityService(transaction=...)`(조립 시 `stores.db.transaction`). `decide`가 승인 기록과 `on_approved`(`extracting` 전환·`extract` 등록)를 한 트랜잭션에 쓴다. 재개 신호 실패 시 승인도 남지 않아 같은 요청을 다시 받을 수 있다.
 - R02 판별의 일시 오류: `AssessmentRequest.defer_transient`·`SecurityService.assess(defer_transient=)`. 업로드 판별 작업이 마지막 시도가 아니면(`RetryPolicy.next_available_at`이 남음) `GatewayAssessor`가 재시도 가능한 오류(모델 결정·호출)를 기록하지 않고 작업에 올려 작업 재시도(3.12)로 다시 실행한다. 마지막 시도만 최종 판별 실패를 기록해 승인 대기가 된다. 이미 기록한 단위는 재사용한다. 질문·직접 열람 판별은 그대로 게이트웨이 재시도 후 최종 실패.
-- R03 판별 범위: PDF 텍스트 계층 읽기가 이미지 객체를 그리는 쪽을 `notes.image_pages`로 남기고, 그 쪽과 그림 블록이 있는 단위는 `unconfirmed_ranges`(이미지 자체는 판별하지 않음). `extract`가 추출한 내용으로 범위를 다시 계산한다(`SecurityService.refresh_coverage`: 같은 범위·근거 종류·내용 해시로 판별되지 않은 항목의 단위는 미확인, 새 저장소 연산 `SecurityStore.set_coverage`). `partial`은 기본 게시를 막지 않는다.
+- R03 판별 범위: PDF 텍스트 계층 읽기가 이미지 객체를 그리는 쪽을 `notes.image_pages`로 남기고, 그 쪽과 그림 블록이 있는 단위는 `unconfirmed_ranges`(이미지 자체는 판별하지 않음). `extract`가 추출한 내용으로 미확인 단위를 더한다(R03-1·R08에서 바뀜, 아래). `partial`은 기본 게시를 막지 않는다.
 - R04 일시 중단·재개 경합: 작업자가 `paused`/`queued`로 작업을 내려놓을 때 처리 상태 행을 잠그고(`get_processing_state(lock=True)`) 그때의 일시 중단 여부로 상태를 정한다. `set_pause`는 같은 행을 잠그므로 재개와 직렬화된다.
 - R05 게시 확정: `PostgresPublicationStore.commit`이 보안 상태 행을 `FOR SHARE`로 잠가 확정이 끝날 때까지 판별·결정 기록이 기다린다. 최초 게시는 활성 포인터 `INSERT ... ON CONFLICT DO NOTHING`이 비교 후 교체 역할을 하며, 동시에 확정한 쪽은 `GENERATION_MISMATCH`.
 - R06 파서 결과: 시도별 불변 키(`raw/{job}/attempt-{fencing_token}/layout.json`)에 저장하고 임대 확인과 함께 작업의 `progress`(새 열, `JobStore.save_progress`)에 참조를 확정한다. 다음 시도는 확정된 참조만 재사용한다. 파서 호출 중에는 `JobContext.keep_alive()`가 임대를 갱신한다.
 - R07 제어 이력: 받아들인 제어 요청의 `DocumentChangeEvent`를 상태 변경과 같은 트랜잭션에 기록한다. 거부된 요청은 기존처럼 따로 기록한다.
 - 검증: ruff 통과. PostgreSQL 17 포함 1047 통과·1 건너뜀.
 - 남은 점: 최초 게시 동시 확정은 전용 동시성 테스트가 없다(코드 경로만 확인). 보안 결정(`states` → `processing` 잠금)과 게시 확정(`processing` → `states`)의 잠금 순서가 반대지만, 결정의 처리 상태 잠금은 `assessing_security`일 때만 생기고 그때는 게시 작업이 돌지 않는다.
+
+### 리뷰 반영: R03-1, R08–R11과 작업자 동시성 재점검
+- 재현 테스트(`tests/test_ingestion_recovery.py`)로 모두 실패를 확인한 뒤 고쳤다. PostgreSQL 동시성 사례는 두 연결(스레드)로 실제 잠금 대기를 만든다.
+- R03-1·R08 판별 범위 갱신: `SecurityStore.set_coverage`를 `widen_coverage(document_id, ranges, fence)`로 바꿨다. 같은 트랜잭션에서 보안 상태를 잠그고 작업 차단 토큰을 확인한 뒤(`STALE_WORKER`) 미확인 범위를 **더하기만** 한다. 최초 판별의 미확인 범위는 파서가 아무것도 찾지 못해도 해제하지 않는다. 판별되지 않은 항목·그림 단위에 더해 파서의 `failed_pages`·`unavailable_pages`도 미확인으로 넣는다. 미확인 범위 해제는 실제 판별이 그 범위를 덮는 경로에서만 한다(이 브랜치에는 없음).
+- R09 세대 쓰기 경계: `_preparing`이 세대 임대 행을 먼저 잠그고 그 뒤에 세대 상태를 `FOR UPDATE`로 읽는다. 봉인을 기다린 쓰기는 `GENERATION_NOT_PREPARING`. `DatasetStore`도 같은 경계를 쓴다.
+- R10 D-10: `UploadRequest.collection_id`는 선택값. `upload_collection`이 명시값은 허용 범위 검증(범위 밖 `INVALID_REQUEST`), 생략은 서로 다른 허용 컬렉션이 정확히 하나일 때만 그 컬렉션, 그 외(복수·빈 목록·목록 없음)는 `INVALID_REQUEST`. API `collection_id` 파트도 선택. 기본 컬렉션 설정은 두지 않는다.
+- R11 제어 요청 직렬화: `DocumentStore.lock_for_change`(문서 행 `FOR UPDATE` → 처리 상태 행 `FOR UPDATE`)를 제어 요청 트랜잭션의 처음에 잡고 그 상태로 판정한다. 사용자 요청의 전이는 `transition(..., exact=True)`로, 이미 목표 상태여도 기대 상태가 아니면 `PHASE_MISMATCH`(작업자의 멱등 재시도와 구분). 승인 재개(`on_approved`)도 처리 상태를 잠근 뒤 판정한다.
+- 재점검에서 추가로 고친 것:
+  - 삭제 후 객체 잔존: 객체 저장소에는 차단 토큰이 없으므로 `JobContext.put_object`가 쓰기 뒤에 문서 삭제 여부를 다시 보고, 삭제됐으면 방금 쓴 객체를 지우고 작업을 `cancelled`로 멈춘다(삭제 작업이 이미 키 목록을 지난 경우). 파서 결과의 `progress` 확정이 실패하면 그 시도 전용 키를 지운다.
+  - 임대 갱신: 파서 호출에만 있던 `keep_alive`를 작업자 루프가 모든 처리기에 적용한다(보안 판별의 단위별 모델 호출, 모델 적재 포함). 임대는 프로세스가 멈췄을 때만 만료된다. `extract`는 세대 봉인 전에 작업 임대를 확인한다.
+  - 일시 중단 중 작업 등록: `enqueue`가 처리 상태 행을 `FOR SHARE`로 읽어 진행 중인 일시 중단·재개를 기다린 뒤 `paused`/`queued`를 정한다.
+  - 정리 작업 교착: `claim`의 만료 임대 회수·재시도 대기 해제가 행을 `job_id` 순서로 `FOR UPDATE SKIP LOCKED` 잡는다. 문서 작업 트리를 바꾸는 취소·일시 중단과 잠금 순환을 만들지 않는다.
+- 잠금 순서(PostgreSQL): 문서 행 → 처리 상태 행 → (보안 상태) → 작업 행. 제어 요청은 문서 행 `FOR UPDATE`, 작업자 쓰기는 `FOR SHARE`로 같은 순서를 따른다.
+- 한계: 메모리 저장소는 전역 잠금으로 모든 트랜잭션이 직렬이어서 경합을 드러내지 못한다. 경합 검증은 PostgreSQL 사례가 맡는다. 모델 저장소 쓰기는 작업 차단 토큰이 아니라 세대 임대로 보호된다(작업 임대를 잃은 시도는 봉인 전 확인에서 멈추며, 남은 `preparing` 세대는 게시되지 않는다).
+- 검증: ruff 통과. PostgreSQL 17 포함 1066 통과·1 건너뜀. 동시성 관련 테스트 3회 반복 통과.

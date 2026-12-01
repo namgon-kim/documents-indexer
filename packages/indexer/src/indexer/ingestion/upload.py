@@ -17,7 +17,7 @@ import hashlib
 import shutil
 import tempfile
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import BinaryIO, Literal
 
@@ -57,7 +57,7 @@ class UploadRequest:
     context: RequestContext
     file_name: str
     stream: BinaryIO
-    collection_id: CollectionId
+    collection_id: CollectionId | None = None  # omitted: the single allowed collection (D-10)
     tags: Sequence[str] = ()
     access_tags: Sequence[str] = ()
     model_selection: ModelSelection | None = None
@@ -112,17 +112,31 @@ def _document_policy(request: UploadRequest, operator: DataPolicy | None) -> Dat
         [[part.external_transfer, part.policy_version] for part in parts]))
 
 
+def upload_collection(context: RequestContext, requested: CollectionId | None) -> CollectionId:
+    """D-10: a given collection is used when the requester's scope allows it; an omitted one is the single
+    distinct allowed collection. Anything else (outside the scope, several, none, no list) is `INVALID_REQUEST`;
+    no default collection is assigned."""
+    scope = context.access_scope.collection_ids
+    if requested is not None:
+        if scope is not None and requested not in scope:
+            raise IngestionError(make_error("INVALID_REQUEST", "이 컬렉션에는 업로드할 수 없습니다."))
+        return requested
+    allowed = set(scope or ())
+    if len(allowed) != 1:
+        raise IngestionError(make_error("INVALID_REQUEST", "업로드할 컬렉션을 지정해 주세요."))
+    return allowed.pop()
+
+
 class UploadService:
     def __init__(self, runtime: IngestionRuntime):
         self.runtime = runtime
 
-    def _check_request(self, request: UploadRequest) -> None:
+    def _check_request(self, request: UploadRequest) -> UploadRequest:
+        """The request with its collection settled (D-10), or the refusal."""
         context = request.context
         if not has_permission(context, Permission.DOCUMENT_UPLOAD):
             raise IngestionError(permission_denied_error())
-        scope = context.access_scope.collection_ids
-        if scope is not None and request.collection_id not in scope:
-            raise IngestionError(permission_denied_error())
+        request = replace(request, collection_id=upload_collection(context, request.collection_id))
         if not request.file_name or "/" in request.file_name or "\\" in request.file_name:
             raise IngestionError(make_error("INVALID_REQUEST", "파일 이름이 올바르지 않습니다."))
         try:
@@ -130,6 +144,7 @@ class UploadService:
         except Exception as error:  # the gateway's selection error carries the contract error
             raise IngestionError(getattr(error, "error", make_error("INVALID_REQUEST", "모델 선택이 올바르지 않습니다."))
                                  ) from error
+        return request
 
     def _visible_duplicates(self, context: RequestContext, sha256: str) -> list[DocumentFacts]:
         documents = self.runtime.stores.documents
@@ -152,7 +167,7 @@ class UploadService:
             file_names=",".join(facts.document.file.file_name for facts in visible)))
 
     def register(self, request: UploadRequest) -> UploadResult:
-        self._check_request(request)
+        request = self._check_request(request)
         runtime, stores = self.runtime, self.runtime.stores
         spooled = _spool(request.stream, runtime.settings.max_upload_bytes)
         try:
