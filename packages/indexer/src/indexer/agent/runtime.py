@@ -35,7 +35,7 @@ from indexer.agent import answer as assembly
 from indexer.agent import assist as assist_module
 from indexer.agent.answer_status import decide
 from indexer.agent.binding import label as value_text
-from indexer.agent.binding import words
+from indexer.agent.binding import sequence
 from indexer.agent.check_registry import PlannedGoal, checks_for, strictness
 from indexer.agent.coverage import (
     TABLE_KINDS,
@@ -52,6 +52,7 @@ from indexer.agent.ledger import Ledger
 from indexer.agent.limits import Budget
 from indexer.agent.llm import AgentModelError, ModelCaller
 from indexer.agent.redaction import redact
+from indexer.agent.result_view import full_content
 from indexer.agent.selector import (
     MODEL_RESOLVED,
     Selected,
@@ -86,7 +87,9 @@ from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopRea
 from indexer.contract.tools import ToolCall, ToolName, ToolOutcome
 from indexer.contract.values import Provenance, SourceRange
 from indexer.store.errors import StoreError
+from indexer.store.model.query import dataset_of
 from indexer.tools import Executed, RunScope, ToolExecutor
+from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, accessible, make_evidence
 from indexer.tools.query import UNCONFIRMING_WARNINGS
 
@@ -157,6 +160,9 @@ class RunExecution:
         self.reopened: set[GoalId] = set()
         self.excluded: set[DocumentId] = set(self.ledger.excluded)  # 4.4: kept across a resume
         self.valid: set[EvidenceId] = set()
+        self.withheld: set[EvidenceId] = set()  # failed the pre-provision check before answering (8.5)
+        self.bytes_per_token: float | None = None  # measured on this run's calls (input estimate, 8.2)
+        self.incomplete: set[GoalId] = set()  # goals whose result the answer model got only in part
         self.stale_calls: set[str] = set()  # calls whose input rests on an invalidated premise (7.6)
         self.coverage_sent: dict[str, str] = {}
         self.sources: SourceFacts | None = None
@@ -285,22 +291,35 @@ class RunExecution:
         return options.model_selection if options and options.model_selection else None
 
     def _model_call(self, structured: bool, task: TaskType, documents, system: str, payload: dict):
-        """8.2 at the model-call boundary: one call and the remaining model tokens are reserved before the call
-        starts, and the generation is bounded by those tokens; with no call or token left nothing is called (None).
-        The reservation is settled once with the tokens the provider counted (none for a failed call)."""
+        """8.2 at the model-call boundary. The token limit counts input and output: the input is estimated
+        (`_input_tokens`), the call is refused when it alone uses up the remaining tokens, and the output is capped
+        at what is left (`max_tokens`); the call also waits no longer than the run's remaining time. One call and
+        the remaining tokens are reserved before it starts and settled once with the tokens the provider counted
+        (none for a failed call). None: nothing was called (the limit or the time is used up)."""
         tokens = self.budget.remaining("max_model_tokens")
-        if tokens <= 0 or not self.budget.reserve(max_model_calls=1, max_model_tokens=tokens):
+        output = tokens - self._input_tokens(system, payload)
+        seconds = (self.run.limits.max_wall_time_ms - self._elapsed_ms()) / 1000
+        if output <= 0 or seconds <= 0 or not self.budget.reserve(max_model_calls=1, max_model_tokens=tokens):
             self.limit_hit = True
             return None
         call = self.deps.caller.json if structured else self.deps.caller.text
         try:
             reply = call(task, self.context.data_policy, self._selection(), documents, system, payload,
-                         max_tokens=tokens)
+                         max_tokens=output, timeout=seconds)
         except AgentModelError:
             self.budget.settle({"max_model_tokens": 0}, max_model_calls=1, max_model_tokens=tokens)
             raise
         self.budget.settle({"max_model_tokens": reply.tokens}, max_model_calls=1, max_model_tokens=tokens)
+        if reply.prompt_tokens:
+            measured = self.deps.caller.input_bytes(system, payload) / reply.prompt_tokens
+            self.bytes_per_token = min(self.bytes_per_token or measured, measured)
         return reply
+
+    def _input_tokens(self, system: str, payload: dict) -> int:
+        """The input tokens of a call, from above: its UTF-8 bytes (a token covers at least one byte), or the
+        fewest bytes per token measured on this run's earlier calls when the provider reported them."""
+        size = self.deps.caller.input_bytes(system, payload)
+        return size if not self.bytes_per_token else int(size / max(1.0, self.bytes_per_token)) + 1
 
     def _scope_conditions(self) -> list[Condition]:
         scope = self.request.requested_scope
@@ -411,8 +430,21 @@ class RunExecution:
             documents = set(item.evidence_ref.document_ids)
             for inner in item.evidence_ref.inputs or ():
                 documents |= set(inner.document_ids)
-            if not documents & self.excluded:
+            if not documents & self.excluded and evidence_id not in self.withheld:
                 self.valid.add(evidence_id)
+
+    def _reprovide(self) -> None:
+        """8.5 (2) right before answer assembly: every saved tool result is rebuilt and passes the common
+        pre-provision check (4.9) again with current values (`ToolExecutor.rehydrate`, the same check items as its
+        first provision — for a query the cells it read). Evidence no call provides any more is withheld for the
+        rest of the run; what depends on it is then invalidated by the judgment (7.6)."""
+        self.call_evidence.clear()
+        self.result_content.clear()
+        provided = {evidence_id for action in self.ledger.actions.values()
+                    if action.tool != "internal" and action.tool_call_id
+                    for evidence_id in self._evidence_of_call(action.tool_call_id)}
+        self.withheld |= {evidence_id for evidence_id, item in self.ledger.evidence.items()
+                          if item.tool_call_id and evidence_id not in provided}
 
     def _invalidate(self) -> None:
         """7.6: results over excluded documents and results built on invalid evidence are re-done."""
@@ -516,16 +548,27 @@ class RunExecution:
                 hashes = {item.evidence_ref.content_hash: evidence_id
                           for evidence_id, item in self.ledger.evidence.items()}
                 executed = self.deps.executor.rehydrate(action.tool, action.input, stored, self._scope())
-                self._keep_content(executed)
+                self._keep_content(executed, action.input)
                 found = [hashes[item.evidence.content_hash] for item in executed.items
                          if item.evidence is not None and item.evidence.content_hash in hashes]
             self.call_evidence[call_id] = found
         return self.call_evidence[call_id]
 
-    def _keep_content(self, executed: Executed) -> None:
+    def _keep_content(self, executed: Executed, tool_input: dict) -> None:
+        """The agent's reading of a derived result: the `ModelView` content with every group, bucket and row of the
+        saved output (the view caps them; `result_view`)."""
+        output = executed.result.output if executed.result.tool == ToolName.QUERY else None
         for item in executed.items:
             if item.evidence is not None and item.evidence.kind in ("query_result", "calculation"):
-                self.result_content[item.evidence.content_hash] = item.content
+                names = self._column_names(tool_input) if output and output.get("rows") else {}
+                self.result_content[item.evidence.content_hash] = full_content(item.content, output, names)
+
+    def _column_names(self, tool_input: dict) -> dict[int, str]:
+        plan = query_tool.parse_plan(tool_input)
+        target = plan.target
+        element = self.deps.models.get_element(target.document_id, target.generation, target.element_id)
+        record = self.deps.datasets.get_dataset(dataset_of(element, plan)) if element is not None else None
+        return {column.ordinal: column.name for column in record.dataset.columns} if record else {}
 
     def _content_of(self, evidence_id: EvidenceId) -> dict | None:
         """The content of a `query`/`calculate` result as the executor rebuilds it from the immutable saved tool
@@ -769,11 +812,12 @@ class RunExecution:
         if not check_ids:
             return self._stop(StopReason.NO_EXECUTABLE_ACTION)
         if self.budget.remaining("max_model_calls") < 1 or self.budget.remaining("max_model_tokens") < 1 \
-                or not self.budget.reserve(max_actions=1):
+                or self._over_time() or not self.budget.reserve(max_actions=1):
             self.limit_hit = True
             return self._stop(StopReason.LIMIT_EXHAUSTED)
         plan = assist_module.build(self.ledger, reason, self.request.question, requirements, candidates, open_checks,
-                                   self.valid, self.budget.remaining_limits(), self.deps.settings.view_budget_bytes)
+                                   self.valid, self.budget.remaining_limits(), self.deps.settings.view_budget_bytes,
+                                   self._content_of)
         action_id = self.ledger.new_action_id()
         self.ledger.put_action(Action(
             action_id=action_id, check_ids=check_ids, tool="internal", internal_kind="model_judgment",
@@ -1000,7 +1044,13 @@ class RunExecution:
                 continue
             if scope.published_only and visibility.visible_generation is None:
                 continue
-            if document_id in self.excluded or not accessible(self.context, facts, [document_id]):
+            if document_id in self.excluded:
+                continue
+            if not accessible(self.context, facts, [document_id]):
+                # 4.4: the target set fixed here is the upper bound; a document left out now is excluded for the
+                # rest of the run like one lost later, so a restored one never flows back in
+                self.ledger.excluded.append(document_id)
+                self.excluded.add(document_id)
                 continue
             ranges.append(SourceRange(document_id=document_id))
         action_id = self.ledger.new_action_id()
@@ -1051,7 +1101,7 @@ class RunExecution:
 
     def _apply_to_check(self, check_id: CheckId, executed: Executed, data: dict) -> None:
         result = executed.result
-        self._keep_content(executed)
+        self._keep_content(executed, data)
         check = self.ledger.checks[check_id]
         requirement = self.ledger.requirements[check.requirement_id]
         performed = result.performed
@@ -1117,33 +1167,48 @@ class RunExecution:
 
     def _confirmed_result(self, check_id: CheckId, state: CheckState, outcome: ToolOutcome, tool_input: dict) -> bool:
         """Whether code alone may judge a `query`/`calculate` result as supporting its requirement (structure 7.8,
-        plan A-05/A-08: code settles what it can check, the semantic link goes to the model's judgment):
+        plan A-05/A-08: code settles only what it can match exactly; everything else goes to the model's judgment,
+        8.4):
 
         - execution: the call succeeded and the check completed over its whole target (no continuation left, no
           unconfirming warning, 6.5 · 7.6);
-        - `query`: the plan's filters carry every period and value condition of the goal, and no filter value
-          comes from outside the question, the goal statement and its conditions; any other kind of condition
-          (section, validity, document, other) cannot be compared by code;
-        - `calculate`: every operand taken from the ledger is valid evidence already judged `supports`.
-        Otherwise the result stays unjudged and becomes a candidate for the model's judgment (8.4)."""
+        - `query`: the operation is the one the question or goal asks for (합계 → sum, 평균 → average, ...); the
+          aggregated and grouping columns are named in the question, goal or its conditions; every period/value
+          condition of the goal is an `eq` filter on a column named there with exactly the condition's value, and
+          every filter is such a condition; no join. Any other condition kind (section, validity, document, other)
+          or operator (a `gte` on 등록연도 for "2025년") is not settled by code;
+        - `calculate`: the operation is the goal's planned calculation and every operand taken from the ledger is
+          valid evidence already judged `supports`."""
         if state != CheckState.COMPLETED or outcome != ToolOutcome.OK:
             return False
         check = self.ledger.checks[check_id]
         goal = self.ledger.goals[self.ledger.requirements[check.requirement_id].goal_id]
         if check.check_type == CheckType.CALCULATION:
             operands = self._evidence_in_input(check)
-            return operands <= self.valid and all(self._supporting(evidence_id) for evidence_id in operands)
-        filters = [_fold(value_text(rule.get("value"))) for rule in tool_input.get("filters") or ()
-                   if isinstance(rule, dict) and rule.get("value") is not None]
+            return tool_input.get("operation") in (check.parameters.conditions or ()) and operands <= self.valid \
+                and all(self._supporting(evidence_id) for evidence_id in operands)
+        asked_text = f"{self.request.question} {goal.statement}"
+        asked = sequence(" ".join([asked_text, *(item.value for item in goal.conditions)]))
+        if tool_input.get("join") or tool_input.get("operation") not in _asked_operations(asked_text):
+            return False
+        for key in ("column", "group_by"):
+            if tool_input.get(key) is not None and not _named(tool_input[key], asked):
+                return False
+        filters = [rule for rule in tool_input.get("filters") or () if isinstance(rule, dict)]
+        matched: set[int] = set()
         for condition in goal.conditions:
             if condition.condition_id.startswith(("scope-", "amb")) or condition.condition_id == "pdf-pages" \
                     or condition.kind == "unit":
                 continue  # the scope, ambiguity options and display units are settled elsewhere
-            if condition.kind not in ("period", "value") or not any(_carries(text, condition.value)
-                                                                     for text in filters):
+            if condition.kind not in ("period", "value"):
                 return False
-        known = " ".join([self.request.question, goal.statement, *(item.value for item in goal.conditions)])
-        return all(_carries(known, text) for text in filters)
+            found = [index for index, rule in enumerate(filters) if rule.get("operator") == "eq"
+                     and _named(rule.get("column"), asked) and _same_value(value_text(rule.get("value")),
+                                                                            condition.value)]
+            if not found:
+                return False
+            matched |= set(found)
+        return len(matched) == len(filters)
 
     def _chain_evidence(self, check_id: CheckId) -> bool:
         return any(self._evidence_of_call(call_id) for call_id in self.ledger.checks[check_id].tool_call_ids)
@@ -1182,6 +1247,7 @@ class RunExecution:
         if self.status == RunStatus.RUNNING:
             self._set_status(RunStatus.ANSWERING)
         self.settled = True
+        self._reprovide()
         self._judge_state()  # 8.5 (1)-(3): access again, invalidate, re-judge before assembly
         self._checkpoint()
         self.answer_attempts += 1
@@ -1226,9 +1292,10 @@ class RunExecution:
         evidence_ids = assembly.answer_evidence(self.ledger, self.valid)
         body, claims, numbered = "", [], []
         if evidence_ids:
-            payload, mapping = assembly.prompt_input(self.ledger, self.request.question, evidence_ids,
-                                                     settings.answer_budget_bytes,
-                                                     self.request.answer_options.output_format, self._content_of)
+            payload, mapping, partial = assembly.prompt_input(
+                self.ledger, self.request.question, evidence_ids, settings.answer_budget_bytes,
+                self.request.answer_options.output_format, self._content_of)
+            self.incomplete = assembly.incomplete_goals(self.ledger, partial)
             documents = sorted({doc for evidence_id in mapping.values()
                                 for doc in self.ledger.evidence[evidence_id].evidence_ref.document_ids})
             try:
@@ -1250,7 +1317,7 @@ class RunExecution:
                         draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of)
                 body, claims, numbered = assembly.build_body(draft)
         clarifications = assembly.clarifications(self.ledger, self.valid, self._goal_evidence)
-        status = decide(self.ledger, claims)
+        status = decide(self.ledger, claims, incomplete=self.incomplete)
         if not claims:
             body = assembly.status_body(status, clarifications)
         elif clarifications:
@@ -1280,7 +1347,7 @@ class RunExecution:
             return None
         if checked is answer:
             return answer
-        status = decide(self.ledger, checked.claims)
+        status = decide(self.ledger, checked.claims, incomplete=self.incomplete)
         update = {**checked.to_contract(), "answer_status": status.value}
         if not checked.claims:
             update["body"] = assembly.status_body(status, checked.clarifications)
@@ -1360,13 +1427,31 @@ def _fold(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
 
 
-def _carries(text: str, condition: str) -> bool:
-    """`text` states the condition: every digit group of the condition, or one of its words, appears in it."""
-    text, condition = _fold(text), _fold(condition)
-    digits = re.findall(r"\d+", condition)
+_OPERATIONS = {"count": ("건수", "개수", "몇", "인원수", "횟수"), "sum": ("합계", "합산", "총액", "총합"),
+               "average": ("평균",), "max": ("최대", "최고", "가장 큰", "가장 많", "가장 높"),
+               "min": ("최소", "최저", "가장 작", "가장 적", "가장 낮"), "distribution": ("분포", "구성"),
+               "date_range": ("기간", "시작일", "종료일"), "rows": ("목록", "내역", "나열")}
+
+
+def _asked_operations(text: str) -> set[str]:
+    """The query operations a question or goal statement asks for by its wording."""
+    folded = _fold(text)
+    return {operation for operation, cues in _OPERATIONS.items() if any(cue in folded for cue in cues)}
+
+
+def _named(column: Any, asked: list[str]) -> bool:
+    """A column given by name whose name is a word (or the stem of a word) of the question, goal or conditions."""
+    name = column.get("column_name") if isinstance(column, dict) else None
+    names = sequence(name or "")
+    return bool(names) and all(any(word.startswith(part) for word in asked) for part in names)
+
+
+def _same_value(text: str, condition: str) -> bool:
+    """A filter value states exactly the condition's value (the same digits, or the same words)."""
+    digits = re.findall(r"\d+", _fold(condition))
     if digits:
-        return set(digits) <= set(re.findall(r"\d+", text))
-    return bool(condition) and (condition in text or bool(words(condition) & words(text)))
+        return re.findall(r"\d+", _fold(text)) == digits
+    return bool(sequence(text)) and sequence(text) == sequence(condition)
 
 
 def _documents_named(value: Any) -> set[DocumentId]:

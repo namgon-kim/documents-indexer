@@ -3,20 +3,25 @@
 "Required goals" are the required top-level goals and their required sub-goals; an answer claim is required only
 for the top-level goals (exploration sub-goals count by their verdict).
 """
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from indexer.agent.ledger import Ledger
 from indexer.contract.agent import GoalType, GoalVerdict
 from indexer.contract.answer import AnswerStatus, Claim, ClaimSupport
+from indexer.contract.common import GoalId
 
 
-def decide(ledger: Ledger, claims: Sequence[Claim], *, out_of_scope_request: bool = False) -> AnswerStatus:
+def decide(ledger: Ledger, claims: Sequence[Claim], *, out_of_scope_request: bool = False,
+           incomplete: Collection[GoalId] = ()) -> AnswerStatus:
+    """`incomplete`: top-level goals whose result the answer model got only in part (`answer.incomplete_goals`);
+    they cannot be `answered`."""
     required = ledger.required_goals()
     top = [goal for goal in required if goal.parent_goal_id is None]
     supported = [claim for claim in claims if claim.support == ClaimSupport.SUPPORTED]
     if out_of_scope_request or (top and all(goal.goal_type == GoalType.OUT_OF_SCOPE for goal in top)):
         return AnswerStatus.OUT_OF_SCOPE
-    if required and all(goal.verdict == GoalVerdict.SATISFIED for goal in required) and all(
+    if required and not set(incomplete) & {goal.goal_id for goal in top} and all(
+            goal.verdict == GoalVerdict.SATISFIED for goal in required) and all(
             any(claim.goal_id == goal.goal_id for claim in supported) for goal in top) and all(
             claim.support == ClaimSupport.SUPPORTED for claim in claims
             if any(claim.goal_id == goal.goal_id for goal in required)):

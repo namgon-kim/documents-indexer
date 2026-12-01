@@ -357,11 +357,11 @@ def test_r13_a_resumed_action_uses_the_recomputed_result(world):
 
 
 def test_r14_model_calls_stop_when_the_token_limit_is_used_and_are_bounded_by_it(request):
-    limits = default_limits().model_copy(update={"max_model_tokens": 25})
+    limits = default_limits().model_copy(update={"max_model_tokens": 50_000, "max_wall_time_ms": 5_000})
     world = agent_world(request, "memory", settings=AgentSettings(limits=limits))
     publish(world, BUDGET)
     world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
-    bodies = []
+    bodies, timeouts = [], []
     handler = world.models.http.handlers["/chat/completions"]
 
     def record(http_request):
@@ -369,16 +369,233 @@ def test_r14_model_calls_stop_when_the_token_limit_is_used_and_are_bounded_by_it
         return handler(http_request)
 
     world.models.http.handlers["/chat/completions"] = record
-    run = ask(world, "교육혁신 사업 예산은?")
-    assert [body.get("max_tokens") for body in bodies] == [25, 15, 5]
-    used = world.agent.runs.get_run(run.run_id).usage.used.max_model_tokens
-    assert used == 30 and len(bodies) == 3
-    assert run.stop_reason.value in ("goals_resolved", "limit_exhausted")
+    caller = world.agent.deps.caller
+    for name in ("json", "text"):
+        original = getattr(caller, name)
 
-    exhausted = default_limits().model_copy(update={"max_model_tokens": 10})
-    world = agent_world(request, "memory", settings=AgentSettings(limits=exhausted))
+        def spy(*args, _original=original, **kwargs):
+            timeouts.append(kwargs.get("timeout"))
+            return _original(*args, **kwargs)
+
+        setattr(caller, name, spy)
+    run = ask(world, "교육혁신 사업 예산은?")
+    used = 0
+    for body in bodies:  # the output cap leaves room for the input: input bytes bound its tokens from above
+        prompt = len(json.dumps(body["messages"], ensure_ascii=False).encode("utf-8"))
+        assert 0 < body["max_tokens"] <= 50_000 - used - prompt
+        used += 10
+    assert world.agent.runs.get_run(run.run_id).usage.used.max_model_tokens == used <= 50_000
+    assert timeouts and all(timeout is not None and timeout <= 5.0 for timeout in timeouts)
+
+    small = default_limits().model_copy(update={"max_model_tokens": 300})  # the analysis input alone exceeds it
+    world = agent_world(request, "memory", settings=AgentSettings(limits=small))
     publish(world, BUDGET)
     world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
     run = ask(world, "교육혁신 사업 예산은?")
-    assert world.llm.kinds() == ["goal_analysis"]  # nothing is called once the tokens are used
-    assert run.stop_reason.value == "limit_exhausted"
+    assert world.llm.kinds() == [] and run.status.value == "failed"
+
+
+# --- round 2 ------------------------------------------------------------------------------------------------
+
+
+def many_groups_xlsx(count: int) -> bytes:
+    import io
+
+    from openpyxl import Workbook
+    from openpyxl.worksheet.table import Table
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "예산"
+    sheet.append(["부서", "금액(원)"])
+    for index in range(count):
+        sheet.append([f"부서{index + 1:02d}팀", (index + 1) * 10])
+    sheet.add_table(Table(displayName="Budget", ref=f"A1:B{count + 1}"))
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("budget", [48_000, 2_500])
+def test_r03_1_the_answer_model_gets_every_group_or_a_truncation_record(request, budget):
+    world = agent_world(request, "memory", settings=AgentSettings(answer_budget_bytes=budget))
+    world.upload(many_groups_xlsx(30), name="groups.xlsx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("부서별 금액 합계", "aggregation", terms="예산 금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "irrelevant"
+    world.llm.proposals = proposals(group_by={"column_name": "부서"})
+    seen = []
+
+    def answer(user):
+        seen.append(user)
+        [item] = [item for item in user["evidence"] if item["kind"] == "query_result"]
+        groups = item["result"]["groups"]
+        return "\n".join(f"{group['key']['raw']}의 금액 합계는 {group['value']['value']}원이다.[{item['n']}]"
+                         for group in groups)
+
+    world.llm.answer = answer
+    run = ask(world, "부서별 예산 금액 합계는?")
+    [item] = [item for item in seen[0]["evidence"] if item["kind"] == "query_result"]
+    shown = len(item["result"]["groups"])
+    status = stored_answer(world, run.run_id)["answer_status"]
+    if budget == 48_000:
+        assert shown == 30 and "truncated" not in item and status == "answered"
+    else:
+        assert shown < 30 and item["truncated"] == {"groups": {"shown": shown, "total": 30}}
+        assert status != "answered"  # the model did not see the whole result
+
+
+def test_r04_1_one_normalized_quantity_per_value():
+    ledger = Ledger.empty("r1", "s1")
+    goal_ = ledger.add_goal(parent=None, goal_type=GoalType.LOOKUP, required=True, statement="질문", conditions=[],
+                            depends_on=[], change="registered")
+    requirement = ledger.add_requirement(goal_.goal_id, "질문", "standard")
+    mapping = {}
+    for number, (text, value) in enumerate([
+            ("가 사업 비율 12.5%", {"raw": "12.5%", "value": "0.125", "value_type": "percent"}),
+            ("나 사업 예산 100", {"raw": "100", "value": "100", "value_type": "integer", "unit": "원",
+                                "scale": "1000", "unit_state": "confirmed"})], 1):
+        ref = make_evidence(kind="element", document_ids=[f"d{number}"], snapshot_id="s1", element_ref={
+            "document_id": f"d{number}", "generation": 1, "element_id": f"el_{number}", "element_type": "table"},
+            source_locations=[{"document_id": f"d{number}", "source_unit_id": "u1", "unit_kind": "page",
+                               "page_number": 1}], excerpt=text, values=[value],
+            provenance={"origin": "source", "confidence": None}, quality_status="accepted")
+        item, _ = ledger.add_evidence(ref, "T1")
+        ledger.assess(item.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "model")
+        mapping[number] = item.evidence_id
+    assert supports(ledger, mapping, "가 사업 비율 0.125%[1]\n가 사업 비율 12.5%[1]\n나 사업 예산 100원[2]\n"
+                                     "나 사업 예산 100,000원[2]") == [
+        ClaimSupport.UNSUPPORTED, ClaimSupport.SUPPORTED, ClaimSupport.UNSUPPORTED, ClaimSupport.SUPPORTED]
+
+
+def test_r04_2_a_claim_is_never_supported_by_word_overlap_alone():
+    for evidence, wrong, right in [("가 사업은 승인됐다.", "가 사업은 승인 여부를 검토했다.", "가 사업은 승인됐다."),
+                                   ("규정 변경이 완료되었다.", "규정 변경을 신청했다.", "규정 변경이 완료되었다."),
+                                   ("새 제도를 시행했다.", "새 제도 시행을 계획했다.", "새 제도를 시행했다."),
+                                   ("매출은 100억원 증가했다.", "매출은 100억원 감소했다.", "매출은 100억원 증가했다.")]:
+        ledger, mapping = judged(evidence)
+        assert supports(ledger, mapping, f"{wrong}[1]\n{right}[1]") == [
+            ClaimSupport.UNVERIFIABLE, ClaimSupport.SUPPORTED], evidence
+
+
+def test_r05_1_code_confirms_only_equality_conditions_on_a_named_column_and_the_asked_operation(world):
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    world.llm.stance = lambda requirement, text: "irrelevant"
+    conditions = [{"kind": "period", "value": "2026년", "origin": "user_explicit"}]
+    world.llm.analysis = {"goals": [goal("2026년 금액 합계", "aggregation", terms="예산 금액", structured=True,
+                                         conditions=conditions)]}
+    world.llm.proposals = proposals(filters=[{"column": {"column_name": "일자"}, "operator": "gte", "value": {
+        "raw": "2026-01-01", "value": "2026-01-01", "value_type": "date"}, "blanks": "exclude"}])
+    run = ask(world, "2026년 예산 금액 합계는?")
+    result = next(item for item in ledger(world, run.run_id)["evidence"]
+                  if item["evidence_ref"]["kind"] == "query_result")
+    assert [entry["judged_by"] for entry in result["assessments"]] in ([], ["model"])
+
+    conditions = [{"kind": "value", "value": "개발", "origin": "user_explicit"}]
+    world.llm.analysis = {"goals": [goal("개발 부서 금액 합계", "aggregation", terms="예산 금액", structured=True,
+                                         conditions=conditions)]}
+    world.llm.proposals = proposals(operation="average", filters=[{"column": {"column_name": "부서"}, "operator": "eq",
+                                    "value": {"raw": "개발", "value": "개발", "value_type": "text"},
+                                    "blanks": "exclude"}])
+    run = ask(world, "개발 부서 예산 금액 합계는?")
+    result = next(item for item in ledger(world, run.run_id)["evidence"]
+                  if item["evidence_ref"]["kind"] == "query_result")
+    assert [entry["judged_by"] for entry in result["assessments"]] in ([], ["model"])  # average ≠ 합계
+
+
+def test_r06_1_a_document_inaccessible_at_scope_resolution_stays_out_when_restored(world):
+    keep = publish(world, BUDGET)
+    late = publish(world, BUDGET, "두 번째 사본입니다.", name="b.docx", allow_duplicate=True)
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
+    hidden: set = set()
+    hide(world, hidden)
+    executor = world.agent.deps.executor
+    execute = executor.execute
+
+    def restore_then_execute(call, scope, token, **kwargs):
+        hidden.clear()  # access is back before the first search
+        return execute(call, scope, token, **kwargs)
+
+    executor.execute = restore_then_execute
+    run = world.agent.create_run(context(), "교육혁신 사업 예산은?")  # the snapshot still holds both
+    hidden.add(late)  # access is lost before the target set is resolved
+    run = world.agent.execute(run.run_id, "test-runtime")
+    data = ledger(world, run.run_id)
+    assert data["excluded_document_ids"] == [late]
+    assert late not in json.dumps(stored_answer(world, run.run_id)) and keep in json.dumps(data)
+
+
+def test_r12_1_re_exposure_checks_the_cells_the_query_read(world):
+    from indexer.contract.source_units import EvidenceKind
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "irrelevant"
+    world.llm.proposals = proposals()
+    world.llm.answer = lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
+                                              if item["kind"] == "query_result")
+    run = ask(world, "예산 금액 합계는?")
+    security = world.agent.security
+    original = security.ensure_assessed
+    seen = []
+
+    def withhold_cells(document_id, items, trigger, context_, **kwargs):
+        seen.extend(items)
+        check = original(document_id, items, trigger, context_, **kwargs)
+        statuses = tuple("withheld" if item.evidence_kind == EvidenceKind.TABLE_VALUE else status
+                         for item, status in zip(items, check.statuses, strict=True))
+        return dataclasses.replace(check, statuses=statuses)
+
+    security.ensure_assessed = withhold_cells
+    assert world.agent.view(context(), run.run_id)["answer"] is None  # the cells read can no longer be provided
+    assert any(item.evidence_kind == EvidenceKind.TABLE_VALUE for item in seen)
+
+
+def test_r19_an_aggregation_is_satisfied_only_by_its_query_result(world):
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("금액 평균", "aggregation", terms="예산 금액", structured=True)]}
+    # The model judges the table found by search as supporting; the query result (sum, not the asked average)
+    # is not confirmed by code and judged irrelevant.
+    world.llm.stance = lambda requirement, text: "irrelevant" if "matched" in text else "supports"
+    world.llm.proposals = proposals()
+    run = ask(world, "예산 금액 평균은?")
+    data = ledger(world, run.run_id)
+    assert data["requirements"][0]["status"] != "satisfied" and data["goals"][0]["verdict"] != "satisfied"
+
+
+def test_r12_1_the_first_run_checks_its_evidence_again_right_before_answering(world):
+    from indexer.contract.source_units import EvidenceKind
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "irrelevant"
+    world.llm.proposals = proposals()
+    world.llm.answer = lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
+                                              if item["kind"] == "query_result")
+    security = world.agent.deps.executor.security
+    original = security.ensure_assessed
+    state = {"withhold": False}
+
+    def withhold_cells(document_id, items, trigger, context_, **kwargs):
+        check = original(document_id, items, trigger, context_, **kwargs)
+        if not state["withhold"]:
+            return check
+        return dataclasses.replace(check, statuses=tuple(
+            "withheld" if item.evidence_kind == EvidenceKind.TABLE_VALUE else status
+            for item, status in zip(items, check.statuses, strict=True)))
+
+    security.ensure_assessed = withhold_cells
+    executor = world.agent.deps.executor
+    execute = executor.execute
+
+    def withhold_after_query(call, scope, token, **kwargs):
+        executed = execute(call, scope, token, **kwargs)
+        if call.tool.value == "query":
+            state["withhold"] = True  # the cells read can no longer be provided once the result is in
+        return executed
+
+    executor.execute = withhold_after_query
+    run = ask(world, "예산 금액 합계는?")
+    answer = stored_answer(world, run.run_id)
+    assert answer["answer_status"] != "answered" and not answer["claims"]

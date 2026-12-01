@@ -8,8 +8,8 @@ fact stays outside `body_spans` — only formatting does. Each claim is verified
 - every quantity written in the claim is bound to the cited evidence with its unit and target (`binding`): a
   number that no cited evidence holds — a computed value without a `query` or `calculate` result — is
   `unsupported` (9.4: derived values come only from those results, `derived_from`), and so is a value the claim
-  attaches to another target than the one the evidence binds it to; a target or negation the code cannot settle
-  is `unverifiable`. `query`/`calculate` results are read from their immutable tool result (group keys, bucket
+  attaches to another target than the one the evidence binds it to; a target, negation or wording the code
+  cannot settle is `unverifiable` — shared words alone never make a claim supported (`binding.worded`). `query`/`calculate` results are read from their immutable tool result (group keys, bucket
   labels, rows), not only from the bare values;
 - the cited evidence must have been judged for a requirement (`supports`/`refutes` by the model's candidate
   judgment, or by code for query and calculation results): evidence judged `irrelevant` or never judged →
@@ -29,7 +29,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from indexer.agent.binding import bind, evidence_statements, quantities
+from indexer.agent.binding import bind, evidence_statements, quantities, worded
 from indexer.agent.citation_text import (
     CITATION,
     Unit,
@@ -119,6 +119,14 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         return base
     if binding.support is not None:
         base.support, base.reason = binding.support, binding.reason
+        return base
+    judged_for = [ledger.requirements[requirement_id] for requirement_id in deciding]
+    context = [text for requirement in judged_for for text in (
+        requirement.statement, ledger.goals[requirement.goal_id].statement,
+        *(condition.value for condition in ledger.goals[requirement.goal_id].conditions))]
+    if not worded(unit.text, [(ref, content(evidence_id)) for evidence_id, ref in zip(evidence_ids, refs, strict=True)],
+                  context):
+        base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the claim's wording is not in the cited evidence"
         return base
     base.support = ClaimSupport.SUPPORTED
     return base

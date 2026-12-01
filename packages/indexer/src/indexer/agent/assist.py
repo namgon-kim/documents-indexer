@@ -19,7 +19,9 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from indexer.agent.claims import Content
 from indexer.agent.ledger import Ledger
+from indexer.agent.result_view import fit, size
 from indexer.contract.agent import (
     AssistJudgment,
     AssistRequest,
@@ -77,26 +79,46 @@ class AssistPlan:
     open_checks: list[CheckId] = field(default_factory=list)
 
 
-def _evidence_view(ledger: Ledger, evidence_id: EvidenceId) -> dict[str, Any]:
+TEXT_CHARS = 1500
+VALUES = 20
+RESULT_BYTES = 8000  # one derived result's content within a candidate view
+
+
+def _evidence_view(ledger: Ledger, evidence_id: EvidenceId, content: Content = lambda evidence_id: None
+                   ) -> dict[str, Any]:
+    """What the model sees of one evidence item; a part left out is recorded in `truncated` (6.2), and a
+    `query`/`calculate` result carries its full saved content as far as it fits (`result_view`)."""
     ref = ledger.evidence[evidence_id].evidence_ref
-    view: dict[str, Any] = {"evidence_id": evidence_id, "kind": ref.kind, "text": (ref.excerpt or "")[:1500],
+    view: dict[str, Any] = {"evidence_id": evidence_id, "kind": ref.kind, "text": (ref.excerpt or "")[:TEXT_CHARS],
                             "quality": ref.quality_status.value}
+    cut: dict[str, Any] = {}
+    if len(ref.excerpt or "") > TEXT_CHARS:
+        cut["text"] = {"shown": TEXT_CHARS, "total": len(ref.excerpt)}
     if ref.element_ref is not None:
         view["element_ref"] = ref.element_ref.to_contract()
     if ref.values:
         view["values"] = [{"index": index, "raw": value.raw, "value": str(value.value), "unit": value.unit,
-                           "unit_state": value.unit_state} for index, value in enumerate(ref.values[:20])]
+                           "scale": str(value.scale) if value.scale is not None else None,
+                           "unit_state": value.unit_state} for index, value in enumerate(ref.values[:VALUES])]
+        if len(ref.values) > VALUES:
+            cut["values"] = {"shown": VALUES, "total": len(ref.values)}
+    if cut:
+        view["truncated"] = cut
+    result = content(evidence_id) if ref.kind in ("query_result", "calculation") else None
+    if result:
+        fitted = fit({**view, "result": result}, size(view) + RESULT_BYTES)
+        view = fitted if fitted is not None else {**view, "truncated": {**cut, "result": "omitted"}}
     return view
 
 
 def build(ledger: Ledger, reason: str, question: str, requirement_ids: list[RequirementId],
           candidates: dict[EvidenceId, list[RequirementId]], open_checks: list[CheckId], valid: set[EvidenceId],
-          remaining: ExecutionLimits, budget: int) -> AssistPlan:
+          remaining: ExecutionLimits, budget: int, content: Content = lambda evidence_id: None) -> AssistPlan:
     goal_ids = list(dict.fromkeys(ledger.requirements[item].goal_id for item in requirement_ids))
     views, used = [], 0
     shown: dict[EvidenceId, list[RequirementId]] = {}
     for evidence_id, requirements in candidates.items():
-        view = {**_evidence_view(ledger, evidence_id), "judge_for": requirements}
+        view = {**_evidence_view(ledger, evidence_id, content), "judge_for": requirements}
         size = len(str(view).encode("utf-8"))
         if used + size > budget:
             break
@@ -104,7 +126,7 @@ def build(ledger: Ledger, reason: str, question: str, requirement_ids: list[Requ
         views.append(view)
         shown[evidence_id] = requirements
     related = [evidence_id for evidence_id in valid if evidence_id not in shown][:30]
-    known = [_evidence_view(ledger, evidence_id) for evidence_id in related]
+    known = [_evidence_view(ledger, evidence_id, content) for evidence_id in related]
     checks = [{"check_id": check_id, "requirement_id": ledger.checks[check_id].requirement_id,
                "check_type": ledger.checks[check_id].check_type.value} for check_id in open_checks]
     allowed = sorted({tool for tool, methods in METHODS.items()

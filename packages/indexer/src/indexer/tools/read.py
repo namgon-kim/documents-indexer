@@ -43,6 +43,7 @@ from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
     EXCERPT_CHARS,
     NO_MORE,
+    Input,
     Item,
     RunScope,
     ToolFailure,
@@ -171,8 +172,10 @@ def _honors(element: Element, within: ElementRange | None) -> bool:
 
 
 def _scope_targets(models: ModelStore, publication: PublicationStore, scope: RunScope,
-                   ranges: list[ElementRef | SourceRange]) -> tuple[list[_Target], set[int], set[int]]:
-    """The elements to scan, the scope entries the scan cannot honor and those it reads only in part."""
+                   ranges: list[ElementRef | SourceRange], lost: set[int] | None = None
+                   ) -> tuple[list[_Target], set[int], set[int]]:
+    """The elements to scan, the scope entries the scan cannot honor and those it reads only in part. With `lost`
+    (a saved scan rebuilt later), an entry whose elements no longer exist is collected there instead of failing."""
     targets: dict[str, _Target] = {}
     unhonored, partial = set(), set()
     count = 0
@@ -183,46 +186,57 @@ def _scope_targets(models: ModelStore, publication: PublicationStore, scope: Run
                               within.to_contract() if within is not None else None])
         targets.setdefault(key, _Target(element, within)).entries.add(index)
         count += 1
+        scope.check_deadline()
         if count > MAX_SCAN_ELEMENTS:
             raise fail("QUERY_LIMIT", "the scan range is larger than the scan limit")
 
     for index, item in enumerate(ranges):
-        if isinstance(item, ElementRef):
-            _visible(publication, scope, item)
-            element = _element(models, item)
-            if _honors(element, item.range):
-                add(index, element, item.range)
-            else:
-                unhonored.add(index)
-            continue
-        generation = publication.visible_generation(scope.snapshot_id, item.document_id)
-        if generation is None:
-            raise fail("DOCUMENT_NOT_FOUND", "문서를 찾을 수 없습니다.")
-        locations = item.source_locations or []
-        if any(getattr(location, name) is not None for location in locations for name in _NARROW):
-            unhonored.add(index)
-            continue
-        units = set(item.source_unit_ids or ()) | {location.source_unit_id for location in locations}
-        regions = set(item.region_ids or ())
-        cursor = None
-        while True:
-            page = models.list_elements(item.document_id, generation, cursor=cursor, limit=1000)
-            for element in page.items:
-                if regions and not regions & set(element.region_ids):
-                    continue
-                if units:
-                    inside = [location.source_unit_id in units for location in element.source_locations]
-                    if not any(inside):
-                        continue
-                    if not all(inside):  # the element reaches outside the requested units
-                        partial.add(index)
-                        continue
-                add(index, element, None)
-            if not page.continuation.has_more:
-                break
-            cursor = page.continuation.next_cursor
+        try:
+            _scope_entry(models, publication, scope, index, item, add, unhonored, partial)
+        except ToolFailure as failure:
+            if lost is None or failure.error.code not in ("EVIDENCE_NOT_FOUND", "DOCUMENT_NOT_FOUND"):
+                raise
+            lost.add(index)
     ordered = sorted(targets.values(), key=lambda target: (target.element.document_id, target.element.element_id))
     return ordered, unhonored, partial
+
+
+def _scope_entry(models: ModelStore, publication: PublicationStore, scope: RunScope, index: int,
+                 item: ElementRef | SourceRange, add, unhonored: set[int], partial: set[int]) -> None:
+    if isinstance(item, ElementRef):
+        _visible(publication, scope, item)
+        element = _element(models, item)
+        if _honors(element, item.range):
+            add(index, element, item.range)
+        else:
+            unhonored.add(index)
+        return
+    generation = publication.visible_generation(scope.snapshot_id, item.document_id)
+    if generation is None:
+        raise fail("DOCUMENT_NOT_FOUND", "문서를 찾을 수 없습니다.")
+    locations = item.source_locations or []
+    if any(getattr(location, name) is not None for location in locations for name in _NARROW):
+        unhonored.add(index)
+        return
+    units = set(item.source_unit_ids or ()) | {location.source_unit_id for location in locations}
+    regions = set(item.region_ids or ())
+    cursor = None
+    while True:
+        page = models.list_elements(item.document_id, generation, cursor=cursor, limit=1000)
+        for element in page.items:
+            if regions and not regions & set(element.region_ids):
+                continue
+            if units:
+                inside = [location.source_unit_id in units for location in element.source_locations]
+                if not any(inside):
+                    continue
+                if not all(inside):  # the element reaches outside the requested units
+                    partial.add(index)
+                    continue
+            add(index, element, None)
+        if not page.continuation.has_more:
+            return
+        cursor = page.continuation.next_cursor
 
 
 def _rows(datasets: DatasetStore, dataset_id: str) -> list:
@@ -245,7 +259,7 @@ def _dataset(datasets: DatasetStore, element: Element):
     return record.dataset
 
 
-def _exact(datasets: DatasetStore, target: _Target, condition: ExactMatchCondition
+def _exact(datasets: DatasetStore, scope: RunScope, target: _Target, condition: ExactMatchCondition
            ) -> tuple[str | None, list[AssessmentItem]]:
     """The condition's occurrences inside the target's range (search rule 5.4) on the element's source content:
     a dataset table's header cells and rows, a grid table's cells, otherwise the (spanned) text."""
@@ -255,7 +269,8 @@ def _exact(datasets: DatasetStore, target: _Target, condition: ExactMatchConditi
         found = [item for item in dataset_occurrences(element, dataset, _rows(datasets, dataset.dataset_id),
                                                       [condition])
                  if covers(within, item.element_range.cell_range.start_row, item.element_range.cell_range.start_col)]
-        cells = dataset_cells(element, dataset, datasets, [element_ref(element).model_copy(update={"range": within})])
+        cells = dataset_cells(element, dataset, datasets, [element_ref(element).model_copy(update={"range": within})],
+                              scope.check_deadline)
         assess = [assessment_item(element), cells_item(element, dataset, cells)]
         return (element.text[:EXCERPT_CHARS] if found else None), assess
     if _cell_based(element):  # a grid table: its cells
@@ -293,11 +308,11 @@ def _value(datasets: DatasetStore, scope: RunScope, target: _Target, condition: 
             and ref.range.cell_range.start_col <= within.cell_range.end_col
             for ref in result.checked_ranges if ref.range is not None and ref.range.kind == "cell_range"):
         raise _NotInRange
-    checked = {key: value for key, value in dataset_cells(element, dataset, datasets,
-                                                          list(result.checked_ranges)).items()
+    checked = {key: value for key, value in dataset_cells(element, dataset, datasets, list(result.checked_ranges),
+                                                          scope.check_deadline).items()
                if covers(within, *key)}
-    matched = {key: value for key, value in dataset_cells(element, dataset, datasets,
-                                                          list(result.source_ranges)).items()
+    matched = {key: value for key, value in dataset_cells(element, dataset, datasets, list(result.source_ranges),
+                                                          scope.check_deadline).items()
                if key in checked}
     assess = [assessment_item(element), cells_item(element, dataset, checked)]
     if not matched:
@@ -310,8 +325,34 @@ def _value(datasets: DatasetStore, scope: RunScope, target: _Target, condition: 
 def _evaluate(datasets: DatasetStore, scope: RunScope, target: _Target,
               condition: ExactMatchCondition | ValueCondition) -> tuple[str | None, list[AssessmentItem]]:
     if isinstance(condition, ExactMatchCondition):
-        return _exact(datasets, target, condition)
+        return _exact(datasets, scope, target, condition)
     return _value(datasets, scope, target, condition)
+
+
+def _scan(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+          request: ReadInput, lost: set[int] | None = None):
+    """Every target × condition evaluated once: the matches, the whole checked input (one `Input` per target
+    with the check items of everything the scan read there, matched or not) and the entries left unprocessed."""
+    targets, unhonored, partial = _scope_targets(models, publication, scope, list(request.scan_scope), lost)
+    given: list[CheckedRange] = list(request.scan_scope)
+    matches: list[tuple[ElementRef, int, str, Element, list[AssessmentItem]]] = []
+    inputs: list[Input] = []
+    for target in targets:
+        scope.check_deadline()
+        read: dict[str, AssessmentItem] = {}
+        for index, condition in enumerate(request.scan_conditions):
+            try:
+                excerpt, assess = _evaluate(datasets, scope, target, condition)
+            except _NotInRange:
+                unhonored |= target.entries
+                continue
+            read.update((item.content_hash, item) for item in assess)
+            if excerpt is not None:
+                ref = element_ref(target.element).model_copy(update={"range": target.within})
+                matches.append((ref, index, excerpt, target.element, assess))
+        inputs.append(Input([given[index] for index in sorted(target.entries)], list(read.values()),
+                            target.element.generation))
+    return matches, inputs, unhonored, partial
 
 
 def read_scan(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
@@ -319,24 +360,13 @@ def read_scan(models: ModelStore, datasets: DatasetStore, publication: Publicati
     for condition in request.scan_conditions:
         if isinstance(condition, ExactMatchCondition) and condition.expansion_values:
             raise fail("TOOL_INPUT_INVALID", "scan conditions are code-comparable values only")
-    targets, unhonored, partial = _scope_targets(models, publication, scope, list(request.scan_scope))
     binding = canonical_hash({"operation": READ_SCAN, "snapshot": scope.snapshot_id,
                               "input": request.model_dump(mode="json", exclude={"cursor"})})
     try:
         start = int(decode_cursor(request.cursor, binding) or 0)
     except StoreError as error:
         raise fail("CURSOR_INVALID", "cursor was issued for other conditions") from error
-    matches: list[tuple[ElementRef, int, str, Element, list[AssessmentItem]]] = []
-    for target in targets:
-        for index, condition in enumerate(request.scan_conditions):
-            try:
-                excerpt, assess = _evaluate(datasets, scope, target, condition)
-            except _NotInRange:
-                unhonored |= target.entries
-                continue
-            if excerpt is not None:
-                ref = element_ref(target.element).model_copy(update={"range": target.within})
-                matches.append((ref, index, excerpt, target.element, assess))
+    matches, inputs, unhonored, partial = _scan(models, datasets, publication, scope, request)
     given: list[CheckedRange] = list(request.scan_scope)
     left = unhonored | partial
     if len(unhonored) == len(given):
@@ -355,10 +385,10 @@ def read_scan(models: ModelStore, datasets: DatasetStore, publication: Publicati
                            unprocessed=[item for i, item in enumerate(given) if i in left],
                            continuation=continuation, exhaustive=not has_more and not left)
     if left:
-        return ToolRun(ToolOutcome.PARTIAL, scope_done, output, items)
+        return ToolRun(ToolOutcome.PARTIAL, scope_done, output, items, inputs=inputs)
     if not matches:
-        return ToolRun(ToolOutcome.EMPTY, scope_done, output, [])
-    return ToolRun(ToolOutcome.OK, scope_done, output, items)
+        return ToolRun(ToolOutcome.EMPTY, scope_done, output, [], inputs=inputs)
+    return ToolRun(ToolOutcome.OK, scope_done, output, items, inputs=inputs)
 
 
 def _scan_item(scope: RunScope, element: Element, index: int, excerpt: str, assess: list[AssessmentItem]) -> Item:
@@ -380,6 +410,15 @@ def scan_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, requ
             match.matched_condition])
         items.append(_scan_item(scope, element, match.matched_condition, match.excerpt, assess))
     return items
+
+
+def scan_inputs(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+                request: ReadInput) -> tuple[list[Input], list[CheckedRange]]:
+    """The checked input of a saved scan, rebuilt with the first run's rule (`_scan`), and the scope entries that
+    can no longer be rebuilt (their elements or documents are gone)."""
+    lost: set[int] = set()
+    _, inputs, _, _ = _scan(models, datasets, publication, scope, request, lost)
+    return inputs, [item for index, item in enumerate(request.scan_scope) if index in lost]
 
 
 def run_read(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,

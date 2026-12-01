@@ -45,6 +45,7 @@ from indexer.contract.runs import (
 from indexer.contract.values import EvidenceRef
 from indexer.search.service import SearchError, assessment_item
 from indexer.store.errors import STORE_CODES, StoreError
+from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, accessible
 
 LOG = logging.getLogger(__name__)
@@ -210,15 +211,40 @@ class AgentService:
         return lambda documents: accessible(context, facts, documents)
 
     def _alive(self, context: RequestContext):
-        """9.5 rule 1 for one evidence reference: its stored element still exists and passes the common
-        pre-provision check (4.9, reusing the recorded assessments) with the new request's context; a derived
-        `query`/`calculate` result passes only when every input it was computed from does (9.4: a result is never
-        independent of the content it depends on)."""
+        """9.5 rule 1 for one evidence reference with the new request's context (4.9 common pre-provision check,
+        reusing the recorded assessments):
+        - a `query` result: the check items the first run checked — the target element and the cells the plan
+          read — rebuilt from the run's immutable plan and saved output (`query_check_items`), never the target
+          element's summary alone; a result whose table or dataset is gone fails;
+        - an element: it still exists and passes (a range of it is checked as the whole element, a superset);
+        - a `calculate` result: every input it was computed from passes (9.4: never independent of its inputs)."""
         def alive(ref: EvidenceRef) -> bool:
+            if ref.kind == "query_result":
+                return self._query_provisionable(context, ref)
             if ref.element_ref is not None and not self._element_provisionable(context, ref.element_ref):
                 return False
             return all(alive(inner) for inner in ref.inputs or ())
         return alive
+
+    def _query_provisionable(self, context: RequestContext, ref: EvidenceRef) -> bool:
+        ledger = self.runs.get_ledger(ref.run_id) or {}
+        action = next((item for item in ledger.get("actions", []) if item.get("tool_call_id") == ref.tool_call_id
+                       and item.get("tool") == "query"), None)
+        stored = self.runs.get_tool_result(ref.run_id, ref.tool_call_id) if action else None
+        if stored is None or not stored.get("output"):
+            return False
+        plan = query_tool.parse_plan(action["input"])
+        items = query_tool.query_check_items(self.deps.models, self.deps.datasets, plan, stored["output"])
+        if items is None:
+            return False
+        if self.security is None:
+            return True
+        by_document: dict[str, list] = {}
+        for item in items:
+            by_document.setdefault(item.source_range.document_id, []).append(item)
+        return all(status == "provisionable" for document_id, found in by_document.items()
+                   for status in self.security.ensure_assessed(document_id, found, "direct_read", context,
+                                                               generation=plan.target.generation).statuses)
 
     def _element_provisionable(self, context: RequestContext, ref) -> bool:
         element = self.deps.models.get_element(ref.document_id, ref.generation, ref.element_id)

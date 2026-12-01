@@ -18,7 +18,7 @@ from indexer.contract.agent import (
     Stance,
 )
 from indexer.contract.common import EvidenceId
-from indexer.contract.enums import EXHAUSTIVE_CHECK_TYPES
+from indexer.contract.enums import EXHAUSTIVE_CHECK_TYPES, CheckType
 from indexer.contract.values import CoverageGapReason, QualityStatus
 
 CONFIRMED_QUALITY = frozenset({QualityStatus.ACCEPTED, QualityStatus.USER_VERIFIED})
@@ -57,14 +57,17 @@ def requirement_status(ledger: Ledger, requirement: EvidenceRequirement, valid: 
     coverage = requirement.coverage
     complete = all(axis.state == "complete" for axis in (coverage.scope, coverage.source_processing,
                                                           coverage.execution))
+    results = _results(ledger, required, supports)
     if required:
         if requirement.strictness == "standard":
-            if supports or (refutes and goal.goal_type == GoalType.FACT_CHECK):
+            if results or (refutes and goal.goal_type == GoalType.FACT_CHECK):
                 return RequirementStatus.SATISFIED
+            if supports:
+                return RequirementStatus.PARTIAL
         else:
             whole = any(check.check_type in EXHAUSTIVE_CHECK_TYPES and check.state == CheckState.COMPLETED
                         for check in required)
-            if supports and complete and whole:
+            if results and complete and whole:
                 return RequirementStatus.SATISFIED
             if refutes and goal.goal_type == GoalType.ABSENCE_PROOF:
                 return RequirementStatus.SATISFIED  # a verified case refutes the absence claim (rule 5)
@@ -74,6 +77,21 @@ def requirement_status(ledger: Ledger, requirement: EvidenceRequirement, valid: 
                and not _substitute_open(ledger, check.check_id) for check in required):
             return RequirementStatus.UNSUPPORTED
     return RequirementStatus.UNCONFIRMED
+
+
+def _results(ledger: Ledger, required: list, supports: list[EvidenceId]) -> list[EvidenceId]:
+    """The supporting evidence that can satisfy the requirement: a requirement with a required calculation is
+    answered only by a `calculate` result, one with a required structured query only by a `query` result (or a
+    calculation over it) linked to it (`supports` is judged for this requirement); the table a search found for
+    the plan cannot stand in for the result (7.3, 7.4)."""
+    methods = {check.check_type for check in required}
+    if CheckType.CALCULATION in methods:
+        kinds = {"calculation"}
+    elif CheckType.STRUCTURED_QUERY in methods:
+        kinds = {"query_result", "calculation"}
+    else:
+        return supports
+    return [evidence_id for evidence_id in supports if ledger.evidence[evidence_id].evidence_ref.kind in kinds]
 
 
 def ambiguous(goal: Goal) -> bool:

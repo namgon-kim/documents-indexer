@@ -49,6 +49,9 @@ class RunScope:
     evidence: Callable[[EvidenceId], Any] = lambda evidence_id: None  # -> EvidenceItem | None
     tool_result: Callable[[str], dict | None] = lambda tool_call_id: None
     evidence_of_call: Callable[[str], Any] = lambda tool_call_id: None  # the call's ledger evidence
+    # Raises `DEADLINE_EXCEEDED` once the call's `deadline_ms` (6.1) has passed; the executor sets it per call and
+    # the tools call it inside their bounded loops (elements, rows), so a call stops near its deadline.
+    check_deadline: Callable[[], None] = lambda: None
 
 
 @dataclass
@@ -64,12 +67,23 @@ class Item:
 
 
 @dataclass
+class Input:
+    """Content a result concludes about without providing it (4.9, 6.9): an exact scan that found nothing in an
+    element still concluded from its content. It is checked before provision like an item; when it cannot pass,
+    `ranges` (the performed ranges it belongs to) are not a completed check."""
+    ranges: list[CheckedRange]
+    assess: list[AssessmentItem]
+    generation: int | None = None
+
+
+@dataclass
 class ToolRun:
     outcome: ToolOutcome
     performed: PerformedScope
     output: dict[str, Any] | None = None
     items: list[Item] = field(default_factory=list)
     error: Error | None = None
+    inputs: list[Input] = field(default_factory=list)
 
 
 class ToolFailure(Exception):

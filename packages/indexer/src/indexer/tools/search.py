@@ -6,6 +6,11 @@ Pre-provision check (4.9, 6.9): what a hit provides is exactly what is checked, 
 An exact match on a dataset table also reports facts derived from the cells it read (occurrence counts and
 positions), so those header and row cells are checked too (`query.dataset_cells`).
 
+An exact match also concludes about every element it scanned without a match (an empty result is a verified empty
+set, 6.1): the elements of each completed document are its checked input (`exact_inputs`, an `Input` per document;
+the search scope may have read fewer, never more), checked like provided items, so content that cannot pass keeps
+its document from being a completed range.
+
 Channels (6.1): a `partial` channel keeps its results and completed ranges; the rest of its targets are
 unprocessed. Only when no channel worked at all is the call an `error`.
 """
@@ -19,8 +24,10 @@ from indexer.contract.values import CheckedRange, Continuation
 from indexer.search.service import SearchError, SearchService, assessment_item, rerank_text
 from indexer.security import AssessmentItem
 from indexer.store.model.interface import DatasetStore, ModelStore
+from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
     EXCERPT_CHARS,
+    Input,
     Item,
     RunScope,
     ToolFailure,
@@ -135,6 +142,7 @@ def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, se
     exact = response.mode == "exact_match"
     items = []
     for hit in response.hits.items:
+        scope.check_deadline()
         ref = hit.element_ref
         element = models.get_element(ref.document_id, ref.generation, ref.element_id)
         if element is None:
@@ -155,3 +163,31 @@ def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, se
         items.append(Item(evidence=element_evidence(element, scope.snapshot_id, excerpt), content=content,
                           assess=assess, generated=hit.generated, confidence=hit.provenance.confidence))
     return items
+
+
+def exact_inputs(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+                 completed: list[CheckedRange]) -> list[Input]:
+    """The checked input of an exact match: every element of each completed document generation of the snapshot,
+    with the same check items a hit of it carries (`assessment_item`, dataset cells)."""
+    inputs = []
+    for range_ in completed:
+        generation = publication.visible_generation(scope.snapshot_id, range_.document_id)
+        if generation is None:
+            continue
+        assess: list[AssessmentItem] = []
+        cursor = None
+        while True:
+            scope.check_deadline()
+            page = models.list_elements(range_.document_id, generation, cursor=cursor, limit=1000)
+            for element in page.items:
+                if not element.source_locations:
+                    continue
+                assess.append(assessment_item(element))
+                cells = _dataset_item(datasets, element)
+                if cells is not None:
+                    assess.append(cells)
+            if not page.continuation.has_more:
+                break
+            cursor = page.continuation.next_cursor
+        inputs.append(Input([range_], assess, generation))
+    return inputs

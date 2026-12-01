@@ -16,9 +16,10 @@ from typing import Any
 
 from indexer.agent.answer_status import fact_check_verdict
 from indexer.agent.citation_text import Unit, citation_numbers, renumber, split_units
-from indexer.agent.claims import Content, Verified, verify
+from indexer.agent.claims import Content, Verified, top_goal, verify
 from indexer.agent.judgment import stances
 from indexer.agent.ledger import Ledger
+from indexer.agent.result_view import fit, size
 from indexer.contract.agent import GoalVerdict, Stance
 from indexer.contract.answer import (
     AnswerStatus,
@@ -79,28 +80,59 @@ def answer_evidence(ledger: Ledger, valid: set[EvidenceId]) -> list[EvidenceId]:
     return chosen
 
 
+TEXT_CHARS = 2000
+VALUES = 10
+
+
 def prompt_input(ledger: Ledger, question: str, evidence_ids: list[EvidenceId], budget: int,
                  output_format: str | None, content: Content = lambda evidence_id: None
-                 ) -> tuple[dict[str, Any], dict[int, EvidenceId]]:
-    """`content`: the tool-result content of a `query`/`calculate` result (`Item.content`, as in its `ModelView`),
-    so its values reach the model with their group keys, bucket labels and rows (not as bare numbers)."""
+                 ) -> tuple[dict[str, Any], dict[int, EvidenceId], set[EvidenceId]]:
+    """The answer model's input within `budget` bytes. `content`: the full saved content of a `query`/`calculate`
+    result (`result_view.full_content`), so its values reach the model with their group keys, bucket labels and
+    rows. A part that does not fit is left out and recorded in the item (`truncated`); the third value names the
+    evidence the model got only in part or not at all (the caller does not treat its result as fully stated)."""
     mapping: dict[int, EvidenceId] = {}
-    items, used = [], 0
+    items, used, partial = [], 0, set()
     for number, evidence_id in enumerate(evidence_ids, 1):
         ref = ledger.evidence[evidence_id].evidence_ref
-        item = {"n": number, "kind": ref.kind, "text": (ref.excerpt or "")[:2000],
-                "values": [value.to_contract() for value in ref.values or ()][:10]}
         result = content(evidence_id) if ref.kind in ("query_result", "calculation") else None
+        values = [] if result else [value.to_contract() for value in ref.values or ()]  # a result holds them all
+        item: dict[str, Any] = {"n": number, "kind": ref.kind, "text": (ref.excerpt or "")[:TEXT_CHARS],
+                                "values": values[:VALUES]}
+        cut = {**({"text": {"shown": TEXT_CHARS, "total": len(ref.excerpt)}}
+                  if len(ref.excerpt or "") > TEXT_CHARS else {}),
+               **({"values": {"shown": VALUES, "total": len(values)}} if len(values) > VALUES else {})}
+        if cut:
+            item["truncated"] = cut
         if result:
             item["result"] = result
-        size = len(str(item).encode("utf-8"))
-        if used + size > budget:
-            break
-        used += size
-        items.append(item)
+        fitted = fit(item, budget - used)
+        if fitted is None:
+            partial.add(evidence_id)
+            continue
+        if "truncated" in fitted:
+            partial.add(evidence_id)
+        used += size(fitted)
+        items.append(fitted)
         mapping[number] = evidence_id
     goals = [{"statement": goal.statement, "verdict": goal.verdict.value} for goal in ledger.top_goals()]
-    return {"question": question, "goals": goals, "evidence": items, "output_format": output_format}, mapping
+    return ({"question": question, "goals": goals, "evidence": items, "output_format": output_format}, mapping,
+            partial)
+
+
+def incomplete_goals(ledger: Ledger, partial: set[EvidenceId]) -> set[GoalId]:
+    """Top-level goals whose answer the model could not state in full: a `query`/`calculate` result, or evidence
+    of a strict requirement (every match counts), was given to it only in part (9.2: not `answered`)."""
+    found: set[GoalId] = set()
+    for evidence_id in partial:
+        item = ledger.evidence[evidence_id]
+        for entry in item.assessments:
+            requirement = ledger.requirements.get(entry.requirement_id)
+            if requirement is None or entry.stance not in (Stance.SUPPORTS, Stance.REFUTES):
+                continue
+            if item.evidence_ref.kind in ("query_result", "calculation") or requirement.strictness == "strict":
+                found.add(top_goal(ledger, requirement.goal_id))
+    return found
 
 
 def verify_text(text: str, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId],

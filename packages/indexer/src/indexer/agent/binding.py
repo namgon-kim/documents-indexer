@@ -13,7 +13,9 @@ The cited evidence is read into statements, each a set of target words bound to 
   excerpt. Filter values and the operation are shared targets of the result.
 
 A quantity is a number with its unit after the scale word (`100만원` = 1,000,000 원); a unit is compared only
-when both sides state one. For every quantity of a claim the code decides:
+when both sides state one. A typed value gives exactly one comparison quantity, its actual amount (1.6: `value ×
+scale`; a `percent` ratio 0.125 is 12.5 %), which replaces the display number written in its clause (a `100` cell
+of a 천원 table is 100,000 원, never 100 원). For every quantity of a claim the code decides:
 
 - no statement holds it → `unsupported` (also when it is held only under another unit);
 - every statement holding it is bound by the claim to another target: the claim names a target word, or states
@@ -25,6 +27,11 @@ when both sides state one. For every quantity of a claim the code decides:
   entailment check is made here (plan 3장: measured decision);
 - the claim's negation differs from every statement it rests on → `unverifiable` (a claim without
   quantities rests on the statements sharing a word with it).
+
+Shared words never make a claim supported (`worded`): every word of the claim (quantities removed) must be a word
+of the cited evidence or its stem — in the evidence's order for text, anywhere in a `query`/`calculate` result,
+its plan and the requirement it was judged for — otherwise the predicate (검토 vs 승인, 신청 vs 완료, 계획 vs
+시행, 감소 vs 증가) is not settled by code and the claim is `unverifiable`.
 """
 import re
 import unicodedata
@@ -43,7 +50,7 @@ _UNITS = ("%", "퍼센트", "개월", "원", "달러", "엔", "유로", "명", "
           "초", "회", "대", "곳", "배", "위", "점", "쪽", "페이지", "톤", "평", "세", "가지", "kg", "km")
 _SAME_UNIT = {"퍼센트": "%", "인": "명", "페이지": "쪽"}
 _QUANTITY = re.compile(
-    r"(?<![0-9A-Za-z.,])(?P<number>[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s?"
+    r"(?<![0-9A-Za-z가-힣.,])(?P<number>[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s?"
     r"(?P<scale>" + "|".join(_SCALES) + r")?(?P<unit>" + "|".join(map(re.escape, _UNITS)) + r")?")
 _WORD = re.compile(r"[A-Za-z가-힣][A-Za-z가-힣0-9]*")
 _PARTICLES = ("입니다", "이다", "에서", "으로", "에게", "까지", "부터", "은", "는", "이", "가", "을", "를", "의", "에",
@@ -51,6 +58,8 @@ _PARTICLES = ("입니다", "이다", "에서", "으로", "에게", "까지", "�
 _NEGATION = re.compile(r"않|없|아니|못하|못 |불가")
 _CLAUSE = re.compile(r"\n+|;|(?<!\d),|,(?!\d)|(?<=[.!?。])\s+")
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+_COPULAS = frozenset({"이다", "입니다", "이며", "이고", "였다", "이었다", "이에요", "예요"})
+DERIVED = frozenset({"query_result", "calculation"})
 
 
 @dataclass(frozen=True)
@@ -86,16 +95,21 @@ def _decimal(text: str) -> Decimal | None:
         return None
 
 
-def words(text: str) -> frozenset[str]:
-    found = set()
-    for word in _WORD.findall(_fold(text)):
+def sequence(text: str) -> list[str]:
+    """The words of a text in order: quantities removed, one trailing particle stripped, copulas left out."""
+    found = []
+    for word in _WORD.findall(_QUANTITY.sub(" ", _fold(text))):
         for particle in _PARTICLES:
             if word.endswith(particle) and len(word) - len(particle) >= 2:
                 word = word[:-len(particle)]
                 break
-        if len(word) >= 2:
-            found.add(word)
-    return frozenset(found)
+        if len(word) >= 2 and word not in _COPULAS:
+            found.append(word)
+    return found
+
+
+def words(text: str) -> frozenset[str]:
+    return frozenset(sequence(text))
 
 
 def quantities(text: str) -> list[tuple[Quantity, int]]:
@@ -112,23 +126,16 @@ def quantities(text: str) -> list[tuple[Quantity, int]]:
     return found
 
 
-def _typed(value: TypedValue, unit: str | None = None) -> list[Quantity]:
+def _typed(value: TypedValue, unit: str | None = None, scale: Decimal | None = None) -> list[Quantity]:
+    """The one comparison quantity of a typed value (1.6): `value × scale` in its unit, a percent ratio as %."""
     if value.value_type in (ValueType.TEXT, ValueType.BOOLEAN, ValueType.EMPTY) or value.value is None:
         return []
     number = _decimal(str(value.value))
     if number is None:
         return []
-    stated = value.unit or unit
     if value.value_type == ValueType.PERCENT:
-        return [Quantity(number, "%"), Quantity((number * 100).normalize(), "%")]
-    found = [Quantity(number, stated)]
-    if value.scale:
-        found.append(Quantity((number * value.scale).normalize(), stated))
-    if value.raw:
-        raw = _decimal(value.raw.rstrip("%"))
-        if raw is not None:
-            found.append(Quantity(raw, stated))
-    return found
+        return [Quantity((number * 100).normalize(), "%")]
+    return [Quantity((number * (value.scale or scale or 1)).normalize(), value.unit or unit)]
 
 
 def _clause(text: str) -> Statement:
@@ -146,10 +153,15 @@ def text_statements(text: str, values: Iterable[TypedValue] = ()) -> list[Statem
         typed = _typed(value)
         written = [statement for statement, part in zip(statements, clauses, strict=True)
                    if any(str(raw) in part for raw in (value.raw, value.value) if raw is not None)]
-        if written:
-            written[0].quantities.extend(typed)
-        else:
+        if not written:
             loose.extend(typed)
+            continue
+        display = _decimal(value.raw.rstrip("%")) if value.raw else None
+        held = written[0].quantities
+        if display is not None and typed and not any(item.value == display for item in typed):
+            # the clause shows the display number; its amount is the typed value's (scale, percent ratio)
+            held[:] = [item for item in held if item.value != display]
+        held.extend(typed)
     if loose:
         statements.append(Statement(targets=frozenset(), words=frozenset(), quantities=loose))
     return statements
@@ -165,7 +177,9 @@ def label(value: Any) -> str:
 
 def result_statements(content: dict[str, Any]) -> list[Statement]:
     """Statements of a `query`/`calculate` result's content (`Item.content`)."""
-    unit = (content.get("unit") or {}).get("unit") if isinstance(content.get("unit"), dict) else content.get("unit")
+    unit_data = content.get("unit")
+    unit = unit_data.get("unit") if isinstance(unit_data, dict) else unit_data
+    scale = _decimal(str(unit_data["scale"])) if isinstance(unit_data, dict) and unit_data.get("scale") else None
     shared = set(words(str(content.get("operation") or "")))
     for rule in content.get("filters") or ():
         shared |= words(label(rule.get("value")))
@@ -173,7 +187,7 @@ def result_statements(content: dict[str, Any]) -> list[Statement]:
 
     def typed(data) -> list[Quantity]:
         try:
-            return _typed(TypedValue.model_validate(data), unit) if isinstance(data, dict) else []
+            return _typed(TypedValue.model_validate(data), unit, scale) if isinstance(data, dict) else []
         except ValueError:
             return []
 
@@ -258,6 +272,33 @@ def bind(text: str, statements: list[Statement]) -> Binding:
     if resting and all(statement.negated != negated for statement in resting):
         return Binding(ClaimSupport.UNVERIFIABLE, "the negation of the claim differs from the cited evidence")
     return Binding(None)
+
+
+def worded(text: str, evidence: list[tuple[EvidenceRef, dict[str, Any] | None]], context: Iterable[str] = ()) -> bool:
+    """Every word of the claim is a word of the cited evidence or its stem (module doc). Text evidence is read in
+    order (a role swap or another predicate fails); a derived result also lends the words of its content and of
+    `context` (the statements of the requirement and goal it was judged for, which name the plan's target)."""
+    claim = sequence(_LIST_MARKER.sub("", strip_citations(text)))
+    ordered: list[str] = []
+    loose: set[str] = set()
+    for ref, content in evidence:
+        if ref.kind in DERIVED:
+            loose |= set(sequence(ref.excerpt or ""))
+            for statement in result_statements(content or {}):
+                loose |= statement.words
+            for item in context:
+                loose |= set(sequence(item))
+        else:
+            ordered += sequence(ref.excerpt or "")
+    position = 0
+    for word in claim:
+        if any(item.startswith(word) for item in loose):
+            continue
+        found = next((index for index in range(position, len(ordered)) if ordered[index].startswith(word)), None)
+        if found is None:
+            return False
+        position = found + 1
+    return True
 
 
 def _elsewhere(holder: Statement, quantity: Quantity, stated: list[Quantity], mentioned: set[str],

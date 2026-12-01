@@ -1,6 +1,7 @@
 """Tool review R01, R02, R08–R11, R13, R14 (contract 4.9 pre-provision check, 6.1, 6.3–6.5, 6.8, 6.9; plan A-01,
 A-08): the check covers exactly what a tool provides, query ranges, partial channels, exact scan ranges, the query
 unit rules in a scan, question constants, rehydrated results and the call deadline. Memory and PostgreSQL."""
+from dataclasses import replace
 from decimal import Decimal
 
 from indexer.contract.tools import ToolCall, ToolOutcome
@@ -260,3 +261,121 @@ def test_only_kinds_the_file_cannot_hold_are_marked_absent(tmp_path):
     assert not {"image_text", "image_content"} & set(absent_kinds(picture, DocumentFormat.DOCX))
     assert "image_text" in absent_kinds(text, DocumentFormat.TXT)
     assert absent_kinds(tmp_path / "missing.docx", DocumentFormat.DOCX) == []  # unreadable: nothing decided
+
+
+# --- Round 2 -------------------------------------------------------------------------------------------------
+
+BUDGET = "2024년 교육혁신 사업 예산은 1,200원이다."
+ZZ = {"target": "identifier", "values": ["ZZ-404"], "normalization": ["unicode_nfc"], "match": "exact"}
+
+
+def test_an_empty_scan_checks_the_content_it_concluded_about(world):  # R20
+    document_id = publish(world, BUDGET)
+    runner = Runner(world)
+    world.assessor.marker = "교육혁신"  # the scanned content is found sensitive when it is checked now
+    result = runner.call("read", {"mode": "scan", "scan_scope": [{"document_id": document_id}],
+                                  "scan_conditions": [ZZ]}).result
+    assert not (result.outcome == ToolOutcome.EMPTY or result.performed.exhaustive)
+
+
+def _request_only_restriction(world, monkeypatch):
+    """Every check is `incomplete` (as under a request-only policy restriction, 6.9)."""
+    security = world.agent.deps.executor.security
+    original = security.ensure_assessed
+
+    def incomplete(*args, **kwargs):
+        check = original(*args, **kwargs)
+        return replace(check, statuses=tuple("incomplete" for _ in check.statuses))
+    monkeypatch.setattr(security, "ensure_assessed", incomplete)
+
+
+def test_an_empty_exact_search_checks_the_content_it_concluded_about(world, monkeypatch):  # R20 in search
+    document_id = publish(world, BUDGET)
+    runner = Runner(world)
+    _request_only_restriction(world, monkeypatch)
+    result = runner.call("search", {"mode": "exact_match", "exact_conditions": [ZZ], "limit": 5}).result
+    assert result.outcome == ToolOutcome.PARTIAL and not result.performed.exhaustive
+    assert document_id in {item.document_id for item in result.performed.unprocessed_ranges}
+    assert document_id not in {item.document_id for item in result.performed.completed_ranges}
+
+
+def test_an_empty_scan_under_an_unchecked_input_is_not_a_verified_empty_set(world, monkeypatch):  # R20
+    document_id = publish(world, BUDGET)
+    runner = Runner(world)
+    _request_only_restriction(world, monkeypatch)
+    scope = [{"document_id": document_id}]
+    result = runner.call("read", {"mode": "scan", "scan_scope": scope, "scan_conditions": [ZZ]}).result
+    assert result.outcome == ToolOutcome.PARTIAL and not result.performed.exhaustive
+    assert [item.to_contract() for item in result.performed.unprocessed_ranges] == scope
+
+
+def test_a_rehydrated_result_whose_items_cannot_be_rebuilt_is_partial(world, monkeypatch):  # R13-1
+    publish(world, "식별자 KX-1 언급.")
+    runner = Runner(world)
+    data = {"mode": "ranked", "query": "식별자 KX-1", "limit": 5}
+    executed = runner.call("search", data)
+    assert executed.result.outcome == ToolOutcome.OK and executed.items
+    stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
+    executor = world.agent.deps.executor
+    monkeypatch.setattr(executor.models, "get_element", lambda *args: None)  # the stored element is gone
+    again = executor.rehydrate("search", data, stored, runner.scope())
+    assert again.items == [] and again.result.outcome == ToolOutcome.PARTIAL
+    gone = {ref.element_id for ref in again.result.performed.unprocessed_ranges if hasattr(ref, "element_id")}
+    assert executed.items[0].evidence.element_ref.element_id in gone
+
+
+def test_a_rehydrated_query_whose_dataset_is_gone_is_partial(world, monkeypatch):  # R13-1 for query
+    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
+    world.run()
+    table = next(item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset")
+    runner = Runner(world)
+    data = {"target": element_ref(table).to_contract(), "operation": "count"}
+    executed = runner.call("query", data)
+    stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
+    executor = world.agent.deps.executor
+    monkeypatch.setattr(executor.datasets, "get_dataset", lambda *args: None)
+    again = executor.rehydrate("query", data, stored, runner.scope())
+    assert again.items == [] and again.result.outcome == ToolOutcome.PARTIAL
+
+
+def test_the_deadline_stops_the_tool_while_it_runs(world, monkeypatch):  # R14-1
+    from indexer.tools import read as read_tool
+
+    document_id = publish(world, *[f"문단 {index}" for index in range(10)])
+    runner = Runner(world)
+    executor = world.agent.deps.executor
+    now = [0.0]
+    calls = []
+    evaluate = read_tool._evaluate
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        now[0] = 10.0  # the deadline passes during the first evaluation
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(read_tool, "_evaluate", counted)
+    monkeypatch.setattr(executor, "monotonic", lambda: now[0])
+    call = ToolCall.model_validate({
+        "tool_call_id": "TD", "run_id": runner.run.run_id, "tool": "read", "snapshot_id": runner.run.snapshot_id,
+        "request_context": runner.context.to_contract(), "deadline_ms": 1000,
+        "input": {"mode": "scan", "scan_scope": [{"document_id": document_id}], "scan_conditions": [ZZ]}})
+    result = executor.execute(call, runner.scope(), runner.token).result
+    assert result.outcome == ToolOutcome.ERROR and result.error.code == "DEADLINE_EXCEEDED"
+    assert len(calls) == 1  # the scan stopped at the deadline instead of finishing late
+
+
+def test_stored_query_check_items_are_the_first_runs(world):  # R12-1
+    from indexer.contract.query import QueryPlan
+    from indexer.tools.query import query_check_items
+
+    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
+    world.run()
+    table = next(item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset")
+    runner = Runner(world)
+    data = {"target": element_ref(table).to_contract(), "operation": "sum", "column": {"column_name": "금액(원)"}}
+    executed = runner.call("query", data)
+    rebuilt = query_check_items(world.stores.models, world.stores.datasets, QueryPlan.model_validate(data),
+                                executed.result.output)
+    assert [item.content_hash for item in rebuilt] == [item.content_hash for item in executed.items[0].assess]

@@ -32,7 +32,7 @@ documents no longer accessible left out without a trace, request-only restrictio
 import logging
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from pydantic import ValidationError
@@ -57,7 +57,7 @@ from indexer.contract.tools import (
     ToolOutcome,
     ToolResult,
 )
-from indexer.contract.values import ElementRef, SourceRange
+from indexer.contract.values import CheckedRange, ElementRef, SourceRange
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import DatasetStore, ModelStore
@@ -67,6 +67,7 @@ from indexer.tools import read as read_tool
 from indexer.tools.calculate import run_calculate
 from indexer.tools.common import (
     Facts,
+    Input,
     Item,
     RunScope,
     ToolFailure,
@@ -76,7 +77,7 @@ from indexer.tools.common import (
     nothing_performed,
 )
 from indexer.tools.relations import relation_items, run_get_relations, run_lookup_entity
-from indexer.tools.search import run_search, search_items
+from indexer.tools.search import exact_inputs, run_search, search_items
 
 LOG = logging.getLogger(__name__)
 
@@ -137,15 +138,19 @@ class ToolExecutor:
             data = parse_input(call.tool, call.input)
         except ToolFailure as failure:
             return self._save(call, self._failed(call.tool, None, failure), [], started, fencing_token)
+        scope = replace(scope, check_deadline=lambda: self._bound(deadline))
         run, items = self._attempt(call, scope, data, reserve, deadline)
-        if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and not self._late(deadline):
-            items, dropped, incomplete = self._provide(scope, run.items)
-            if dropped and not self._late(deadline):  # step 10: once more over what is valid now
-                run, items = self._attempt(call, scope, data, None, deadline)
+        try:
+            if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and not self._late(deadline):
+                items, dropped, unchecked = self._provide(scope, run.items, run.inputs)
+                if dropped and not self._late(deadline):  # step 10: once more over what is valid now
+                    run, items = self._attempt(call, scope, data, None, deadline)
+                    if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
+                        items, dropped, unchecked = self._provide(scope, run.items, run.inputs)
                 if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
-                    items, dropped, incomplete = self._provide(scope, run.items)
-            if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
-                run = self._settled(call.tool, run, items, dropped, incomplete)
+                    run = self._settled(call.tool, run, items, dropped, unchecked)
+        except ToolFailure as failure:  # the deadline passed during the provision check
+            run, items = self._failed(call.tool, data, failure), []
         if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and self._late(deadline):
             run, items = self._failed(call.tool, data, ToolFailure(_deadline_error())), []
         return self._save(call, run, items, started, fencing_token)
@@ -153,20 +158,34 @@ class ToolExecutor:
     def _late(self, deadline: float) -> bool:
         return self.monotonic() >= deadline
 
+    def _bound(self, deadline: float) -> None:
+        """`RunScope.check_deadline` of a call: the tools stop their bounded loops once the deadline passed."""
+        if self._late(deadline):
+            raise ToolFailure(_deadline_error())
+
     def rehydrate(self, tool: ToolName | str, data: dict[str, Any], stored: dict[str, Any], scope: RunScope
                   ) -> Executed:
-        """A result saved earlier (8.6 resume, 8.3 shared results), as usable now: its items are rebuilt from the
-        stored output and stored elements (no tool runs again) and checked for provision again with current
-        values; the returned result follows them (step 10 settlement without a rerun). The stored result itself
-        is never changed."""
+        """A result saved earlier (8.6 resume, 8.3 shared results), as usable now: its items and its checked input
+        are rebuilt from the stored output and stored elements (no tool runs again) with the first run's rules and
+        checked for provision again with current values; the returned result follows them (step 10 settlement
+        without a rerun). What can no longer be rebuilt (an element or dataset that is gone) is not provided and
+        its range is unprocessed — a result that was empty is told apart from one whose items were lost. The stored
+        result itself is never changed."""
         result = ToolResult.model_validate(stored)
         if result.outcome not in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) or result.output is None:
             return Executed(result, [])
         name = ToolName(tool)
         parsed = parse_input(name, data)
-        items, dropped, incomplete = self._provide(scope, self._stored_items(name, parsed, result, scope))
+        try:
+            rebuilt = self._stored_items(name, parsed, result, scope)
+            inputs, lost = self._stored_inputs(name, parsed, result, scope)
+        except (ToolFailure, StoreError):  # the stored content cannot be read any more
+            rebuilt, inputs = [], []
+            lost = list(result.performed.target_ranges)
+        lost += _unrebuilt(name, parsed, result.output, rebuilt)
+        items, dropped, unchecked = self._provide(scope, rebuilt, inputs)
         run = self._settled(name, ToolRun(result.outcome, result.performed, result.output, [], result.error), items,
-                            dropped, incomplete)
+                            dropped, unchecked + [item for item in lost if item not in unchecked])
         performed, output = run.performed, run.output
         if dropped:  # no trace of documents no longer accessible (4.9)
             gone = self._inaccessible(scope, performed, output)
@@ -174,6 +193,16 @@ class ToolExecutor:
         usable = result.model_copy(update={"outcome": run.outcome, "performed": performed, "output": output,
                                            "error": run.error})
         return Executed(ToolResult.model_validate(usable.to_contract()), items)
+
+    def _stored_inputs(self, tool: ToolName, data: Any, result: ToolResult, scope: RunScope
+                       ) -> tuple[list[Input], list[CheckedRange]]:
+        """The checked input of a saved result, rebuilt as the first run built it (`_dispatch`)."""
+        if tool == ToolName.READ and data.mode == "scan":
+            return read_tool.scan_inputs(self.models, self.datasets, self.publication, scope, data)
+        if tool == ToolName.SEARCH and data.mode == "exact_match":
+            return exact_inputs(self.models, self.datasets, self.publication, scope,
+                                list(result.performed.completed_ranges)), []
+        return [], []
 
     def _inaccessible(self, scope: RunScope, performed: PerformedScope, output: dict[str, Any] | None) -> set[str]:
         documents = {item.document_id for ranges in (performed.target_ranges, performed.completed_ranges,
@@ -271,7 +300,11 @@ class ToolExecutor:
     def _dispatch(self, call: ToolCall, scope: RunScope, data: Any) -> ToolRun:
         tool = ToolName(call.tool)
         if tool == ToolName.SEARCH:
-            return run_search(self.search, self.models, self.datasets, scope, data)
+            run = run_search(self.search, self.models, self.datasets, scope, data)
+            if data.mode == "exact_match" and run.outcome != ToolOutcome.ERROR:
+                run.inputs = exact_inputs(self.models, self.datasets, self.publication, scope,
+                                          list(run.performed.completed_ranges))
+            return run
         if tool == ToolName.READ:
             return read_tool.run_read(self.models, self.datasets, self.publication, scope, data)
         if tool == ToolName.QUERY:
@@ -284,60 +317,83 @@ class ToolExecutor:
 
     # --- steps 9-11 -----------------------------------------------------------------------------------------
 
-    def _provide(self, scope: RunScope, items: list[Item]) -> tuple[list[Item], bool, list[SourceRange]]:
-        """Step 9: access again with current values, then the pre-provision check per document."""
+    def _provide(self, scope: RunScope, items: list[Item], inputs: list[Input] = ()
+                 ) -> tuple[list[Item], bool, list[CheckedRange]]:
+        """Step 9: access again with current values, then the pre-provision check per document — of the provided
+        items and of the checked input a result concludes about (`Input`). Returns the items that pass, whether
+        anything fell out because of access or assessment, and the ranges that are not a completed check now
+        (request-only restrictions, input that did not pass)."""
         facts, context = Facts(self.documents), scope.request_context
-        dropped, incomplete, candidates = False, [], []
+        dropped, unchecked, candidates = False, [], []
         for item in items:
             documents = item.evidence.document_ids if item.evidence is not None else []
             if not accessible(context, facts, documents):
                 dropped = True
                 continue
             candidates.append(item)
-        statuses = self._assessed(scope, candidates)
+        checked_inputs = []
+        for entry in inputs:
+            if not accessible(context, facts, {assess.document_id for assess in entry.assess}):
+                dropped = True
+                unchecked += [item for item in entry.ranges if item not in unchecked]
+                continue
+            checked_inputs.append(entry)
+        def generation(item: Item) -> int | None:
+            return item.evidence.element_ref.generation if item.evidence and item.evidence.element_ref else None
+        statuses = self._assessed(scope, [(item.assess, generation(item)) for item in candidates]
+                                  + [(entry.assess, entry.generation) for entry in checked_inputs])
         kept = []
         for index, item in enumerate(candidates):
             status = statuses.get(index, "provisionable")
             if status == "withheld":
                 dropped = True
             elif status == "incomplete":
-                incomplete += [SourceRange(document_id=doc) for doc in item.evidence.document_ids]
+                unchecked += [SourceRange(document_id=doc) for doc in item.evidence.document_ids]
             else:
                 kept.append(item)
-        return kept, dropped, incomplete
+        for offset, entry in enumerate(checked_inputs, len(candidates)):
+            status = statuses.get(offset, "provisionable")
+            if status != "provisionable":
+                dropped = dropped or status == "withheld"
+                unchecked += [item for item in entry.ranges if item not in unchecked]
+        return kept, dropped, unchecked
 
-    def _assessed(self, scope: RunScope, items: list[Item]) -> dict[int, str]:
+    def _assessed(self, scope: RunScope, entries: list[tuple[list[Any], int | None]]) -> dict[int, str]:
+        """The worst pre-provision status of each entry (its check items, its generation), per document."""
         if self.security is None:
             return {}
         by_document: dict[str, list[tuple[int, Any, int | None]]] = {}
-        for index, item in enumerate(items):
-            generation = item.evidence.element_ref.generation if item.evidence and item.evidence.element_ref else None
-            for assess in item.assess:
+        for index, (assess_items, generation) in enumerate(entries):
+            for assess in assess_items:
                 by_document.setdefault(assess.document_id, []).append((index, assess, generation))
         worst: dict[int, str] = {}
         order = {"provisionable": 0, "incomplete": 1, "withheld": 2}
-        for document_id, entries in by_document.items():
-            generation = next((entry[2] for entry in entries if entry[2] is not None), None)
-            check = self.security.ensure_assessed(document_id, [entry[1] for entry in entries], "query",
+        for document_id, found in by_document.items():
+            scope.check_deadline()
+            generation = next((entry[2] for entry in found if entry[2] is not None), None)
+            check = self.security.ensure_assessed(document_id, [entry[1] for entry in found], "query",
                                                   scope.request_context, generation=generation, run_id=scope.run_id)
-            for (index, _, _), status in zip(entries, check.statuses, strict=True):
+            for (index, _, _), status in zip(found, check.statuses, strict=True):
                 if order[status] > order[worst.get(index, "provisionable")]:
                     worst[index] = status
         return worst
 
     @staticmethod
     def _settled(tool: ToolName, run: ToolRun, items: list[Item], dropped: bool,
-                 incomplete: list[SourceRange]) -> ToolRun:
-        if not dropped and not incomplete:
+                 unchecked: list[CheckedRange]) -> ToolRun:
+        """Step 10's settlement: what did not pass is not returned, and the ranges that are not a completed check
+        now leave `completed_ranges` for `unprocessed_ranges`; the call is `partial`."""
+        if not dropped and not unchecked:
             return run
         output = _filtered_output(tool, run.output or {}, items)
-        unprocessed = list(run.performed.unprocessed_ranges) + incomplete
-        performed = run.performed.model_copy(update={"unprocessed_ranges": unprocessed,
-                                                     "exhaustive": run.performed.exhaustive and not incomplete
-                                                     and not dropped})
+        done = run.performed
+        unprocessed = list(done.unprocessed_ranges) + [item for item in unchecked if item not in done.unprocessed_ranges]
+        performed = done.model_copy(update={
+            "completed_ranges": [item for item in done.completed_ranges if item not in unchecked],
+            "unprocessed_ranges": unprocessed, "exhaustive": done.exhaustive and not unchecked and not dropped})
         # Content that lost access is left out without a trace of its document (4.9); the call is still not a
         # normal completion (plan A-01 step 10), so it is `partial`.
-        return ToolRun(ToolOutcome.PARTIAL, performed, output, items, run.error)
+        return ToolRun(ToolOutcome.PARTIAL, performed, output, items, run.error, run.inputs)
 
     @staticmethod
     def _failed(tool: ToolName | str, data: Any, failure: ToolFailure) -> ToolRun:
@@ -361,6 +417,32 @@ class ToolExecutor:
         self.runs.save_tool_result(call.run_id, result.to_contract(), fencing_token)
         return Executed(result, items if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL)
                         else [])
+
+
+def _unrebuilt(tool: ToolName, data: Any, output: dict[str, Any], items: list[Item]) -> list[CheckedRange]:
+    """Elements a saved result returned that its rebuilt items no longer hold (the element or dataset is gone)."""
+    if tool == ToolName.QUERY:
+        return [] if items else [data.target.model_copy(update={"range": None})]
+    if tool == ToolName.SEARCH:
+        returned = [hit["element_ref"] for hit in output.get("hits", {}).get("items", [])]
+    elif tool == ToolName.READ and data.mode == "view":
+        returned = [ReadView.model_validate(output).element] + list(ReadView.model_validate(output).context_elements
+                                                                   or ())
+        returned = [{"document_id": item.document_id, "generation": item.generation, "element_id": item.element_id,
+                     "element_type": item.element_type} for item in returned]
+    elif tool == ToolName.READ:
+        returned = [match["element_ref"] for match in output.get("items", [])]
+    else:
+        return []
+    held = {(item.evidence.element_ref.document_id, item.evidence.element_ref.element_id)
+            for item in items if item.evidence is not None and item.evidence.element_ref is not None}
+    lost = []
+    for ref in returned:
+        if (ref["document_id"], ref["element_id"]) not in held:
+            found = ElementRef.model_validate({**ref, "range": None})
+            if found not in lost:
+                lost.append(found)
+    return lost
 
 
 def _deadline_error():
