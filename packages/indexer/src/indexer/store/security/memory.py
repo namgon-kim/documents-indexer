@@ -1,4 +1,5 @@
 """In-memory SecurityStore."""
+from collections.abc import Sequence
 from typing import Any
 
 from indexer.contract.common import DocumentId, SecurityAssessmentId
@@ -13,6 +14,8 @@ from indexer.contract.placeholders import EvidenceKind
 from indexer.contract.values import Page, SourceRange
 from indexer.store.base import AccessPredicate, Clock, MemoryDatabase, utc_now
 from indexer.store.errors import store_error
+from indexer.store.jobs.interface import JobFence
+from indexer.store.jobs.memory import verify_fence
 from indexer.store.lease import MemoryLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
@@ -24,6 +27,7 @@ from indexer.store.security.interface import (
     next_version,
     settings_revision,
     source_range_key,
+    widened_coverage,
 )
 
 DOCUMENTS = "documents.documents"
@@ -80,6 +84,19 @@ class MemorySecurityStore:
             self._db.table(DECISIONS)[decision.decision_id] = decision
             self._db.table(STATES)[decision.document_id] = new_state
             return new_state
+
+    def widen_coverage(self, document_id: DocumentId, unconfirmed: Sequence[SourceRange], fence: JobFence
+                       ) -> DocumentSecurityState:
+        with self._db.transaction():
+            deleted_at = self._deleted_at(document_id)
+            state = self._db.table(STATES).get(document_id)
+            verify_fence(self._db, fence, self._clock())
+            coverage = widened_coverage(state, unconfirmed, deleted_at)
+            if coverage is None:
+                return state
+            state = next_version(state, self._clock(), assessment_coverage=coverage)
+            self._db.table(STATES)[document_id] = state
+            return state
 
     def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None:
         with self._db.transaction():

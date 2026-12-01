@@ -1,8 +1,21 @@
-"""PostgreSQL DocumentStore (schema `documents`; reads `security.states` for `Document.security`)."""
+"""PostgreSQL DocumentStore (schema `documents`; reads `security.states` for `Document.security`).
+
+Lock order of a processing change: the document row (`FOR SHARE`, deletion check), the processing row
+(`FOR UPDATE`), then the job row of the fence (`FOR SHARE`) — document rows before job rows (store.jobs).
+"""
+from collections.abc import Collection
 from typing import Any
 
 from indexer.contract.common import Actor, DocumentId
 from indexer.contract.documents import Document
+from indexer.contract.ingestion import (
+    DocumentFailure,
+    DocumentProcessingState,
+    ProcessingPause,
+    ProcessingPhase,
+)
+from indexer.contract.jobs import DocumentChangeEvent
+from indexer.contract.regions import SourceUnit
 from indexer.contract.values import Continuation, Page
 from indexer.store.base import (
     AccessPredicate,
@@ -19,11 +32,17 @@ from indexer.store.documents.interface import (
     LIST_DOCUMENTS,
     DocumentMeta,
     DocumentRecord,
+    check_source_units,
+    initial_processing,
+    next_processing,
     normalize_tags,
+    paused_state,
     require_owner,
     to_document,
 )
 from indexer.store.errors import store_error
+from indexer.store.jobs.interface import JobFence
+from indexer.store.jobs.postgres import verify_fence
 from indexer.store.security.postgres import read_state
 
 _BATCH = 200
@@ -168,3 +187,122 @@ class PostgresDocumentStore:
                 self._db.run(conn, """UPDATE {documents}.documents SET deleted_at = %s, meta_version = meta_version + 1
                     WHERE document_id = %s""", (self._clock(), document_id))
             return self._record(conn, self._row(conn, document_id))
+
+    # --- processing state, source units, change events ---
+
+    def _live(self, conn, document_id: DocumentId) -> dict:
+        row = self._db.one(conn, "SELECT deleted_at FROM {documents}.documents WHERE document_id = %s FOR SHARE",
+                           (document_id,))
+        if row is None:
+            raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+        return row
+
+    def _processing(self, conn, document_id: DocumentId, lock: str = "") -> dict:
+        row = self._db.one(conn, f"SELECT record, state_version FROM {{documents}}.processing WHERE document_id = %s "
+                                 f"{lock}", (document_id,))
+        if row is None:
+            raise store_error("DOCUMENT_NOT_FOUND", "document has no processing state")
+        return row
+
+    def _save_processing(self, conn, state: DocumentProcessingState, version: int) -> None:
+        self._db.run(conn, """UPDATE {documents}.processing SET phase = %s, paused = %s, record = %s,
+            state_version = %s WHERE document_id = %s""",
+                     (state.phase.value, state.pause is not None, jsonb(state.to_contract()), version,
+                      state.document_id))
+
+    def create_processing_state(self, document_id: DocumentId) -> DocumentProcessingState:
+        with self._db.transaction() as conn:
+            self._live(conn, document_id)
+            state = initial_processing(document_id, self._clock())
+            self._db.run(conn, """INSERT INTO {documents}.processing (document_id, phase, paused, record, state_version)
+                VALUES (%s, %s, false, %s, 1) ON CONFLICT (document_id) DO NOTHING""",
+                         (document_id, state.phase.value, jsonb(state.to_contract())))
+            return DocumentProcessingState.model_validate(self._processing(conn, document_id)["record"])
+
+    def get_processing_state(self, document_id: DocumentId, *, lock: bool = False) -> DocumentProcessingState | None:
+        with self._db.transaction() as conn:
+            if lock:  # the lock order of a processing change: document row, then processing row
+                self._db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR SHARE",
+                             (document_id,))
+            row = self._db.one(conn, "SELECT record FROM {documents}.processing WHERE document_id = %s"
+                               + (" FOR UPDATE" if lock else ""), (document_id,))
+            return DocumentProcessingState.model_validate(row["record"]) if row else None
+
+    def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
+                   fence: JobFence | None = None, failure: DocumentFailure | None = None,
+                   quality_warnings: list[str] | None = None, exact: bool = False) -> DocumentProcessingState:
+        with self._db.transaction() as conn:
+            document = self._live(conn, document_id)
+            row = self._processing(conn, document_id, "FOR UPDATE")
+            if fence is not None:
+                verify_fence(self._db, conn, fence, self._clock())
+            current = DocumentProcessingState.model_validate(row["record"])
+            state = next_processing(current, phase, expected, document["deleted_at"], self._clock(), failure,
+                                    quality_warnings, exact)
+            if state is None:
+                return current
+            self._save_processing(conn, state, row["state_version"] + 1)
+            return state
+
+    def lock_for_change(self, document_id: DocumentId) -> None:
+        with self._db.transaction() as conn:
+            self._db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR UPDATE", (document_id,))
+            self._db.one(conn, "SELECT 1 FROM {documents}.processing WHERE document_id = %s FOR UPDATE",
+                         (document_id,))
+
+    def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState:
+        with self._db.transaction() as conn:
+            document = self._live(conn, document_id)
+            row = self._processing(conn, document_id, "FOR UPDATE")
+            state = paused_state(DocumentProcessingState.model_validate(row["record"]), pause, document["deleted_at"],
+                                 self._clock())
+            self._save_processing(conn, state, row["state_version"] + 1)
+            return state
+
+    def put_source_units(self, document_id: DocumentId, units: list[SourceUnit], fence: JobFence) -> None:
+        units = check_source_units(document_id, units)
+        with self._db.transaction() as conn:
+            ensure_not_deleted(self._live(conn, document_id)["deleted_at"])
+            self._processing(conn, document_id, "FOR UPDATE")
+            verify_fence(self._db, conn, fence, self._clock())
+            self._db.run(conn, "DELETE FROM {documents}.source_units WHERE document_id = %s", (document_id,))
+            for unit in units:
+                self._db.run(conn, """INSERT INTO {documents}.source_units (document_id, source_unit_id, unit_kind,
+                    ordinal, record) VALUES (%s, %s, %s, %s, %s)""",
+                             (document_id, unit.source_unit_id, unit.unit_kind.value, unit.ordinal,
+                              jsonb(unit.to_contract())))
+
+    def list_source_units(self, document_id: DocumentId) -> list[SourceUnit]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, "SELECT record FROM {documents}.source_units WHERE document_id = %s",
+                                (document_id,))
+            return check_source_units(document_id, [SourceUnit.model_validate(row["record"]) for row in rows])
+
+    def record_change(self, event: DocumentChangeEvent) -> None:
+        with self._db.transaction() as conn:
+            if self._row(conn, event.document_id) is None:
+                raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+            inserted = self._db.run(conn, """INSERT INTO {documents}.change_events (document_id, event_id, record,
+                requested_at) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
+                                    (event.document_id, event.event_id, jsonb(event.to_contract()),
+                                     event.requested_at))
+            if not inserted:
+                row = self._db.one(conn, """SELECT record FROM {documents}.change_events
+                    WHERE document_id = %s AND event_id = %s""", (event.document_id, event.event_id))
+                same_or_conflict(DocumentChangeEvent.model_validate(row["record"]), event, "change event")
+
+    def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT record FROM {documents}.change_events WHERE document_id = %s
+                ORDER BY recorded_seq""", (document_id,))
+            return [DocumentChangeEvent.model_validate(row["record"]) for row in rows]
+
+    def lock_source_hash(self, sha256: str) -> None:
+        with self._db.transaction() as conn:
+            self._db.run(conn, "SELECT pg_advisory_xact_lock(hashtextextended(%s, 4502002))", (sha256,))
+
+    def find_by_source_hash(self, sha256: str) -> list[DocumentRecord]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT * FROM {documents}.documents WHERE source_sha256 = %s
+                ORDER BY document_id""", (sha256,))
+            return [self._record(conn, row) for row in rows]

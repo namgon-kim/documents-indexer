@@ -5,7 +5,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1] / "packages" / "indexer" / "src" / "indexer"
 FORBIDDEN = {
     "contract": ("indexer.",),  # contract may only import itself
-    "store": ("indexer.access", "indexer.agent", "indexer.tools", "indexer.api"),
+    "store": ("indexer.access", "indexer.agent", "indexer.tools", "indexer.api", "indexer.ingestion",
+              "indexer.security"),
     "agent": ("indexer.ingestion.workers", "indexer.ingestion.routes", "indexer.ingestion.routing"),
     "model_registry": ("indexer.model_gateway",),  # contract 11.2: model_gateway → model_registry only
 }
@@ -46,6 +47,12 @@ ALLOWED = {
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
                  "indexer.store.lease"),
     "element_types": ("indexer.contract",),
+    # Contract 11.2 ingestion.scheduler → workers → element_types, routes → model_gateway, security (upload
+    # assessment), store.*; plus access (change requests and duplicate candidates, plan F-05) and the existing
+    # local readers reused as logic pieces (inspection, office_inspection, native extraction, parse request).
+    "ingestion": ("indexer.contract", "indexer.element_types", "indexer.store", "indexer.security",
+                  "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
+                  "indexer.parsing.native_documents", "indexer.parsing.contracts", "indexer.contracts"),
 }
 
 

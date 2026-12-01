@@ -22,7 +22,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 DATABASE_URL_ENV = "INDEXER_DATABASE_URL"
-SCHEMAS = ("meta", "documents", "security", "runs", "registry")
+SCHEMAS = ("meta", "documents", "security", "runs", "registry", "model", "jobs", "publication")
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 _TOKEN = re.compile(r"\{(" + "|".join(SCHEMAS) + r")\}")
 _PREFIX = re.compile(r"[a-z][a-z0-9_]{0,40}")

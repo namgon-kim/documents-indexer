@@ -1,0 +1,152 @@
+"""The worker loop: claim a job, run its handler, record the outcome (contract 3.12; plan 2.3 `ingest-worker`).
+
+Outcomes
+- handler returned: it completed the job itself (`JobContext.finish`).
+- `JobStopped`: parked `paused`/`cancelled`/`queued` at the checkpoint; `paused` and `queued` follow the pause as
+  it is at the park (a resume between the checkpoint and the park leaves the job `queued`).
+- `DocumentFailed`: phase `failed` with its `DocumentFailure` and the job `failed`, in one transaction.
+- `RetryLater`, a gateway error (`.error` with `retryable`) or any other exception: the job goes to
+  `retry_wait` with backoff; once attempts are exhausted it fails, and a first-pass job fails the document
+  (`provider_unavailable` for provider errors, `internal` otherwise).
+- `STALE_WORKER`: the lease was revoked (cancel) or reclaimed (expiry); nothing more is written.
+- `DOCUMENT_NOT_FOUND` from a store: the document was deleted meanwhile; the job is parked `cancelled` if the
+  lease is still held (a cancel usually revoked it already).
+"""
+import logging
+import threading
+from collections.abc import Callable, Collection, Mapping
+
+from indexer.contract.errors import Error, ErrorCategory, make_error
+from indexer.contract.ingestion import DocumentFailure, FailureReason, ProcessingPhase, UserAction
+from indexer.contract.jobs import JobKind, JobStatus
+from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
+from indexer.ingestion.runtime import IngestionRuntime
+from indexer.ingestion.scheduler.pipeline import FAILABLE_PHASES
+from indexer.ingestion.workers import assess, delete, extract, inspect, publish
+from indexer.ingestion.workers.context import JobContext
+from indexer.store.base import new_uuid7
+from indexer.store.errors import StoreError
+from indexer.store.jobs.interface import JobRecord
+
+LOG = logging.getLogger("indexer.ingestion.worker")
+Handler = Callable[[JobContext], None]
+
+HANDLERS: dict[JobKind, Handler] = {
+    JobKind.INSPECT: inspect.run,
+    JobKind.ASSESS_SECURITY: assess.run,
+    JobKind.EXTRACT: extract.run,
+    JobKind.PUBLISH: publish.run,
+    JobKind.DELETE_DOCUMENT: delete.run,
+}
+
+
+def _internal(error: BaseException) -> Error:
+    return make_error("INTERNAL_ERROR", "처리 중 오류가 발생했습니다.", category=ErrorCategory.INTERNAL,
+                      details={"exception": type(error).__name__})
+
+
+class IngestWorker:
+    def __init__(self, runtime: IngestionRuntime, *, owner: str | None = None,
+                 kinds: Collection[JobKind] | None = None, handlers: Mapping[JobKind, Handler] | None = None):
+        self.runtime = runtime
+        self.owner = owner or f"ingest-worker:{new_uuid7()}"
+        self.handlers = dict(HANDLERS if handlers is None else handlers)
+        self.kinds = frozenset(kinds) if kinds is not None else frozenset(self.handlers)
+
+    def run_once(self) -> JobRecord | None:
+        """Claim and run one job; None when nothing is eligible."""
+        claimed = self.runtime.stores.jobs.claim(self.owner, self.runtime.settings.lease_ttl, self.kinds)
+        if claimed is None:
+            return None
+        record, fence = claimed
+        ctx = JobContext(self.runtime, record, fence, self.owner)
+        try:
+            with ctx.keep_alive():  # the lease is renewed for as long as the handler runs
+                self.handlers[record.job.job_kind](ctx)
+        except JobStopped as stop:
+            status = stop.status
+            self._quietly(lambda: self._park(ctx, status))
+        except DocumentFailed as failed:
+            self._fail(ctx, failed.error, retryable=False,
+                       failure=DocumentFailure(reason=failed.reason, error=failed.error,
+                                               user_action=failed.user_action))
+        except RetryLater as retry:
+            self._fail(ctx, retry.error, retryable=True, reason=FailureReason.PROVIDER_UNAVAILABLE)
+        except StoreError as error:
+            if error.code == "STALE_WORKER":
+                LOG.info("job %s lost its lease", record.job_id)
+            elif error.code == "DOCUMENT_NOT_FOUND":
+                self._quietly(lambda: self.runtime.stores.jobs.park(fence, JobStatus.CANCELLED))
+            else:
+                LOG.exception("job %s failed", record.job_id)
+                self._fail(ctx, error.error, retryable=True, reason=FailureReason.INTERNAL)
+        except Exception as error:
+            contract_error = getattr(error, "error", None)
+            if isinstance(contract_error, Error):
+                self._fail(ctx, contract_error, retryable=contract_error.retryable,
+                           reason=FailureReason.PROVIDER_UNAVAILABLE)
+            else:
+                LOG.exception("job %s failed", record.job_id)
+                self._fail(ctx, _internal(error), retryable=True, reason=FailureReason.INTERNAL)
+        return self.runtime.stores.jobs.get(record.job_id)
+
+    def run_until_idle(self, max_jobs: int = 10_000) -> int:
+        """Run jobs until none is eligible (tests and one-shot runs)."""
+        count = 0
+        while count < max_jobs and self.run_once() is not None:
+            count += 1
+        return count
+
+    def run_forever(self, stop: threading.Event, idle_seconds: float = 1.0) -> None:
+        while not stop.is_set():
+            try:
+                ran = self.run_once()
+            except Exception:
+                LOG.exception("worker loop error")
+                ran = None
+            if ran is None:
+                stop.wait(idle_seconds)
+
+    def _park(self, ctx: JobContext, status: JobStatus) -> None:
+        """Park the job by the pause as it is when the job row is written: a resume (or pause) that landed after
+        the checkpoint is not overwritten, since `set_pause` waits for the locked processing row."""
+        stores = self.runtime.stores
+        with stores.db.transaction():
+            if status in (JobStatus.PAUSED, JobStatus.QUEUED):
+                processing = stores.documents.get_processing_state(ctx.document_id, lock=True)
+                paused = processing is not None and processing.pause is not None
+                status = JobStatus.PAUSED if paused else JobStatus.QUEUED
+            stores.jobs.park(ctx.fence, status)
+
+    @staticmethod
+    def _quietly(action: Callable[[], object]) -> None:
+        try:
+            action()
+        except StoreError as error:
+            if error.code != "STALE_WORKER":
+                raise
+
+    def _fail(self, ctx: JobContext, error: Error, *, retryable: bool,
+              failure: DocumentFailure | None = None, reason: FailureReason = FailureReason.INTERNAL) -> None:
+        stores, settings = self.runtime.stores, self.runtime.settings
+        job = ctx.record.job
+        exhausted = not retryable or settings.retry.next_available_at(job.attempt_count, self.runtime.clock()) is None
+        if exhausted and failure is None:
+            action = UserAction.CONTACT_OPERATOR
+            failure = DocumentFailure(reason=reason, error=error, user_action=action)
+        processing = stores.documents.get_processing_state(ctx.document_id)
+
+        def record() -> None:
+            with stores.db.transaction():
+                if (exhausted and job.job_kind != JobKind.DELETE_DOCUMENT and processing is not None
+                        and processing.phase in FAILABLE_PHASES):
+                    stores.documents.transition(ctx.document_id, ProcessingPhase.FAILED, expected=FAILABLE_PHASES,
+                                                fence=ctx.fence, failure=failure)
+                stores.jobs.fail(ctx.fence, error, retryable=retryable, policy=settings.retry)
+
+        try:
+            self._quietly(record)
+        except StoreError as store_error:
+            if store_error.code != "DOCUMENT_NOT_FOUND":
+                raise
+            self._quietly(lambda: stores.jobs.park(ctx.fence, JobStatus.CANCELLED))

@@ -130,7 +130,7 @@ def compare(tables: dict[str, dict[str, str]], models: dict[str, type]) -> list[
     problems = []
     for name in sorted(set(tables) & set(models)):
         documented = tables[name]
-        fields = models[name].model_fields
+        fields = {field.alias or key: field for key, field in models[name].model_fields.items()}
         missing = sorted(set(documented) - set(fields))
         extra = sorted(set(fields) - set(documented))
         wrong = sorted(f"{field}({documented[field]}≠{marker(fields[field])})"

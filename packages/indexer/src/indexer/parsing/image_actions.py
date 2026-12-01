@@ -120,7 +120,7 @@ def apply_image_actions(base, actions, parser, image_path, checkpoint, persist, 
         'HWP 직접 추출은 본문 텍스트만 보존하며 표·배치 관계와 이미지 위치는 확인하지 못합니다.',
         'HWPX 직접 추출은 쪽 배치, 일부 스타일과 도형 관계를 확인하지 못합니다.',
     }
-    from indexer.review_status import HWP_NESTED_TABLE_LIMITATION, HWP_NESTED_TABLE_NOTICE
+    from indexer.parsing.hwp_structure import HWP_NESTED_TABLE_LIMITATION, HWP_NESTED_TABLE_NOTICE
     if HWP_NESTED_TABLE_NOTICE in warnings:
         raw['limitations'] = list(dict.fromkeys([*raw.get('limitations', []), HWP_NESTED_TABLE_LIMITATION]))
         warnings = [warning for warning in warnings if warning != HWP_NESTED_TABLE_NOTICE]

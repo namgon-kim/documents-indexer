@@ -1,10 +1,19 @@
 """In-memory DocumentStore."""
+from collections.abc import Collection
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
 from indexer.contract.common import Actor, DocumentId
 from indexer.contract.documents import Document
+from indexer.contract.ingestion import (
+    DocumentFailure,
+    DocumentProcessingState,
+    ProcessingPause,
+    ProcessingPhase,
+)
+from indexer.contract.jobs import DocumentChangeEvent
+from indexer.contract.regions import SourceUnit
 from indexer.contract.values import Continuation, Page
 from indexer.store.base import (
     AccessPredicate,
@@ -21,14 +30,23 @@ from indexer.store.documents.interface import (
     LIST_DOCUMENTS,
     DocumentMeta,
     DocumentRecord,
+    check_source_units,
+    initial_processing,
+    next_processing,
     normalize_tags,
+    paused_state,
     require_owner,
     to_document,
 )
 from indexer.store.errors import store_error
+from indexer.store.jobs.interface import JobFence
+from indexer.store.jobs.memory import verify_fence
 
 DOCUMENTS = "documents.documents"
 SECURITY_STATES = "security.states"  # read join: the security store's current-state rows
+PROCESSING = "documents.processing"
+SOURCE_UNITS = "documents.source_units"
+CHANGES = "documents.change_events"
 
 
 @dataclass(frozen=True)
@@ -36,6 +54,12 @@ class _Row:
     meta: DocumentMeta
     deleted_at: datetime | None = None
     meta_version: int = 1
+
+
+@dataclass(frozen=True)
+class _Processing:
+    state: DocumentProcessingState
+    version: int = 1
 
 
 class MemoryDocumentStore:
@@ -109,3 +133,86 @@ class MemoryDocumentStore:
                 row = replace(row, deleted_at=self._clock(), meta_version=row.meta_version + 1)
                 self._db.table(DOCUMENTS)[document_id] = row
             return self._record(row)
+
+    # --- processing state, source units, change events ---
+
+    def _document(self, document_id: DocumentId) -> _Row:
+        row = self._db.table(DOCUMENTS).get(document_id)
+        if row is None:
+            raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+        return row
+
+    def _processing(self, document_id: DocumentId) -> _Processing:
+        row = self._db.table(PROCESSING).get(document_id)
+        if row is None:
+            raise store_error("DOCUMENT_NOT_FOUND", "document has no processing state")
+        return row
+
+    def create_processing_state(self, document_id: DocumentId) -> DocumentProcessingState:
+        with self._db.transaction():
+            self._document(document_id)
+            row = self._db.table(PROCESSING).get(document_id)
+            if row is None:
+                row = _Processing(initial_processing(document_id, self._clock()))
+                self._db.table(PROCESSING)[document_id] = row
+            return row.state
+
+    def get_processing_state(self, document_id: DocumentId, *, lock: bool = False) -> DocumentProcessingState | None:
+        with self._db.transaction():
+            row = self._db.table(PROCESSING).get(document_id)
+            return row.state if row else None
+
+    def transition(self, document_id: DocumentId, phase: ProcessingPhase, *, expected: Collection[ProcessingPhase],
+                   fence: JobFence | None = None, failure: DocumentFailure | None = None,
+                   quality_warnings: list[str] | None = None, exact: bool = False) -> DocumentProcessingState:
+        with self._db.transaction():
+            document, row = self._document(document_id), self._processing(document_id)
+            if fence is not None:
+                verify_fence(self._db, fence, self._clock())
+            state = next_processing(row.state, phase, expected, document.deleted_at, self._clock(), failure,
+                                    quality_warnings, exact)
+            if state is None:
+                return row.state
+            self._db.table(PROCESSING)[document_id] = _Processing(state, row.version + 1)
+            return state
+
+    def lock_for_change(self, document_id: DocumentId) -> None:
+        """Memory transactions already run one at a time."""
+
+    def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState:
+        with self._db.transaction():
+            document, row = self._document(document_id), self._processing(document_id)
+            state = paused_state(row.state, pause, document.deleted_at, self._clock())
+            self._db.table(PROCESSING)[document_id] = _Processing(state, row.version + 1)
+            return state
+
+    def put_source_units(self, document_id: DocumentId, units: list[SourceUnit], fence: JobFence) -> None:
+        units = check_source_units(document_id, units)
+        with self._db.transaction():
+            ensure_not_deleted(self._document(document_id).deleted_at)
+            verify_fence(self._db, fence, self._clock())
+            self._db.table(SOURCE_UNITS)[document_id] = tuple(units)
+
+    def list_source_units(self, document_id: DocumentId) -> list[SourceUnit]:
+        with self._db.transaction():
+            return list(self._db.table(SOURCE_UNITS).get(document_id, ()))
+
+    def record_change(self, event: DocumentChangeEvent) -> None:
+        with self._db.transaction():
+            self._document(event.document_id)
+            events = self._db.table(CHANGES).setdefault(event.document_id, ())
+            existing = next((item for item in events if item.event_id == event.event_id), None)
+            if not same_or_conflict(existing, event, "change event"):
+                self._db.table(CHANGES)[event.document_id] = (*events, event)
+
+    def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]:
+        with self._db.transaction():
+            return list(self._db.table(CHANGES).get(document_id, ()))
+
+    def lock_source_hash(self, sha256: str) -> None:
+        """The memory database serializes every transaction already."""
+
+    def find_by_source_hash(self, sha256: str) -> list[DocumentRecord]:
+        with self._db.transaction():
+            return [self._record(row) for _, row in sorted(self._db.table(DOCUMENTS).items())
+                    if row.meta.file.sha256 == sha256]

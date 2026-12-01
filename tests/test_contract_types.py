@@ -33,8 +33,9 @@ from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-정의.md"
-# Decided ahead of the contract text: every document has its uploader as owner (the text still says `Y?`).
-ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)"]
+# Decided ahead of the contract text: every document has its uploader as owner (the text still says `Y?`), and
+# the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text).
+ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra warnings"]
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": 0.9}
@@ -242,11 +243,14 @@ def test_publication_and_access_roundtrip():
                      "can_access_other_documents": False, "excluded_document_ids": ["d9"]}
     assert roundtrip(AccessFilter, access_filter)["requested"] == {"tags": ["예산"]}
     view = {"document_id": "d1", "file_name": "a.pdf", "phase": "assessing_security", "refinement_progress": None,
-            "searchable": False, "paused": False, "failure": None, "updated_at": TS}
+            "searchable": False, "paused": False, "failure": None, "warnings": [], "updated_at": TS}
     out = roundtrip(DocumentStatusView, view)
     assert "assessment_state" not in out and "approval_state" not in out and out["failure"] is None
     owner_view = roundtrip(DocumentStatusView, view | {"assessment_state": "succeeded", "approval_state": "pending"})
     assert owner_view["approval_state"] == "pending"
+    assert out["warnings"] == []
+    with pytest.raises(ValidationError):  # required (0.5.0): an empty list when there is none
+        DocumentStatusView.model_validate({key: value for key, value in view.items() if key != "warnings"})
     with pytest.raises(ValidationError):
         DocumentStatusView.model_validate(view | {"phase": "queued"})
     with pytest.raises(ValidationError):

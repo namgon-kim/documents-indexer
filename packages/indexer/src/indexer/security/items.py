@@ -17,7 +17,7 @@ from typing import Any
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import DocumentId
 from indexer.contract.source_units import EvidenceKind
-from indexer.contract.values import SourceRange
+from indexer.contract.values import Completeness, CoverageGapReason, SourceRange
 
 _IMAGE_KINDS = frozenset({EvidenceKind.IMAGE_TEXT, EvidenceKind.IMAGE_CONTENT})
 
@@ -67,3 +67,11 @@ def make_item(source_range: SourceRange, evidence_kind: EvidenceKind, value: Map
     return AssessmentItem(source_range, EvidenceKind(evidence_kind), content_hash(value),
                           dict(value) if stored else None)
 
+
+
+def coverage_of(document_id: DocumentId, unconfirmed_unit_ids: Sequence[str]) -> Completeness:
+    """`assessment_coverage` (3.13): `complete`, or `partial` with each unconfirmed source unit as a range."""
+    if not unconfirmed_unit_ids:
+        return Completeness(state="complete", reasons=[])
+    return Completeness(state="partial", reasons=[CoverageGapReason.UNPROCESSED], unconfirmed_ranges=[
+        SourceRange(document_id=document_id, source_unit_ids=[unit_id]) for unit_id in unconfirmed_unit_ids])

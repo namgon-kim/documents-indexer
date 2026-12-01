@@ -1,4 +1,5 @@
 """PostgreSQL SecurityStore (schema `security`; reads `documents.documents.deleted_at`)."""
+from collections.abc import Sequence
 from typing import Any
 
 from indexer.contract.common import DocumentId, SecurityAssessmentId
@@ -14,6 +15,8 @@ from indexer.contract.values import Page, SourceRange
 from indexer.store.base import AccessPredicate, Clock, utc_now
 from indexer.store.db import Database, jsonb
 from indexer.store.errors import store_error
+from indexer.store.jobs.interface import JobFence
+from indexer.store.jobs.postgres import verify_fence
 from indexer.store.lease import LeaseTable, PostgresLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
@@ -25,6 +28,7 @@ from indexer.store.security.interface import (
     next_version,
     settings_revision,
     source_range_key,
+    widened_coverage,
 )
 
 ASSESSMENT_LEASES = LeaseTable("{security}.assessment_leases", ("document_id", "target_key"), create_missing=True)
@@ -111,6 +115,19 @@ class PostgresSecurityStore:
                                      self._clock())
             write_state(self._db, conn, document_id, new_state)
             return new_state
+
+    def widen_coverage(self, document_id: DocumentId, unconfirmed: Sequence[SourceRange], fence: JobFence
+                       ) -> DocumentSecurityState:
+        with self._db.transaction() as conn:
+            deleted_at = self._deleted_at(conn, document_id)
+            state = read_state(self._db, conn, document_id, lock="FOR UPDATE")
+            verify_fence(self._db, conn, fence, self._clock())
+            coverage = widened_coverage(state, unconfirmed, deleted_at)
+            if coverage is None:
+                return state
+            state = next_version(state, self._clock(), assessment_coverage=coverage)
+            write_state(self._db, conn, document_id, state)
+            return state
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState:
         with self._db.transaction() as conn:

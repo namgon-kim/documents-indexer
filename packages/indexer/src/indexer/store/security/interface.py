@@ -15,7 +15,7 @@
   lease and must carry its current token too (`STALE_WORKER`): the token is optional in the contract only
   for unleased query-time writes, so omitting it never skips the check.
 """
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime
 from typing import Any, Protocol
 
@@ -35,6 +35,7 @@ from indexer.contract.placeholders import EvidenceKind
 from indexer.contract.values import Completeness, CoverageGapReason, Page, SourceRange
 from indexer.store.base import AccessPredicate, ensure_not_deleted, same_or_conflict
 from indexer.store.errors import store_error
+from indexer.store.jobs.interface import JobFence  # the fence `widen_coverage` checks (re-used by `security`)
 from indexer.store.lease import Leases
 
 WORKER_TRIGGERS = frozenset({"upload", "reprocess"})
@@ -96,6 +97,24 @@ def next_version(state: DocumentSecurityState, now: datetime, **changes) -> Docu
         dict(state) | changes | {"state_version": state.state_version + 1, "updated_at": now})
 
 
+def widened_coverage(state: DocumentSecurityState | None, unconfirmed: Sequence[SourceRange],
+                     deleted_at: datetime | None) -> Completeness | None:
+    """`assessment_coverage` with `unconfirmed` added to its unconfirmed ranges (a range already there is kept
+    once); None when nothing is new. Content read after an assessment never confirms an unconfirmed range."""
+    if state is None:
+        raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
+    if deleted_at is not None:
+        raise store_error("DOCUMENT_NOT_FOUND", "document is deleted")
+    current = state.assessment_coverage
+    ranges = list(current.unconfirmed_ranges or [])
+    known = {source_range_key(item) for item in ranges}
+    added = [item for item in unconfirmed if source_range_key(item) not in known]
+    if not added:
+        return None
+    reasons = list(dict.fromkeys([*(current.reasons or []), CoverageGapReason.UNPROCESSED]))
+    return Completeness(state="partial", reasons=reasons, unconfirmed_ranges=[*ranges, *added])
+
+
 def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None,
                    state: DocumentSecurityState | None, deleted_at: datetime | None, now: datetime
                    ) -> DocumentSecurityState | None:
@@ -140,6 +159,12 @@ class SecurityStore(Protocol):
         """Append the assessment and replace the state (`state_version` and `updated_at` set by the store)."""
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState: ...
+
+    def widen_coverage(self, document_id: DocumentId, unconfirmed: Sequence[SourceRange], fence: JobFence
+                       ) -> DocumentSecurityState:
+        """Add `unconfirmed` to `assessment_coverage` (content read after the upload assessment, 3.13) under the
+        job's fence (`STALE_WORKER` otherwise); the state is read and written in one locked transaction, so
+        concurrent refreshes only add. A deleted document is `DOCUMENT_NOT_FOUND`."""
 
     def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None: ...
 
