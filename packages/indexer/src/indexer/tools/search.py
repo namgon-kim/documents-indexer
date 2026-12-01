@@ -1,13 +1,36 @@
-"""`search` (6.3) over the search service (5.3–5.5): ranked search and exact-match scans."""
+"""`search` (6.3) over the search service (5.3–5.5): ranked search and exact-match scans.
+
+Pre-provision check (4.9, 6.9): what a hit provides is exactly what is checked, as for the reranker's input
+(`search.service.rerank_text`). The excerpt is the element's own checked content, never its search representation
+(which may carry enclosing section titles or other elements' captions); the saved output carries the same excerpt.
+An exact match on a dataset table also reports facts derived from the cells it read (occurrence counts and
+positions), so those header and row cells are checked too (`query.dataset_cells`).
+
+Channels (6.1): a `partial` channel keeps its results and completed ranges; the rest of its targets are
+unprocessed. Only when no channel worked at all is the call an `error`.
+"""
 from pydantic import ValidationError
 
-from indexer.contract.enums import CheckType
+from indexer.contract.enums import CheckType, ElementType
+from indexer.contract.model import Element
 from indexer.contract.search import SearchRequest, SearchResponse
 from indexer.contract.tools import SearchInput, ToolOutcome
 from indexer.contract.values import CheckedRange, Continuation
-from indexer.search.service import SearchError, SearchService, assessment_item
-from indexer.store.model.interface import ModelStore
-from indexer.tools.common import Item, RunScope, ToolFailure, ToolRun, element_evidence, fail, performed
+from indexer.search.service import SearchError, SearchService, assessment_item, rerank_text
+from indexer.security import AssessmentItem
+from indexer.store.model.interface import DatasetStore, ModelStore
+from indexer.tools.common import (
+    EXCERPT_CHARS,
+    Item,
+    RunScope,
+    ToolFailure,
+    ToolRun,
+    element_evidence,
+    fail,
+    performed,
+    unsupported,
+)
+from indexer.tools.query import cells_item, dataset_cells
 
 
 def _ranges(items) -> list[CheckedRange]:
@@ -33,7 +56,8 @@ def conditions_of(search: SearchInput) -> list[str]:
     return conditions
 
 
-def run_search(service: SearchService, models: ModelStore, scope: RunScope, search: SearchInput) -> ToolRun:
+def run_search(service: SearchService, models: ModelStore, datasets: DatasetStore, scope: RunScope,
+               search: SearchInput) -> ToolRun:
     try:
         request = SearchRequest.model_validate({**search.to_contract(), "snapshot_id": scope.snapshot_id,
                                                 "request_context": scope.request_context.to_contract()})
@@ -48,16 +72,18 @@ def run_search(service: SearchService, models: ModelStore, scope: RunScope, sear
         if code == "RESOURCE_NOT_FOUND":  # the snapshot is not this run's: an executor invariant (plan A-01)
             raise fail("INTERNAL_ERROR", "the run snapshot is not available to the search") from error
         raise ToolFailure(error.error, unsupported=code == "CAPABILITY_UNAVAILABLE") from error
-    return _result(models, scope, search, response)
+    return _result(models, datasets, scope, search, response)
 
 
-def _result(models: ModelStore, scope: RunScope, search: SearchInput, response: SearchResponse) -> ToolRun:
+def _result(models: ModelStore, datasets: DatasetStore, scope: RunScope, search: SearchInput,
+            response: SearchResponse) -> ToolRun:
     channels = response.channels_used
     failed = [channel for channel in channels if channel.outcome in ("error", "partial")]
-    normal = [channel for channel in channels if channel.outcome in ("ok", "empty")]
+    normal = [channel for channel in channels if channel.outcome in ("ok", "empty", "partial")]
     target = _ranges(range_ for channel in channels for range_ in channel.target_ranges)
     completed = _ranges(range_ for channel in normal for range_ in channel.completed_ranges)
-    unprocessed = _ranges(range_ for channel in failed for range_ in channel.target_ranges)
+    unprocessed = _ranges(range_ for channel in failed for range_ in channel.target_ranges
+                          if channel.outcome == "error" or range_ not in channel.completed_ranges)
     exact = response.mode == "exact_match"
     continuation = response.hits.continuation
     method = CheckType.EXACT_MATCH_SCAN if exact else CheckType.RANKED_SEARCH
@@ -66,19 +92,46 @@ def _result(models: ModelStore, scope: RunScope, search: SearchInput, response: 
                            unprocessed=unprocessed,
                            continuation=continuation if exact else Continuation(has_more=False, next_cursor=None),
                            exhaustive=exhaustive)
-    items = search_items(models, scope, search, response)
-    output = response.to_contract()
-    if failed and not normal:
-        return ToolRun(ToolOutcome.ERROR, scope_done.model_copy(update={"completed_ranges": []}), None, [],
-                       failed[0].error)
+    items = search_items(models, datasets, scope, search, response)
+    output = checked_output(response, items)
+    error = next((channel.error for channel in failed if channel.error is not None), None)
+    if failed and not normal:  # every channel failed: only `error` channels remain here
+        return ToolRun(ToolOutcome.ERROR, scope_done.model_copy(update={"completed_ranges": []}), None, [], error)
     if failed:
-        return ToolRun(ToolOutcome.PARTIAL, scope_done, output, items, failed[0].error)
+        return ToolRun(ToolOutcome.PARTIAL, scope_done, output, items, error)
     if items or continuation.has_more:
         return ToolRun(ToolOutcome.OK, scope_done, output, items)
     return ToolRun(ToolOutcome.EMPTY, scope_done, output, [])
 
 
-def search_items(models: ModelStore, scope: RunScope, search: SearchInput, response: SearchResponse) -> list[Item]:
+def checked_output(response: SearchResponse, items: list[Item]) -> dict:
+    """The saved output: the hits that have an item, each with the item's checked excerpt (never the
+    representation text that was not checked)."""
+    excerpts = {(item.evidence.element_ref.document_id, item.evidence.element_ref.element_id):
+                item.content["excerpt"] for item in items}
+    output = response.to_contract()
+    hits = []
+    for hit in output["hits"]["items"]:
+        key = (hit["element_ref"]["document_id"], hit["element_ref"]["element_id"])
+        if key in excerpts:
+            hits.append({**hit, "excerpt": excerpts[key]})
+    output["hits"]["items"] = hits
+    return output
+
+
+def _dataset_item(datasets: DatasetStore, element: Element) -> AssessmentItem | None:
+    """The cells an exact match read in a dataset table: its header cells and every row value."""
+    extension = element.extension.data if element.extension and element.element_type == ElementType.TABLE else {}
+    if extension.get("representation") != "dataset":
+        return None
+    record = datasets.get_dataset(extension["dataset_id"])
+    if record is None:
+        raise unsupported("the dataset is not available")
+    return cells_item(element, record.dataset, dataset_cells(element, record.dataset, datasets))
+
+
+def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, search: SearchInput,
+                 response: SearchResponse) -> list[Item]:
     exact = response.mode == "exact_match"
     items = []
     for hit in response.hits.items:
@@ -86,7 +139,9 @@ def search_items(models: ModelStore, scope: RunScope, search: SearchInput, respo
         element = models.get_element(ref.document_id, ref.generation, ref.element_id)
         if element is None:
             continue
-        content = {"excerpt": hit.excerpt}
+        excerpt = rerank_text(element)[:EXCERPT_CHARS]  # exactly the values of `assessment_item(element)`
+        content = {"excerpt": excerpt}
+        assess = [assessment_item(element)]
         if hit.rank is not None:
             content["rank"] = hit.rank
         if exact:
@@ -94,7 +149,9 @@ def search_items(models: ModelStore, scope: RunScope, search: SearchInput, respo
                                              for condition in search.exact_conditions or ()]
             if hit.occurrence_count is not None:
                 content["occurrence_count"] = hit.occurrence_count
-        items.append(Item(evidence=element_evidence(element, scope.snapshot_id, hit.excerpt), content=content,
-                          assess=[assessment_item(element)], generated=hit.generated,
-                          confidence=hit.provenance.confidence))
+            cells = _dataset_item(datasets, element)
+            if cells is not None:
+                assess.append(cells)
+        items.append(Item(evidence=element_evidence(element, scope.snapshot_id, excerpt), content=content,
+                          assess=assess, generated=hit.generated, confidence=hit.provenance.confidence))
     return items

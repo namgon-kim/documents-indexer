@@ -1,31 +1,36 @@
 """`query` (6.5) over `DatasetStore.execute`.
 
-Pre-provision check of the inputs (6.9, plan A-01 구조 질의의 입력 경계): a result is derived from every row
-of the target dataset (filters, groups and aggregates read them all), so the item checked before provision is the
-dataset's stored row content as one table-value item of the dataset's source unit, besides the target element.
-A result is never released on the strength of its own value alone.
+Pre-provision check of the inputs (4.9, 6.9, plan A-01 구조 질의의 입력 경계): the item checked before provision
+is exactly the cells the plan read, `QueryResult.checked_ranges` (filter columns over every row in range, operation
+columns over the matched rows), as one table-value item of the dataset's source unit, besides the target element
+(its text carries the column names the view shows). Unrelated columns are not the query's input and are not
+checked; a result is never released on the strength of its own value alone. The result's evidence names the cells
+it depends on (`source_ranges`) and `PerformedScope.completed_ranges` records the ranges actually read (6.1).
 """
 from pydantic import ValidationError
 
-from indexer.contract.enums import CheckType
+from indexer.contract.enums import CheckType, ElementType
 from indexer.contract.model import Dataset, Element
 from indexer.contract.query import QueryPlan, QueryResult
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.tools import ToolOutcome
-from indexer.contract.values import ElementRef, SourceRange
+from indexer.contract.values import ElementRange, ElementRef, SourceRange
+from indexer.element_types import default_registry
 from indexer.search.service import assessment_item
 from indexer.security import AssessmentItem, assessment_value, make_item
 from indexer.store.errors import StoreError
+from indexer.store.model.coordinates import table_column, table_origin, table_row
 from indexer.store.model.interface import DatasetStore, ModelStore
 from indexer.store.model.query import dataset_of
 from indexer.tools.common import (
+    EXCERPT_CHARS,
     Item,
     RunScope,
     ToolFailure,
     ToolRun,
     derived_evidence,
-    element_evidence,
     fail,
+    make_evidence,
     performed,
 )
 
@@ -46,20 +51,69 @@ def direct_refs(plan: QueryPlan) -> list[ElementRef]:
     return [plan.target, *([plan.join.target] if plan.join is not None else [])]
 
 
-def dataset_item(element: Element, dataset: Dataset, datasets: DatasetStore) -> AssessmentItem:
-    location = dataset.source_location
-    cells: list[tuple[str, str]] = []
+_REGISTRY = default_registry()
+Cells = dict[tuple[int, int], str]  # table (row, column) → stored raw value
+
+
+def covers(element_range: ElementRange | None, row: int, col: int) -> bool:
+    """A table cell lies in a 2.5.2 range (`None`: the whole element); only cell and row ranges name cells."""
+    if element_range is None:
+        return True
+    if element_range.kind == "cell_range":
+        cells = element_range.cell_range
+        return cells.start_row <= row <= cells.end_row and cells.start_col <= col <= cells.end_col
+    if element_range.kind == "row_range":
+        return element_range.row_range.start_row <= row <= element_range.row_range.end_row
+    return False
+
+
+def dataset_cells(element: Element, dataset: Dataset, datasets: DatasetStore,
+                  ranges: list[ElementRef] | None = None) -> Cells:
+    """The stored source cells of a dataset table in table coordinates (`coordinates`, the search rule of
+    `dataset_occurrences`): the header cells the element keeps and every row value, limited to `ranges` (`None`:
+    all of them). Generated texts (column summaries) are not cells."""
+    def wanted(row: int, col: int) -> bool:
+        return ranges is None or any(covers(ref.range, row, col) for ref in ranges)
+
+    location = element.source_locations[0]
+    origin = table_origin(location.a1_range or dataset.source_location.a1_range)
+    found: Cells = {}
+    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
+    for cell in (extension.cells if extension else ()):
+        if cell.is_header and any(wanted(row, col) for row in range(cell.row, cell.row + cell.row_span)
+                                  for col in range(cell.col, cell.col + cell.col_span)):
+            found[(cell.row, cell.col)] = cell.value.raw or ""
+    columns = {column.ordinal: column for column in dataset.columns}
     start = 0
     while True:
         rows = datasets.list_rows(dataset.dataset_id, start, 1000)
         for row in rows:
-            cells += [(f"{row.source_row},{ordinal}", value.raw or "") for ordinal, value in sorted(row.values.items())]
+            at = table_row(row, origin)
+            for ordinal, value in sorted(row.values.items()):
+                col = table_column(columns[ordinal], origin) if ordinal in columns else ordinal
+                if wanted(at, col):
+                    found[(at, col)] = (value.raw if value.raw is not None
+                                        else "" if value.value is None else str(value.value))
         if len(rows) < 1000:
             break
         start += len(rows)
+    return found
+
+
+def cells_item(element: Element, dataset: Dataset, cells: Cells) -> AssessmentItem:
+    """The pre-provision check item of dataset cells (one table-value item of the dataset's source unit)."""
+    location = dataset.source_location
     source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
                                source_locations=[location])
-    return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=cells))
+    values = [(f"{row},{col}", value) for (row, col), value in sorted(cells.items())]
+    return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=values))
+
+
+def cells_text(cells: Cells) -> str:
+    rows: dict[int, list[str]] = {}
+    for (row, _), value in sorted(cells.items()):
+        rows.setdefault(row, []).append(value)
+    return "\n".join(" | ".join(values) for values in rows.values())
 
 
 def _summary(result: QueryResult, plan: QueryPlan) -> str:
@@ -109,8 +163,8 @@ def run_query(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_
     exhaustive = not has_more and not plan.offset and not result.omitted_count
     whole = [target.model_copy(update={"range": None})]
     conditions = [plan.model_dump_json(exclude_unset=True, exclude={"cursor", "offset", "limit"})]
-    done = performed(CheckType.STRUCTURED_QUERY, conditions=conditions, target=whole, completed=whole,
-                     continuation=result.continuation, exhaustive=exhaustive)
+    done = performed(CheckType.STRUCTURED_QUERY, conditions=conditions, target=whole,
+                     completed=list(result.checked_ranges), continuation=result.continuation, exhaustive=exhaustive)
     item = query_item(element, dataset, datasets, scope, tool_call_id, plan, result)
     returned = (result.value is not None or result.range is not None or bool(result.groups)
                 or bool(result.buckets) or bool(result.rows))
@@ -121,18 +175,28 @@ def run_query(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_
 
 def query_item(element: Element, dataset: Dataset, datasets: DatasetStore, scope: RunScope, tool_call_id: str,
                plan: QueryPlan, result: QueryResult) -> Item:
-    source = element_evidence(element, scope.snapshot_id, element.text)
+    """The result item: checked are the target element and the cells the plan read (`checked_ranges`); the
+    evidence's inputs are the cells the result depends on (`source_ranges`), shown only as far as they were
+    checked."""
+    checked = dataset_cells(element, dataset, datasets, list(result.checked_ranges))
+    inputs = []
+    for source in result.source_ranges:
+        shown = {key: value for key, value in checked.items() if covers(source.range, *key)}
+        inputs.append(make_evidence(
+            kind="element", document_ids=[element.document_id], element_ref=source, snapshot_id=scope.snapshot_id,
+            source_locations=[dataset.source_location], excerpt=cells_text(shown)[:EXCERPT_CHARS], values=[],
+            provenance=element.provenance, quality_status=element.quality_status))
     values = [value for value in (result.value, *(group.value for group in result.groups or ()),
                                   *(bucket.value for bucket in result.buckets or ())) if value is not None]
     if result.range is not None:
         values += [result.range.min, result.range.max]
     evidence = derived_evidence(
         "query_result", run_id=scope.run_id, tool_call_id=tool_call_id, snapshot_id=scope.snapshot_id,
-        inputs=[source], excerpt=_summary(result, plan), values=values[:50], provenance=element.provenance,
+        inputs=inputs, excerpt=_summary(result, plan), values=values[:50], provenance=element.provenance,
         quality_status=element.quality_status, source_locations=[dataset.source_location],
-        query_plan_hash=result.plan_hash)
-    return Item(evidence=evidence, content=_view(result, plan, dataset),
-                assess=[assessment_item(element), dataset_item(element, dataset, datasets)],
+        query_plan_hash=result.plan_hash, document_ids=[element.document_id])
+    assess = [assessment_item(element)] + ([cells_item(element, dataset, checked)] if checked else [])
+    return Item(evidence=evidence, content=_view(result, plan, dataset), assess=assess,
                 confidence=element.provenance.confidence)
 
 

@@ -74,10 +74,14 @@ class Selection:
 
 
 def search_filter(request: RunRequest, page_range: tuple[int, int] | None = None,
-                  tables: bool = False) -> dict[str, Any] | None:
+                  tables: bool = False, documents: list[str] | None = None) -> dict[str, Any] | None:
+    """The search prefilter: the requested scope, or `documents` (the resolved target set without the documents
+    this run excluded, 4.4) once the run has excluded a document."""
     scope = request.requested_scope
     found: dict[str, Any] = {}
-    if scope.document_ids is not None:
+    if documents is not None:
+        found["document_ids"] = list(documents)
+    elif scope.document_ids is not None:
         found["document_ids"] = list(scope.document_ids)
     if scope.collection_ids is not None:
         found["collection_ids"] = list(scope.collection_ids)
@@ -90,12 +94,37 @@ def search_filter(request: RunRequest, page_range: tuple[int, int] | None = None
     return found or None
 
 
+def kept_documents(ledger: Ledger, check: Check, excluded: set[str]) -> list[str] | None:
+    """4.4 우선 규칙: a document excluded during the run is never added back, so once there is one every search
+    is restricted to the requirement's resolved target set without the excluded documents (None: no exclusion,
+    the requested scope applies as it is)."""
+    if not excluded:
+        return None
+    source = ledger.requirements[check.requirement_id].relevant_source
+    documents = {item.document_id for item in source.ranges} if source is not None else set()
+    return sorted(documents - set(excluded))
+
+
 def page_range_of(check: Check) -> tuple[int, int] | None:
     for condition in check.parameters.conditions or ():
         if condition.startswith("pages="):
             start, end = condition[len("pages="):].split("-")
             return int(start), int(end)
     return None
+
+
+def match_conditions(check: Check) -> list[str]:
+    """The exact or value conditions of a check (JSON), without its page condition."""
+    return [text for text in check.parameters.conditions or () if not text.startswith("pages=")]
+
+
+def substitute_scope(ledger: Ledger, check: Check) -> list | None:
+    """The range a substitute scan must cover: the range the replaced check was to check (`parameters.scope`,
+    taken from its `PerformedScope`), else the requirement's resolved target set."""
+    if check.parameters.scope:
+        return list(check.parameters.scope)
+    source = ledger.requirements[check.requirement_id].relevant_source
+    return list(source.ranges) if source is not None else None
 
 
 def fingerprint(tool: str, payload: dict[str, Any], ledger: Ledger, context: RequestContext,
@@ -111,7 +140,7 @@ def _goal_order(ledger: Ledger) -> dict:
     return {goal_id: index for index, goal_id in enumerate(ledger.goals)}
 
 
-def _input_values(ledger: Ledger, check: Check) -> tuple[list[str], list[str], bool]:
+def prerequisite_values(ledger: Ledger, check: Check) -> tuple[list[str], list[str], bool]:
     """(terms from prerequisite outputs, prerequisite evidence ids, all prerequisites ready)."""
     terms, evidence_ids = [], []
     for link in check.parameters.inputs or ():
@@ -129,16 +158,18 @@ def _input_values(ledger: Ledger, check: Check) -> tuple[list[str], list[str], b
     return terms, evidence_ids, True
 
 
-def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings) -> tuple[dict | None, list[str]]:
+def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excluded: set[str]
+               ) -> tuple[dict | None, list[str]]:
     """The tool input a rule builds for a check (None when a model decision is needed or inputs are missing)."""
-    terms, prerequisites, ready = _input_values(ledger, check)
+    terms, prerequisites, ready = prerequisite_values(ledger, check)
     if not ready:
         return None, []
+    documents = kept_documents(ledger, check, excluded)
     if check.check_type in (CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION):
         query = " ".join([*(check.parameters.terms or []), *terms]).strip()[:2000]
         tables = check.check_type == CheckType.TARGET_IDENTIFICATION
         data = {"mode": "ranked", "query": query or "?", "limit": settings.search_limit, "rerank": True}
-        found = search_filter(request, page_range_of(check), tables)
+        found = search_filter(request, page_range_of(check), tables, documents)
         if found:
             data["filter"] = found
         if tables:
@@ -146,19 +177,19 @@ def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings) -> t
         return data, prerequisites
     if check.check_type == CheckType.EXACT_MATCH_SCAN:
         conditions = [ExactMatchCondition.model_validate_json(text).to_contract()
-                      for text in check.parameters.conditions or ()]
+                      for text in match_conditions(check)]
         data = {"mode": "exact_match", "exact_conditions": conditions, "limit": settings.exact_limit,
                 "result_unit": "element"}
-        found = search_filter(request, page_range_of(check))
+        found = search_filter(request, page_range_of(check), documents=documents)
         if found:
             data["filter"] = found
         return data, prerequisites
     if check.check_type == CheckType.RANGE_SCAN and check.substitutes_check_id:
-        requirement = ledger.requirements[check.requirement_id]
-        ranges = [item.to_contract() for item in (requirement.relevant_source.ranges
-                                                   if requirement.relevant_source else [])]
-        conditions = [json.loads(text) for text in check.parameters.conditions or ()]
-        if not ranges or not conditions:
+        # common.substitute: the same range and conditions as the replaced check (7.4 rule 3).
+        ranges = [item.to_contract() for item in substitute_scope(ledger, check) or ()
+                  if item.document_id not in excluded]
+        conditions = [json.loads(text) for text in match_conditions(check)]
+        if not ranges or not conditions or page_range_of(check) is not None:
             return None, prerequisites
         return {"mode": "scan", "scan_scope": ranges, "scan_conditions": conditions}, prerequisites
     if check.parameters.tool_input is not None:
@@ -222,7 +253,7 @@ def select(ledger: Ledger, request: RunRequest, settings, excluded: set[str]) ->
             elif check.state == CheckState.PENDING:
                 if check.check_type not in TOOL_RULE:
                     continue
-                data, _ = rule_input(ledger, check, request, settings)
+                data, _ = rule_input(ledger, check, request, settings, excluded)
                 if data is None:
                     if check.check_type in MODEL_RESOLVED:
                         selection.needs.append(check.check_id)
@@ -232,7 +263,7 @@ def select(ledger: Ledger, request: RunRequest, settings, excluded: set[str]) ->
                     rule = "common.substitute"
             else:
                 continue
-            _, prerequisites, _ = _input_values(ledger, check)
+            _, prerequisites, _ = prerequisite_values(ledger, check)
             mark = fingerprint(tool, data, ledger, request.request_context, prerequisites, excluded)
             earlier = previous.get(mark)
             if earlier is not None and rule != "common.continue_page":

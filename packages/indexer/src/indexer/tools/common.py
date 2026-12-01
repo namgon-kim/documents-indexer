@@ -34,7 +34,7 @@ from indexer.store.documents.interface import DocumentStore
 EXCERPT_CHARS = 1200
 NO_MORE = Continuation(has_more=False, next_cursor=None)
 # Numbers in text, also when a unit word follows ("1,200원", "2024년"); not inside identifiers ("ABC123").
-_NUMBER = re.compile(r"(?<![0-9A-Za-z.,])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
+NUMBER_TOKEN = re.compile(r"(?<![0-9A-Za-z.,])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?")
 
 
 @dataclass(frozen=True)
@@ -122,7 +122,7 @@ def text_numbers(text: str, limit: int = 20) -> list[TypedValue]:
     """Numbers written in a text, kept with their written form (plan A-03 문장 속 수치). Their unit and scale
     cannot be decided from the text alone, so they are `unconfirmed` (1.6)."""
     values = []
-    for match in _NUMBER.finditer(text):
+    for match in NUMBER_TOKEN.finditer(text):
         raw = match.group()
         try:
             number = Decimal(raw.replace(",", ""))

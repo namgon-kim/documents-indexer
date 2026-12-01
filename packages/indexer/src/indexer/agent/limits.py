@@ -1,5 +1,7 @@
 """Execution limits accounting (contract 8.2): amounts are reserved before work starts and settled once when it
-ends (succeeded, failed or cancelled); the remaining amount is `limit − used − reserved`. Wall time is measured
+ends (succeeded, failed or cancelled); the remaining amount is `limit − used − reserved`. A model call reserves
+one call and the remaining model tokens before it starts (the runtime bounds its generation by them) and settles
+the tokens the provider counted. Wall time is measured
 from the run start; the logical depth is checked when the plan is registered (`goal_analysis`)."""
 from dataclasses import dataclass, field
 
@@ -34,11 +36,17 @@ class Budget:
             self.reserved[key] += amount
         return True
 
-    def settle(self, **amounts: int) -> None:
-        """End a reservation: the reserved amounts become used (or the actual amounts given)."""
+    def settle(self, used: dict[str, int] | None = None, **amounts: int) -> None:
+        """End a reservation once: the reserved `amounts` are released and become used, or the actual amount in
+        `used` when it differs from the reservation (the model tokens a provider counted, 8.2)."""
         for key, amount in amounts.items():
             self.reserved[key] = max(0, self.reserved[key] - amount)
-            self.used[key] += amount
+            self.used[key] += (used or {}).get(key, amount)
+
+    def release(self, **amounts: int) -> None:
+        """Drop a reservation whose work never started (nothing was used)."""
+        for key, amount in amounts.items():
+            self.reserved[key] = max(0, self.reserved[key] - amount)
 
     def add(self, **amounts: int) -> None:
         for key, amount in amounts.items():

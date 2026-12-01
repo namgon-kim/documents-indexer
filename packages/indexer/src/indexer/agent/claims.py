@@ -5,9 +5,12 @@ list items, table rows, headings: `citation_text.split_units`); every unit with 
 fact stays outside `body_spans` — only formatting does. Each claim is verified by code against the ledger:
 
 - no citation, a malformed or unknown citation, or a cited evidence that is no longer valid → `unsupported`;
-- every number written in the claim must equal a value of the cited evidence (its typed values, `value × scale`,
-  or a number of its excerpt): a number that no cited evidence holds — a computed value without a `query` or
-  `calculate` result — is `unsupported` (9.4: derived values come only from those results, `derived_from`);
+- every quantity written in the claim is bound to the cited evidence with its unit and target (`binding`): a
+  number that no cited evidence holds — a computed value without a `query` or `calculate` result — is
+  `unsupported` (9.4: derived values come only from those results, `derived_from`), and so is a value the claim
+  attaches to another target than the one the evidence binds it to; a target or negation the code cannot settle
+  is `unverifiable`. `query`/`calculate` results are read from their immutable tool result (group keys, bucket
+  labels, rows), not only from the bare values;
 - the cited evidence must have been judged for a requirement (`supports`/`refutes` by the model's candidate
   judgment, or by code for query and calculation results): evidence judged `irrelevant` or never judged →
   `unsupported`; only `context` → `unverifiable`;
@@ -15,17 +18,18 @@ fact stays outside `body_spans` — only formatting does. Each claim is verified
 - a derived value whose unit is unconfirmed → `unverifiable`.
 These are the code checks of structure 7.8 (values, units and targets combined through the evidence the model
 judged for the requirement, the calculation reference, the citation form); which claims additionally need a
-model entailment check is a measured decision (plan 3장) and none is made here, so no claim is reported as
-model-verified.
+model entailment check is a measured decision (plan 3장) and none is made here (no model call per claim), so a
+relation the code cannot settle stays `unverifiable` and no claim is reported as model-verified.
 
 Dependencies (9.4): the documents and evidence the claim actually rests on — cited evidence and the inputs of
 derived results, the outputs of prerequisite goals it builds on and, for strict requirements, the documents of
 the checked range. Search candidates that do not support the claim are not dependencies.
 """
-import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from typing import Any
 
+from indexer.agent.binding import bind, evidence_statements, quantities
 from indexer.agent.citation_text import (
     CITATION,
     Unit,
@@ -37,10 +41,9 @@ from indexer.agent.ledger import Ledger
 from indexer.contract.agent import Stance
 from indexer.contract.answer import ClaimSupport
 from indexer.contract.common import DocumentId, EvidenceId, GoalId
-from indexer.contract.values import EvidenceRef, ValueType
+from indexer.contract.values import EvidenceRef
 
-_NUMBER = re.compile(r"(?<![0-9A-Za-z.,])[-+]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?%?")
-_LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
+Content = Callable[[EvidenceId], dict[str, Any] | None]
 
 
 @dataclass
@@ -56,57 +59,6 @@ class Verified:
     reason: str = ""
 
 
-def _decimal(text: str) -> Decimal | None:
-    try:
-        return Decimal(text.replace(",", ""))
-    except InvalidOperation:
-        return None
-
-
-def claim_numbers(text: str) -> list[tuple[Decimal, bool]]:
-    """Numbers stated in a claim (citation markers and list markers removed): (value, written as percent)."""
-    cleaned = _LIST_MARKER.sub("", strip_citations(text))
-    found = []
-    for match in _NUMBER.finditer(cleaned):
-        raw = match.group()
-        percent = raw.endswith("%")
-        value = _decimal(raw.rstrip("%"))
-        if value is not None:
-            found.append((value, percent))
-    return found
-
-
-def evidence_numbers(ref: EvidenceRef) -> set[Decimal]:
-    found: set[Decimal] = set()
-    for value in ref.values or ():
-        if value.value_type in (ValueType.TEXT, ValueType.BOOLEAN, ValueType.EMPTY) or value.value is None:
-            continue
-        number = _decimal(str(value.value))
-        if number is None:
-            continue
-        scale = value.scale or Decimal(1)
-        found |= {number, number * scale}
-        if value.value_type == ValueType.PERCENT:
-            found.add(number * 100)
-        if value.raw:
-            raw = _decimal(value.raw.rstrip("%"))
-            if raw is not None:
-                found.add(raw)
-    for match in _NUMBER.finditer(ref.excerpt or ""):
-        number = _decimal(match.group().rstrip("%"))
-        if number is not None:
-            found.add(number)
-    return {number.normalize() for number in found}
-
-
-def _matches(claimed: tuple[Decimal, bool], numbers: set[Decimal]) -> bool:
-    value, percent = claimed
-    candidates = {value.normalize()}
-    if percent:
-        candidates.add((value / 100).normalize())
-    return bool(candidates & numbers)
-
-
 def top_goal(ledger: Ledger, goal_id: GoalId) -> GoalId:
     goal = ledger.goals[goal_id]
     while goal.parent_goal_id is not None:
@@ -114,7 +66,9 @@ def top_goal(ledger: Ledger, goal_id: GoalId) -> GoalId:
     return goal.goal_id
 
 
-def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId]) -> Verified:
+def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId],
+           content: Content = lambda evidence_id: None) -> Verified:
+    """`content`: the tool-result content of a cited `query`/`calculate` result (its value–target bindings)."""
     numbers = citation_numbers(unit.text)
     first_goal = next(iter(ledger.top_goals()), None)
     base = Verified(unit, ClaimSupport.UNSUPPORTED, first_goal.goal_id if first_goal else None, numbers, [])
@@ -140,11 +94,13 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
     if deciding:
         requirement_id = next(iter(deciding))
         base.goal_id = top_goal(ledger, ledger.requirements[requirement_id].goal_id)
-    numbers_held = set().union(*(evidence_numbers(ref) for ref in refs)) if refs else set()
-    stated = claim_numbers(unit.text)
-    if any(not _matches(claimed, numbers_held) for claimed in stated):
-        base.reason = "a stated number is not a value of the cited evidence"
+    statements = [statement for evidence_id, ref in zip(evidence_ids, refs, strict=True)
+                  for statement in evidence_statements(ref, content(evidence_id))]
+    binding = bind(unit.text, statements)
+    if binding.support == ClaimSupport.UNSUPPORTED:
+        base.reason = binding.reason
         return base
+    stated = bool(quantities(strip_citations(unit.text)))
     derived = next((ref for ref in refs if ref.kind in ("query_result", "calculation")), None)
     if derived is not None:
         base.derived_from = (derived.run_id, derived.tool_call_id)
@@ -160,6 +116,9 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         return base
     if derived is not None and stated and any(value.unit_state == "unconfirmed" for value in derived.values or ()):
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value's unit is not confirmed"
+        return base
+    if binding.support is not None:
+        base.support, base.reason = binding.support, binding.reason
         return base
     base.support = ClaimSupport.SUPPORTED
     return base

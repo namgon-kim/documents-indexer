@@ -1,6 +1,7 @@
 """The evidence ledger working copy (contract 7.7). Only code changes it; model output is an input to the code.
 
-The ledger is the run's whole state: goals, requirements, checks, evidence and actions. `Ledger` keeps them in
+The ledger is the run's whole state: goals, requirements, checks, evidence, actions and the documents excluded
+during the run (`excluded`, 4.4: never added back). `Ledger` keeps them in
 registration order (the 8.4 sort keys use it) and hands out the run-internal ids (`G1`, `R1`, `C1`, `E1`, `A1`;
 unique inside the run, 1.1). `snapshot()` is the contract value saved with compare-and-swap (8.6).
 """
@@ -29,6 +30,7 @@ from indexer.contract.agent import (
 from indexer.contract.common import (
     ActionId,
     CheckId,
+    DocumentId,
     EvidenceId,
     GoalId,
     RequirementId,
@@ -60,11 +62,12 @@ class Ledger:
         self.checks: dict[CheckId, Check] = {item.check_id: item for item in data.checks}
         self.evidence: dict[EvidenceId, EvidenceItem] = {item.evidence_id: item for item in data.evidence}
         self.actions: dict[ActionId, Action] = {item.action_id: item for item in data.actions}
+        self.excluded: list[DocumentId] = list(data.excluded_document_ids)
 
     @classmethod
     def empty(cls, run_id: RunId, snapshot_id: SnapshotId) -> "Ledger":
         return cls(EvidenceLedger(run_id=run_id, state_version=0, snapshot_id=snapshot_id, goals=[], requirements=[],
-                                  checks=[], evidence=[], actions=[]))
+                                  checks=[], evidence=[], actions=[], excluded_document_ids=[]))
 
     @classmethod
     def load(cls, data: dict[str, Any]) -> "Ledger":
@@ -74,7 +77,8 @@ class Ledger:
         return EvidenceLedger(run_id=self.run_id, state_version=self.state_version if state_version is None
                               else state_version, snapshot_id=self.snapshot_id, goals=list(self.goals.values()),
                               requirements=list(self.requirements.values()), checks=list(self.checks.values()),
-                              evidence=list(self.evidence.values()), actions=list(self.actions.values()))
+                              evidence=list(self.evidence.values()), actions=list(self.actions.values()),
+                              excluded_document_ids=list(self.excluded))
 
     # --- ids ------------------------------------------------------------------------------------------------
 
@@ -190,6 +194,16 @@ class Ledger:
         entry = EvidenceAssessment(requirement_id=requirement_id, stance=stance, judged_by=judged_by,
                                    **({"reason": reason} if reason else {}))
         self.evidence[evidence_id] = item.model_copy(update={"assessments": [*item.assessments, entry]})
+        return True
+
+    def withdraw(self, evidence_id: EvidenceId, requirement_id: RequirementId) -> bool:
+        """Remove the requirement's judgment of the evidence: it was made on a premise that is no longer valid
+        (7.6: a conclusion obtained on an invalidated premise is not reused). True when one was removed."""
+        item = self.evidence[evidence_id]
+        kept = [entry for entry in item.assessments if entry.requirement_id != requirement_id]
+        if len(kept) == len(item.assessments):
+            return False
+        self.evidence[evidence_id] = item.model_copy(update={"assessments": kept})
         return True
 
     def stance(self, evidence_id: EvidenceId, requirement_id: RequirementId) -> Stance | None:

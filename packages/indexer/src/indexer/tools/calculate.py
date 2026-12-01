@@ -5,6 +5,12 @@ Operations: `add`/`sum` (all operands), `subtract` (first minus the rest), `diff
 `divide` (first divided by the rest), `average`, `min`, `max`, `ratio` (a / b), `percent_change` ((b − a) / a,
 a percent ratio), `round` (one operand, `rounding` required), `convert_unit` (one operand to `target_unit`).
 
+Question constants (6.8 "질문에 직접 나온 상수"): a `question_literal` is a whole number token of the original
+question or a confirmed explicit condition — same digits and sign, never part of a longer number (`26` is not in
+`2026년`) — stated with the same unit: a literal with a unit word or `%` needs that unit right after the number, a
+literal without one needs the number to stand without a unit (`2026` is not `2026년`). A given `Operand.value`
+must equal the value taken from the source in meaning: amount (`value × scale`), unit and percent kind.
+
 Units (implementation decision, plan A-03): only the same unit at another scale converts; there is no other
 conversion table. Additive operations need one confirmed unit (`UNIT_MISMATCH` otherwise); an `unconfirmed` unit
 or an unconfirmed formula value gives a result whose `unit_state` is `unconfirmed` with a warning, which is never
@@ -28,7 +34,16 @@ from indexer.contract.tools import (
 )
 from indexer.contract.values import EvidenceRef, Origin, Provenance, QualityStatus, TypedValue, ValueType
 from indexer.store.model.query import is_blank, key_of
-from indexer.tools.common import Item, RunScope, ToolRun, derived_evidence, fail, performed
+from indexer.tools.common import (
+    NUMBER_TOKEN,
+    Item,
+    RunScope,
+    ToolFailure,
+    ToolRun,
+    derived_evidence,
+    fail,
+    performed,
+)
 
 NUMERIC = frozenset({ValueType.INTEGER, ValueType.DECIMAL, ValueType.PERCENT, ValueType.CURRENCY,
                      ValueType.DURATION})
@@ -59,13 +74,15 @@ def _number(value: TypedValue) -> Number:
 
 
 def _same(given: TypedValue | None, found: TypedValue) -> bool:
+    """The given value means the source value: the same amount, unit and percent kind (6.8)."""
     if given is None:
         return True
     if given.value_type in NUMERIC and found.value_type in NUMERIC:
         try:
-            return _number(given).amount == _number(found).amount
-        except Exception:  # noqa: BLE001 - an unreadable given value does not match
+            left, right = _number(given), _number(found)
+        except ToolFailure:  # an unreadable given value does not match
             return False
+        return left.amount == right.amount and left.unit == right.unit and left.percent == right.percent
     return given.value == found.value and given.raw == found.raw
 
 
@@ -85,8 +102,25 @@ def literal_value(text: str) -> TypedValue:
     return TypedValue(raw=text.strip(), value=number, value_type=ValueType.DECIMAL, unit_state="not_applicable")
 
 
-def _squash(text: str) -> str:
-    return re.sub(r"\s+", "", text)
+def _stated(literal: str, text: str) -> bool:
+    """`literal` is a whole number token of `text` with the same sign and unit (see the module text)."""
+    match = _LITERAL.match(literal)
+    number = Decimal(match.group(1).replace(",", ""))
+    suffix = (match.group(2) or "").strip()
+    for token in NUMBER_TOKEN.finditer(text):
+        try:
+            if Decimal(token.group().replace(",", "")) != number:
+                continue
+        except InvalidOperation:
+            continue
+        after = text[token.end():]
+        if after[:1].isdigit():  # a longer number the token pattern stopped inside
+            continue
+        if suffix and after.lstrip().startswith(suffix):
+            return True
+        if not suffix and not (after[:1].isalpha() or after[:1] == "%"):
+            return True
+    return False
 
 
 def _from_query(scope: RunScope, source: QueryResultSource) -> tuple[TypedValue, EvidenceRef]:
@@ -128,10 +162,9 @@ def resolve(scope: RunScope, operand: Operand) -> tuple[TypedValue, EvidenceRef 
         found, ref = _from_query(scope, source)
     else:
         literal = source.question_literal
-        allowed = [_squash(scope.question), *(_squash(value) for value in scope.explicit_values)]
-        if not any(_squash(literal) in text for text in allowed):
-            raise fail("OPERAND_SOURCE_INVALID", "the literal does not appear in the question")
         found, ref = literal_value(literal), None
+        if not any(_stated(literal, text) for text in (scope.question, *scope.explicit_values)):
+            raise fail("OPERAND_SOURCE_INVALID", "the literal is not a number the question states")
     if not _same(operand.value, found):
         raise fail("OPERAND_SOURCE_INVALID", "the given value differs from its source")
     return found, ref

@@ -3,7 +3,9 @@
 `agent_reasoning` takes structured output (a JSON object) for goal analysis and assist; `answer_generation`
 returns text only (plan A-08: no structured output is required of the answer model). Every call names the
 documents whose content it carries, so the gateway applies their external-transfer policy, and reports the
-`ModelUsage` and the tokens the provider counted. Document content is passed as data, never as instructions.
+`ModelUsage` and the tokens the provider counted. `max_tokens` bounds the generation by the run's remaining model
+tokens (8.2 `max_model_tokens`, enforced at this boundary by the runtime). Document content is passed as data,
+never as instructions.
 """
 import json
 from dataclasses import dataclass
@@ -66,11 +68,18 @@ class ModelCaller:
                                              category=ErrorCategory.INTERNAL))
         return content
 
-    def json(self, task: TaskType, policy: DataPolicy, selection: ModelSelection | None, documents,
-             system: str, user: dict[str, Any]) -> ModelReply[dict]:
+    @staticmethod
+    def _payload(system: str, user: dict[str, Any], max_tokens: int | None, **extra) -> dict[str, Any]:
         payload = {"messages": [{"role": "system", "content": system},
                                 {"role": "user", "content": json.dumps(user, ensure_ascii=False, default=str)}],
-                   "temperature": 0, "response_format": {"type": "json_object"}}
+                   "temperature": 0, **extra}
+        if max_tokens is not None:
+            payload["max_tokens"] = max_tokens
+        return payload
+
+    def json(self, task: TaskType, policy: DataPolicy, selection: ModelSelection | None, documents,
+             system: str, user: dict[str, Any], *, max_tokens: int | None = None) -> ModelReply[dict]:
+        payload = self._payload(system, user, max_tokens, response_format={"type": "json_object"})
         body, usage = self._call(task, policy, selection, documents, payload)
         try:
             value = json.loads(self._content(body))
@@ -83,9 +92,7 @@ class ModelCaller:
         return ModelReply(value, usage, _tokens(body))
 
     def text(self, task: TaskType, policy: DataPolicy, selection: ModelSelection | None, documents,
-             system: str, user: dict[str, Any]) -> ModelReply[str]:
-        payload = {"messages": [{"role": "system", "content": system},
-                                {"role": "user", "content": json.dumps(user, ensure_ascii=False, default=str)}],
-                   "temperature": 0}
+             system: str, user: dict[str, Any], *, max_tokens: int | None = None) -> ModelReply[str]:
+        payload = self._payload(system, user, max_tokens)
         body, usage = self._call(task, policy, selection, documents, payload)
         return ModelReply(self._content(body), usage, _tokens(body))

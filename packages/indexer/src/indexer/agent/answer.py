@@ -2,7 +2,7 @@
 
 - The answer model (`answer_generation`, text only) gets the question, the top-level goals with their verdicts
   and the numbered evidence that the ledger judged (`supports`/`refutes`, or code-confirmed results) and is still
-  valid. Nothing else of the ledger, no provider or route detail; evidence is data, not instructions.
+  valid; a `query`/`calculate` result carries its tool-result content (group keys, labels, rows). Nothing else of the ledger, no provider or route detail; evidence is data, not instructions.
 - The code splits the text into claims and verifies them (`claims`); an unsupported claim gets one revision round
   and is removed if it stays unsupported; `unverifiable`/`unchecked` claims are not kept as facts (9.4).
 - Citations are renumbered from 1 in order of appearance; a claim keeps the spans it occupies in the final body.
@@ -16,7 +16,7 @@ from typing import Any
 
 from indexer.agent.answer_status import fact_check_verdict
 from indexer.agent.citation_text import Unit, citation_numbers, renumber, split_units
-from indexer.agent.claims import Verified, verify
+from indexer.agent.claims import Content, Verified, verify
 from indexer.agent.judgment import stances
 from indexer.agent.ledger import Ledger
 from indexer.contract.agent import GoalVerdict, Stance
@@ -80,13 +80,19 @@ def answer_evidence(ledger: Ledger, valid: set[EvidenceId]) -> list[EvidenceId]:
 
 
 def prompt_input(ledger: Ledger, question: str, evidence_ids: list[EvidenceId], budget: int,
-                 output_format: str | None) -> tuple[dict[str, Any], dict[int, EvidenceId]]:
+                 output_format: str | None, content: Content = lambda evidence_id: None
+                 ) -> tuple[dict[str, Any], dict[int, EvidenceId]]:
+    """`content`: the tool-result content of a `query`/`calculate` result (`Item.content`, as in its `ModelView`),
+    so its values reach the model with their group keys, bucket labels and rows (not as bare numbers)."""
     mapping: dict[int, EvidenceId] = {}
     items, used = [], 0
     for number, evidence_id in enumerate(evidence_ids, 1):
         ref = ledger.evidence[evidence_id].evidence_ref
         item = {"n": number, "kind": ref.kind, "text": (ref.excerpt or "")[:2000],
                 "values": [value.to_contract() for value in ref.values or ()][:10]}
+        result = content(evidence_id) if ref.kind in ("query_result", "calculation") else None
+        if result:
+            item["result"] = result
         size = len(str(item).encode("utf-8"))
         if used + size > budget:
             break
@@ -97,10 +103,11 @@ def prompt_input(ledger: Ledger, question: str, evidence_ids: list[EvidenceId], 
     return {"question": question, "goals": goals, "evidence": items, "output_format": output_format}, mapping
 
 
-def verify_text(text: str, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId]) -> Draft:
+def verify_text(text: str, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId],
+                content: Content = lambda evidence_id: None) -> Draft:
     draft = Draft(mapping)
     draft.units = split_units(text)
-    draft.verified = [verify(unit, mapping, ledger, valid) for unit in draft.units if not unit.formatting]
+    draft.verified = [verify(unit, mapping, ledger, valid, content) for unit in draft.units if not unit.formatting]
     return draft
 
 

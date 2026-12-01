@@ -40,6 +40,13 @@ def _substituted(ledger: Ledger, check_id) -> bool:
     return any(other.substitutes_check_id == check_id and other.state in DONE for other in ledger.checks.values())
 
 
+def _substitute_open(ledger: Ledger, check_id) -> bool:
+    """A substitute of the check is registered and can still run (7.4 rule 3): the requirement is not decided
+    unsupported before it ran."""
+    return any(other.substitutes_check_id == check_id and other.state in (
+        CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CONTINUATION) for other in ledger.checks.values())
+
+
 def requirement_status(ledger: Ledger, requirement: EvidenceRequirement, valid: set[EvidenceId]) -> RequirementStatus:
     goal = ledger.goals[requirement.goal_id]
     supports = stances(ledger, requirement, valid, Stance.SUPPORTS)
@@ -64,7 +71,7 @@ def requirement_status(ledger: Ledger, requirement: EvidenceRequirement, valid: 
             if supports:
                 return RequirementStatus.PARTIAL
         if any(check.state == CheckState.UNSUPPORTED and not _substituted(ledger, check.check_id)
-               for check in required):
+               and not _substitute_open(ledger, check.check_id) for check in required):
             return RequirementStatus.UNSUPPORTED
     return RequirementStatus.UNCONFIRMED
 

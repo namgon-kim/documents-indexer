@@ -428,3 +428,10 @@
 - 고위험 주장의 함의 검증 기준과 `ExecutionLimits`·`no_progress` 묶음 수·`ModelView`/답변 입력 예산 수치(측정 후 결정), 묶음 안 병렬 실행.
 - 계획 조정은 기존 목표에 연결된 하위 목표·요구 추가만 반영한다(`plan_changes.checks`는 쓰지 않음).
 - 이전 단계에서 남은 호출자 없는 말단 모듈(`structure_relations`·`element_scope`·`table_continuity`·`figure_text`·`heading_hierarchy`·`visual_relations`)은 이번 범위 밖이라 그대로 두었다.
+
+### 리뷰 반영: Agent·도구 R01–R14 (두 위임 작업 + 검증)
+- 각 항목을 재현 테스트(`tests/test_tools_review.py`, `tests/test_agent_review.py`)로 확인한 뒤 타당한 것만 고쳤다. R13 런타임 쪽은 재현되지 않았다(런타임은 이미 `rehydrate`가 돌려준 결과를 그대로 쓴다; 도구 쪽 `rehydrate` 재계산은 타당해 수정).
+- 도구: R01 발췌문 = 판별한 요소 내용(`rerank_text`), 데이터셋 정확 일치는 읽은 머리글·행 셀까지 판별. R02 질의 도구는 `checked_ranges` 셀만 판별하고 `source_ranges`로 근거를 만들며 수행 범위 = `checked_ranges`. R08 `partial` 채널은 결과·완료 범위를 유지하고 `error`는 모든 채널 실패일 때만. R09 read(scan)은 요청 범위(문자 범위·셀·행 범위·원본 단위)만 검사하고, 지킬 수 없는 범위는 미처리(`partial`) 또는 `unsupported`. R10 값 조건은 질의 저장소(`DatasetStore.execute`)로 실행해 같은 단위 규칙을 적용. R11 계산 상수는 질문의 온전한 숫자 토큰(부호·단위 포함)만, 제시 값은 금액·단위·백분율 종류까지 일치. R13 `rehydrate`는 저장된 결과를 바꾸지 않고 지금 쓸 수 있는 결과(항목·범위·완전성)를 다시 계산. R14 `deadline_ms`를 실행 경계에서 강제(`DEADLINE_EXCEEDED`).
+- 런타임: R03 질의·계산 결과의 그룹 키·분포 라벨·행을 불변 도구 결과(`Item.content`)에서 다시 만들어 답변 입력과 주장 검증에 쓴다. R04 `agent/binding.py`: 인용 근거를 절 단위로 읽어 값·단위·배율과 대상 단어를 묶고, 다른 대상·단위의 값이면 `unsupported`, 코드가 정할 수 없는 대상·부정은 `unverifiable`(추가 모델 호출 없음, 경험 규칙이라 운영 관찰 필요). R05 질의 결과는 실행 정상 + 계획의 필터가 목표의 기간·값 조건을 모두 덮을 때만 코드가 지지로 판정하고, 나머지는 모델 판정. R06 실행별 제외 문서 누적(`EvidenceLedger.excluded_document_ids`, 계약에 없는 구현 필드 — 계약 대조 허용 차이에 추가), 재개에도 유지, 모든 검색 필터와 직접 참조에 적용. R07 선행 목표 산출물에 의존한 호출과 그 판정을 연쇄 철회(`Ledger.withdraw`). R09 정확 일치 확인에 쪽 조건 유지, 대체 scan은 같은 조건·범위를 실제로 덮을 때만 인정. R12 재노출(이력·대화·이벤트·다음 실행 문맥·인용 열람) 경로에서 의존 근거와 파생 결과 입력에 공통 제공 전 판별. R14 모델 호출 전에 남은 토큰을 예약하고 `max_tokens`로 생성량을 제한, 소진 시 거부.
+- 남은 점(에이전트 보고): 엄격한 집계 요구가 검색으로 찾은 표 요소 + 완료된 질의로 충족될 수 있다(모델이 그 요소를 지지로 판정하면).
+- 미해결(사용자 결정 필요): docx·xlsx의 정확 일치가 이미지 속 글자 `may_contain = unknown` 때문에 항상 `partial`이 되어 부재 증명이 성립하지 않는다(search-index 병합 이후부터; 관련 기존 테스트 4개 실패 중).

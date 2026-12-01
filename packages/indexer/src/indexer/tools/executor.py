@@ -12,7 +12,10 @@ Order (plan A-01 구현 결정: checks that need no target lookup first):
    under the combined policy itself (5.5); a policy refusal there is the search's own channel result;
 6. target capability (3.10) → `unsupported` with `CAPABILITY_UNAVAILABLE` (raised by the implementations);
 7. the runtime's reservation (8.2) → `EXECUTION_LIMIT_EXHAUSTED`;
-8. the implementation runs;
+8. the implementation runs within the call's `deadline_ms` (6.1, the time the run controller reserved): the
+   deadline is checked at the tool boundary — before the implementation starts, after it returns, before the
+   step-10 rerun and after the provision check — and a call past it is `error` with `DEADLINE_EXCEEDED`
+   (`timeout`, 1.8) whose late results are neither saved as performed nor provided;
 9. every returned item passes `can_access` again (current values) and the pre-provision check
    (`security.ensure_assessed`, trigger `query`); request-only restrictions (`incomplete`) stay as unprocessed
    ranges of a `partial` result and are not returned;
@@ -20,6 +23,11 @@ Order (plan A-01 구현 결정: checks that need no target lookup first):
     search prefilter and the direct checks leave the document out); if items still fall out, `partial`;
 11. the outcome follows 6.1 (failures are never `empty`) and the result is saved immutably
     (`RunStore.save_tool_result`); the ModelView is built afterwards from the ledger's item refs (`model_view`).
+
+A saved result reused later (8.6 resume, 8.3 shared results, a call's evidence rebuilt) goes through `rehydrate`:
+the stored result stays as saved, and what is returned is the result usable now — step 9 again with current values,
+and when items fall out, the same settlement as step 10 without a rerun (`partial`, the content and the ranges of
+documents no longer accessible left out without a trace, request-only restrictions as unprocessed ranges).
 """
 import logging
 import time
@@ -39,6 +47,7 @@ from indexer.contract.tools import (
     CalculateOutput,
     GetRelationsInput,
     LookupEntityInput,
+    PerformedScope,
     ReadInput,
     ReadView,
     ScanMatch,
@@ -123,37 +132,62 @@ class ToolExecutor:
     def execute(self, call: ToolCall, scope: RunScope, fencing_token: int, *,
                 reserve: Callable[[], bool] | None = None) -> Executed:
         started = self.monotonic()
+        deadline = started + call.deadline_ms / 1000
         try:
             data = parse_input(call.tool, call.input)
         except ToolFailure as failure:
             return self._save(call, self._failed(call.tool, None, failure), [], started, fencing_token)
-        run, items = self._attempt(call, scope, data, reserve)
-        if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
+        run, items = self._attempt(call, scope, data, reserve, deadline)
+        if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and not self._late(deadline):
             items, dropped, incomplete = self._provide(scope, run.items)
-            if dropped:  # step 10: once more over what is valid now
-                run, items = self._attempt(call, scope, data, None)
+            if dropped and not self._late(deadline):  # step 10: once more over what is valid now
+                run, items = self._attempt(call, scope, data, None, deadline)
                 if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
                     items, dropped, incomplete = self._provide(scope, run.items)
             if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
                 run = self._settled(call.tool, run, items, dropped, incomplete)
+        if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and self._late(deadline):
+            run, items = self._failed(call.tool, data, ToolFailure(_deadline_error())), []
         return self._save(call, run, items, started, fencing_token)
+
+    def _late(self, deadline: float) -> bool:
+        return self.monotonic() >= deadline
 
     def rehydrate(self, tool: ToolName | str, data: dict[str, Any], stored: dict[str, Any], scope: RunScope
                   ) -> Executed:
-        """The items of a result saved before a crash, rebuilt from the stored output and stored elements (no
-        tool runs again, 8.6) and checked for provision again with current values."""
+        """A result saved earlier (8.6 resume, 8.3 shared results), as usable now: its items are rebuilt from the
+        stored output and stored elements (no tool runs again) and checked for provision again with current
+        values; the returned result follows them (step 10 settlement without a rerun). The stored result itself
+        is never changed."""
         result = ToolResult.model_validate(stored)
         if result.outcome not in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) or result.output is None:
             return Executed(result, [])
-        parsed = parse_input(tool, data)
-        items = self._stored_items(ToolName(tool), parsed, result, scope)
-        items, _, _ = self._provide(scope, items)
-        return Executed(result, items)
+        name = ToolName(tool)
+        parsed = parse_input(name, data)
+        items, dropped, incomplete = self._provide(scope, self._stored_items(name, parsed, result, scope))
+        run = self._settled(name, ToolRun(result.outcome, result.performed, result.output, [], result.error), items,
+                            dropped, incomplete)
+        performed, output = run.performed, run.output
+        if dropped:  # no trace of documents no longer accessible (4.9)
+            gone = self._inaccessible(scope, performed, output)
+            performed, output = _without_documents(performed, gone), _output_without(output, gone)
+        usable = result.model_copy(update={"outcome": run.outcome, "performed": performed, "output": output,
+                                           "error": run.error})
+        return Executed(ToolResult.model_validate(usable.to_contract()), items)
+
+    def _inaccessible(self, scope: RunScope, performed: PerformedScope, output: dict[str, Any] | None) -> set[str]:
+        documents = {item.document_id for ranges in (performed.target_ranges, performed.completed_ranges,
+                                                     performed.unprocessed_ranges) for item in ranges}
+        for channel in (output or {}).get("channels_used", []):
+            documents |= {item["document_id"] for key in ("target_ranges", "completed_ranges")
+                          for item in channel.get(key, [])}
+        facts = Facts(self.documents)
+        return {document for document in documents if not accessible(scope.request_context, facts, [document])}
 
     def _stored_items(self, tool: ToolName, data: Any, result: ToolResult, scope: RunScope) -> list[Item]:
         output = result.output
         if tool == ToolName.SEARCH:
-            return search_items(self.models, scope, data, SearchResponse.model_validate(output))
+            return search_items(self.models, self.datasets, scope, data, SearchResponse.model_validate(output))
         if tool == ToolName.READ and data.mode == "view":
             view = ReadView.model_validate(output)
             ref = view.element
@@ -161,8 +195,7 @@ class ToolExecutor:
             return read_tool.view_items(self.datasets, scope, view, element) if element else []
         if tool == ToolName.READ:
             matches = [ScanMatch.model_validate(item) for item in output.get("items", [])]
-            return read_tool.scan_items(self.models, scope, [(m.element_ref, m.matched_condition, m.excerpt)
-                                                             for m in matches])
+            return read_tool.scan_items(self.models, self.datasets, scope, data, matches)
         if tool == ToolName.QUERY:
             item = query_tool.stored_item(self.models, self.datasets, scope, result.tool_call_id, data, output)
             return [item] if item else []
@@ -182,12 +215,14 @@ class ToolExecutor:
 
     # --- steps 2-8 ------------------------------------------------------------------------------------------
 
-    def _attempt(self, call: ToolCall, scope: RunScope, data: Any,
-                 reserve: Callable[[], bool] | None) -> tuple[ToolRun, list[Item]]:
+    def _attempt(self, call: ToolCall, scope: RunScope, data: Any, reserve: Callable[[], bool] | None,
+                 deadline: float) -> tuple[ToolRun, list[Item]]:
         try:
             self._check_call(call, scope, data)
             if reserve is not None and not reserve():
                 raise ToolFailure(make_error("EXECUTION_LIMIT_EXHAUSTED", "the run's execution limits are used up"))
+            if self._late(deadline):
+                raise ToolFailure(_deadline_error())
             run = self._dispatch(call, scope, data)
         except ToolFailure as failure:
             return self._failed(call.tool, data, failure), []
@@ -236,7 +271,7 @@ class ToolExecutor:
     def _dispatch(self, call: ToolCall, scope: RunScope, data: Any) -> ToolRun:
         tool = ToolName(call.tool)
         if tool == ToolName.SEARCH:
-            return run_search(self.search, self.models, scope, data)
+            return run_search(self.search, self.models, self.datasets, scope, data)
         if tool == ToolName.READ:
             return read_tool.run_read(self.models, self.datasets, self.publication, scope, data)
         if tool == ToolName.QUERY:
@@ -326,6 +361,28 @@ class ToolExecutor:
         self.runs.save_tool_result(call.run_id, result.to_contract(), fencing_token)
         return Executed(result, items if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL)
                         else [])
+
+
+def _deadline_error():
+    return make_error("DEADLINE_EXCEEDED", "the tool call passed its deadline")
+
+
+def _without_documents(performed: PerformedScope, documents: set[str]) -> PerformedScope:
+    def keep(ranges):
+        return [item for item in ranges if item.document_id not in documents]
+    return performed.model_copy(update={"target_ranges": keep(performed.target_ranges),
+                                        "completed_ranges": keep(performed.completed_ranges),
+                                        "unprocessed_ranges": keep(performed.unprocessed_ranges)})
+
+
+def _output_without(output: dict[str, Any] | None, documents: set[str]) -> dict[str, Any] | None:
+    """A search output without the channel ranges of `documents` (hits were already filtered)."""
+    if not output or "channels_used" not in output or not documents:
+        return output
+    channels = [{**channel, **{key: [item for item in channel.get(key, []) if item["document_id"] not in documents]
+                               for key in ("target_ranges", "completed_ranges")}}
+                for channel in output["channels_used"]]
+    return {**output, "channels_used": channels}
 
 
 def _filtered_output(tool: ToolName, output: dict[str, Any], items: list[Item]) -> dict[str, Any]:

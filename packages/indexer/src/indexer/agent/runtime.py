@@ -20,7 +20,10 @@ Stop reasons are recorded where execution actually stops (plan A-07 구현 결�
 repeats an exhausted fingerprint); a refused reservation or the wall time → `limit_exhausted`; after a batch
 without progress → `no_progress`. Goal verdicts and stop reasons are kept apart (8.5).
 """
+import json
 import logging
+import re
+import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -31,6 +34,8 @@ from langgraph.graph import END, START, StateGraph
 from indexer.agent import answer as assembly
 from indexer.agent import assist as assist_module
 from indexer.agent.answer_status import decide
+from indexer.agent.binding import label as value_text
+from indexer.agent.binding import words
 from indexer.agent.check_registry import PlannedGoal, checks_for, strictness
 from indexer.agent.coverage import (
     TABLE_KINDS,
@@ -47,7 +52,16 @@ from indexer.agent.ledger import Ledger
 from indexer.agent.limits import Budget
 from indexer.agent.llm import AgentModelError, ModelCaller
 from indexer.agent.redaction import redact
-from indexer.agent.selector import MODEL_RESOLVED, Selected, select
+from indexer.agent.selector import (
+    MODEL_RESOLVED,
+    Selected,
+    match_conditions,
+    page_range_of,
+    prerequisite_values,
+    rule_input,
+    select,
+    substitute_scope,
+)
 from indexer.agent.settings import AgentSettings
 from indexer.contract.agent import (
     TERMINAL_VERDICTS,
@@ -79,6 +93,9 @@ from indexer.tools.query import UNCONFIRMING_WARNINGS
 LOG = logging.getLogger(__name__)
 SEARCHING = frozenset({CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION, CheckType.EXACT_MATCH_SCAN,
                        CheckType.RANGE_SCAN, CheckType.CONTENT_READ, CheckType.RELATION_LOOKUP})
+STRUCTURED = frozenset({CheckType.STRUCTURED_QUERY, CheckType.CALCULATION})
+DERIVED_KINDS = frozenset({"query_result", "calculation"})
+UNSETTLED_CHECK = frozenset({CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CONTINUATION})
 DONE = frozenset({CheckState.COMPLETED, CheckState.SUBSTITUTED})
 
 
@@ -138,11 +155,13 @@ class RunExecution:
         self.no_progress = 0
         self.answer_attempts = 0
         self.reopened: set[GoalId] = set()
-        self.excluded: set[DocumentId] = set()
+        self.excluded: set[DocumentId] = set(self.ledger.excluded)  # 4.4: kept across a resume
         self.valid: set[EvidenceId] = set()
+        self.stale_calls: set[str] = set()  # calls whose input rests on an invalidated premise (7.6)
         self.coverage_sent: dict[str, str] = {}
         self.sources: SourceFacts | None = None
         self.call_evidence: dict[str, list[EvidenceId]] = {}
+        self.result_content: dict[str, dict] = {}  # content_hash → the tool-result content of a derived result
         self.limit_hit = False
 
     # --- the graph --------------------------------------------------------------------------------------
@@ -239,20 +258,16 @@ class RunExecution:
             self.deps.publication.get_snapshot(self.run.snapshot_id)
         except StoreError:
             return "fail"  # RUN_NOT_RESUMABLE: the snapshot expired (8.6)
-        if not self.budget.reserve(max_model_calls=1):
-            return "fail"
         history = self.deps.history(self.run)
         # Earlier answers carry document content: their documents' policies apply to this call (1.7).
         documents = sorted({doc for turn in history for doc in turn.pop("documents", [])})
         try:
-            reply = self.deps.caller.json(
-                TaskType.AGENT_REASONING, self.context.data_policy, self._selection(), documents,
-                ANALYSIS_SYSTEM, analysis_payload(self.request, history))
+            reply = self._model_call(True, TaskType.AGENT_REASONING, documents, ANALYSIS_SYSTEM,
+                                     analysis_payload(self.request, history))
         except AgentModelError:
-            self.budget.settle(max_model_calls=1)
             return "fail"  # plan A-04: a final goal-analysis failure leaves no work (failed, internal_error)
-        self.budget.settle(max_model_calls=1)
-        self.budget.add(max_model_tokens=reply.tokens)
+        if reply is None:
+            return "fail"
         self.model_usages.append(reply.usage)
         clarified = [candidate.get("label", "") for turn in history for item in turn.get("clarifications", [])
                      for candidate in item.get("candidates", [])]
@@ -268,6 +283,24 @@ class RunExecution:
     def _selection(self):
         options = self.request.model_options
         return options.model_selection if options and options.model_selection else None
+
+    def _model_call(self, structured: bool, task: TaskType, documents, system: str, payload: dict):
+        """8.2 at the model-call boundary: one call and the remaining model tokens are reserved before the call
+        starts, and the generation is bounded by those tokens; with no call or token left nothing is called (None).
+        The reservation is settled once with the tokens the provider counted (none for a failed call)."""
+        tokens = self.budget.remaining("max_model_tokens")
+        if tokens <= 0 or not self.budget.reserve(max_model_calls=1, max_model_tokens=tokens):
+            self.limit_hit = True
+            return None
+        call = self.deps.caller.json if structured else self.deps.caller.text
+        try:
+            reply = call(task, self.context.data_policy, self._selection(), documents, system, payload,
+                         max_tokens=tokens)
+        except AgentModelError:
+            self.budget.settle({"max_model_tokens": 0}, max_model_calls=1, max_model_tokens=tokens)
+            raise
+        self.budget.settle({"max_model_tokens": reply.tokens}, max_model_calls=1, max_model_tokens=tokens)
+        return reply
 
     def _scope_conditions(self) -> list[Condition]:
         scope = self.request.requested_scope
@@ -365,9 +398,14 @@ class RunExecution:
 
     def _refresh_access(self) -> None:
         """Current access of every document the run uses (4.4, 4.9); evidence of inaccessible documents is no
-        longer valid (7.6)."""
+        longer valid (7.6). A document excluded once stays excluded for the rest of the run, even if it becomes
+        accessible again (4.4 우선 규칙): the exclusions accumulate in the ledger."""
         facts = Facts(self.deps.documents)
-        self.excluded = {doc for doc in self._documents_in_use() if not accessible(self.context, facts, [doc])}
+        newly = sorted(doc for doc in self._documents_in_use() - self.excluded
+                       if not accessible(self.context, facts, [doc]))
+        if newly:
+            self.ledger.excluded += newly
+            self.excluded = set(self.ledger.excluded)
         self.valid = set()
         for evidence_id, item in self.ledger.evidence.items():
             documents = set(item.evidence_ref.document_ids)
@@ -386,6 +424,8 @@ class RunExecution:
             evidence_inputs = self._evidence_in_input(check)
             if evidence_inputs and not evidence_inputs <= self.valid:
                 touched = True
+            if set(check.tool_call_ids) & self.stale_calls:
+                touched = True
             if not touched or check.state == CheckState.PENDING:
                 continue
             model_input = check.check_type in (CheckType.STRUCTURED_QUERY, CheckType.CALCULATION,
@@ -401,14 +441,69 @@ class RunExecution:
                 self.ledger.update_requirement(requirement.requirement_id,
                                                relevant_source=source.model_copy(update={"ranges": kept}))
 
-    def _evidence_in_input(self, check: Check) -> set[EvidenceId]:
+    def _evidence_in_input(self, check: Check, tool_input: dict | None = None) -> set[EvidenceId]:
+        """The ledger evidence a calculation's operands use: evidence operands and the results of the query calls
+        they name (6.8)."""
         found: set[EvidenceId] = set()
-        tool_input = check.parameters.tool_input or {}
-        for operand in tool_input.get("operands", []) if isinstance(tool_input, dict) else []:
+        tool_input = check.parameters.tool_input if tool_input is None else tool_input
+        for operand in (tool_input or {}).get("operands", []) if isinstance(tool_input, dict) else []:
             source = operand.get("source", {})
             if "evidence_id" in source:
                 found.add(source["evidence_id"])
+            if isinstance(source.get("query_result"), dict):
+                call_id = source["query_result"].get("tool_call_id")
+                found |= set(self._evidence_of_call(call_id)) if call_id else set()
         return found
+
+    def _premise_lost(self, check: Check, action: Action) -> bool:
+        """7.6: the call's input was built from a premise that no longer holds — a prerequisite goal output the
+        check takes (`Check.parameters.inputs`) is no longer satisfied or no longer gives the same terms, or an
+        operand's evidence or query result is no longer valid."""
+        if check.parameters.inputs:
+            if check.check_type in (CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION):
+                rebuilt, _ = rule_input(self.ledger, check, self.request, self.deps.settings, self.excluded)
+                if rebuilt is None or rebuilt.get("query") != action.input.get("query"):
+                    return True
+            elif not prerequisite_values(self.ledger, check)[2]:
+                return True
+        operands = self._evidence_in_input(check, action.input) if check.check_type == CheckType.CALCULATION \
+            else set()
+        return any(evidence_id not in self.valid or not self._supporting(evidence_id) for evidence_id in operands)
+
+    def _supporting(self, evidence_id: EvidenceId) -> bool:
+        return any(entry.stance == Stance.SUPPORTS and entry.superseded_by is None
+                   for entry in self.ledger.evidence[evidence_id].assessments)
+
+    def _drop_stale(self) -> bool:
+        """7.6 직접·간접 의존: a call whose premise was lost is stale. The judgments its results got for the
+        requirements it served are withdrawn — unless a call that still holds brought the same evidence for that
+        requirement (independent evidence is kept) — and its checks are re-done (`_invalidate`). A verified empty
+        result over a stale call loses its judgment too. True when a judgment was withdrawn, so the goals built on
+        it are judged again."""
+        stale: set[str] = set()
+        serving: dict = {}
+        for action in self.ledger.actions.values():
+            if action.tool == "internal" or action.tool_call_id is None:
+                continue
+            checks = [self.ledger.checks[check_id] for check_id in action.check_ids if check_id in self.ledger.checks]
+            if any(self._premise_lost(check, action) for check in checks):
+                stale.add(action.tool_call_id)
+            for check in checks:
+                serving.setdefault(check.requirement_id, set()).add(action.tool_call_id)
+        self.stale_calls = stale
+        withdrawn = False
+        for requirement_id, calls in serving.items():
+            live = {evidence_id for call_id in calls - stale for evidence_id in self._evidence_of_call(call_id)}
+            for call_id in calls & stale:
+                for evidence_id in self._evidence_of_call(call_id):
+                    if evidence_id not in live:
+                        withdrawn |= self.ledger.withdraw(evidence_id, requirement_id)
+        for evidence_id, item in list(self.ledger.evidence.items()):
+            result = item.evidence_ref.check_result
+            if result is not None and set(result.tool_call_ids) & stale:
+                for entry in list(item.assessments):
+                    withdrawn |= self.ledger.withdraw(evidence_id, entry.requirement_id)
+        return withdrawn
 
     def _evidence_of_call(self, call_id: str) -> list[EvidenceId]:
         """The ledger evidence a tool call returned (an element another call brought first is the same
@@ -421,15 +516,37 @@ class RunExecution:
                 hashes = {item.evidence_ref.content_hash: evidence_id
                           for evidence_id, item in self.ledger.evidence.items()}
                 executed = self.deps.executor.rehydrate(action.tool, action.input, stored, self._scope())
+                self._keep_content(executed)
                 found = [hashes[item.evidence.content_hash] for item in executed.items
                          if item.evidence is not None and item.evidence.content_hash in hashes]
             self.call_evidence[call_id] = found
         return self.call_evidence[call_id]
 
+    def _keep_content(self, executed: Executed) -> None:
+        for item in executed.items:
+            if item.evidence is not None and item.evidence.kind in ("query_result", "calculation"):
+                self.result_content[item.evidence.content_hash] = item.content
+
+    def _content_of(self, evidence_id: EvidenceId) -> dict | None:
+        """The content of a `query`/`calculate` result as the executor rebuilds it from the immutable saved tool
+        result (`Item.content`, the same as its `ModelView`): the binding of its values to group keys, bucket
+        labels and rows, which `EvidenceRef.values` alone does not keep (9.4, plan A-08)."""
+        item = self.ledger.evidence.get(evidence_id)
+        if item is None or item.evidence_ref.kind not in ("query_result", "calculation"):
+            return None
+        ref = item.evidence_ref
+        if ref.content_hash not in self.result_content and ref.tool_call_id:
+            self.call_evidence.pop(ref.tool_call_id, None)
+            self._evidence_of_call(ref.tool_call_id)
+        return self.result_content.get(ref.content_hash)
+
     def _requirement_evidence(self, requirement_id) -> list[EvidenceId]:
+        """Evidence the requirement's own checks brought: search candidates and the structured results the code
+        did not confirm (those wait for the model's judgment like candidates, 8.4)."""
         found: list[EvidenceId] = []
         for check in self.ledger.checks_of(requirement_id):
-            if check.check_type not in SEARCHING:
+            if check.check_type not in SEARCHING and (check.check_type not in STRUCTURED
+                                                       or check.state in UNSETTLED_CHECK):
                 continue
             for call_id in check.tool_call_ids:
                 found += [item for item in self._evidence_of_call(call_id) if item not in found]
@@ -444,7 +561,7 @@ class RunExecution:
                 continue
             for evidence_id in self._requirement_evidence(requirement.requirement_id):
                 item = self.ledger.evidence[evidence_id]
-                if evidence_id in self.valid and item.evidence_ref.kind == "element" \
+                if evidence_id in self.valid and item.evidence_ref.kind in ("element", *DERIVED_KINDS) \
                         and self.ledger.stance(evidence_id, requirement.requirement_id) is None:
                     found.setdefault(evidence_id, [])
                     if requirement.requirement_id not in found[evidence_id]:
@@ -471,16 +588,32 @@ class RunExecution:
 
     def _register_substitutes(self) -> None:
         """common.substitute (7.4 rule 3): an exact-match scan that could not complete is replaced by a code scan
-        of the stored text over the same range and conditions."""
+        of the stored text over the same range and conditions: the original's conditions and the range it was to
+        check (its `PerformedScope.target_ranges`, else the resolved target set). A page condition cannot be
+        stated as a scan range, so such a check gets no substitute and stays unsupported/exhausted. The
+        substitute counts only when its own `PerformedScope` covers the conditions and the range (`_covers`)."""
         for check in list(self.ledger.checks.values()):
             if check.check_type != CheckType.EXACT_MATCH_SCAN or check.state not in (
                     CheckState.UNSUPPORTED, CheckState.EXHAUSTED):
                 continue
             if any(other.substitutes_check_id == check.check_id for other in self.ledger.checks.values()):
                 continue
+            if page_range_of(check) is not None:
+                continue  # a scan range cannot state the page condition: no substitute, the check stays as it is
+            scope = list(check.performed.target_ranges) if check.performed and check.performed.target_ranges \
+                else None
             self.ledger.add_check(check.requirement_id, CheckType.RANGE_SCAN,
                                   CheckParameters(conditions=check.parameters.conditions,
-                                                  terms=check.parameters.terms), substitutes=check.check_id)
+                                                  terms=check.parameters.terms, scope=scope),
+                                  substitutes=check.check_id)
+
+    def _covers(self, check: Check, performed) -> bool:
+        """The substitute scan checked the replaced check's conditions over its whole range."""
+        expected = sorted(json.dumps(json.loads(text), sort_keys=True) for text in match_conditions(check))
+        done = sorted(json.dumps(json.loads(text), sort_keys=True) for text in performed.conditions)
+        scope = [item for item in substitute_scope(self.ledger, check) or () if item.document_id not in self.excluded]
+        return bool(expected) and set(expected) <= set(done) and bool(scope) and all(
+            item in performed.completed_ranges for item in scope)
 
     def _relevant_source(self, requirement) -> RelevantSource | None:
         source = requirement.relevant_source
@@ -495,11 +628,21 @@ class RunExecution:
         return source
 
     def _judge_state(self) -> bool:
-        """Re-judge everything from the current ledger and current access. True when a goal changed."""
+        """Re-judge everything from the current ledger and current access. True when a goal changed. Results
+        built on a premise the judgment just invalidated are dropped and everything is judged again, until no
+        further result depends on an invalid premise (7.6 직접·간접 의존)."""
         self._refresh_access()
-        self._invalidate()
-        self._register_substitutes()
-        self._maintain_judgment_checks(self._candidates())
+        changed = False
+        for _ in range(len(self.ledger.actions) + 1):
+            self._invalidate()
+            self._register_substitutes()
+            self._maintain_judgment_checks(self._candidates())
+            changed |= self._rejudge()
+            if not self._drop_stale():
+                break
+        return changed
+
+    def _rejudge(self) -> bool:
         facts = self._source_facts()
         changed = False
         for requirement in list(self.ledger.requirements.values()):
@@ -625,7 +768,8 @@ class RunExecution:
             for check in self.ledger.checks_of(requirement_id)][:1]
         if not check_ids:
             return self._stop(StopReason.NO_EXECUTABLE_ACTION)
-        if not self.budget.reserve(max_model_calls=1, max_actions=1):
+        if self.budget.remaining("max_model_calls") < 1 or self.budget.remaining("max_model_tokens") < 1 \
+                or not self.budget.reserve(max_actions=1):
             self.limit_hit = True
             return self._stop(StopReason.LIMIT_EXHAUSTED)
         plan = assist_module.build(self.ledger, reason, self.request.question, requirements, candidates, open_checks,
@@ -643,17 +787,19 @@ class RunExecution:
         self._checkpoint()
         before = self._progress_signature()
         try:
-            reply = self.deps.caller.json(TaskType.AGENT_REASONING, self.context.data_policy, self._selection(),
-                                          plan.documents, assist_module.SYSTEM, plan.payload)
+            reply = self._model_call(True, TaskType.AGENT_REASONING, plan.documents, assist_module.SYSTEM,
+                                     plan.payload)
         except AgentModelError:
-            self.budget.settle(max_model_calls=1, max_actions=1)
+            reply = False
+        self.budget.settle(max_actions=1)
+        if not reply:
             self.ledger.update_action(action_id, status="failed", progress=False)
             self._fail_checks(check_ids)
             self._checkpoint()
             self._action_event(action_id)
+            if reply is None:
+                return self._stop(StopReason.LIMIT_EXHAUSTED)
             return "judge"  # 8.7: the code continues with what it can do
-        self.budget.settle(max_model_calls=1, max_actions=1)
-        self.budget.add(max_model_tokens=reply.tokens)
         response = assist_module.parse(reply.value, plan, self.ledger, self.valid)
         if response is not None:
             self._apply_assist(response, plan)
@@ -759,6 +905,9 @@ class RunExecution:
             if selected.tool == "internal":
                 self._resolve_scope(selected, batch_id)
                 continue
+            if _documents_named(selected.input) & self.excluded:
+                self._drop_input(selected.check_ids)  # a direct reference to an excluded document (4.4)
+                continue
             new = selected.retry_of is None
             if not self.budget.reserve(max_tool_calls=1, **({"max_actions": 1} if new else {})):
                 self.limit_hit = True
@@ -806,6 +955,15 @@ class RunExecution:
             return "answer"
         return "judge"
 
+    def _drop_input(self, check_ids: list[CheckId]) -> None:
+        """A model-proposed input that names an excluded document is never called; the check waits for a new
+        decision over the remaining documents."""
+        for check_id in check_ids:
+            check = self.ledger.checks[check_id]
+            self.ledger.checks[check_id] = check.model_copy(update={
+                "state": CheckState.PENDING, "performed": None, "tool_call_ids": [],
+                "parameters": check.parameters.model_copy(update={"tool_input": None})})
+
     def _after_batch(self, progress: bool) -> None:
         self.no_progress = 0 if progress else self.no_progress + 1
         if self.no_progress >= self.deps.settings.no_progress_batches:
@@ -842,7 +1000,7 @@ class RunExecution:
                 continue
             if scope.published_only and visibility.visible_generation is None:
                 continue
-            if not accessible(self.context, facts, [document_id]):
+            if document_id in self.excluded or not accessible(self.context, facts, [document_id]):
                 continue
             ranges.append(SourceRange(document_id=document_id))
         action_id = self.ledger.new_action_id()
@@ -893,6 +1051,7 @@ class RunExecution:
 
     def _apply_to_check(self, check_id: CheckId, executed: Executed, data: dict) -> None:
         result = executed.result
+        self._keep_content(executed)
         check = self.ledger.checks[check_id]
         requirement = self.ledger.requirements[check.requirement_id]
         performed = result.performed
@@ -933,7 +1092,7 @@ class RunExecution:
                                      update={"tool_input": tool_input}))
         produced = list(self.call_evidence.get(result.tool_call_id, []))
         for item in executed.items:
-            if item.evidence is None:
+            if item.evidence is None or set(item.evidence.document_ids) & self.excluded:
                 continue
             evidence, _ = self.ledger.add_evidence(item.evidence, result.tool_call_id)
             if evidence.evidence_id not in produced:
@@ -941,17 +1100,50 @@ class RunExecution:
             if item.context_only:
                 self.ledger.assess(evidence.evidence_id, requirement.requirement_id, Stance.CONTEXT, "code",
                                    "surrounding context")
-            elif check.check_type in (CheckType.STRUCTURED_QUERY, CheckType.CALCULATION):
-                self.ledger.assess(evidence.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "code",
-                                   "result of the confirmed structured check")
         self.call_evidence[result.tool_call_id] = produced
-        if state == CheckState.COMPLETED and check.substitutes_check_id:
+        if check.check_type in STRUCTURED and self._confirmed_result(check_id, state, result.outcome, tool_input):
+            for call_id in self.ledger.checks[check_id].tool_call_ids:
+                for evidence_id in self._evidence_of_call(call_id):
+                    if self.ledger.evidence[evidence_id].evidence_ref.kind in DERIVED_KINDS:
+                        self.ledger.assess(evidence_id, requirement.requirement_id, Stance.SUPPORTS, "code",
+                                           "result of a correctly executed plan with the goal's conditions")
+        if state == CheckState.COMPLETED and check.substitutes_check_id and self._covers(check, performed):
             original = self.ledger.checks[check.substitutes_check_id]
             if original.state != CheckState.SUBSTITUTED:
                 self.ledger.update_check(original.check_id, state=CheckState.SUBSTITUTED)
         if state == CheckState.COMPLETED and check.check_type in EXHAUSTIVE_CHECK_TYPES \
                 and requirement.strictness == "strict" and not self._chain_evidence(check_id):
             self._record_empty_check(check_id)
+
+    def _confirmed_result(self, check_id: CheckId, state: CheckState, outcome: ToolOutcome, tool_input: dict) -> bool:
+        """Whether code alone may judge a `query`/`calculate` result as supporting its requirement (structure 7.8,
+        plan A-05/A-08: code settles what it can check, the semantic link goes to the model's judgment):
+
+        - execution: the call succeeded and the check completed over its whole target (no continuation left, no
+          unconfirming warning, 6.5 · 7.6);
+        - `query`: the plan's filters carry every period and value condition of the goal, and no filter value
+          comes from outside the question, the goal statement and its conditions; any other kind of condition
+          (section, validity, document, other) cannot be compared by code;
+        - `calculate`: every operand taken from the ledger is valid evidence already judged `supports`.
+        Otherwise the result stays unjudged and becomes a candidate for the model's judgment (8.4)."""
+        if state != CheckState.COMPLETED or outcome != ToolOutcome.OK:
+            return False
+        check = self.ledger.checks[check_id]
+        goal = self.ledger.goals[self.ledger.requirements[check.requirement_id].goal_id]
+        if check.check_type == CheckType.CALCULATION:
+            operands = self._evidence_in_input(check)
+            return operands <= self.valid and all(self._supporting(evidence_id) for evidence_id in operands)
+        filters = [_fold(value_text(rule.get("value"))) for rule in tool_input.get("filters") or ()
+                   if isinstance(rule, dict) and rule.get("value") is not None]
+        for condition in goal.conditions:
+            if condition.condition_id.startswith(("scope-", "amb")) or condition.condition_id == "pdf-pages" \
+                    or condition.kind == "unit":
+                continue  # the scope, ambiguity options and display units are settled elsewhere
+            if condition.kind not in ("period", "value") or not any(_carries(text, condition.value)
+                                                                     for text in filters):
+                return False
+        known = " ".join([self.request.question, goal.statement, *(item.value for item in goal.conditions)])
+        return all(_carries(known, text) for text in filters)
 
     def _chain_evidence(self, check_id: CheckId) -> bool:
         return any(self._evidence_of_call(call_id) for call_id in self.ledger.checks[check_id].tool_call_ids)
@@ -1033,35 +1225,29 @@ class RunExecution:
         settings = self.deps.settings
         evidence_ids = assembly.answer_evidence(self.ledger, self.valid)
         body, claims, numbered = "", [], []
-        if evidence_ids and self.budget.reserve(max_model_calls=1):
+        if evidence_ids:
             payload, mapping = assembly.prompt_input(self.ledger, self.request.question, evidence_ids,
                                                      settings.answer_budget_bytes,
-                                                     self.request.answer_options.output_format)
+                                                     self.request.answer_options.output_format, self._content_of)
             documents = sorted({doc for evidence_id in mapping.values()
                                 for doc in self.ledger.evidence[evidence_id].evidence_ref.document_ids})
             try:
-                reply = self.deps.caller.text(TaskType.ANSWER_GENERATION, self.context.data_policy, self._selection(),
-                                              documents, assembly.SYSTEM, payload)
+                reply = self._model_call(False, TaskType.ANSWER_GENERATION, documents, assembly.SYSTEM, payload)
             except AgentModelError:
-                self.budget.settle(max_model_calls=1)
                 reply = None
             if reply is not None:
-                self.budget.settle(max_model_calls=1)
-                self.budget.add(max_model_tokens=reply.tokens)
                 self.model_usages.append(reply.usage)
-                draft = assembly.verify_text(reply.value, mapping, self.ledger, self.valid)
+                draft = assembly.verify_text(reply.value, mapping, self.ledger, self.valid, self._content_of)
                 revise = assembly.revision_input(draft)
-                if revise and self.budget.reserve(max_model_calls=1):
+                if revise:
                     try:
-                        second = self.deps.caller.text(
-                            TaskType.ANSWER_GENERATION, self.context.data_policy, self._selection(), documents,
-                            assembly.REVISE, {**payload, "previous_answer": reply.value, "unverified": revise})
-                        self.budget.settle(max_model_calls=1)
-                        self.budget.add(max_model_tokens=second.tokens)
-                        self.model_usages.append(second.usage)
-                        draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid)
+                        second = self._model_call(False, TaskType.ANSWER_GENERATION, documents, assembly.REVISE,
+                                                  {**payload, "previous_answer": reply.value, "unverified": revise})
                     except AgentModelError:
-                        self.budget.settle(max_model_calls=1)
+                        second = None
+                    if second is not None:
+                        self.model_usages.append(second.usage)
+                        draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of)
                 body, claims, numbered = assembly.build_body(draft)
         clarifications = assembly.clarifications(self.ledger, self.valid, self._goal_evidence)
         status = decide(self.ledger, claims)
@@ -1080,16 +1266,16 @@ class RunExecution:
         facts = Facts(self.deps.documents)
         return lambda documents: accessible(self.context, facts, documents)
 
-    def _evidence_documents(self, evidence_id):
+    def _evidence_ref(self, evidence_id):
         item = self.ledger.evidence.get(evidence_id)
-        return list(item.evidence_ref.document_ids) if item else None
+        return item.evidence_ref if item else None
 
     def _confirmed_output(self, answer: Answer, *, supported_only: bool = False) -> Answer | None:
         """8.5: the same access judgment right before the output; dependent content leaves and the status is
         decided again on what remains."""
         drop = {claim.claim_id for claim in answer.claims
                 if supported_only and claim.support != ClaimSupport.SUPPORTED}
-        checked = redact(answer, self._allowed(), evidence_documents=self._evidence_documents, drop=drop)
+        checked = redact(answer, self._allowed(), evidence_lookup=self._evidence_ref, drop=drop)
         if checked is None:
             return None
         if checked is answer:
@@ -1168,6 +1354,35 @@ class RunExecution:
 
     def _after_finish(self, run: Run, answer: Answer | None) -> None:
         complete_after_finish(self.deps.runs, self.deps.conversations, run)
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def _carries(text: str, condition: str) -> bool:
+    """`text` states the condition: every digit group of the condition, or one of its words, appears in it."""
+    text, condition = _fold(text), _fold(condition)
+    digits = re.findall(r"\d+", condition)
+    if digits:
+        return set(digits) <= set(re.findall(r"\d+", text))
+    return bool(condition) and (condition in text or bool(words(condition) & words(text)))
+
+
+def _documents_named(value: Any) -> set[DocumentId]:
+    """Documents a tool input names directly (element references, ranges, filters)."""
+    found: set[DocumentId] = set()
+    if isinstance(value, dict):
+        if isinstance(value.get("document_id"), str):
+            found.add(value["document_id"])
+        if isinstance(value.get("document_ids"), list):
+            found |= {item for item in value["document_ids"] if isinstance(item, str)}
+        for item in value.values():
+            found |= _documents_named(item)
+    elif isinstance(value, list):
+        for item in value:
+            found |= _documents_named(item)
+    return found
 
 
 def complete_after_finish(runs, conversations, run: Run) -> None:

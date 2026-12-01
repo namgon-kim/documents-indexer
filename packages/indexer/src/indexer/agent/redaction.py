@@ -3,9 +3,12 @@ and conversation history, event replay, cancel responses and the conversation co
 `redact`. The stored answer and run record are never changed.
 
 1. Each citation's evidence and each claim's dependencies are judged with the new request's context (document
-   access with current values; deleted or expired evidence fails too).
-2. Claims that cite a failing citation, or whose `dependency_document_ids` include an inaccessible document, are
-   dependent claims. A claim stored without dependencies is judged by its citations only.
+   access with current values; deleted or expired evidence and content that fails the common pre-provision
+   check fail too — `evidence_alive`, which follows the inputs of derived `query`/`calculate` results).
+2. Claims that cite a failing citation, whose `dependency_document_ids` include an inaccessible document, or
+   whose `dependency_evidence_ids` name evidence that is unknown, inaccessible or fails `evidence_alive` (an
+   uncited prerequisite result or checked range included) are dependent claims. A claim stored without
+   dependencies is judged by its citations only.
 3. Without dependent claims every derived part (coverage, clarifications) is still filtered; only an answer with
    nothing restricted goes out unchanged.
 4. Dependent claims leave with their spans, their citations, their step entries and the goals, coverage and
@@ -66,18 +69,35 @@ def _remove(body: str, intervals: list[tuple[int, int]]) -> tuple[str, Callable[
     return "".join(kept), moved
 
 
+def _documents(ref: EvidenceRef) -> set[DocumentId]:
+    return set(ref.document_ids) | {doc for inner in ref.inputs or () for doc in _documents(inner)}
+
+
 def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceRef], bool] = lambda ref: True,
-           evidence_documents: Callable[[EvidenceId], list[DocumentId] | None] = lambda evidence_id: None,
+           evidence_lookup: Callable[[EvidenceId], EvidenceRef | None] | None = None,
            drop: set[str] = frozenset()) -> Answer | None:
-    """`drop`: claims to leave out as dependent claims besides those the judgment finds (a cancelled run's
-    partial answer keeps supported claims only, 8.5)."""
-    failing = {citation.number for citation in answer.citations
-               if not allowed(citation.evidence_ref.document_ids) or not evidence_alive(citation.evidence_ref)}
+    """`evidence_lookup`: the run's ledger evidence by id (the immutable references a claim's
+    `dependency_evidence_ids` and a clarification's candidates name; an id it does not know fails). Without a
+    ledger (None) only citations and dependency documents are judged and clarification candidates are left out.
+    `drop`: claims to leave out as dependent claims besides those the judgment finds (a cancelled run's partial
+    answer keeps supported claims only, 8.5)."""
+    lookup = evidence_lookup or (lambda evidence_id: None)
+    checked: dict[str, bool] = {}
+
+    def passes(ref: EvidenceRef | None) -> bool:
+        if ref is None:
+            return False
+        if ref.content_hash not in checked:
+            checked[ref.content_hash] = allowed(_documents(ref)) and evidence_alive(ref)
+        return checked[ref.content_hash]
+
+    failing = {citation.number for citation in answer.citations if not passes(citation.evidence_ref)}
     dependent: list[Claim] = []
     for claim in answer.claims:
         documents = claim.dependency_document_ids
         if claim.claim_id in drop or set(claim.citation_numbers) & failing or (
-                documents is not None and not allowed(documents)):
+                documents is not None and not allowed(documents)) or evidence_lookup is not None and not all(
+                passes(lookup(evidence_id)) for evidence_id in claim.dependency_evidence_ids or ()):
             dependent.append(claim)
     dependent_ids = {claim.claim_id for claim in dependent}
     remaining = [claim for claim in answer.claims if claim.claim_id not in dependent_ids]
@@ -91,8 +111,7 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
         if clarification.goal_id in removed_goals:
             continue
         candidates = [candidate for candidate in clarification.candidates
-                      if all((docs := evidence_documents(evidence_id)) is not None and allowed(docs)
-                             for evidence_id in candidate.evidence_ids)]
+                      if all(passes(lookup(evidence_id)) for evidence_id in candidate.evidence_ids)]
         clarifications.append(clarification.model_copy(update={"candidates": candidates}))
     if not dependent and not failing and coverage == list(answer.coverage) and clarifications == list(
             answer.clarifications):

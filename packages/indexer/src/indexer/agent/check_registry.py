@@ -62,7 +62,7 @@ def checks_for(goal: PlannedGoal, inputs: list[CheckInput]) -> list[tuple[CheckT
     search = CheckParameters(terms=terms, expansion_terms=goal.expansion_terms or None,
                              conditions=conditions or None, inputs=inputs or None)
     exact = CheckParameters(terms=exact_values, conditions=[c.model_dump_json(exclude_unset=True)
-                                                            for c in goal.exact_terms] or None)
+                                                            for c in goal.exact_terms] + conditions or None)
     checks: list[tuple[CheckType, CheckParameters]] = [(CheckType.SCOPE_RESOLUTION, CheckParameters())]
     if goal.calculation:
         checks.append((CheckType.CALCULATION, CheckParameters(conditions=[goal.calculation], inputs=inputs or None)))

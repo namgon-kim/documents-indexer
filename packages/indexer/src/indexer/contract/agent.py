@@ -310,6 +310,9 @@ class EvidenceLedger(ContractModel):
     checks: list[Check]
     evidence: list[EvidenceItem]
     actions: list[Action]
+    # Beyond the 7.7 table: documents excluded during this run (deleted or failing the document-side access
+    # judgment, 4.4 우선 규칙·7.6). Only grows; a resumed run keeps it, so an excluded document is never added back.
+    excluded_document_ids: list[DocumentId]
 
 
 # 8.4 assist

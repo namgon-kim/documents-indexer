@@ -7,7 +7,8 @@ requests, history views with re-exposure (9.5), progress events, conversations (
 - History views never serialize stored records: a run shows `run_id`, `status`, `stop_reason`, `started_at`,
   `finished_at`; answers, turns and events pass `redaction.redact` with the requester's context (9.5).
 - Opening a citation judges its evidence with the new request's context and the pre-provision check; missing,
-  expired and inaccessible evidence give the same `EVIDENCE_NOT_FOUND` without details (9.3).
+  expired and inaccessible evidence give the same `EVIDENCE_NOT_FOUND` without details (9.3). Re-exposure applies
+  the same check to every cited and depended-on evidence and to the inputs of derived results (9.5 rule 1-2).
 """
 import logging
 import time
@@ -208,24 +209,38 @@ class AgentService:
         facts = Facts(self.deps.documents)
         return lambda documents: accessible(context, facts, documents)
 
-    def _alive(self, ref: EvidenceRef) -> bool:
-        if ref.element_ref is not None:
-            element = ref.element_ref
-            return self.deps.models.get_element(element.document_id, element.generation, element.element_id) \
-                is not None
-        return True
+    def _alive(self, context: RequestContext):
+        """9.5 rule 1 for one evidence reference: its stored element still exists and passes the common
+        pre-provision check (4.9, reusing the recorded assessments) with the new request's context; a derived
+        `query`/`calculate` result passes only when every input it was computed from does (9.4: a result is never
+        independent of the content it depends on)."""
+        def alive(ref: EvidenceRef) -> bool:
+            if ref.element_ref is not None and not self._element_provisionable(context, ref.element_ref):
+                return False
+            return all(alive(inner) for inner in ref.inputs or ())
+        return alive
 
-    def _evidence_documents(self, run_id: RunId):
+    def _element_provisionable(self, context: RequestContext, ref) -> bool:
+        element = self.deps.models.get_element(ref.document_id, ref.generation, ref.element_id)
+        if element is None:
+            return False
+        if self.security is None:
+            return True
+        check = self.security.ensure_assessed(element.document_id, [assessment_item(element)], "direct_read",
+                                              context, generation=element.generation)
+        return check.statuses[0] == "provisionable"
+
+    def _evidence_lookup(self, run_id: RunId):
         ledger = self.runs.get_ledger(run_id) or {}
-        documents = {item["evidence_id"]: item["evidence_ref"]["document_ids"] for item in ledger.get("evidence", [])}
-        return lambda evidence_id: documents.get(evidence_id)
+        refs = {item["evidence_id"]: item["evidence_ref"] for item in ledger.get("evidence", [])}
+        return lambda evidence_id: EvidenceRef.model_validate(refs[evidence_id]) if evidence_id in refs else None
 
     def redacted_answer(self, context: RequestContext, run_id: RunId) -> Answer | None:
         stored = self.runs.get_answer(run_id)
         if stored is None:
             return None
-        return redact(Answer.model_validate(stored), self._allowed(context), self._alive,
-                      self._evidence_documents(run_id))
+        return redact(Answer.model_validate(stored), self._allowed(context), self._alive(context),
+                      self._evidence_lookup(run_id))
 
     def view(self, context: RequestContext, run_id: RunId) -> dict[str, Any]:
         run = self.runs.get_run(run_id)
@@ -247,7 +262,8 @@ class AgentService:
             if event.event == "answer.delta":
                 continue
             if event.event == "answer.completed":
-                answer = redact(Answer.model_validate(data), allowed, self._alive, self._evidence_documents(run_id))
+                answer = redact(Answer.model_validate(data), allowed, self._alive(context),
+                                self._evidence_lookup(run_id))
                 if answer is None:
                     continue
                 data = external(answer)
@@ -328,17 +344,8 @@ class AgentService:
         citation = next((item for item in (answer.citations if answer else []) if item.number == number), None)
         if citation is None:
             raise _evidence_not_found()
-        ref = citation.evidence_ref
-        if ref.element_ref is not None and self.security is not None:
-            element_ref = ref.element_ref
-            element = self.deps.models.get_element(element_ref.document_id, element_ref.generation,
-                                                   element_ref.element_id)
-            if element is None:
-                raise _evidence_not_found()
-            check = self.security.ensure_assessed(element.document_id, [assessment_item(element)], "direct_read",
-                                                  context, generation=element.generation)
-            if check.statuses[0] != "provisionable":
-                raise _evidence_not_found()
+        if not self._alive(context)(citation.evidence_ref):
+            raise _evidence_not_found()
         return {"citation": citation.to_contract(), "latest": None}
 
 

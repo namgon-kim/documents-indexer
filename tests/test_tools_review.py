@@ -1,0 +1,231 @@
+"""Tool review R01, R02, R08–R11, R13, R14 (contract 4.9 pre-provision check, 6.1, 6.3–6.5, 6.8, 6.9; plan A-01,
+A-08): the check covers exactly what a tool provides, query ranges, partial channels, exact scan ranges, the query
+unit rules in a scan, question constants, rehydrated results and the call deadline. Memory and PostgreSQL."""
+from decimal import Decimal
+
+from indexer.contract.tools import ToolCall, ToolOutcome
+from indexer.contract.values import TypedValue
+from indexer.element_types.bundle import element_ref
+
+from tests.support.agent import agent_world
+from tests.support.contract_suite import implementations
+from tests.support.dataset_files import budget_xlsx
+from tests.support.ingestion import context, pdf_bytes
+from tests.test_tools import Runner, _evidence, publish
+
+world = implementations(memory=lambda request: agent_world(request, "memory"),
+                        postgres=lambda request: agent_world(request, "postgres"))
+KX = {"target": "identifier", "values": ["KX-1"], "normalization": ["unicode_nfc"], "match": "exact"}
+
+
+def _assessed(item) -> str:
+    """Every value the item's pre-provision check covers, as one text."""
+    parts = []
+    for assess in item.assess:
+        content = assess.content or {}
+        parts.append(content.get("text") or "")
+        parts += [value for _, value in content.get("cells") or ()]
+    return "\n".join(parts)
+
+
+def _covered(text: str, item) -> bool:
+    assessed = _assessed(item)
+    return all(token in assessed for token in text.split())
+
+
+def _dataset_table(world, document_id):
+    return next(item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                if item.extension and item.extension.data.get("representation") == "dataset")
+
+
+def _budget(world) -> str:
+    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
+    world.run()
+    return document_id
+
+
+# --- R01: search provides only checked content ---------------------------------------------------------------
+
+
+def test_ranked_search_excerpt_is_the_checked_content(world):
+    publish(world, "교육혁신 사업 예산은 1,200원이다.")  # the docx carries the heading 제목 above the paragraph
+    runner = Runner(world)
+    executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
+    assert executed.items
+    for item in executed.items:
+        assert _covered(item.content["excerpt"], item) and _covered(item.evidence.excerpt, item)
+    for hit in executed.result.output["hits"]["items"]:  # the saved output holds the same checked excerpt
+        assert hit["excerpt"] in [item.content["excerpt"] for item in executed.items]
+
+
+def test_dataset_exact_match_checks_the_cells_it_read(world):
+    _budget(world)
+    runner = Runner(world)
+    executed = runner.call("search", {"mode": "exact_match", "limit": 5, "result_unit": "occurrence",
+                                      "exact_conditions": [{"target": "name", "values": ["소모품"],
+                                                            "normalization": ["unicode_nfc"], "match": "exact"}]})
+    [item] = executed.items
+    assert item.content["occurrence_count"] == 1
+    assert "소모품" in _assessed(item)  # the row value behind the occurrence was checked
+
+
+# --- R08: a partial channel keeps its results --------------------------------------------------------------
+
+
+def test_partial_exact_channel_keeps_confirmed_hits(world):
+    _budget(world)  # sheet image text was never extracted: the exact channel is `partial`
+    runner = Runner(world)
+    executed = runner.call("search", {"mode": "exact_match", "limit": 5, "exact_conditions": [
+        {"target": "name", "values": ["장비"], "normalization": ["unicode_nfc"], "match": "exact"}]})
+    result = executed.result
+    assert result.outcome == ToolOutcome.PARTIAL and executed.items
+    assert result.performed.unprocessed_ranges and not result.performed.exhaustive
+
+
+# --- R02: query checks its input ranges and records them ---------------------------------------------------
+
+
+def test_query_checks_and_records_the_cells_it_read(world):
+    document_id = _budget(world)
+    table = _dataset_table(world, document_id)
+    runner = Runner(world)
+    executed = runner.call("query", {"target": element_ref(table).to_contract(), "operation": "sum",
+                                     "column": {"column_name": "금액(원)"}, "filters": [
+                                         {"column": {"column_name": "부서"}, "operator": "eq", "blanks": "exclude",
+                                          "value": {"raw": "영업", "value": "영업", "value_type": "text"}}]})
+    result = executed.result
+    assert result.outcome == ToolOutcome.OK
+    output = result.output
+    assert [ref.to_contract() for ref in result.performed.completed_ranges] == output["checked_ranges"]
+    [item] = executed.items
+    cells = [value for assess in item.assess for _, value in (assess.content or {}).get("cells") or ()]
+    assert "영업" in cells and "개발" in cells  # the filter column over every row in range
+    assert "소모품" not in cells and "장비" not in cells  # an unrelated column is not the query's input
+    inputs = [ref.element_ref.to_contract() for ref in item.evidence.inputs]
+    assert inputs == output["source_ranges"]  # the result's evidence is the cells it depends on
+
+
+# --- R09: a scan covers exactly the requested range ----------------------------------------------------------
+
+
+def test_scan_reads_only_the_requested_pages(world):
+    document_id = world.upload(pdf_bytes("KX-1 on page one", "nothing here", "KX-1 on page three"),
+                               name="p.pdf").document_id
+    world.run()
+    units = sorted(world.stores.models.list_source_units(document_id, 1), key=lambda unit: unit.ordinal)
+    first = units[0]
+    location = {"document_id": document_id, "source_unit_id": first.source_unit_id, "unit_kind": "page",
+                "page_number": 1}
+    runner = Runner(world)
+    scope = [{"document_id": document_id, "source_locations": [location]}]
+    executed = runner.call("read", {"mode": "scan", "scan_scope": scope, "scan_conditions": [KX]})
+    assert executed.result.output["total_count"] == 1
+    assert [ref.to_contract() for ref in executed.result.performed.completed_ranges] == scope
+
+
+def test_scan_of_a_char_span_reads_only_that_span(world):
+    document_id = publish(world, "앞부분 KX-1 뒤부분")
+    text = world.stores.models.list_elements(document_id, 1, element_type="text").items[0]
+    start = text.text.index("뒤")
+    ref = {**element_ref(text).to_contract(), "range": {"kind": "char_span",
+                                                        "char_span": {"start": start, "end": len(text.text)}}}
+    runner = Runner(world)
+    executed = runner.call("read", {"mode": "scan", "scan_scope": [ref], "scan_conditions": [KX]})
+    assert executed.result.outcome == ToolOutcome.EMPTY
+    assert [item.to_contract() for item in executed.result.performed.completed_ranges] == [ref]
+
+
+def test_scan_of_an_unsupported_range_is_not_recorded_as_completed(world):
+    document_id = publish(world, "앞부분 KX-1 뒤부분")
+    text = world.stores.models.list_elements(document_id, 1, element_type="text").items[0]
+    ref = {**element_ref(text).to_contract(), "range": {"kind": "cell_range", "cell_range": {
+        "start_row": 0, "start_col": 0, "end_row": 0, "end_col": 0}}}
+    runner = Runner(world)
+    result = runner.call("read", {"mode": "scan", "scan_scope": [ref], "scan_conditions": [KX]}).result
+    assert result.outcome == ToolOutcome.UNSUPPORTED and not result.performed.completed_ranges
+
+
+# --- R10: a value scan follows the query unit rules ------------------------------------------------------------
+
+
+def test_value_scan_rejects_a_unit_the_query_rejects(world):
+    document_id = _budget(world)
+    table = _dataset_table(world, document_id)
+    runner = Runner(world)
+    percent = {"raw": "50%", "value": "0.5", "value_type": "percent", "unit": "%", "unit_state": "confirmed"}
+    query = runner.call("query", {"target": element_ref(table).to_contract(), "operation": "count", "filters": [
+        {"column": {"column_name": "금액(원)"}, "operator": "gt", "value": percent, "blanks": "exclude"}]}).result
+    assert query.outcome == ToolOutcome.ERROR and query.error.code == "UNIT_MISMATCH"
+    scan = runner.call("read", {"mode": "scan", "scan_scope": [element_ref(table).to_contract()],
+                                "scan_conditions": [{"field": "금액(원)", "operator": "gt", "value": percent}]}).result
+    assert scan.outcome == ToolOutcome.ERROR and scan.error.code == "UNIT_MISMATCH"
+    won = {"raw": "60", "value": "60", "value_type": "integer", "unit": "원", "unit_state": "confirmed"}
+    matched = runner.call("read", {"mode": "scan", "scan_scope": [element_ref(table).to_contract()],
+                                   "scan_conditions": [{"field": "금액(원)", "operator": "gt", "value": won}]})
+    assert matched.result.outcome == ToolOutcome.OK
+    [item] = matched.items
+    assert "100" in _assessed(item) and "300" in _assessed(item)  # the filter column was checked
+
+
+# --- R11: question constants are whole tokens with their unit ------------------------------------------------
+
+
+def test_question_literals_match_whole_numbers_with_their_unit(world):
+    document_id = publish(world, "예산 300원.")
+    runner = Runner(world, question="2026년 예산 300원에 12.5%를 곱하면?")
+    _evidence(runner, "E1", document_id, TypedValue(raw="300", value=Decimal(300), value_type="decimal",
+                                                    unit="원", unit_state="confirmed"))
+    base = {"source": {"evidence_id": "E1"}}
+    for literal in ("26", "202", "2026", "-12.5%", "300달러"):
+        result = runner.call("calculate", {"operation": "multiply", "operands": [
+            base, {"source": {"question_literal": literal}}]}).result
+        assert result.outcome == ToolOutcome.ERROR and result.error.code == "OPERAND_SOURCE_INVALID", literal
+    for literal in ("12.5%", "2026년"):
+        result = runner.call("calculate", {"operation": "multiply", "operands": [
+            base, {"source": {"question_literal": literal}}]}).result
+        assert result.outcome == ToolOutcome.OK, literal
+    dollars = runner.call("calculate", {"operation": "sum", "operands": [
+        {"source": {"evidence_id": "E1"}, "value": {"raw": "300", "value": "300", "value_type": "decimal",
+                                                    "unit": "달러", "unit_state": "confirmed"}}]}).result
+    assert dollars.outcome == ToolOutcome.ERROR and dollars.error.code == "OPERAND_SOURCE_INVALID"
+
+
+# --- R13: a rehydrated result is the usable result now ----------------------------------------------------------
+
+
+def test_rehydrated_result_reflects_items_dropped_now(world):
+    document_id = publish(world, "식별자 KX-1 언급.")
+    runner = Runner(world)
+    data = {"mode": "ranked", "query": "식별자 KX-1", "limit": 5}
+    executed = runner.call("search", data)
+    assert executed.result.outcome == ToolOutcome.OK and executed.items
+    stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
+    world.ingestion.control.cancel(context(), document_id)
+    again = world.agent.deps.executor.rehydrate("search", data, stored, runner.scope())
+    assert again.items == []
+    assert again.result.outcome == ToolOutcome.PARTIAL and again.result.output["hits"]["items"] == []
+    assert document_id not in again.result.model_dump_json()
+    assert world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id) == stored
+
+
+# --- R14: the call deadline is enforced ------------------------------------------------------------------------
+
+
+def test_a_call_past_its_deadline_fails_with_deadline_exceeded(world):
+    publish(world, "식별자 KX-1 언급.")
+    runner = Runner(world)
+    executor = world.agent.deps.executor
+    ticks = iter([0.0, 5.0, 5.0, 5.0, 5.0, 5.0])
+    original = executor.monotonic
+    executor.monotonic = lambda: next(ticks, 5.0)
+    try:
+        call = ToolCall.model_validate({
+            "tool_call_id": "TD", "run_id": runner.run.run_id, "tool": "search",
+            "snapshot_id": runner.run.snapshot_id, "request_context": runner.context.to_contract(),
+            "input": {"mode": "ranked", "query": "식별자 KX-1", "limit": 5}, "deadline_ms": 1000})
+        executed = executor.execute(call, runner.scope(), runner.token)
+    finally:
+        executor.monotonic = original
+    result = executed.result
+    assert result.outcome == ToolOutcome.ERROR and result.error.code == "DEADLINE_EXCEEDED"
+    assert executed.items == [] and not result.performed.completed_ranges
