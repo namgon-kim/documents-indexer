@@ -1,5 +1,5 @@
 """Contract 4.1 document generation state, 4.2 publication manifest, 4.3 lineage between generations and 4.4 read snapshots."""
-from datetime import datetime
+from datetime import date, datetime
 from enum import StrEnum
 from typing import Literal
 
@@ -8,6 +8,7 @@ from pydantic import model_validator
 from indexer.contract.base import ContractModel
 from indexer.contract.capabilities import SearchChannel
 from indexer.contract.common import (
+    CollectionId,
     DocumentId,
     ElementId,
     Generation,
@@ -16,7 +17,9 @@ from indexer.contract.common import (
     RequestContext,
     SnapshotId,
 )
+from indexer.contract.documents import Validity
 from indexer.contract.errors import Error
+from indexer.contract.ingestion import ProcessingPhase
 from indexer.contract.model import ModelVersion
 from indexer.contract.model_refs import ModelRef
 from indexer.contract.values import ElementRef
@@ -177,3 +180,14 @@ class ReadSnapshot(ContractModel):
     request_context: RequestContext
     embedding_spaces: list[EmbeddingSpace]
     expires_at: datetime | None
+
+
+class DocumentVisibility(ContractModel):
+    document_id: DocumentId
+    visible_generation: Generation | None
+    phase: ProcessingPhase
+    parent_document_id: DocumentId | None = None
+    collection_id: CollectionId
+    tags: list[str]
+    validity: Validity
+    effective_date: date | None

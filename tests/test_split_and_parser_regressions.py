@@ -4,22 +4,9 @@ import itertools
 import httpx
 import pytest
 from indexer.contracts import IndexerError
-from indexer.embedding_input import embedding_text
 from indexer.parsing.contracts import ParserConfig, ParseRequest
-from indexer.parsing.normalization import clean
 from indexer.parsing.paddle_vl_adapter import PaddleVLParser
 from indexer.parsing.upstage_adapter import UpstageParser
-from indexer.table_evidence import split_cell_source
-
-
-def test_table_fragment_offsets_use_source_characters_through_unicode_normalization():
-    raw = '  ' + '\u0344' * 37 + ' e\u0301\n  '
-    parts = list(split_cell_source(raw, chars=13, max_bytes=17))
-    assert len(parts) > 1 and ''.join(part['source_text'] for part in parts) == raw
-    for part in parts:
-        assert part['source_text'] == raw[part['source_start']:part['source_end']]
-        assert embedding_text(clean(part['source_text'])) == part['text']
-        assert len(part['text'].encode()) <= 17
 
 
 def test_paddle_textless_image_is_reviewable(tmp_path):

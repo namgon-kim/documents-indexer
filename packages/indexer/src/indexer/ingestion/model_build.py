@@ -112,7 +112,7 @@ class BuildOptions:
     attempt_id: AttemptId
     title: str | None = None  # document metadata title; else the first section title
     phase: ProcessingPhase = ProcessingPhase.EXTRACTING
-    validity: Validity = Validity.UNKNOWN
+    validity: Validity = Validity.EFFECTIVE  # the document's values (2.4); extract passes them
     effective_date: date | None = None
     image_object_key: Callable[[str], str] | None = None  # asset id → stored image key (figure extension)
 
@@ -532,6 +532,16 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         if element_type in present})
     return ModelBuild(units, region_list, [candidates[block.index] for block in built], elements, relations,
                       coverage, overview, model_version)
+
+
+def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOptions, elements: list[Element],
+                     registry: BundleRegistry | None = None) -> ModelBuild:
+    """The build with some elements replaced (same ids), its overview capabilities recomputed (dataset tables)."""
+    registry = registry or default_registry()
+    overview = build.overview.model_copy(update={"capabilities": _capabilities(
+        output, options, elements, build.relations, build.source_units, registry)})
+    return ModelBuild(build.source_units, build.regions, build.candidates, elements, build.relations,
+                      build.evidence_coverage, overview, build.model_version)
 
 
 def _relations(output: ParserOutput, options: BuildOptions, by_block: Mapping[int, Element],

@@ -1,9 +1,10 @@
 """`publish` job: basic publication of one generation (contract 4.1, 4.2; group 1 I-10 basic publish part).
 
-prepare → mark_ready (components verified against the stored model) → checkpoint → in one transaction: phase
-`basic_published` and `commit` (compare-and-set on the base generation, approval/deletion/pause re-checked at the
-store's write boundary). Search channels and representations come with the indexing step, so the manifest
-declares none and the document's capabilities keep the channels `unavailable` (`index_pending`).
+prepare → index (`search.indexing.IndexWriter`: representations, the required lexical channel and one optional
+dense channel per embedding space, all non-visible while `preparing`) → mark_ready (components and the required
+channel verified against what is stored) → checkpoint → in one transaction: phase `basic_published` and `commit`
+(compare-and-set on the base generation, approval/deletion/pause re-checked at the store's write boundary).
+A retried job finds its representations, records and points and does not embed again.
 
 - `SECURITY_APPROVAL_REQUIRED`: the manifest stays `ready` and the job waits in the queue (no lease until the
   decision, 3.12). `DOCUMENT_PAUSED`: the job is parked `paused`.
@@ -15,6 +16,7 @@ from indexer.contract.jobs import JobStatus
 from indexer.contract.publication import PublicationComponents, PublicationStatus
 from indexer.ingestion.failures import JobStopped
 from indexer.ingestion.workers.context import JobContext
+from indexer.search.indexing import IndexWriter
 from indexer.store.errors import StoreError
 
 PUBLISHING_FROM = frozenset({ProcessingPhase.EXTRACTING, ProcessingPhase.HELD_FOR_REVIEW,
@@ -26,10 +28,15 @@ def run(ctx: JobContext) -> None:
     ctx.checkpoint()
     stores = ctx.runtime.stores
     generation = ctx.record.job.expected_generation
-    components = PublicationComponents(elements=True, datasets=False, entities=False,
+    components = PublicationComponents(elements=True, datasets=bool(ctx.payload.get("datasets")), entities=False,
                                        relations=bool(ctx.payload.get("relations")), evidence_coverage=True,
                                        capabilities=True, lineage=False)
     manifest = stores.publication.prepare(ctx.document_id, generation, components, ctx.fence)
+    if manifest.status == PublicationStatus.PREPARING and stores.indexes is not None:
+        writer = IndexWriter(stores.publication, stores.models, stores.indexes, ctx.runtime.gateway,
+                             ctx.runtime.clock)
+        manifest = writer.index(manifest, ctx.document().document, ctx.fence)
+        ctx.checkpoint()
     if manifest.status != PublicationStatus.ACTIVE:
         manifest = stores.publication.mark_ready(manifest.publication_id, ctx.fence)
         ctx.checkpoint()

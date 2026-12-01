@@ -15,6 +15,7 @@ from indexer.contract.capabilities import ElementCapabilities
 from indexer.contract.enums import ElementType, FigureClass
 from indexer.contract.model import Element, FigureExtension, GeneratedText
 from indexer.contract.regions import Candidate, CandidateSchema, Region
+from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
 from indexer.element_types.bundle import (
     WHOLE_REGION,
@@ -27,6 +28,7 @@ from indexer.element_types.bundle import (
     read_extension,
 )
 from indexer.element_types.identity import ElementKey
+from indexer.element_types.represent import RepresentContext, block_chunks
 
 VERSION = "1.0.0"
 FIGURE_CLASSES = {FigureClass.DECORATIVE, FigureClass.PHOTO, FigureClass.TEXT_DENSE}
@@ -80,3 +82,7 @@ class FigureBundle:
 
     def capabilities(self, element: Element) -> ElementCapabilities:
         return capabilities_of(element, operations())
+
+    def represent(self, element: Element, context: RepresentContext) -> list[Representation]:
+        """The text found in or about the image, with its caption; nothing for an image without text."""
+        return block_chunks(element, "\n".join(part for part in (context.caption, element.text) if part), context)

@@ -12,6 +12,7 @@ from indexer.contract.capabilities import ElementCapabilities
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, PageRange, SectionExtension
 from indexer.contract.regions import Candidate, CandidateSchema, Region
+from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
 from indexer.element_types.bundle import (
     BuildContext,
@@ -23,6 +24,7 @@ from indexer.element_types.bundle import (
     read_extension,
 )
 from indexer.element_types.identity import SectionKey
+from indexer.element_types.represent import RepresentContext, section_represent
 
 VERSION = "1.0.0"
 
@@ -59,3 +61,6 @@ class SectionBundle:
 
     def capabilities(self, element: Element) -> ElementCapabilities:
         return capabilities_of(element, operations())
+
+    def represent(self, element: Element, context: RepresentContext) -> list[Representation]:
+        return section_represent(element, context)

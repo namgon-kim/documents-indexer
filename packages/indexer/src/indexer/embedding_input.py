@@ -1,9 +1,16 @@
+"""Text budget rules shared by representation building (`element_types.represent`), the embedding input of a
+representation (`search.embedding`) and the embedding space identity (`model_gateway.embedding`).
+
+Leaf module: imports nothing from `indexer`.
+"""
 import re
 from unicodedata import normalize as unicode_normalize
 
-# UTF-8 bytes are a local guardrail, not the provider tokenizer's token count.
-MAX_INPUT_BYTES = 3800
-PREPROCESSING_VERSION = "nfc-structure-v2"
+PREPROCESSING_VERSION = "nfc-structure-v3"
+# How a representation becomes embedding inputs (`search.embedding.embedding_parts`): its NFC text, whole, or —
+# when the space's model cannot take it (`max_input_bytes`, UTF-8 bytes of the model setting) — split at word
+# boundaries into consecutive parts without overlap or loss, one vector each. Part of every `embedding_contract`.
+EMBEDDING_INPUT_RULE = "representation-parts-v2"
 
 
 def embedding_text(text: str) -> str:
@@ -30,11 +37,11 @@ def context_prefix(text: str, budget: int) -> str:
     )
 
 
-def heading_prefix(path, budget):
-    """Preserve each heading level when a hierarchy exceeds its byte budget."""
+def heading_prefix(path, budget=None):
+    """The heading path; with a byte `budget`, each heading level is preserved when the path exceeds it."""
     parts = [embedding_text(part) for part in path if part and embedding_text(part)]
     whole = ' > '.join(parts)
-    if byte_size(whole) <= budget:
+    if budget is None or byte_size(whole) <= budget:
         return whole
     if not parts or budget < 1:
         return ''
@@ -58,13 +65,16 @@ def heading_prefix(path, budget):
     return ' > '.join(filter(None, (context_prefix(part, allowance) for part, allowance in zip(parts, allocations, strict=True))))
 
 
-def split_text_ranges(text: str, *, chars: int, max_bytes: int, overlap: int = 0):
-    """Yield text and offsets in the NFC-normalized input, with word-safe overlap."""
+def split_text_ranges(text: str, *, chars: int | None = None, max_bytes: int | None = None, overlap: int = 0):
+    """Yield text and offsets in the NFC-normalized input, with word-safe overlap. `chars` and `max_bytes` bound
+    each part (None: no bound of that kind)."""
     source = embedding_text(text)
     start = 0
     while start < len(source):
         remaining = source[start:]
-        limited = remaining[:chars].encode('utf-8')[:max_bytes].decode('utf-8', 'ignore')
+        limited = remaining[:chars] if chars is not None else remaining
+        if max_bytes is not None:
+            limited = limited.encode('utf-8')[:max_bytes].decode('utf-8', 'ignore')
         if not limited:
             raise ValueError('Insufficient input budget for one character')
         if len(limited) == len(remaining):
@@ -95,11 +105,6 @@ def split_text_ranges(text: str, *, chars: int, max_bytes: int, overlap: int = 0
         start += desired
 
 
-def split_text(text: str, *, chars: int, max_bytes: int, overlap: int = 0):
+def split_text(text: str, *, chars: int | None = None, max_bytes: int | None = None, overlap: int = 0):
     for part, _, _ in split_text_ranges(text, chars=chars, max_bytes=max_bytes, overlap=overlap):
         yield part
-
-
-def render_embedding(context: str, parts: list[dict]) -> str:
-    lines = [" / ".join(value for value in (part.get("label", ""), part["text"]) if value) for part in parts]
-    return embedding_text("\n".join(filter(None, [context, *lines])))

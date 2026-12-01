@@ -38,21 +38,26 @@ ALLOWED = {
     "access": ("indexer.contract", "indexer.store.documents", "indexer.store.security"),
     "model_registry": ("indexer.contract", "indexer.store.registry", "indexer.store.errors", "indexer.store.base"),
     # Gateway: the registry and the existing provider clients its adapters wrap (plan F-06).
-    "model_gateway": ("indexer.contract", "indexer.model_registry", "indexer.parsing", "indexer.dense_index",
-                      "indexer.embedding_input", "indexer.reranker", "indexer.search_engine", "indexer.contracts"),
+    "model_gateway": ("indexer.contract", "indexer.model_registry", "indexer.parsing", "indexer.embedding_input",
+                      "indexer.contracts"),
     "observability": ("indexer.contract",),
     # Contract 11.2 security → store.security, model_gateway; plus access (document_approval, plan I-02), the
     # owner and data policy of the document (store.documents).
     "security": ("indexer.contract", "indexer.access", "indexer.model_gateway",
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
                  "indexer.store.lease"),
-    "element_types": ("indexer.contract",),
+    "element_types": ("indexer.contract", "indexer.embedding_input"),
     # Contract 11.2 ingestion.scheduler → workers → element_types, routes → model_gateway, security (upload
     # assessment), store.*; plus access (change requests and duplicate candidates, plan F-05) and the existing
     # local readers reused as logic pieces (inspection, office_inspection, native extraction, parse request).
     "ingestion": ("indexer.contract", "indexer.element_types", "indexer.store", "indexer.security",
                   "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
-                  "indexer.parsing.native_documents", "indexer.parsing.contracts", "indexer.contracts"),
+                  "indexer.parsing.native_documents", "indexer.parsing.contracts", "indexer.contracts",
+                  "indexer.search", "indexer.xlsx_structure"),
+    # Contract 11.2 search → store.publication, store.model, access; model_gateway (query encoders, reranking,
+    # document embeddings), security (pre-provision checks before reranking), element_types (`represent`).
+    "search": ("indexer.contract", "indexer.element_types", "indexer.embedding_input", "indexer.store",
+               "indexer.access", "indexer.security", "indexer.model_gateway"),
 }
 
 

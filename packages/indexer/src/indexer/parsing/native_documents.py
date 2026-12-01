@@ -584,7 +584,12 @@ class NativeExtractor:
             location = {'kind': 'xlsx_range', 'sheet': sheet['name'], 'start': region['start'], 'end': region['end']}
             fragments = [{'row': positions[cell['address']][0], 'column': positions[cell['address']][1],
                           'text': search_value(cell), 'address': cell['address'],
-                          'hidden_merged': cell['hidden_merged'], 'merged_range': cell.get('merged_range')}
+                          'hidden_merged': cell['hidden_merged'], 'merged_range': cell.get('merged_range'),
+                          # Typed source value (the stored formula result for formulas) for dataset loading.
+                          'value': cell['cached_value'] if cell['formula'] else cell['value'],
+                          'value_type': cell['cached_value_type'] if cell['formula'] else cell['value_type'],
+                          'value_category': cell.get('value_category'), 'formula': bool(cell['formula']),
+                          'cache_status': cell.get('cache_status'), 'display_text': cell['display_text']}
                          for cell in selected]
             title = cells[region['title']]['display_text'] if region['title'] else None
             self.add('table' if region['kind'] in {'table', 'unknown'} else region['kind'],
@@ -593,7 +598,9 @@ class NativeExtractor:
                      layout={'space': 'xlsx_region', 'row_offset': top - 1, 'column_offset': left - 1,
                              'boundary_origin': region['origin'], 'boundary_status': region['status']})
             self.elements[-1]['_xlsx_region'] = {**region, 'sheet': sheet['name'], 'title_text': title,
-                                                 'cells': fragments}
+                                                 'cells': fragments,
+                                                 'hidden_rows': sorted(row for row in sheet['hidden_rows']
+                                                                       if top <= row <= bottom)}
 
     def _hwpx(self, path):
         self.limitation('HWPX 직접 추출은 쪽 배치, 일부 스타일과 도형 관계를 확인하지 못합니다.')

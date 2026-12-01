@@ -20,6 +20,7 @@ from indexer.contract.model import (
     read_relation,
 )
 from indexer.contract.publication import DocumentGenerationState, ElementLineage, LineageMapping
+from indexer.contract.query import QueryPlan, QueryResult
 from indexer.contract.regions import EvidenceCoverage, SourceUnit
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Continuation, Page
@@ -48,6 +49,8 @@ from indexer.store.model.interface import (
     readable,
     unit_without_coverage,
 )
+from indexer.store.model.query import check_visible, compile_plan, dataset_of, result_of
+from indexer.store.model.query_sql import summarize
 
 GENERATION_LEASES = LeaseTable("{model}.generations", ("document_id", "generation"))
 _UNIT_ORDER = [kind.value for kind in SourceUnitKind]
@@ -418,3 +421,25 @@ class PostgresDatasetStore:
                 AND row_index >= %s ORDER BY row_index LIMIT %s""", (dataset_id, start_row, limit))
         return [DatasetRow(row_index=row["row_index"], values=row["values"], source_row=row["source_row"],
                            row_kind=row["row_kind"], hidden=row["hidden"]) for row in rows]
+
+    def execute(self, snapshot_id: str, plan: QueryPlan) -> QueryResult:
+        """Contract 4.5/6.5: the plan becomes parameterized SQL over the dataset rows (`query_sql`)."""
+        from indexer.contract.publication import DocumentVisibility, ReadSnapshot
+
+        with self._db.transaction() as conn:
+            found = self._db.one(conn, "SELECT record FROM {publication}.snapshots WHERE snapshot_id = %s",
+                                 (snapshot_id,))
+            visible = self._db.one(conn, """SELECT record FROM {publication}.snapshot_documents
+                WHERE snapshot_id = %s AND document_id = %s""", (snapshot_id, plan.target.document_id))
+            check_visible(ReadSnapshot.model_validate(found["record"]) if found else None,
+                          DocumentVisibility.model_validate(visible["record"]).visible_generation if visible else None,
+                          plan, self._models._clock())
+            target = plan.target
+            dataset_id = dataset_of(self._models.get_element(target.document_id, target.generation,
+                                                             target.element_id), plan)
+            row = self._db.one(conn, "SELECT record, status FROM {model}.datasets WHERE dataset_id = %s",
+                               (dataset_id,))
+            if row is None or row["status"] != "ready":
+                raise store_error("CAPABILITY_UNAVAILABLE", "the dataset is not ready")
+            compiled = compile_plan(plan, Dataset.model_validate(row["record"]), snapshot_id)
+            return result_of(compiled, summarize(self._db, conn, compiled), target.model_copy(update={"range": None}))

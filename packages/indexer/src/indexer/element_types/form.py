@@ -13,6 +13,7 @@ from indexer.contract.capabilities import CapabilityState, ElementCapabilities
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, FormExtension, FormField
 from indexer.contract.regions import Candidate, CandidateSchema, Region
+from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
 from indexer.element_types.bundle import (
     WHOLE_REGION,
@@ -25,6 +26,7 @@ from indexer.element_types.bundle import (
     read_extension,
 )
 from indexer.element_types.identity import ElementKey, element_ids
+from indexer.element_types.represent import RepresentContext, default_represent
 
 VERSION = "1.0.0"
 CONFIRMED = {"accepted", "user_verified"}
@@ -74,3 +76,6 @@ class FormBundle:
         state = (CapabilityState.AVAILABLE if element.quality_status in CONFIRMED
                  else (CapabilityState.LIMITED, ["fields_unverified"]))
         return capabilities_of(element, operations(enumerate=state, exact_lookup=state))
+
+    def represent(self, element: Element, context: RepresentContext) -> list[Representation]:
+        return default_represent(element, context)

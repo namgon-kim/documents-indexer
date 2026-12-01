@@ -22,7 +22,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
 DATABASE_URL_ENV = "INDEXER_DATABASE_URL"
-SCHEMAS = ("meta", "documents", "security", "runs", "registry", "model", "jobs", "publication")
+SCHEMAS = ("meta", "documents", "security", "runs", "registry", "model", "jobs", "publication", "search")
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 _TOKEN = re.compile(r"\{(" + "|".join(SCHEMAS) + r")\}")
 _PREFIX = re.compile(r"[a-z][a-z0-9_]{0,40}")
@@ -37,10 +37,13 @@ def jsonb(value: Any) -> Jsonb | None:
 class Database:
     """Connection source plus schema names. Use `transaction()` for every statement."""
 
-    def __init__(self, connect, *, schema_prefix: str = "", close=None):
+    def __init__(self, connect, *, schema_prefix: str = "", close=None, lock_connect=None):
         if schema_prefix and not _PREFIX.fullmatch(schema_prefix):
             raise ValueError("schema prefix must be lower-case letters, digits and underscores")
         self._connect = connect
+        # Advisory locks wait on connections of their own (not the pool's): a lock holder still gets a pool
+        # connection for its checks however many waiters there are (`advisory_lock`).
+        self._lock_connect = lock_connect or connect
         self._close = close
         self.schema_prefix = schema_prefix
         self.schemas = {name: f"{schema_prefix}{name}" for name in SCHEMAS}
@@ -54,7 +57,8 @@ class Database:
         if not url:
             raise ValueError(f"{DATABASE_URL_ENV} is not set")
         pool = ConnectionPool(url, min_size=min_size, max_size=max_size, kwargs={"autocommit": True}, open=True)
-        return cls(pool.connection, schema_prefix=schema_prefix, close=pool.close)
+        return cls(pool.connection, schema_prefix=schema_prefix, close=pool.close,
+                   lock_connect=lambda: psycopg.connect(url, autocommit=True))
 
     def close(self) -> None:
         if self._close:
@@ -77,6 +81,15 @@ class Database:
                 yield conn
             finally:
                 self._current.reset(token)
+
+    @contextmanager
+    def advisory_lock(self, name: str) -> Iterator[None]:
+        """Hold a transaction-scoped advisory lock named `name` on a connection of its own — outside the pool and
+        independent of any transaction open in this context (it locks nothing else, so it cannot close a row-lock
+        cycle, and waiters never take the pool's connections)."""
+        with self._lock_connect() as conn, conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (name,))
+            yield
 
     def one(self, conn: psycopg.Connection, text: str, params: Sequence | Mapping | None = None) -> dict | None:
         with conn.cursor(row_factory=dict_row) as cursor:

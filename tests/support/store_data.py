@@ -29,7 +29,7 @@ def meta(document_id="d1", *, owner=USER, parent=None, tags=("a",), access_tags=
         "document_id": document_id, "collection_id": collection, "tags": list(tags), "title": None,
         "file": {"file_name": "a.pdf", "media_type": "application/pdf", "size_bytes": 3, "sha256": "ab" * 32,
                  "object_key": f"documents/{document_id}/source"},
-        "format": "pdf", "category_segments": None, "validity": "unknown", "effective_date": None,
+        "format": "pdf", "category_segments": None, "validity": "effective", "effective_date": None,
         "language": None, "access_tags": list(access_tags),
         "data_policy": {"external_transfer": "allowed", "policy_version": "p1"},
         "owner": owner.to_contract(), "created_at": TS,

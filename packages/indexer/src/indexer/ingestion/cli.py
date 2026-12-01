@@ -16,7 +16,7 @@ import threading
 from pathlib import Path
 
 from indexer.contract.jobs import JobKind
-from indexer.ingestion.assembly import assemble, postgres_stores
+from indexer.ingestion.assembly import assemble, postgres_stores, vector_index
 from indexer.ingestion.quality import QualityPolicy
 from indexer.ingestion.runtime import IngestionSettings
 from indexer.model_gateway.factory import build_gateway
@@ -37,6 +37,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--queues", default=",".join(kind.value for kind in (
         JobKind.INSPECT, JobKind.ASSESS_SECURITY, JobKind.EXTRACT, JobKind.PUBLISH, JobKind.DELETE_DOCUMENT)))
     parser.add_argument("--secrets-dir", type=Path, default=None)
+    parser.add_argument("--qdrant-url", default=os.environ.get("INDEXER_QDRANT_URL", ""),
+                        help="Qdrant server of the dense channels (default INDEXER_QDRANT_URL; none: lexical only)")
     parser.add_argument("--idle-seconds", type=float, default=1.0)
     parser.add_argument("--once", action="store_true", help="run until the queue is idle, then exit")
     return parser.parse_args(argv)
@@ -48,7 +50,8 @@ def main(argv: list[str] | None = None) -> int:
     db = Database.from_url(os.environ.get(DATABASE_URL_ENV, ""))
     try:
         migrate(db)
-        stores = postgres_stores(db, args.objects_root)
+        stores = postgres_stores(db, args.objects_root,
+                                 vectors=vector_index(args.qdrant_url) if args.qdrant_url else None)
         gateway = build_gateway(PostgresModelRegistryStore(db), stores.documents, secrets_dir=args.secrets_dir)
         text = args.base_instructions.read_text(encoding="utf-8")
         base = BaseInstructions(version=hashlib.sha256(text.encode()).hexdigest()[:16], text=text)

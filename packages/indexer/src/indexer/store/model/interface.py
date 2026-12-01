@@ -41,6 +41,7 @@ from indexer.contract.common import DatasetId, DocumentId, ElementId, Generation
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Dataset, DatasetRow, DocumentOverview, Element, ModelVersion, Relation
 from indexer.contract.publication import DocumentGenerationState, ElementLineage
+from indexer.contract.query import QueryPlan, QueryResult
 from indexer.contract.regions import EvidenceCoverage, SourceUnit
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import Page
@@ -222,6 +223,10 @@ class DatasetStore(Protocol):
     def get_dataset(self, dataset_id: DatasetId) -> DatasetRecord | None: ...
 
     def list_rows(self, dataset_id: DatasetId, start_row: int = 0, limit: int = 1000) -> list[DatasetRow]: ...
+
+    def execute(self, snapshot_id: str, plan: QueryPlan) -> QueryResult:
+        """Contract 4.5/6.5 (`store.model.query`). The caller (`access`, tool executor) has judged the target's
+        document; the store checks the snapshot shows the target generation and runs the plan."""
 
 
 UNSET = _UNSET

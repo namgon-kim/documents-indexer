@@ -15,6 +15,7 @@ from indexer.access.judgment import (
     check_change_request,
     check_direct_access,
     compute_excluded_document_ids,
+    filter_allows,
     has_permission,
     is_processing,
     narrow_requested_scope,
@@ -28,6 +29,6 @@ __all__ = [
     "ACCESS_CHANGING_ACTIONS", "PROCESSING_PHASES", "UNFINISHED_JOB_STATUSES", "ChangeAction", "DocumentFacts",
     "access_fingerprint", "build_access_filter", "build_status_view", "can_access", "can_access_all",
     "can_provide_source", "can_review_approval", "can_view_status", "check_change_request", "check_direct_access",
-    "compute_excluded_document_ids", "has_permission", "is_processing", "narrow_requested_scope", "not_found_error",
+    "compute_excluded_document_ids", "filter_allows", "has_permission", "is_processing", "narrow_requested_scope", "not_found_error",
     "permission_denied_error", "permissions_for", "visible_duplicate_candidates",
 ]

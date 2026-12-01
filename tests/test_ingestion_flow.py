@@ -55,7 +55,9 @@ def test_general_upload_is_published_and_searchable_state_is_set(world):
     assert world.stores.models.generation_state(document_id) == state
     [manifest] = world.stores.publication.list_for_document(document_id)
     assert manifest.status == PublicationStatus.ACTIVE and manifest.base_generation is None
-    assert manifest.channels == [] and manifest.components.capabilities and not manifest.components.lineage
+    assert [(channel.channel.value, channel.state) for channel in manifest.channels] == [("lexical", "ready")]
+    assert manifest.representation_count == manifest.channels[0].item_count > 0
+    assert manifest.components.capabilities and not manifest.components.lineage
     elements = world.stores.models.list_elements(document_id, 1).items
     assert {element.element_type for element in elements} >= {"section", "text", "table"}
     units = world.stores.documents.list_source_units(document_id)

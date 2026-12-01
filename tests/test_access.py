@@ -55,7 +55,7 @@ def make_doc(doc_id="d1", *, owner="u1", owner_role="user", approval="not_requir
                         object_key=f"objects/{doc_id}"),
         format="pdf",
         parent=DocumentParent(document_id=parent, attachment_path=["a.pdf"]) if parent else None,
-        category_segments=None, validity="unknown", effective_date=None, language=None,
+        category_segments=None, validity="effective", effective_date=None, language=None,
         access_tags=list(access_tags), data_policy=POLICY,
         owner=Actor(actor_type="user", user_id=owner, role=owner_role),
         security=DocumentSecurityState(

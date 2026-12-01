@@ -34,6 +34,12 @@ STORE_CODES: dict[str, ErrorCategory] = {
     # while the document is paused (the worker parks the job at that checkpoint, contract 3.12).
     "PHASE_MISMATCH": ErrorCategory.CONFLICT,
     "DOCUMENT_PAUSED": ErrorCategory.CONFLICT,
+    # Internal signal of the publication store, never returned to API callers: representations, memberships,
+    # embedding spaces and channels are recorded only while the publication is `preparing` (4.2).
+    "PUBLICATION_NOT_PREPARING": ErrorCategory.CONFLICT,
+    # Contract 6.9 codes `DatasetStore.execute` raises for a plan it cannot run as given.
+    "QUERY_AMBIGUOUS": ErrorCategory.INVALID_REQUEST,
+    "UNIT_MISMATCH": ErrorCategory.INVALID_REQUEST,
 }
 
 

@@ -1,8 +1,8 @@
 """Wiring of the ingestion services over one store set (memory for tests and development, PostgreSQL for runs).
 
 `Ingestion` is what an entrypoint holds: `upload` (registration), `control` (3.14 and the approval hook),
-`security` (approval decisions go through `security.decide`, whose `on_approved` resumes held documents) and
-`worker()` (the job loop). Every entrypoint uses these same objects (AGENTS.md: one core path).
+`security` (approval decisions go through `security.decide`, whose `on_approved` resumes held documents),
+`search` (read snapshots and searches over the published indexes) and `worker()` (the job loop). Every entrypoint uses these same objects (AGENTS.md: one core path).
 """
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -13,6 +13,8 @@ from indexer.ingestion.runtime import IngestionRuntime, IngestionSettings, Inges
 from indexer.ingestion.scheduler.control import IngestionControl
 from indexer.ingestion.scheduler.runner import IngestWorker
 from indexer.ingestion.upload import UploadService
+from indexer.search.indexing import SearchIndexes
+from indexer.search.service import SearchService
 from indexer.security import Assessor, BaseInstructions, SecurityService
 from indexer.store.base import Clock, MemoryDatabase, utc_now
 from indexer.store.objects.filesystem import FileSystemObjectStore
@@ -27,6 +29,13 @@ class Ingestion:
     @property
     def security(self) -> SecurityService:
         return self.runtime.security
+
+    @property
+    def search(self) -> SearchService:
+        """The internal search service (contract 5; used by the `search` tool, no endpoint of its own, 10.2)."""
+        runtime, stores = self.runtime, self.runtime.stores
+        return SearchService(stores.documents, stores.publication, stores.models, stores.indexes, runtime.gateway,
+                             runtime.security, runtime.clock, datasets=stores.datasets)
 
     def worker(self, *, owner: str | None = None, kinds: Collection[JobKind] | None = None) -> IngestWorker:
         if self.runtime.settings.quality is None:
@@ -47,27 +56,46 @@ def assemble(stores: IngestionStores, settings: IngestionSettings, base_instruct
     return Ingestion(runtime, control[0], UploadService(runtime))
 
 
-def memory_stores(objects_root: Path, *, clock: Clock = utc_now) -> IngestionStores:
+def vector_index(qdrant_url: str | None = None, *, prefix: str = "rep_"):
+    """The vector store of the dense channels: a Qdrant server, or Qdrant's local in-process mode (memory)."""
+    from qdrant_client import QdrantClient
+
+    from indexer.search.vector_index import QdrantVectorIndex
+
+    return QdrantVectorIndex(QdrantClient(url=qdrant_url) if qdrant_url else QdrantClient(":memory:"), prefix=prefix)
+
+
+def memory_stores(objects_root: Path, *, clock: Clock = utc_now, vectors=None) -> IngestionStores:
+    from indexer.search.lexical_index import MemoryLexicalIndex
     from indexer.store.documents.memory import MemoryDocumentStore
     from indexer.store.jobs.memory import MemoryJobStore
-    from indexer.store.model.memory import MemoryModelStore
+    from indexer.store.model.memory import MemoryDatasetStore, MemoryModelStore
     from indexer.store.publication.memory import MemoryPublicationStore
     from indexer.store.security.memory import MemorySecurityStore
 
     db = MemoryDatabase()
+    models = MemoryModelStore(db, clock=clock)
     return IngestionStores(db, MemoryDocumentStore(db, clock=clock), MemorySecurityStore(db, clock=clock),
-                           MemoryJobStore(db, clock=clock), MemoryModelStore(db, clock=clock),
-                           MemoryPublicationStore(db, clock=clock), FileSystemObjectStore(objects_root))
+                           MemoryJobStore(db, clock=clock), models, MemoryPublicationStore(db, clock=clock),
+                           FileSystemObjectStore(objects_root), MemoryDatasetStore(db, models),
+                           SearchIndexes(MemoryLexicalIndex(db), vectors if vectors is not None else vector_index()))
 
 
-def postgres_stores(db, objects_root: Path, *, clock: Clock = utc_now) -> IngestionStores:
-    """`db`: a migrated `store.db.Database`."""
+def postgres_stores(db, objects_root: Path, *, clock: Clock = utc_now, vectors=None) -> IngestionStores:
+    """`db`: a migrated `store.db.Database`; `vectors`: the Qdrant index of the dense channels (None: BM25 only)."""
+    from indexer.search.lexical_index import PostgresLexicalIndex
     from indexer.store.documents.postgres import PostgresDocumentStore
     from indexer.store.jobs.postgres import PostgresJobStore
-    from indexer.store.model.postgres import PostgresModelStore
+    from indexer.store.model.postgres import PostgresDatasetStore, PostgresModelStore
     from indexer.store.publication.postgres import PostgresPublicationStore
     from indexer.store.security.postgres import PostgresSecurityStore
 
+    models = PostgresModelStore(db, clock=clock)
+    if vectors is not None:  # membership changes of every worker process serialize on the database
+        from indexer.search.vector_index import postgres_membership_lock
+
+        vectors.use_membership_lock(postgres_membership_lock(db))
     return IngestionStores(db, PostgresDocumentStore(db, clock=clock), PostgresSecurityStore(db, clock=clock),
-                           PostgresJobStore(db, clock=clock), PostgresModelStore(db, clock=clock),
-                           PostgresPublicationStore(db, clock=clock), FileSystemObjectStore(objects_root))
+                           PostgresJobStore(db, clock=clock), models, PostgresPublicationStore(db, clock=clock),
+                           FileSystemObjectStore(objects_root), PostgresDatasetStore(db, models),
+                           SearchIndexes(PostgresLexicalIndex(db), vectors))
