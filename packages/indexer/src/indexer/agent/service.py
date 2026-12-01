@@ -29,6 +29,7 @@ from indexer.contract.common import (
     RequestContext,
     RunId,
 )
+from indexer.contract.enums import ElementType
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.model_refs import TaskType
 from indexer.contract.runs import (
@@ -250,11 +251,30 @@ class AgentService:
         element = self.deps.models.get_element(ref.document_id, ref.generation, ref.element_id)
         if element is None:
             return False
+        items = self._element_items(element, ref)
+        if items is None:
+            return False
         if self.security is None:
             return True
-        check = self.security.ensure_assessed(element.document_id, [assessment_item(element)], "direct_read",
-                                              context, generation=element.generation)
-        return check.statuses[0] == "provisionable"
+        check = self.security.ensure_assessed(element.document_id, items, "direct_read", context,
+                                              generation=element.generation)
+        return all(status == "provisionable" for status in check.statuses)
+
+    def _element_items(self, element, ref) -> list | None:
+        """The check items of an element citation, as its first provision checked them: an ordinary element by
+        its content (`assessment_item`; a citation of part of it is checked as the whole element, a superset); a
+        dataset table never by its schema summary alone but by the cells depended on — those of the cited range,
+        or its header and every row (`tools.query.dataset_cells`/`cells_item`). None: the dataset is gone."""
+        extension = element.extension.data if element.extension and element.element_type == ElementType.TABLE \
+            else {}
+        if extension.get("representation") != "dataset":
+            return [assessment_item(element)]
+        record = self.deps.datasets.get_dataset(extension["dataset_id"])
+        if record is None:
+            return None
+        cells = query_tool.dataset_cells(element, record.dataset, self.deps.datasets,
+                                         [ref] if getattr(ref, "range", None) is not None else None)
+        return [assessment_item(element), query_tool.cells_item(element, record.dataset, cells)]
 
     def _evidence_lookup(self, run_id: RunId):
         ledger = self.runs.get_ledger(run_id) or {}

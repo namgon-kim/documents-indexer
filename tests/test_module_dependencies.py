@@ -34,12 +34,14 @@ def test_module_dependency_directions():
 
 
 # Allow-lists for packages whose contract 11.2 edges are known in full. Own-package imports are always allowed.
+# `indexer.deadline` is a leaf (it imports only the contract): the tool call's deadline, read by store.db, search
+# and model_gateway under a tool call (6.1 `deadline_ms`).
 ALLOWED = {
     "access": ("indexer.contract", "indexer.store.documents", "indexer.store.security"),
     "model_registry": ("indexer.contract", "indexer.store.registry", "indexer.store.errors", "indexer.store.base"),
     # Gateway: the registry and the existing provider clients its adapters wrap (plan F-06).
     "model_gateway": ("indexer.contract", "indexer.model_registry", "indexer.parsing", "indexer.embedding_input",
-                      "indexer.contracts"),
+                      "indexer.contracts", "indexer.deadline"),
     "observability": ("indexer.contract",),
     # Contract 11.2 security → store.security, model_gateway; plus access (document_approval, plan I-02), the
     # owner and data policy of the document (store.documents).
@@ -57,11 +59,11 @@ ALLOWED = {
     # Contract 11.2 search → store.publication, store.model, access; model_gateway (query encoders, reranking,
     # document embeddings), security (pre-provision checks before reranking), element_types (`represent`).
     "search": ("indexer.contract", "indexer.element_types", "indexer.embedding_input", "indexer.store",
-               "indexer.access", "indexer.security", "indexer.model_gateway"),
+               "indexer.access", "indexer.security", "indexer.model_gateway", "indexer.deadline"),
     # Contract 11.2 tools → search, store.model, store.publication, store.documents, access; security (pre-provision
     # checks of returned content, F-10), element_types (capabilities of read views).
     "tools": ("indexer.contract", "indexer.search", "indexer.store", "indexer.access", "indexer.security",
-              "indexer.element_types"),
+              "indexer.element_types", "indexer.deadline"),
     # Contract 11.2 agent → tools, store.runs (and the snapshot-side reads of 7.6 coverage: store.publication,
     # store.model), model_gateway, security (query-time checks), access; search for the read snapshot of a new
     # run (4.4). The `run-worker` entrypoint (`agent.cli`) wires the same stores and services as `ingest-worker`.

@@ -521,11 +521,14 @@ class SearchService:
         for handle in ordered:
             by_document.setdefault(handle[0], []).append(handle)
         for document_id, handles in by_document.items():
-            items = [assessment_item(elements[handle]) for handle in handles]
+            items = [item for handle in handles for item in rerank_check_items(elements[handle])]
             check = self.security.ensure_assessed(document_id, items, "query", context,
                                                   generation=handles[0][1], run_id=run_id)
-            for handle, status in zip(handles, check.statuses, strict=True):
-                if status != "provisionable":
+            statuses = list(check.statuses)
+            for handle in handles:  # an element passes only when all of its items do
+                count = len(rerank_check_items(elements[handle]))
+                mine, statuses = statuses[:count], statuses[count:]
+                if any(status != "provisionable" for status in mine):
                     withheld.add(handle)
         # The checks ran document by document: access may have changed meanwhile. Right before the model call,
         # every input document is judged again with current values (4.9; the gateway's transfer policy does not
@@ -915,6 +918,28 @@ def rerank_text(element: Element) -> str:
             rows.setdefault(cell.row, []).append(cell.value.raw or "")
         return "\n".join(" | ".join(values) for values in rows.values())
     return element.text
+
+
+def header_check_item(element: Element):
+    """The check item of a dataset table's header cells (contract 2.5: its `cells` hold the header), or None for
+    any other element. A dataset table's text is its column summary, generated from these cells, so whatever
+    provides that text depends on them (the same item `tools.query.cells_item` builds for the header)."""
+    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
+    if extension is None or extension.representation != "dataset":
+        return None
+    location = element.source_locations[0]
+    cells = sorted(((cell.row, cell.col), cell.value.raw or "") for cell in extension.cells if cell.is_header)
+    source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
+                               source_locations=[location])
+    return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(
+        EvidenceKind.TABLE_VALUE, cells=[(f"{row},{col}", value) for (row, col), value in cells]))
+
+
+def rerank_check_items(element: Element) -> list:
+    """What the reranker's input (`rerank_text`) depends on: the element's check item and, for a dataset table,
+    its header cells (never its generated summary alone)."""
+    header = header_check_item(element)
+    return [assessment_item(element)] + ([header] if header is not None else [])
 
 
 def assessment_item(element: Element):

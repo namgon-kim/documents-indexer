@@ -13,7 +13,8 @@ Order (plan A-01 구현 결정: checks that need no target lookup first):
 6. target capability (3.10) → `unsupported` with `CAPABILITY_UNAVAILABLE` (raised by the implementations);
 7. the runtime's reservation (8.2) → `EXECUTION_LIMIT_EXHAUSTED`;
 8. the implementation runs within the call's `deadline_ms` (6.1, the time the run controller reserved): the
-   deadline is checked at the tool boundary — before the implementation starts, after it returns, before the
+   remaining time is carried to the bounded operations (`indexer.deadline`: PostgreSQL `statement_timeout`, Qdrant
+   and model request timeouts) and the deadline is checked at the tool boundary — before the implementation starts, after it returns, before the
    step-10 rerun and after the provision check — and a call past it is `error` with `DEADLINE_EXCEEDED`
    (`timeout`, 1.8) whose late results are neither saved as performed nor provided;
 9. every returned item passes `can_access` again (current values) and the pre-provision check
@@ -58,6 +59,7 @@ from indexer.contract.tools import (
     ToolResult,
 )
 from indexer.contract.values import CheckedRange, ElementRef, SourceRange
+from indexer.deadline import DeadlineExceeded, call_deadline
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import DatasetStore, ModelStore
@@ -139,18 +141,24 @@ class ToolExecutor:
         except ToolFailure as failure:
             return self._save(call, self._failed(call.tool, None, failure), [], started, fencing_token)
         scope = replace(scope, check_deadline=lambda: self._bound(deadline))
-        run, items = self._attempt(call, scope, data, reserve, deadline)
-        try:
-            if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and not self._late(deadline):
-                items, dropped, unchecked = self._provide(scope, run.items, run.inputs)
-                if dropped and not self._late(deadline):  # step 10: once more over what is valid now
-                    run, items = self._attempt(call, scope, data, None, deadline)
+        # Steps 2-10 run under the call's deadline (`indexer.deadline`): PostgreSQL statements, Qdrant requests and
+        # model requests they reach take at most the time left. Saving the result (step 11) is not bounded.
+        with call_deadline(max(0.0, deadline - self.monotonic())):
+            run, items = self._attempt(call, scope, data, reserve, deadline)
+            try:
+                if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and not self._late(
+                        deadline):
+                    items, dropped, unchecked = self._provide(scope, run.items, run.inputs)
+                    if dropped and not self._late(deadline):  # step 10: once more over what is valid now
+                        run, items = self._attempt(call, scope, data, None, deadline)
+                        if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
+                            items, dropped, unchecked = self._provide(scope, run.items, run.inputs)
                     if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
-                        items, dropped, unchecked = self._provide(scope, run.items, run.inputs)
-                if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
-                    run = self._settled(call.tool, run, items, dropped, unchecked)
-        except ToolFailure as failure:  # the deadline passed during the provision check
-            run, items = self._failed(call.tool, data, failure), []
+                        run = self._settled(call.tool, run, items, dropped, unchecked)
+            except ToolFailure as failure:  # the deadline passed during the provision check
+                run, items = self._failed(call.tool, data, failure), []
+            except (StoreError, DeadlineExceeded) as error:
+                run, items = self._failed(call.tool, data, ToolFailure(error.error)), []
         if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and self._late(deadline):
             run, items = self._failed(call.tool, data, ToolFailure(_deadline_error())), []
         return self._save(call, run, items, started, fencing_token)
@@ -255,7 +263,7 @@ class ToolExecutor:
             run = self._dispatch(call, scope, data)
         except ToolFailure as failure:
             return self._failed(call.tool, data, failure), []
-        except StoreError as error:
+        except (StoreError, DeadlineExceeded) as error:
             return self._failed(call.tool, data, ToolFailure(error.error)), []
         except Exception:
             LOG.exception("tool %s failed", call.tool)

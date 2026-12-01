@@ -8,18 +8,19 @@ fact stays outside `body_spans` — only formatting does. Each claim is verified
 - every quantity written in the claim is bound to the cited evidence with its unit and target (`binding`): a
   number that no cited evidence holds — a computed value without a `query` or `calculate` result — is
   `unsupported` (9.4: derived values come only from those results, `derived_from`), and so is a value the claim
-  attaches to another target than the one the evidence binds it to; a target, negation or wording the code
-  cannot settle is `unverifiable` — shared words alone never make a claim supported (`binding.worded`). `query`/`calculate` results are read from their immutable tool result (group keys, bucket
-  labels, rows), not only from the bare values;
+  attaches to another target than the one the evidence binds it to. `query`/`calculate` results are read from
+  their immutable tool result (group keys, bucket labels, rows), not only from the bare values;
 - the cited evidence must have been judged for a requirement (`supports`/`refutes` by the model's candidate
   judgment, or by code for query and calculation results): evidence judged `irrelevant` or never judged →
   `unsupported`; only `context` → `unverifiable`;
 - cited `supports` and `refutes` of one requirement → `conflicting`;
-- a derived value whose unit is unconfirmed → `unverifiable`.
+- a derived value whose unit is unconfirmed → `unverifiable`;
+- what passes: a claim a cited excerpt writes out is `supported` by code (`binding.restates`); any other wording,
+  and a target or negation the binding cannot settle, is a question of meaning — `unverifiable` with
+  `needs_judgment`, left to the model's entailment judgment (`agent.answer.entailment_input`, one call per
+  answer pass for the claims that carry a required goal) or kept `unverifiable`. Word overlap decides nothing.
 These are the code checks of structure 7.8 (values, units and targets combined through the evidence the model
-judged for the requirement, the calculation reference, the citation form); which claims additionally need a
-model entailment check is a measured decision (plan 3장) and none is made here (no model call per claim), so a
-relation the code cannot settle stays `unverifiable` and no claim is reported as model-verified.
+judged for the requirement, the calculation reference, the citation form).
 
 Dependencies (9.4): the documents and evidence the claim actually rests on — cited evidence and the inputs of
 derived results, the outputs of prerequisite goals it builds on and, for strict requirements, the documents of
@@ -29,7 +30,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from indexer.agent.binding import bind, evidence_statements, quantities, worded
+from indexer.agent.binding import bind, evidence_statements, quantities, restates
 from indexer.agent.citation_text import (
     CITATION,
     Unit,
@@ -57,6 +58,9 @@ class Verified:
     dependency_documents: list[DocumentId] = field(default_factory=list)
     dependency_evidence: list[EvidenceId] = field(default_factory=list)
     reason: str = ""
+    requirement_ids: list = field(default_factory=list)  # the requirements its cited evidence was judged for
+    needs_judgment: bool = False  # code could not settle its meaning (structure 7.8: the model's entailment)
+    judged_by: str = "code"
 
 
 def top_goal(ledger: Ledger, goal_id: GoalId) -> GoalId:
@@ -94,6 +98,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
     if deciding:
         requirement_id = next(iter(deciding))
         base.goal_id = top_goal(ledger, ledger.requirements[requirement_id].goal_id)
+        base.requirement_ids = list(deciding)
     statements = [statement for evidence_id, ref in zip(evidence_ids, refs, strict=True)
                   for statement in evidence_statements(ref, content(evidence_id))]
     binding = bind(unit.text, statements)
@@ -117,18 +122,11 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
     if derived is not None and stated and any(value.unit_state == "unconfirmed" for value in derived.values or ()):
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value's unit is not confirmed"
         return base
-    if binding.support is not None:
-        base.support, base.reason = binding.support, binding.reason
+    if binding.support is None and restates(unit.text, refs):
+        base.support = ClaimSupport.SUPPORTED
         return base
-    judged_for = [ledger.requirements[requirement_id] for requirement_id in deciding]
-    context = [text for requirement in judged_for for text in (
-        requirement.statement, ledger.goals[requirement.goal_id].statement,
-        *(condition.value for condition in ledger.goals[requirement.goal_id].conditions))]
-    if not worded(unit.text, [(ref, content(evidence_id)) for evidence_id, ref in zip(evidence_ids, refs, strict=True)],
-                  context):
-        base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the claim's wording is not in the cited evidence"
-        return base
-    base.support = ClaimSupport.SUPPORTED
+    base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True
+    base.reason = binding.reason or "the meaning of the claim needs a judgment"
     return base
 
 

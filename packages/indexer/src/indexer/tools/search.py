@@ -3,6 +3,8 @@
 Pre-provision check (4.9, 6.9): what a hit provides is exactly what is checked, as for the reranker's input
 (`search.service.rerank_text`). The excerpt is the element's own checked content, never its search representation
 (which may carry enclosing section titles or other elements' captions); the saved output carries the same excerpt.
+A dataset table's excerpt is its column summary, derived from its header cells, so those are checked with it
+(`query.element_check_items`).
 An exact match on a dataset table also reports facts derived from the cells it read (occurrence counts and
 positions), so those header and row cells are checked too (`query.dataset_cells`).
 
@@ -37,7 +39,7 @@ from indexer.tools.common import (
     performed,
     unsupported,
 )
-from indexer.tools.query import cells_item, dataset_cells
+from indexer.tools.query import cells_item, dataset_cells, element_check_items
 
 
 def _ranges(items) -> list[CheckedRange]:
@@ -149,7 +151,7 @@ def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, se
             continue
         excerpt = rerank_text(element)[:EXCERPT_CHARS]  # exactly the values of `assessment_item(element)`
         content = {"excerpt": excerpt}
-        assess = [assessment_item(element)]
+        assess = element_check_items(element, datasets)  # a dataset table: plus the header cells
         if hit.rank is not None:
             content["rank"] = hit.rank
         if exact:
@@ -158,8 +160,8 @@ def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, se
             if hit.occurrence_count is not None:
                 content["occurrence_count"] = hit.occurrence_count
             cells = _dataset_item(datasets, element)
-            if cells is not None:
-                assess.append(cells)
+            if cells is not None:  # an exact match read every cell: all of them, not only the header
+                assess = [assessment_item(element), cells]
         items.append(Item(evidence=element_evidence(element, scope.snapshot_id, excerpt), content=content,
                           assess=assess, generated=hit.generated, confidence=hit.provenance.confidence))
     return items

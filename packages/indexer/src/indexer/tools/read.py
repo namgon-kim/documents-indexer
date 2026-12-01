@@ -17,7 +17,9 @@ scanned for the elements inside but stays unprocessed. `PerformedScope`: `target
 `completed_ranges` = the given ranges scanned exactly, `unprocessed_ranges` = the others; `exhaustive` only on the
 last page with nothing unprocessed.
 
-Pre-provision check (4.9, 6.9): a match provides an excerpt of checked content (the element's
+Pre-provision check (4.9, 6.9): a view provides the element (and its neighbours) whole, checked by
+`query.element_check_items` — for a dataset table also its header cells, which are the only cells a view returns
+(the rows stay in the dataset). A scan match provides an excerpt of checked content (the element's
 `assessment_item`; a grid table's cell values) and, for a dataset table, facts of the cells read in the range —
 every header and row cell for an exact match, the filter column cells the `count` plan read
 (`QueryResult.checked_ranges`) for a value condition — so those cells are checked too.
@@ -53,7 +55,7 @@ from indexer.tools.common import (
     performed,
     unsupported,
 )
-from indexer.tools.query import cells_item, covers, dataset_cells
+from indexer.tools.query import cells_item, covers, dataset_cells, element_check_items
 
 READ_SCAN = "tool.read.scan"
 SCAN_PAGE = 50
@@ -127,11 +129,12 @@ def view_items(datasets: DatasetStore, scope: RunScope, view: ReadView, element:
     if structure:
         content["structure"] = structure
     items = [Item(evidence=element_evidence(element, scope.snapshot_id, shown.text), content=content,
-                  assess=[assessment_item(element)], confidence=element.provenance.confidence)]
+                  assess=element_check_items(element, datasets), confidence=element.provenance.confidence)]
     for neighbour in view.context_elements or ():
         items.append(Item(evidence=element_evidence(neighbour, scope.snapshot_id), context_only=True,
                           content={"text": neighbour.text[:EXCERPT_CHARS], "context_of": element.element_id},
-                          assess=[assessment_item(neighbour)], confidence=neighbour.provenance.confidence))
+                          assess=element_check_items(neighbour, datasets),
+                          confidence=neighbour.provenance.confidence))
     return items
 
 

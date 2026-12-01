@@ -28,6 +28,7 @@ from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 
+from indexer.deadline import DeadlineExceeded, expired, whole_seconds
 from indexer.search.scope import Scope
 from qdrant_client import QdrantClient, models
 
@@ -62,6 +63,20 @@ def postgres_membership_lock(db) -> MembershipLock:
 
 class SpaceMissing(Exception):
     """The space's collection does not exist."""
+
+
+def _bounded[T](request: Callable[..., T], *args, **kwargs) -> T:
+    """A Qdrant read under the tool call's deadline (`indexer.deadline`): the request timeout is the time left, in
+    Qdrant's whole seconds; a failure once the deadline passed is `DEADLINE_EXCEEDED`. Outside a call: unchanged."""
+    seconds = whole_seconds()
+    if seconds is None:
+        return request(*args, **kwargs)
+    try:
+        return request(*args, timeout=seconds, **kwargs)
+    except Exception as error:
+        if expired():
+            raise DeadlineExceeded() from error
+        raise
 
 
 def point_id(representation_id: str, part: int = 0) -> str:
@@ -172,8 +187,9 @@ class QdrantVectorIndex:
             if not hashes or not self._client.collection_exists(name):
                 return found
             for start in range(0, len(hashes), _BATCH):
-                points, _ = self._client.scroll(name, scroll_filter=models.Filter(must=[models.FieldCondition(
-                    key="embedding_input_hash", match=models.MatchAny(any=hashes[start:start + _BATCH]))]),
+                points, _ = _bounded(self._client.scroll, name, scroll_filter=models.Filter(must=[
+                    models.FieldCondition(key="embedding_input_hash",
+                                          match=models.MatchAny(any=hashes[start:start + _BATCH]))]),
                     limit=10_000, with_vectors=True, with_payload=["embedding_input_hash"])
                 for point in points:
                     found.setdefault(point.payload["embedding_input_hash"], list(point.vector))
@@ -182,10 +198,10 @@ class QdrantVectorIndex:
     def _scroll(self, name: str, condition) -> list:
         found, offset = [], None
         while True:
-            points, offset = self._client.scroll(name, scroll_filter=models.Filter(must=[condition]), limit=_BATCH,
-                                                 offset=offset, with_payload=[
-                                                     "representation_id", "part_index", "part_count", "publication_ids",
-                                                     "embedding_input_hash", "char_start", "char_end"])
+            points, offset = _bounded(
+                self._client.scroll, name, scroll_filter=models.Filter(must=[condition]), limit=_BATCH, offset=offset,
+                with_payload=["representation_id", "part_index", "part_count", "publication_ids",
+                              "embedding_input_hash", "char_start", "char_end"])
             found += points
             if offset is None:
                 return found
@@ -312,9 +328,9 @@ class QdrantVectorIndex:
         with self._lock:
             if not self._client.collection_exists(name):
                 raise SpaceMissing(name)
-            response = self._client.query_points_groups(
-                name, group_by="representation_id", query=vector, query_filter=models.Filter(must=must),
-                limit=limit, group_size=1, with_payload=["representation_id"])
+            response = _bounded(self._client.query_points_groups, name, group_by="representation_id", query=vector,
+                                query_filter=models.Filter(must=must), limit=limit, group_size=1,
+                                with_payload=["representation_id"])
         hits = [(str(group.id), group.hits[0].score) for group in response.groups if group.hits]
         return sorted(hits, key=lambda item: -item[1])
 

@@ -489,3 +489,21 @@ def test_candidates_are_reselected_when_documents_leave_during_a_search(world):
     finally:
         service_module.lexical_search = lexical
     assert {hit.element_ref.document_id for hit in response.hits.items} == {quiet}
+
+
+# --- reranker input of a dataset table depends on its header cells --------------------------------------------
+
+
+def test_dataset_table_rerank_check_covers_its_header_cells(world):
+    from indexer.search.service import header_check_item, rerank_check_items
+    from indexer.tools.query import cells_item, header_cells
+
+    from tests.test_dataset_query import xlsx_bytes
+    document_id = world.upload(xlsx_bytes(), name="budget.xlsx").document_id
+    world.run()
+    tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
+    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"]
+    items = rerank_check_items(table)
+    assert len(items) == 2 and items[1] == header_check_item(table)
+    dataset = world.stores.datasets.get_dataset(table.extension.data["dataset_id"]).dataset
+    assert items[1].content_hash == cells_item(table, dataset, header_cells(table)).content_hash  # same as tools

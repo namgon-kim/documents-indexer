@@ -34,6 +34,7 @@ from indexer.tools.common import (
     fail,
     make_evidence,
     performed,
+    unsupported,
 )
 
 VIEW_ROWS = 20
@@ -80,12 +81,7 @@ def dataset_cells(element: Element, dataset: Dataset, datasets: DatasetStore,
 
     location = element.source_locations[0]
     origin = table_origin(location.a1_range or dataset.source_location.a1_range)
-    found: Cells = {}
-    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
-    for cell in (extension.cells if extension else ()):
-        if cell.is_header and any(wanted(row, col) for row in range(cell.row, cell.row + cell.row_span)
-                                  for col in range(cell.col, cell.col + cell.col_span)):
-            found[(cell.row, cell.col)] = cell.value.raw or ""
+    found: Cells = header_cells(element, ranges)
     columns = {column.ordinal: column for column in dataset.columns}
     start = 0
     while True:
@@ -102,6 +98,34 @@ def dataset_cells(element: Element, dataset: Dataset, datasets: DatasetStore,
             break
         start += len(rows)
     return found
+
+
+def header_cells(element: Element, ranges: list[ElementRef] | None = None) -> Cells:
+    """The header cells a dataset table element keeps (contract 2.5: its `cells` hold the header), limited to
+    `ranges` (`None`: all)."""
+    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
+    found: Cells = {}
+    for cell in (extension.cells if extension else ()):
+        if cell.is_header and any(ranges is None or any(covers(ref.range, row, col) for ref in ranges)
+                                  for row in range(cell.row, cell.row + cell.row_span)
+                                  for col in range(cell.col, cell.col + cell.col_span)):
+            found[(cell.row, cell.col)] = cell.value.raw or ""
+    return found
+
+
+def element_check_items(element: Element, datasets: DatasetStore) -> list[AssessmentItem]:
+    """The check items of a whole element as provided by a ranked hit or a read view: its `assessment_item` and,
+    for a dataset table, its header cells — the column summary that is its text and the column names a view shows
+    derive from them (a dataset table is never checked by its generated summary alone). Rows are not provided
+    there, so they are not this check's input."""
+    items = [assessment_item(element)]
+    data = element.extension.data if element.extension and element.element_type == ElementType.TABLE else {}
+    if data.get("representation") == "dataset" and data.get("dataset_id"):
+        record = datasets.get_dataset(data["dataset_id"])
+        if record is None:
+            raise unsupported("the dataset is not available")
+        items.append(cells_item(element, record.dataset, header_cells(element)))
+    return items
 
 
 def cells_item(element: Element, dataset: Dataset, cells: Cells) -> AssessmentItem:

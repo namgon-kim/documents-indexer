@@ -379,3 +379,135 @@ def test_stored_query_check_items_are_the_first_runs(world):  # R12-1
     rebuilt = query_check_items(world.stores.models, world.stores.datasets, QueryPlan.model_validate(data),
                                 executed.result.output)
     assert [item.content_hash for item in rebuilt] == [item.content_hash for item in executed.items[0].assess]
+
+
+# --- Round 3: the call deadline reaches the bounded operations (R14-1) ----------------------------------------
+
+
+def test_the_call_deadline_reaches_postgresql_as_a_statement_timeout(pg_dsn):
+    import time
+
+    import pytest
+    from indexer.deadline import call_deadline
+    from indexer.store.db import Database
+    from indexer.store.errors import StoreError
+
+    db = Database.from_url(pg_dsn, max_size=1)
+    try:
+        with db.transaction() as conn:
+            assert conn.execute("SHOW statement_timeout").fetchone()[0] == "0"  # outside a call: as before
+        with call_deadline(5.0), db.transaction() as conn:
+            shown = conn.execute("SHOW statement_timeout").fetchone()[0]
+        assert shown.endswith("ms") and 0 < int(shown[:-2]) <= 5000 or shown in ("5s", "4s")
+        started = time.monotonic()
+        with pytest.raises(StoreError) as caught, call_deadline(0.3), db.transaction() as conn:
+            conn.execute("SELECT pg_sleep(3)")
+        assert caught.value.error.code == "DEADLINE_EXCEEDED" and time.monotonic() - started < 2
+        with db.transaction() as conn:  # the pooled connection carries nothing over
+            assert conn.execute("SHOW statement_timeout").fetchone()[0] == "0"
+    finally:
+        db.close()
+
+
+def test_a_slow_statement_inside_a_tool_call_ends_as_deadline_exceeded(world, monkeypatch):
+    import time
+
+    from indexer.tools import read as read_tool
+
+    document_id = publish(world, "식별자 KX-1 언급.")
+    runner = Runner(world)
+    db = world.stores.db
+    evaluate = read_tool._evaluate
+
+    def slow(*args, **kwargs):
+        if hasattr(db, "transaction") and type(db).__name__ == "Database":
+            with db.transaction() as conn:
+                conn.execute("SELECT pg_sleep(3)")
+        else:
+            time.sleep(1.2)  # memory: no statement to bound; the drop of late results still applies
+        return evaluate(*args, **kwargs)
+
+    monkeypatch.setattr(read_tool, "_evaluate", slow)
+    call = ToolCall.model_validate({
+        "tool_call_id": "TS", "run_id": runner.run.run_id, "tool": "read", "snapshot_id": runner.run.snapshot_id,
+        "request_context": runner.context.to_contract(), "deadline_ms": 500,
+        "input": {"mode": "scan", "scan_scope": [{"document_id": document_id}], "scan_conditions": [KX]}})
+    started = time.monotonic()
+    result = world.agent.deps.executor.execute(call, runner.scope(), runner.token).result
+    assert result.outcome == ToolOutcome.ERROR and result.error.code == "DEADLINE_EXCEEDED"
+    assert time.monotonic() - started < 2.5
+
+
+def test_qdrant_and_model_requests_get_at_most_the_remaining_time():
+    import math
+
+    import httpx
+    from indexer.deadline import call_deadline, remaining
+    from indexer.model_gateway.adapters.clients import CohereReranker, EmbeddingClient, EmbeddingProfile
+    from indexer.search.vector_index import QdrantVectorIndex
+    from qdrant_client import QdrantClient
+
+    client = QdrantClient(":memory:")
+    index = QdrantVectorIndex(client)
+    index.ensure_space("space", 2)
+    seen = []
+    scroll = client.scroll
+
+    def spy(*args, **kwargs):
+        seen.append((kwargs.get("timeout"), remaining()))
+        return scroll(*args, **kwargs)
+
+    client.scroll = spy
+    index.find_vectors("space", {"h"})
+    with call_deadline(4.5):
+        index.find_vectors("space", {"h"})
+    assert seen[0] == (None, None)  # outside a call: as before
+    timeout, left = seen[1]
+    assert timeout is not None and timeout <= math.ceil(left) <= 5
+
+    timeouts = []
+
+    def handler(request):
+        timeouts.append(request.extensions["timeout"]["read"])
+        if request.url.path.endswith("/embeddings"):
+            return httpx.Response(200, json={"model": "m", "data": [{"index": 0, "embedding": [1.0, 0.0]}]})
+        return httpx.Response(200, json={"results": [{"index": 0, "relevance_score": 0.5}]})
+
+    http = httpx.Client(transport=httpx.MockTransport(handler))
+    embedder = EmbeddingClient(http, "http://x", "", EmbeddingProfile("p", "m", "m", 2))
+    reranker = CohereReranker(http, "http://x", "", "r")
+    embedder.embed(["a"])
+    with call_deadline(2.0):
+        embedder.embed(["a"])
+        reranker.rerank("q", ["a"], 1)
+    assert timeouts[0] == 90 and 0 < timeouts[1] <= 2.0 and 0 < timeouts[2] <= 2.0
+    assert remaining() is None  # nothing leaks after the call
+
+
+# --- Round 4: a dataset table is checked by the cells a result depends on --------------------------------------
+
+
+def _header_cells(item) -> set[str]:
+    return {value for assess in item.assess for _, value in (assess.content or {}).get("cells") or ()}
+
+
+def test_a_ranked_hit_on_a_dataset_table_checks_its_header_cells(world):
+    document_id = _budget(world)
+    runner = Runner(world)
+    executed = runner.call("search", {"mode": "ranked", "query": "부서 품목 금액 수량 일자", "limit": 10})
+    [item] = [item for item in executed.items if item.evidence.document_ids == [document_id]
+              and item.evidence.element_ref.element_type == "table"]
+    assert {"부서", "품목", "금액(원)"} <= _header_cells(item)  # the column summary derives from them
+    assert "소모품" not in _header_cells(item)  # rows are not what a ranked hit provides
+
+
+def test_a_read_view_of_a_dataset_table_checks_the_cells_it_returns(world):
+    document_id = _budget(world)
+    table = _dataset_table(world, document_id)
+    runner = Runner(world)
+    data = {"mode": "view", "element_ref": element_ref(table).to_contract()}
+    executed = runner.call("read", data)
+    assert {"부서", "품목", "금액(원)"} <= _header_cells(executed.items[0])
+    stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
+    again = world.agent.deps.executor.rehydrate("read", data, stored, runner.scope())
+    assert [item.assess for item in again.items] == [item.assess for item in executed.items]

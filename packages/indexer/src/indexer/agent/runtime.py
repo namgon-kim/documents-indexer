@@ -161,6 +161,7 @@ class RunExecution:
         self.excluded: set[DocumentId] = set(self.ledger.excluded)  # 4.4: kept across a resume
         self.valid: set[EvidenceId] = set()
         self.withheld: set[EvidenceId] = set()  # failed the pre-provision check before answering (8.5)
+        self.claim_judgments: dict = {}  # claim key → the model's entailment judgment in this run
         self.bytes_per_token: float | None = None  # measured on this run's calls (input estimate, 8.2)
         self.incomplete: set[GoalId] = set()  # goals whose result the answer model got only in part
         self.stale_calls: set[str] = set()  # calls whose input rests on an invalidated premise (7.6)
@@ -1272,6 +1273,45 @@ class RunExecution:
         self.answer = answer
         return "finalize"
 
+    def _judge_claims(self, draft) -> None:
+        """Structure 7.8 entailment of the claims code could not settle and that carry a required goal: one
+        `answer_generation` call per answer pass for all of them (its usage in `Run.model_usages`), within the run
+        limits (`_model_call`; refused → they stay unverifiable). A claim judged before in this run (same
+        expression and cited evidence) takes that judgment without a new call. The judgment is recorded on the
+        claim's goal (`judged by model`)."""
+        pending = []
+        for item in assembly.key_claims(draft, self.ledger):
+            key = assembly.claim_key(item)
+            if key in self.claim_judgments:
+                self._take_judgment(item, self.claim_judgments[key])
+            else:
+                pending.append((key, item))
+        if not pending:
+            return
+        claims = [item for _, item in pending]
+        documents = sorted({doc for item in claims for evidence_id in item.evidence_ids
+                            for doc in self.ledger.evidence[evidence_id].evidence_ref.document_ids})
+        try:
+            reply = self._model_call(False, TaskType.ANSWER_GENERATION, documents, assembly.ENTAIL,
+                                     assembly.entailment_input(self.ledger, claims, self._content_of))
+        except AgentModelError:
+            reply = None
+        if reply is None:
+            return
+        self.model_usages.append(reply.usage)
+        verdicts = assembly.parse_entailment(reply.value, len(pending))
+        for index, (key, item) in enumerate(pending, 1):
+            if index in verdicts:
+                self.claim_judgments[key] = verdicts[index]
+                self._take_judgment(item, verdicts[index])
+                self.ledger.record_change(item.goal_id, "claim judged",
+                                          f"judged by model: {verdicts[index].value}", [item.goal_id])
+
+    @staticmethod
+    def _take_judgment(item, support: ClaimSupport) -> None:
+        item.support, item.judged_by, item.needs_judgment = support, "model", False
+        item.reason = f"entailment judged by the model: {support.value}"
+
     def _missing_required_claims(self, answer: Answer) -> list[GoalId]:
         supported = {claim.goal_id for claim in answer.claims if claim.support == ClaimSupport.SUPPORTED}
         return [goal.goal_id for goal in self.ledger.required_goals()
@@ -1305,6 +1345,7 @@ class RunExecution:
             if reply is not None:
                 self.model_usages.append(reply.usage)
                 draft = assembly.verify_text(reply.value, mapping, self.ledger, self.valid, self._content_of)
+                self._judge_claims(draft)
                 revise = assembly.revision_input(draft)
                 if revise:
                     try:
@@ -1315,6 +1356,7 @@ class RunExecution:
                     if second is not None:
                         self.model_usages.append(second.usage)
                         draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of)
+                        self._judge_claims(draft)
                 body, claims, numbered = assembly.build_body(draft)
         clarifications = assembly.clarifications(self.ledger, self.valid, self._goal_evidence)
         status = decide(self.ledger, claims, incomplete=self.incomplete)

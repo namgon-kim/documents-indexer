@@ -28,10 +28,9 @@ of a 천원 table is 100,000 원, never 100 원). For every quantity of a claim 
 - the claim's negation differs from every statement it rests on → `unverifiable` (a claim without
   quantities rests on the statements sharing a word with it).
 
-Shared words never make a claim supported (`worded`): every word of the claim (quantities removed) must be a word
-of the cited evidence or its stem — in the evidence's order for text, anywhere in a `query`/`calculate` result,
-its plan and the requirement it was judged for — otherwise the predicate (검토 vs 승인, 신청 vs 완료, 계획 vs
-시행, 감소 vs 증가) is not settled by code and the claim is `unverifiable`.
+Shared words decide nothing: a claim that passes these checks is confirmed by code only when a cited excerpt
+writes it out (`restates`); any other wording is a question of meaning for the model's entailment judgment
+(`agent.answer`, plan A-08), or stays `unverifiable`.
 """
 import re
 import unicodedata
@@ -274,31 +273,15 @@ def bind(text: str, statements: list[Statement]) -> Binding:
     return Binding(None)
 
 
-def worded(text: str, evidence: list[tuple[EvidenceRef, dict[str, Any] | None]], context: Iterable[str] = ()) -> bool:
-    """Every word of the claim is a word of the cited evidence or its stem (module doc). Text evidence is read in
-    order (a role swap or another predicate fails); a derived result also lends the words of its content and of
-    `context` (the statements of the requirement and goal it was judged for, which name the plan's target)."""
-    claim = sequence(_LIST_MARKER.sub("", strip_citations(text)))
-    ordered: list[str] = []
-    loose: set[str] = set()
-    for ref, content in evidence:
-        if ref.kind in DERIVED:
-            loose |= set(sequence(ref.excerpt or ""))
-            for statement in result_statements(content or {}):
-                loose |= statement.words
-            for item in context:
-                loose |= set(sequence(item))
-        else:
-            ordered += sequence(ref.excerpt or "")
-    position = 0
-    for word in claim:
-        if any(item.startswith(word) for item in loose):
-            continue
-        found = next((index for index in range(position, len(ordered)) if ordered[index].startswith(word)), None)
-        if found is None:
-            return False
-        position = found + 1
-    return True
+def restates(text: str, refs: list[EvidenceRef]) -> bool:
+    """The claim is written out in a cited excerpt (case, width and spacing aside): code confirms its meaning
+    without a judgment. Anything else that passed the value checks is a meaning question for the model."""
+    claim = _plain(_LIST_MARKER.sub("", strip_citations(text)))
+    return bool(claim) and any(claim in _plain(ref.excerpt or "") for ref in refs)
+
+
+def _plain(text: str) -> str:
+    return re.sub(r"\s+", "", _fold(text)).rstrip(".。!?")
 
 
 def _elsewhere(holder: Statement, quantity: Quantity, stated: list[Quantity], mentioned: set[str],

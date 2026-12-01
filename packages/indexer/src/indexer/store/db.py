@@ -21,6 +21,9 @@ import psycopg
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 
+from indexer.deadline import remaining
+from indexer.store.errors import store_error
+
 DATABASE_URL_ENV = "INDEXER_DATABASE_URL"
 SCHEMAS = ("meta", "documents", "security", "runs", "registry", "model", "jobs", "publication", "search")
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
@@ -69,18 +72,32 @@ class Database:
 
     @contextmanager
     def transaction(self) -> Iterator[psycopg.Connection]:
-        """Join the transaction already open in this context, or open one (commit on success)."""
+        """Join the transaction already open in this context, or open one (commit on success).
+
+        Opened inside a tool call (`indexer.deadline`), the transaction's statements are bounded by the call's
+        remaining time (`SET LOCAL statement_timeout`, ended with the transaction) and a statement cancelled by
+        it is the store error `DEADLINE_EXCEEDED`. Outside a tool call nothing changes."""
         current = self._current.get()
         if current is not None:
             yield current
             return
-        with self._connect() as conn, conn.transaction():
-            conn.execute("SET LOCAL TIME ZONE 'UTC'")
-            token = self._current.set(conn)
-            try:
-                yield conn
-            finally:
-                self._current.reset(token)
+        left = remaining()
+        if left is not None and left <= 0:
+            raise store_error("DEADLINE_EXCEEDED", "the tool call passed its deadline")
+        try:
+            with self._connect() as conn, conn.transaction():
+                conn.execute("SET LOCAL TIME ZONE 'UTC'")
+                if left is not None:
+                    conn.execute(f"SET LOCAL statement_timeout = {max(1, int(left * 1000))}")
+                token = self._current.set(conn)
+                try:
+                    yield conn
+                finally:
+                    self._current.reset(token)
+        except psycopg.errors.QueryCanceled as error:
+            if left is None:
+                raise
+            raise store_error("DEADLINE_EXCEEDED", "the tool call passed its deadline") from error
 
     @contextmanager
     def advisory_lock(self, name: str) -> Iterator[None]:

@@ -79,8 +79,30 @@ def judged(*texts):
     return ledger, mapping
 
 
+CODE, MODEL, NO = "code", "model", "unsupported"  # supported by code, left to the model's entailment, unsupported
+
+
 def supports(ledger, mapping, text):
-    return [item.support for item in verify_text(text, mapping, ledger, set(ledger.evidence)).verified]
+    """The code outcome of each claim (round 3: word overlap decides nothing; a meaning question goes to the
+    model)."""
+    outcomes = []
+    for item in verify_text(text, mapping, ledger, set(ledger.evidence)).verified:
+        if item.support == ClaimSupport.SUPPORTED:
+            outcomes.append(CODE)
+        elif item.needs_judgment:
+            outcomes.append(MODEL)
+        else:
+            outcomes.append(item.support.value)
+    return outcomes
+
+
+def answering(world, answer, verdict=lambda claim: "entailed"):
+    """The fake answer model also answers the entailment call (`[answer_entailment]`, payload `claims`)."""
+    def respond(user):
+        if "claims" in user:
+            return "\n".join(f"{claim['id']}: {verdict(claim)}" for claim in user["claims"])
+        return answer(user)
+    world.llm.answer = respond
 
 
 # --- R03: query results keep their group keys for the ledger and the answer input -----------------------------
@@ -99,7 +121,7 @@ def test_r03_group_keys_of_a_query_result_reach_the_answer_and_bind_the_claimed_
         [item] = [item for item in user["evidence"] if item["kind"] == "query_result"]
         return f"개발 부서의 금액 합계는 150원이다.[{item['n']}]\n영업 부서의 금액 합계는 150원이다.[{item['n']}]"
 
-    world.llm.answer = answer
+    answering(world, answer)
     run = ask(world, "부서별 예산 금액 합계는?")
     [result] = [item for item in seen[0]["evidence"] if item["kind"] == "query_result"]
     assert "영업" in json.dumps(result, ensure_ascii=False) and "개발" in json.dumps(result, ensure_ascii=False)
@@ -113,20 +135,18 @@ def test_r03_group_keys_of_a_query_result_reach_the_answer_and_bind_the_claimed_
 def test_r04_claim_numbers_are_bound_to_their_unit_target_and_polarity():
     ledger, mapping = judged("A팀 100명, B팀 200명이 참여했다.")
     assert supports(ledger, mapping, "A팀은 100명이 참여했다.[1]\nB팀은 200명이 참여했다.[1]\nA팀은 200명이 참여했다.[1]") == [
-        ClaimSupport.SUPPORTED, ClaimSupport.SUPPORTED, ClaimSupport.UNSUPPORTED]
+        MODEL, MODEL, NO]
     ledger, mapping = judged("A팀 인원은 100명이다.")
-    assert supports(ledger, mapping, "A팀 예산은 100만원이다.[1]") == [ClaimSupport.UNSUPPORTED]
+    assert supports(ledger, mapping, "A팀 예산은 100만원이다.[1]") == [NO]
     ledger, mapping = judged("매출은 100억원, 영업이익은 20억원이다.")
-    assert supports(ledger, mapping, "영업이익은 100억원이다.[1]\n영업이익은 20억원이다.[1]") == [
-        ClaimSupport.UNSUPPORTED, ClaimSupport.SUPPORTED]
+    assert supports(ledger, mapping, "영업이익은 100억원이다.[1]\n영업이익은 20억원이다.[1]") == [NO, CODE]
     ledger, mapping = judged("매출은 100억원이다.")
-    assert supports(ledger, mapping, "영업이익은 100억원이다.[1]") == [ClaimSupport.UNVERIFIABLE]
+    assert supports(ledger, mapping, "영업이익은 100억원이다.[1]") == [MODEL]
     ledger, mapping = judged("가 사업은 승인되지 않았다.")
-    assert supports(ledger, mapping, "가 사업은 승인되었다.[1]\n가 사업은 승인되지 않았다.[1]") == [
-        ClaimSupport.UNVERIFIABLE, ClaimSupport.SUPPORTED]
+    assert supports(ledger, mapping, "가 사업은 승인되었다.[1]\n가 사업은 승인되지 않았다.[1]") == [MODEL, CODE]
     ledger, mapping = judged("2023년 사업 예산은 900원이다. 2024년 사업 예산은 1,200원이다.")
     assert supports(ledger, mapping, "2024년 사업 예산은 1,200원이다.[1]\n2024년 사업 예산은 900원이다.[1]") == [
-        ClaimSupport.SUPPORTED, ClaimSupport.UNSUPPORTED]
+        CODE, NO]
 
 
 # --- R05: a structured result supports a requirement by code only when its plan matches the goal --------------
@@ -279,8 +299,8 @@ def test_r12_a_query_citation_is_withheld_when_its_input_content_is_gone(world):
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
     world.llm.stance = lambda requirement, text: "supports"
     world.llm.proposals = proposals()
-    world.llm.answer = lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
-                                              if item["kind"] == "query_result")
+    answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
+                                             if item["kind"] == "query_result"))
     run = ask(world, "예산 금액 합계는?")
     view = world.agent.view(context(), run.run_id)
     assert view["answer"]["citations"][0]["evidence_ref"]["kind"] == "query_result"
@@ -432,7 +452,7 @@ def test_r03_1_the_answer_model_gets_every_group_or_a_truncation_record(request,
         return "\n".join(f"{group['key']['raw']}의 금액 합계는 {group['value']['value']}원이다.[{item['n']}]"
                          for group in groups)
 
-    world.llm.answer = answer
+    answering(world, answer)
     run = ask(world, "부서별 예산 금액 합계는?")
     [item] = [item for item in seen[0]["evidence"] if item["kind"] == "query_result"]
     shown = len(item["result"]["groups"])
@@ -463,18 +483,16 @@ def test_r04_1_one_normalized_quantity_per_value():
         ledger.assess(item.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "model")
         mapping[number] = item.evidence_id
     assert supports(ledger, mapping, "가 사업 비율 0.125%[1]\n가 사업 비율 12.5%[1]\n나 사업 예산 100원[2]\n"
-                                     "나 사업 예산 100,000원[2]") == [
-        ClaimSupport.UNSUPPORTED, ClaimSupport.SUPPORTED, ClaimSupport.UNSUPPORTED, ClaimSupport.SUPPORTED]
+                                     "나 사업 예산 100,000원[2]") == [NO, CODE, NO, MODEL]
 
 
-def test_r04_2_a_claim_is_never_supported_by_word_overlap_alone():
+def test_r04_2_word_overlap_decides_nothing_the_meaning_goes_to_the_model():
     for evidence, wrong, right in [("가 사업은 승인됐다.", "가 사업은 승인 여부를 검토했다.", "가 사업은 승인됐다."),
                                    ("규정 변경이 완료되었다.", "규정 변경을 신청했다.", "규정 변경이 완료되었다."),
                                    ("새 제도를 시행했다.", "새 제도 시행을 계획했다.", "새 제도를 시행했다."),
                                    ("매출은 100억원 증가했다.", "매출은 100억원 감소했다.", "매출은 100억원 증가했다.")]:
         ledger, mapping = judged(evidence)
-        assert supports(ledger, mapping, f"{wrong}[1]\n{right}[1]") == [
-            ClaimSupport.UNVERIFIABLE, ClaimSupport.SUPPORTED], evidence
+        assert supports(ledger, mapping, f"{wrong}[1]\n{right}[1]") == [MODEL, CODE], evidence
 
 
 def test_r05_1_code_confirms_only_equality_conditions_on_a_named_column_and_the_asked_operation(world):
@@ -532,8 +550,8 @@ def test_r12_1_re_exposure_checks_the_cells_the_query_read(world):
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
     world.llm.stance = lambda requirement, text: "irrelevant"
     world.llm.proposals = proposals()
-    world.llm.answer = lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
-                                              if item["kind"] == "query_result")
+    answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
+                                             if item["kind"] == "query_result"))
     run = ask(world, "예산 금액 합계는?")
     security = world.agent.security
     original = security.ensure_assessed
@@ -571,8 +589,8 @@ def test_r12_1_the_first_run_checks_its_evidence_again_right_before_answering(wo
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
     world.llm.stance = lambda requirement, text: "irrelevant"
     world.llm.proposals = proposals()
-    world.llm.answer = lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
-                                              if item["kind"] == "query_result")
+    answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
+                                             if item["kind"] == "query_result"))
     security = world.agent.deps.executor.security
     original = security.ensure_assessed
     state = {"withhold": False}
@@ -599,3 +617,116 @@ def test_r12_1_the_first_run_checks_its_evidence_again_right_before_answering(wo
     run = ask(world, "예산 금액 합계는?")
     answer = stored_answer(world, run.run_id)
     assert answer["answer_status"] != "answered" and not answer["claims"]
+
+
+# --- round 3: claim meaning → one batched entailment judgment per answer pass ---------------------------------
+
+PARAPHRASE = "교육혁신 사업에 배정된 예산은 1,200원이다."
+
+
+def lookup(world, **goal_fields):
+    publish(world, BUDGET)
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산", **goal_fields)]}
+
+
+def entailment_calls(world):
+    return [user for kind, user in world.llm.calls if kind == "answer_entailment"]
+
+
+def test_r04_2_a_paraphrased_key_claim_is_supported_by_the_batched_model_judgment(world):
+    lookup(world)
+    answering(world, lambda user: f"{PARAPHRASE}[1]\n해당 예산은 2024년 기준이다.[1]")
+    run = ask(world, "교육혁신 사업 예산은?")
+    answer = stored_answer(world, run.run_id)
+    [call] = entailment_calls(world)  # one call for both claims
+    assert [claim["claim"] for claim in call["claims"]] == [PARAPHRASE, "해당 예산은 2024년 기준이다."]
+    assert answer["answer_status"] == "answered" and [claim["support"] for claim in answer["claims"]] == [
+        "supported", "supported"]
+    record = world.agent.runs.get_run(run.run_id)
+    assert len(record.model_usages) == 3  # analysis, answer, entailment (assist usage is on its action)
+    history = [entry["reason"] for entry in ledger(world, run.run_id)["goals"][0]["history"]]
+    assert "judged by model: supported" in history
+
+
+def test_r04_2_a_clear_numeric_mismatch_is_unsupported_without_a_model_call(world):
+    lookup(world)
+    answering(world, lambda user: "예산은 9,999원이다.[1]")
+    run = ask(world, "교육혁신 사업 예산은?")
+    assert entailment_calls(world) == [] and stored_answer(world, run.run_id)["claims"] == []
+
+
+def test_r04_2_a_claim_judged_before_is_not_judged_again(world):
+    lookup(world)
+    answering(world, lambda user: f"{PARAPHRASE}[1]\n예산은 9,999원이다.[1]")
+    world.llm.revise = lambda user: f"{PARAPHRASE}[1]"  # the revision keeps the same claim
+    run = ask(world, "교육혁신 사업 예산은?")
+    assert "answer_revision" in world.llm.kinds() and len(entailment_calls(world)) == 1
+    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
+
+
+@pytest.mark.parametrize("claim", ["가 사업은 승인 여부를 검토했다.", "가 사업 승인을 계획했다."])
+@pytest.mark.parametrize("verdict", ["not_entailed", "contradicted"])
+def test_r04_2_the_model_judgment_decides_a_meaning_code_cannot(world, claim, verdict):
+    publish(world, "가 사업은 승인됐다.")
+    world.llm.analysis = {"goals": [goal("가 사업 승인 여부", terms="가 사업 승인")]}
+    world.llm.stance = lambda requirement, text: "supports"
+    answering(world, lambda user: f"{claim}[1]", lambda item: verdict)
+    world.llm.revise = lambda user: f"{claim}[1]"
+    run = ask(world, "가 사업은 승인됐나?")
+    answer = stored_answer(world, run.run_id)
+    assert entailment_calls(world) and answer["claims"] == [] and answer["answer_status"] != "answered"
+    assert ("answer_revision" in world.llm.kinds()) == (verdict == "contradicted")  # unsupported → revise once
+
+
+def test_r04_2_without_budget_for_the_judgment_the_claim_stays_unverifiable(request):
+    limits = default_limits().model_copy(update={"max_model_calls": 3})  # analysis, assist, answer
+    world = agent_world(request, "memory", settings=AgentSettings(limits=limits))
+    lookup(world)
+    answering(world, lambda user: f"{PARAPHRASE}[1]")
+    run = ask(world, "교육혁신 사업 예산은?")
+    answer = stored_answer(world, run.run_id)
+    assert entailment_calls(world) == [] and answer["claims"] == [] and answer["answer_status"] != "answered"
+
+
+def test_r04_2_a_claim_of_an_optional_goal_is_not_sent_to_the_model(world):
+    publish(world, BUDGET)
+    world.llm.analysis = {"goals": [goal("우주 정거장 건설 예산", terms="우주 정거장", ref="g1"),
+                                    goal("교육혁신 사업 예산", terms="교육혁신 사업 예산", ref="g2", parent="g1",
+                                         required=False)]}  # a top-level goal is always required
+    world.llm.stance = lambda requirement, text: "supports" if "교육혁신" in requirement else "irrelevant"
+    answering(world, lambda user: f"{PARAPHRASE}[1]")
+    run = ask(world, "교육혁신 사업 예산과 우주 정거장 건설 예산은?")
+    data = ledger(world, run.run_id)
+    assert [goal_["required"] for goal_ in data["goals"]] == [True, False]
+    assert entailment_calls(world) == [] and stored_answer(world, run.run_id)["claims"] == []
+
+
+def test_re_exposure_of_a_dataset_table_citation_checks_its_cells_not_its_summary(world):
+    from indexer.contract.source_units import EvidenceKind
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("부서별 예산 표", terms="예산 금액")]}
+    world.llm.stance = lambda requirement, text: "supports"
+    def table_only(user):
+        tables = [item for item in user["evidence"] if "부서" in item["text"] and "금액" in item["text"]]
+        return f"예산 표가 있다.[{tables[0]['n']}]"
+
+    answering(world, table_only)
+    run = ask(world, "부서별 예산 표가 있나?")
+    view = world.agent.view(context(), run.run_id)["answer"]
+    assert view is not None and [citation["evidence_ref"]["element_ref"]["element_type"]
+                                 for citation in view["citations"]] == ["table"]
+    security = world.agent.security
+    original = security.ensure_assessed
+    seen = []
+
+    def withhold_cells(document_id, items, trigger, context_, **kwargs):
+        seen.extend(items)
+        check = original(document_id, items, trigger, context_, **kwargs)
+        return dataclasses.replace(check, statuses=tuple(
+            "withheld" if item.evidence_kind == EvidenceKind.TABLE_VALUE else status
+            for item, status in zip(items, check.statuses, strict=True)))
+
+    security.ensure_assessed = withhold_cells
+    assert world.agent.view(context(), run.run_id)["answer"] is None  # the cells, not the summary, decide
+    assert any(item.evidence_kind == EvidenceKind.TABLE_VALUE for item in seen)
