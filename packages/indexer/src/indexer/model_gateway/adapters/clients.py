@@ -14,7 +14,7 @@ class EmbeddingProfile:
     document_model: str
     query_model: str
     dimensions: int
-    max_input_bytes: int = 3800
+    max_input_bytes: int | None = None  # the model's input limit; None: the provider decides
     batch_size: int = 24
 
 
@@ -24,14 +24,15 @@ class EmbeddingClient:
     def __init__(self, client: httpx.Client, base_url: str, api_key: str, profile: EmbeddingProfile):
         self.client, self.base_url, self.api_key, self.profile = client, base_url.rstrip("/"), api_key, profile
         if (not profile.profile_id or not profile.document_model or not profile.query_model or profile.dimensions < 1
-                or profile.max_input_bytes < 256 or profile.batch_size < 1):
+                or (profile.max_input_bytes is not None and profile.max_input_bytes < 256) or profile.batch_size < 1):
             raise ValueError("임베딩 프로필 설정을 확인해 주세요")
 
     def embed(self, texts: list[str], *, query: bool = False) -> list[list[float]]:
         texts = [embedding_text(text) for text in texts]
         if not texts or any(not item.strip() for item in texts):
             raise ValueError("임베딩 입력이 비어 있습니다")
-        if any(byte_size(text) > self.profile.max_input_bytes for text in texts):
+        if self.profile.max_input_bytes is not None and any(
+                byte_size(text) > self.profile.max_input_bytes for text in texts):
             raise ValueError("질문이 임베딩 입력 바이트 제한을 넘었습니다. 질문을 줄여 주세요." if query
                              else "임베딩 입력 바이트 제한을 초과했습니다")
         if len(texts) > self.profile.batch_size:

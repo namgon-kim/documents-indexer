@@ -85,6 +85,7 @@ from indexer.contract.values import (
 from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES
+from indexer.embedding_input import split_text_ranges
 from indexer.search.fusion import (
     DEFAULT_RERANK_TOP_N,
     DEFAULT_RETRIEVAL_TOP_N,
@@ -312,13 +313,17 @@ class SearchService:
             return XLSX_RETRIEVAL_TOP_N, XLSX_RERANK_TOP_N
         return DEFAULT_RETRIEVAL_TOP_N, DEFAULT_RERANK_TOP_N
 
-    def _query_vector(self, space: EmbeddingSpace, request: SearchRequest) -> list[float]:
+    def _query_vectors(self, space: EmbeddingSpace, request: SearchRequest) -> list[list[float]]:
+        """The query's vectors in the space: one, or one per part when the space's model cannot take the query
+        whole (split like a representation, `search.embedding`; nothing cut)."""
         from indexer.model_gateway import ModelCall
 
         call = ModelCall(TaskType.EMBEDDING, request.request_context.data_policy)
         decision = self.gateway.pinned(call, space.query_model, space.query_connection_version,
                                        space.embedding_contract)
-        return self.gateway.run(decision, call, lambda adapter: adapter.embed([request.query], query=True)).value[0]
+        limit = self.gateway.embedding_space(decision).max_input_bytes
+        parts = [part for part, _, _ in split_text_ranges(request.query, max_bytes=limit)]
+        return self.gateway.run(decision, call, lambda adapter: adapter.embed(parts, query=True)).value
 
     def _ranked(self, request: SearchRequest, snapshot: ReadSnapshot, targets: list[Target],
                 scope: Scope, run_id: str | None) -> SearchResponse:
@@ -396,12 +401,14 @@ class SearchService:
                 done_spaces.add(space.embedding_contract)
 
                 def dense(ready_scope: Scope, space=space) -> list[str]:
-                    vector = self._query_vector(space, request)
                     ids = (self.indexes.lexical.scoped(ready_scope).members()
                            if ready_scope.needs_membership_ids else None)
-                    hits = self.indexes.vectors.search(space.embedding_contract, vector, ready_scope,
-                                                       retrieval_top_n, ids)
-                    return [key for key, _ in hits]
+                    best: dict[str, float] = {}  # each representation once, by its best part and query part
+                    for vector in self._query_vectors(space, request):
+                        for key, score in self.indexes.vectors.search(space.embedding_contract, vector, ready_scope,
+                                                                      retrieval_top_n, ids):
+                            best[key] = max(score, best.get(key, score))
+                    return [key for key, _ in sorted(best.items(), key=lambda item: -item[1])][:retrieval_top_n]
                 run(SearchChannel.DENSE, f"dense:{space.embedding_contract}", space.embedding_contract, dense)
         for channel in channels - {SearchChannel.LEXICAL, SearchChannel.DENSE}:
             executions.append(ChannelExecution(channel=channel, outcome="not_applicable", target_ranges=[],

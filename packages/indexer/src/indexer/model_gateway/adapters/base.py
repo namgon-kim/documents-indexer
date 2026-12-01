@@ -13,7 +13,7 @@ class LLMAdapter(Protocol):
 class EmbeddingAdapter(Protocol):
     dimension_count: int
     batch_size: int
-    max_input_bytes: int
+    max_input_bytes: int | None  # the model's input limit (UTF-8 bytes); None: not limited
 
     def embed(self, texts: list[str], *, query: bool = False) -> list[list[float]]: ...
 

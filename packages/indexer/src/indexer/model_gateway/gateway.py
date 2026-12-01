@@ -17,7 +17,6 @@ import httpx
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.model_refs import ModelRef, ModelSelection, ModelUsage, TaskType
 from indexer.contract.model_registry import ModelType
-from indexer.embedding_input import MAX_INPUT_BYTES
 from indexer.model_gateway.adapters.catalog import CONSTRUCTION_ERRORS, ProviderAdapters
 from indexer.model_gateway.decision import Decision, Phase, RegistryView, check, decide, decide_all
 from indexer.model_gateway.embedding import embedding_contract
@@ -49,7 +48,7 @@ class EmbeddingSpaceInfo:
     model: ModelRef
     connection_version: int
     dimension_count: int
-    max_input_bytes: int
+    max_input_bytes: int | None  # the model's input limit (UTF-8 bytes); None: not limited
 
 
 @dataclass(frozen=True)
@@ -115,7 +114,7 @@ class ModelGateway:
             self.embedding_contract(decision), decision.model.model_id,
             ModelRef(model_id=decision.model.model_id, model_version=decision.model.model_version),
             decision.provider.connection_version, int(settings["dimension_count"]),
-            int(settings.get("max_input_bytes", MAX_INPUT_BYTES)))
+            int(settings["max_input_bytes"]) if settings.get("max_input_bytes") else None)
 
     def embed_documents(self, decision: Decision, call: ModelCall, texts: list[str]) -> GatewayResult[list[list[float]]]:
         """Document embeddings in the adapter's batch size, under one call of the decided model."""

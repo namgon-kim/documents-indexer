@@ -8,8 +8,10 @@
   the stored entries of the publication's representations.
 - Dense (optional channels): every embedding space decided for the document (contract 1.10 rule 5: the
   document's selected models, else the default model; none decided → BM25 only). An existing record and point of
-  the same representation in the space is reused; a missing vector of an input already embedded in the space
-  (same `embedding_input_hash`) is copied; only the rest is embedded, in the adapter's batch size. A failing
+  the same representation in the space (all its parts) is reused; a representation the space's model cannot take
+  whole is split in that space only into parts, one vector each (`search.embedding`); a missing vector of an
+  input already embedded in the space (same part `embedding_input_hash`) is copied; only the rest is embedded,
+  in the adapter's batch size. The channel is `ready` only when every representation has all its parts. A failing
   space is recorded `failed` with its error and does not stop the others or the publication.
 All writes are idempotent, so a retried job resumes without embedding again.
 """
@@ -24,17 +26,25 @@ from indexer.contract.documents import Document
 from indexer.contract.errors import Error, make_error
 from indexer.contract.model import Element
 from indexer.contract.model_refs import TaskType
-from indexer.contract.publication import ChannelPublication, PublicationEmbeddingSpace, PublicationManifest
+from indexer.contract.publication import (
+    ChannelPublication,
+    PublicationEmbeddingSpace,
+    PublicationManifest,
+    PublicationStatus,
+)
 from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
 from indexer.element_types import BundleRegistry, default_registry
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
-from indexer.search.embedding import embedding_input, input_hash
+from indexer.search.embedding import embedding_parts, record_hash
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from indexer.store.jobs.interface import JobFence
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
+
+# Publications whose index entries are released (retention, abort): a late write must not bring them back.
+RELEASED = frozenset({PublicationStatus.ABORTED, PublicationStatus.RETIRED})
 
 
 @dataclass
@@ -158,28 +168,40 @@ class IndexWriter:
 
     def _index_space(self, manifest: PublicationManifest, representations: list[Representation], decision, call,
                      info, fence: JobFence) -> int:
+        """Embed the publication's representations into one space. A representation the model cannot take whole
+        is split for this space only (`embedding_parts`, no content cut) and gets one vector per part; parts are
+        embedded in the adapter's batches. Returns the representations stored with all their parts."""
         vectors = self.indexes.vectors
-        space, dimension, max_bytes = info.embedding_contract, info.dimension_count, info.max_input_bytes
+        space, dimension = info.embedding_contract, info.dimension_count
         vectors.ensure_space(space, dimension)
         ids = [item.representation_id for item in representations]
         records = self.publication.embedding_records(space, ids)
-        points = vectors.existing(space, ids)
-        reused = [key for key in ids if key in records and key in points]
+        stored = vectors.existing(space, ids)
+        reused = [key for key in ids if key in records and key in stored]
         pending = [item for item in representations if item.representation_id not in reused]
-        inputs = {item.representation_id: embedding_input(item, max_bytes) for item in pending}
-        hashes = {key: input_hash(text) for key, text in inputs.items()}
-        known = vectors.find_vectors(space, hashes.values())
-        missing = [item for item in pending if hashes[item.representation_id] not in known]
+        parts = {item.representation_id: embedding_parts(item, info.max_input_bytes) for item in pending}
+        known = vectors.find_vectors(space, {part.input_hash for found in parts.values() for part in found})
+        missing = list({part.input_hash: part for found in parts.values() for part in found
+                        if part.input_hash not in known}.values())
         if missing:
-            result = self.gateway.embed_documents(decision, call, [inputs[item.representation_id] for item in missing])
-            for item, vector in zip(missing, result.value, strict=True):
-                known[hashes[item.representation_id]] = vector
-        new_points = [VectorPoint(item.representation_id, item.document_id, known[hashes[item.representation_id]],
-                                  hashes[item.representation_id], item.kind.value, str(item.element_type),
-                                  item.page_numbers, item.excluded_from_fact_search) for item in pending]
+            result = self.gateway.embed_documents(decision, call, [part.text for part in missing])
+            for part, vector in zip(missing, result.value, strict=True):
+                known[part.input_hash] = vector
+        new_points = [VectorPoint(item.representation_id, item.document_id, known[part.input_hash], part.input_hash,
+                                  item.kind.value, str(item.element_type), item.page_numbers,
+                                  item.excluded_from_fact_search, part.index, len(parts[item.representation_id]),
+                                  part.start, part.end)
+                      for item in pending for part in parts[item.representation_id]]
         self.publication.record_embeddings([EmbeddingRecord(
             representation_id=item.representation_id, embedding_model_id=info.embedding_model_id,
-            embedding_contract=space, embedding_input_hash=hashes[item.representation_id],
-            dimension_count=dimension) for item in pending if item.representation_id not in records], fence)
-        vectors.upsert(space, manifest.publication_id, new_points, reused)
-        return vectors.count(space, manifest.publication_id)
+            embedding_contract=space, embedding_input_hash=record_hash(parts[item.representation_id]),
+            dimension_count=dimension) for item in pending
+            if item.representation_id not in records and parts[item.representation_id]], fence)
+        publication_id = manifest.publication_id
+
+        def accepts() -> bool:  # a late write for an aborted or retired publication writes nothing
+            current = self.publication.get(publication_id)
+            return current is not None and current.status not in RELEASED
+
+        vectors.upsert(space, publication_id, new_points, reused, accepts=accepts)
+        return vectors.count(space, publication_id)

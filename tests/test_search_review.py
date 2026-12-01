@@ -4,7 +4,9 @@ states of the publications, cursor stability across access changes, identifier p
 and reranking failures."""
 import threading
 import unicodedata
+from itertools import pairwise
 
+from indexer.contract.capabilities import SearchChannel
 from indexer.contract.publication import PublicationStatus
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from qdrant_client import QdrantClient
@@ -87,7 +89,7 @@ def test_concurrent_membership_updates_keep_every_publication():
     first, second = QdrantVectorIndex(client), QdrantVectorIndex(client)  # two workers on one store
     first.ensure_space(space, 2)
     first.upsert(space, "P1", [_point("r1")], [])
-    read = first.existing
+    read = first.stored
     others = []
 
     def read_then_let_the_other_worker_write(*args):
@@ -98,7 +100,7 @@ def test_concurrent_membership_updates_keep_every_publication():
         others.append(other)
         return current
 
-    first.existing = read_then_let_the_other_worker_write
+    first.stored = read_then_let_the_other_worker_write
     first.upsert(space, "P2", [], ["r1"])
     others[0].join(10)
     assert sorted(second.existing(space, ["r1"])["r1"]) == ["P1", "P2", "P3"]
@@ -207,3 +209,67 @@ def test_reranker_failure_keeps_the_search_results(reranking):
     assert response.hits.items and response.counts.reranked_count is None
     assert response.rerank_error is not None
     assert len(response.hits.items) > 5  # not cut to the reranking size when nothing was reranked
+
+
+# --- embedding inputs: representations independent of models, split per space -------------------------------
+
+
+def _small_space(w, limit: int) -> None:
+    from tests.support.models import model
+    w.models.service.put_model(model("emb-a", "loc-a", "embedding", settings={
+        "document_model": "doc-a", "query_model": "q-a", "dimension_count": 16, "batch_size": 4,
+        "max_input_bytes": limit}))
+
+
+def test_a_representation_the_model_cannot_take_whole_is_split_in_that_space_only(world):
+    _small_space(world, 300)
+    words = " ".join(f"항목{index:03d}" for index in range(150))  # ~1,350 bytes in one paragraph
+    document_id = _publish(world, f"{words} 마지막키워드", model_selection={"embedding": ["emb-a", "emb-b"]})
+    manifest = _manifest(world, document_id)
+    dense = {item.embedding_contract: item for item in manifest.channels if item.channel == SearchChannel.DENSE}
+    assert all(item.state == "ready" for item in dense.values())
+    representations = world.stores.publication.list_memberships(manifest.publication_id)
+    keys = [item.representation_id for item in representations]
+    texts = world.stores.publication.get_representations(keys)
+    assert all(len(item.text.encode()) > 300 for item in texts.values() if "마지막키워드" in item.text)
+    vectors = world.ingestion.search.indexes.vectors
+    space_a = next(space for space in dense if vectors.stored(space, keys)
+                   and max(entry.part_count for entry in vectors.stored(space, keys).values()) > 1)
+    stored = vectors.stored(space_a, keys)
+    long_key = next(key for key, entry in stored.items() if entry.part_count > 1)
+    points = vectors._client.retrieve(vectors.collection(space_a), list(stored[long_key].points.values()),
+                                      with_payload=True)
+    spans = sorted((point.payload["char_start"], point.payload["char_end"]) for point in points)
+    text = texts[long_key].text
+    assert spans[0][0] == 0 and spans[-1][1] == len(text)  # the parts cover the text: nothing cut
+    assert all(text[end:start].strip() == "" for (_, end), (start, _) in pairwise(spans))
+    other = next(space for space in dense if space != space_a)
+    assert all(entry.part_count == 1 for entry in vectors.stored(other, keys).values())  # the other space: whole
+    snapshot = world.ingestion.search.capture_snapshot(context(), ["emb-a"])
+    response = world.ingestion.search.search(ranked(snapshot, "마지막키워드", channels=["dense"],
+                                                    embedding_model_ids=["emb-a"]))
+    handles = [(hit.element_ref.element_id, hit.representation_id) for hit in response.hits.items]
+    assert len(handles) == len(set(handles))  # one hit per representation, its parts merged
+
+
+def test_representations_do_not_depend_on_the_model_limit(world):
+    long_paragraph = " ".join(f"단어{index:03d}" for index in range(300))
+    first = _publish(world, long_paragraph)
+    _small_space(world, 300)
+    second = _publish(world, long_paragraph, name="b.docx", allow_duplicate=True)
+    texts = []
+    for document_id in (first, second):
+        manifest = _manifest(world, document_id)
+        keys = [item.representation_id for item in world.stores.publication.list_memberships(manifest.publication_id)]
+        texts.append(sorted(item.text for item in world.stores.publication.get_representations(keys).values()))
+    assert texts[0] == texts[1]
+
+
+def test_late_write_of_a_released_publication_writes_nothing():
+    client, space = QdrantClient(":memory:"), "sha256:space"
+    index = QdrantVectorIndex(client)
+    index.ensure_space(space, 2)
+    index.upsert(space, "P1", [_point("r1")], [])
+    index.remove(["r1"])  # retention released the representation
+    assert not index.upsert(space, "P1", [_point("r1")], [], accepts=lambda: False)  # the publication is retired
+    assert index.stored(space, ["r1"]) == {}

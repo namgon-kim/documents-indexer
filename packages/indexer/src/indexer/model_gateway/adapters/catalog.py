@@ -70,7 +70,8 @@ class OpenAICompatibleEmbedding:
     def __init__(self, client: httpx.Client, base_url: str, secret: Secret | None, model: RegisteredModel):
         settings = model.settings
         profile = EmbeddingProfile(model.model_id, str(settings["document_model"]), str(settings["query_model"]),
-                                   int(settings["dimension_count"]), int(settings.get("max_input_bytes", 3800)),
+                                   int(settings["dimension_count"]),
+                                   int(settings["max_input_bytes"]) if settings.get("max_input_bytes") else None,
                                    int(settings.get("batch_size", 24)))
         self._client = EmbeddingClient(client, base_url, secret.reveal() if secret else "", profile)
         self.dimension_count, self.batch_size = profile.dimensions, profile.batch_size

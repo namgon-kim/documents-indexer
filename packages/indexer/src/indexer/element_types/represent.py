@@ -6,8 +6,10 @@ A representation is immutable and not bound to a generation: its `Representation
 gives the same id in every generation, another document gives another id, and any change gives a new id.
 
 Rules of this version (`REPRESENTATION_VERSION`), ported from the PoC chunking:
-- `block_chunk`: the element text under its heading path (`heading_prefix`, at most a third of the input budget),
-  split at word boundaries with an overlap (`split_text_ranges`) so that every chunk fits `MAX_INPUT_BYTES`.
+- Representations follow the document's structure and meaning units only; no embedding model's input limit
+  applies here (each embedding space splits a representation its model cannot take whole, `search.embedding`).
+- `block_chunk`: the element text under its heading path (`heading_prefix`), split at word boundaries into
+  `CHUNK_CHARS` meaning units with an overlap (`split_text_ranges`).
   One element per chunk; small paragraphs are not merged across elements.
 - Page furniture (header, footer, page number) is not represented; a table of contents is represented but
   `excluded_from_fact_search` (structure 4.1).
@@ -26,16 +28,13 @@ from indexer.contract.enums import ElementType, TextRole
 from indexer.contract.model import Element, TableExtension
 from indexer.contract.search import Representation
 from indexer.embedding_input import (
-    MAX_INPUT_BYTES,
-    byte_size,
-    context_prefix,
     embedding_text,
     heading_prefix,
     split_text,
     split_text_ranges,
 )
 
-REPRESENTATION_VERSION = "rep-1"
+REPRESENTATION_VERSION = "rep-2"
 CHUNK_CHARS = 1000
 CHUNK_OVERLAP = 100
 ROW_GROUP_CHARS = 1000
@@ -50,7 +49,6 @@ class RepresentContext:
     section_path: tuple[str, ...] = ()
     section_element_id: ElementId | None = None
     caption: str | None = None  # text of the element's caption element (tables, figures)
-    max_bytes: int = MAX_INPUT_BYTES
 
 
 def page_numbers(element: Element) -> list[int] | None:
@@ -80,7 +78,7 @@ def _make(element: Element, kind: RepresentationKind, text: str, context: Repres
 
 
 def _prefix(context: RepresentContext) -> str:
-    return heading_prefix(context.section_path, context.max_bytes // 3)
+    return heading_prefix(context.section_path)
 
 
 def _join(prefix: str, body: str) -> str:
@@ -94,9 +92,8 @@ def block_chunks(element: Element, body: str, context: RepresentContext, *,
     if not body:
         return []
     prefix = _prefix(context)
-    available = max(16, context.max_bytes - byte_size(prefix) - 1)
     return [_make(element, kind, _join(prefix, part), context, excluded=excluded)
-            for part, _, _ in split_text_ranges(body, chars=CHUNK_CHARS, max_bytes=available, overlap=CHUNK_OVERLAP)]
+            for part, _, _ in split_text_ranges(body, chars=CHUNK_CHARS, overlap=CHUNK_OVERLAP)]
 
 
 def default_represent(element: Element, context: RepresentContext) -> list[Representation]:
@@ -108,20 +105,18 @@ def default_represent(element: Element, context: RepresentContext) -> list[Repre
 
 def section_represent(element: Element, context: RepresentContext) -> list[Representation]:
     """A section title under its parents' path (the title also prefixes the chunks of its content)."""
-    return block_chunks(element, element.text, RepresentContext(context.section_path, element.element_id,
-                                                                 max_bytes=context.max_bytes))
+    return block_chunks(element, element.text, RepresentContext(context.section_path, element.element_id))
 
 
-def _grouped(lines: Iterable[str], prefix: str, max_bytes: int) -> list[str]:
-    available = max(16, max_bytes - byte_size(prefix) - 1)
+def _grouped(lines: Iterable[str]) -> list[str]:
+    """Consecutive data rows grouped up to `ROW_GROUP_CHARS` (a longer row is split at word boundaries)."""
     groups: list[str] = []
     current: list[str] = []
     for line in lines:
-        pieces = [line] if byte_size(line) <= available and len(line) <= ROW_GROUP_CHARS else list(
-            split_text(line, chars=ROW_GROUP_CHARS, max_bytes=available))
+        pieces = [line] if len(line) <= ROW_GROUP_CHARS else list(split_text(line, chars=ROW_GROUP_CHARS))
         for piece in pieces:
             candidate = "\n".join([*current, piece])
-            if current and (len(candidate) > ROW_GROUP_CHARS or byte_size(candidate) > available):
+            if current and len(candidate) > ROW_GROUP_CHARS:
                 groups.append("\n".join(current))
                 current = []
             current.append(piece)
@@ -150,7 +145,7 @@ def table_represent(element: Element, extension: TableExtension | None, context:
         lines = element.text.splitlines()
         summary = _join(title, lines[0] if lines else "")
         reps = [_make(element, RepresentationKind.TABLE_SUMMARY,
-                      _join(prefix, context_prefix(summary, context.max_bytes // 2)), context)]
+                      _join(prefix, summary), context)]
         reps += block_chunks(element, element.text, context, kind=RepresentationKind.DATASET_SCHEMA)
         return reps
     labels = _column_labels(extension)
@@ -158,7 +153,7 @@ def table_represent(element: Element, extension: TableExtension | None, context:
     summary = "\n".join(part for part in (title, f"열: {header_text}" if header_text else "",
                                           f"{extension.row_count}행 × {extension.column_count}열") if part)
     reps = [_make(element, RepresentationKind.TABLE_SUMMARY,
-                  _join(prefix, context_prefix(summary, context.max_bytes - byte_size(prefix) - 1)), context)]
+                  _join(prefix, summary), context)]
     rows: dict[int, list[str]] = {}
     for cell in sorted(extension.cells, key=lambda cell: (cell.row, cell.col)):
         text = embedding_text(cell.value.raw or "")
@@ -168,7 +163,7 @@ def table_represent(element: Element, extension: TableExtension | None, context:
         rows.setdefault(cell.row, []).append(f"{label}: {text}" if label else text)
     lines = [" | ".join(parts) for _, parts in sorted(rows.items())]
     row_prefix = _join(prefix, title)
-    for group in _grouped(lines, row_prefix, context.max_bytes):
+    for group in _grouped(lines):
         reps.append(_make(element, RepresentationKind.TABLE_ROW, _join(row_prefix, group), context))
     if len(reps) == 1 and not lines:  # a grid of headers only: its text is still searchable
         reps += block_chunks(element, element.text, context)

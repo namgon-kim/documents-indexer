@@ -3,8 +3,8 @@ from indexer.contract.capabilities import RepresentationKind
 from indexer.contract.model import Element
 from indexer.element_types import default_registry
 from indexer.element_types.represent import CHUNK_CHARS, represent_elements
-from indexer.embedding_input import MAX_INPUT_BYTES, byte_size
-from indexer.search.embedding import embedding_input, input_hash
+from indexer.embedding_input import byte_size
+from indexer.search.embedding import embedding_parts, input_hash
 from indexer.search.fusion import reciprocal_rank_fusion
 from indexer.search.lexical_index import LexicalEntry, MemoryLexicalIndex
 from indexer.search.lexical_rules import canonical_identifier, identifiers, lexical_search
@@ -54,11 +54,10 @@ def test_representation_ids_are_deterministic_and_change_with_any_immutable_fiel
     assert by_element["t1"].content_hash != {item.element_ids[0]: item for item in changed}["t1"].content_hash
 
 
-def test_long_text_is_split_within_the_input_budget_with_overlap():
+def test_long_text_is_split_into_meaning_units_with_overlap():
     body = " ".join(f"문장{index}은 교육혁신 전략의 일부이다." for index in range(400))
     reps = [item for item in _represent([element("t1", body)]) if item.kind == RepresentationKind.BLOCK_CHUNK]
-    assert len(reps) > 2 and all(byte_size(item.text) <= MAX_INPUT_BYTES for item in reps)
-    assert all(len(item.text) <= CHUNK_CHARS for item in reps)
+    assert len(reps) > 2 and all(len(item.text) <= CHUNK_CHARS for item in reps)  # no model input limit applies
     assert reps[0].text.split()[-1] in reps[1].text  # overlap keeps context across chunks
 
 
@@ -83,11 +82,16 @@ def test_grid_tables_give_a_summary_and_labelled_row_groups():
     assert "열: 항목 | 금액" in reps[0].text and "항목: 장비 | 금액: 100" in reps[1].text
 
 
-def test_embedding_input_is_cut_to_the_space_limit_and_hashed_by_rule():
-    [item] = [rep for rep in _represent([element("t1", "가" * 1500)]) if rep.kind == RepresentationKind.BLOCK_CHUNK][:1]
-    short = embedding_input(item, 300)
-    assert byte_size(short) <= 300 and embedding_input(item) == item.text
-    assert input_hash(short) != input_hash(item.text) and input_hash(short) == input_hash(embedding_input(item, 300))
+def test_embedding_input_is_split_to_the_space_limit_without_cutting_and_hashed_by_rule():
+    [item] = [rep for rep in _represent([element("t1", "가나다 " * 300)]) if rep.kind == RepresentationKind.BLOCK_CHUNK][:1]
+    [whole] = embedding_parts(item)  # no limit: the representation whole
+    assert whole.text == item.text and whole.input_hash == input_hash(item.text)
+    parts = embedding_parts(item, 300)
+    assert len(parts) > 1 and all(byte_size(part.text) <= 300 for part in parts)
+    assert " ".join(part.text for part in parts) == item.text  # consecutive, nothing cut
+    assert [(part.start, part.end) for part in parts] == [(item.text.index(part.text, part.start), part.end)
+                                                          for part in parts]
+    assert [part.input_hash for part in parts] == [part.input_hash for part in embedding_parts(item, 300)]
 
 
 def test_identifiers_rrf_and_lexical_ranking_rules():

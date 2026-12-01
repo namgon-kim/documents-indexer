@@ -3,9 +3,13 @@ candidate A, publication membership marks).
 
 - A space (`embedding_contract`) has its own collection `<prefix><hex of the contract>`; a new space never
   rewrites existing points, a document not indexed in a space is simply absent from it, and spaces never mix.
-- One point per representation (id = UUID5 of the representation id). Its payload holds the immutable
-  representation attributes, the `embedding_input_hash` (vector reuse) and `publication_ids`: the publications
-  the point belongs to. A point written for a publication that never commits is invisible, because searches
+- One point per embedding part of a representation (`search.embedding`: one part when the space's model takes
+  the representation whole; id = UUID5 of the representation id and part index). Its payload holds the
+  immutable representation attributes, the part's index, count and character range, the part's
+  `embedding_input_hash` (vector reuse) and `publication_ids`: the publications the point belongs to. A
+  representation is in the space only when all its parts are (`existing`, `count`).
+- A search returns each representation once, by its best part (Qdrant grouping by `representation_id`): the
+  parts of one representation are merged in the space before the channels are fused (5.5). A point written for a publication that never commits is invisible, because searches
   only match the committed publications of the snapshot (non-visible preparation, late writes harmless).
 - Searches filter by `publication_ids` ∈ the call's scope (and, for conditions the payload lacks, the exact
   representation ids) inside the Qdrant query: the access prefilter is applied before candidates exist.
@@ -60,8 +64,8 @@ class SpaceMissing(Exception):
     """The space's collection does not exist."""
 
 
-def point_id(representation_id: str) -> str:
-    return str(uuid.uuid5(_NAMESPACE, representation_id))
+def point_id(representation_id: str, part: int = 0) -> str:
+    return str(uuid.uuid5(_NAMESPACE, f"{representation_id}#{part}"))
 
 
 @dataclass(frozen=True)
@@ -69,11 +73,27 @@ class VectorPoint:
     representation_id: str
     document_id: str
     vector: list[float]
-    embedding_input_hash: str
+    embedding_input_hash: str  # of this part's input
     kind: str
     element_type: str
     page_numbers: list[int] | None
     excluded_from_fact_search: bool
+    part_index: int = 0
+    part_count: int = 1
+    char_start: int = 0  # the part's range in the representation's NFC text
+    char_end: int = 0
+
+
+@dataclass
+class StoredRepresentation:
+    """The points of one representation in a space."""
+    part_count: int
+    points: dict[int, str]  # part index → point id
+    publications: set[str]
+
+    @property
+    def complete(self) -> bool:
+        return len(self.points) == self.part_count
 
 
 class QdrantVectorIndex:
@@ -115,6 +135,7 @@ class QdrantVectorIndex:
 
     def _index_fields(self, name: str) -> None:
         for field, schema in (("publication_ids", models.PayloadSchemaType.KEYWORD),
+                              ("representation_id", models.PayloadSchemaType.KEYWORD),
                               ("document_id", models.PayloadSchemaType.KEYWORD),
                               ("embedding_input_hash", models.PayloadSchemaType.KEYWORD),
                               ("page_numbers", models.PayloadSchemaType.INTEGER)):
@@ -136,52 +157,96 @@ class QdrantVectorIndex:
                     found.setdefault(point.payload["embedding_input_hash"], list(point.vector))
         return found
 
-    def existing(self, embedding_contract: str, representation_ids: Collection[str]) -> dict[str, list[str]]:
-        """representation id → publication ids, for the points already stored."""
+    def _scroll(self, name: str, condition) -> list:
+        found, offset = [], None
+        while True:
+            points, offset = self._client.scroll(name, scroll_filter=models.Filter(must=[condition]), limit=_BATCH,
+                                                 offset=offset, with_payload=["representation_id", "part_index",
+                                                                              "part_count", "publication_ids"])
+            found += points
+            if offset is None:
+                return found
+
+    def stored(self, embedding_contract: str, representation_ids: Collection[str]
+               ) -> dict[str, StoredRepresentation]:
+        """The points already stored for these representations (complete or not)."""
         name = self.collection(embedding_contract)
         ids = list(set(representation_ids))
-        result: dict[str, list[str]] = {}
+        result: dict[str, StoredRepresentation] = {}
         with self._lock:
             if not ids or not self._client.collection_exists(name):
                 return result
             for start in range(0, len(ids), _BATCH):
-                for point in self._client.retrieve(name, [point_id(key) for key in ids[start:start + _BATCH]],
-                                                   with_payload=["representation_id", "publication_ids"]):
-                    result[point.payload["representation_id"]] = list(point.payload.get("publication_ids") or [])
+                for point in self._scroll(name, models.FieldCondition(
+                        key="representation_id", match=models.MatchAny(any=ids[start:start + _BATCH]))):
+                    payload = point.payload
+                    entry = result.setdefault(payload["representation_id"], StoredRepresentation(
+                        int(payload.get("part_count", 1)), {}, set(payload.get("publication_ids") or [])))
+                    entry.points[int(payload.get("part_index", 0))] = point.id
+                    entry.publications &= set(payload.get("publication_ids") or [])
         return result
 
+    def existing(self, embedding_contract: str, representation_ids: Collection[str]) -> dict[str, list[str]]:
+        """representation id → publication ids, for the representations stored with all their parts."""
+        return {key: sorted(entry.publications)
+                for key, entry in self.stored(embedding_contract, representation_ids).items() if entry.complete}
+
     def upsert(self, embedding_contract: str, publication_id: str, points: Sequence[VectorPoint],
-               members: Collection[str]) -> None:
-        """Write new points with this publication, and add the publication to existing member points
-        (`members`: representation ids whose point exists and is reused). Idempotent."""
+               members: Collection[str], *, accepts: Callable[[], bool] | None = None) -> bool:
+        """Write the new points with this publication, and add the publication to every point of the existing
+        member representations (`members`: stored complete and reused). Idempotent.
+
+        `accepts` is checked under the membership lock right before writing: a late writer whose publication was
+        aborted or retired meanwhile (and released, `remove` under the same lock) writes nothing. Returns
+        whether it wrote."""
         name = self.collection(embedding_contract)
         with self._changing(name):
-            current = self.existing(embedding_contract, [*members, *(point.representation_id for point in points)])
-            new = [point for point in points if point.representation_id not in current]
+            if accepts is not None and not accepts():
+                return False
+            keys = {*members, *(point.representation_id for point in points)}
+            current = self.stored(embedding_contract, keys)
+            new = [point for point in points
+                   if point_id(point.representation_id, point.part_index)
+                   not in current.get(point.representation_id, StoredRepresentation(0, {}, set())).points.values()]
             for start in range(0, len(new), _BATCH):
                 self._client.upsert(name, [models.PointStruct(
-                    id=point_id(point.representation_id), vector=point.vector,
+                    id=point_id(point.representation_id, point.part_index), vector=point.vector,
                     payload={"representation_id": point.representation_id, "document_id": point.document_id,
                              "embedding_input_hash": point.embedding_input_hash, "kind": point.kind,
                              "element_type": point.element_type, "page_numbers": point.page_numbers or [],
                              "excluded_from_fact_search": point.excluded_from_fact_search,
+                             "part_index": point.part_index, "part_count": point.part_count,
+                             "char_start": point.char_start, "char_end": point.char_end,
                              "publication_ids": [publication_id]}) for point in new[start:start + _BATCH]],
                     wait=True)
-            for key, publications in current.items():
-                if publication_id not in publications:
-                    self._client.set_payload(name, {"publication_ids": sorted({*publications, publication_id})},
-                                             points=[point_id(key)], wait=True)
+            for start in range(0, len(keys), _BATCH):
+                batch = sorted(keys)[start:start + _BATCH]
+                for point in self._scroll(name, models.FieldCondition(key="representation_id",
+                                                                       match=models.MatchAny(any=batch))):
+                    publications = point.payload.get("publication_ids") or []
+                    if publication_id not in publications:
+                        self._client.set_payload(name, {"publication_ids": sorted({*publications, publication_id})},
+                                                 points=[point.id], wait=True)
+        return True
 
     def count(self, embedding_contract: str, publication_id: str) -> int:
+        """The publication's representations stored in the space with all their parts."""
         name = self.collection(embedding_contract)
         with self._lock:
             if not self._client.collection_exists(name):
                 return 0
-            return self._client.count(name, count_filter=models.Filter(must=[models.FieldCondition(
-                key="publication_ids", match=models.MatchValue(value=publication_id))]), exact=True).count
+            parts: dict[str, set[int]] = {}
+            totals: dict[str, int] = {}
+            for point in self._scroll(name, models.FieldCondition(key="publication_ids",
+                                                                  match=models.MatchValue(value=publication_id))):
+                key = point.payload["representation_id"]
+                parts.setdefault(key, set()).add(int(point.payload.get("part_index", 0)))
+                totals[key] = int(point.payload.get("part_count", 1))
+            return sum(1 for key, found in parts.items() if len(found) == totals[key])
 
     def search(self, embedding_contract: str, vector: list[float], scope: Scope, limit: int,
                representation_ids: Collection[str] | None = None) -> list[tuple[str, float]]:
+        """Representations by their best part, most similar first (`limit` representations)."""
         name = self.collection(embedding_contract)
         if not scope.publication_ids or (representation_ids is not None and not representation_ids):
             return []
@@ -197,13 +262,16 @@ class QdrantVectorIndex:
             must.append(models.FieldCondition(key="page_numbers", range=models.Range(
                 gte=scope.page_range[0], lte=scope.page_range[1])))
         if representation_ids is not None:
-            must.append(models.HasIdCondition(has_id=[point_id(key) for key in representation_ids]))
+            must.append(models.FieldCondition(key="representation_id",
+                                              match=models.MatchAny(any=list(representation_ids))))
         with self._lock:
             if not self._client.collection_exists(name):
                 raise SpaceMissing(name)
-            response = self._client.query_points(name, query=vector, query_filter=models.Filter(must=must),
-                                                 limit=limit, with_payload=["representation_id"])
-        return [(point.payload["representation_id"], point.score) for point in response.points]
+            response = self._client.query_points_groups(
+                name, group_by="representation_id", query=vector, query_filter=models.Filter(must=must),
+                limit=limit, group_size=1, with_payload=["representation_id"])
+        hits = [(str(group.id), group.hits[0].score) for group in response.groups if group.hits]
+        return sorted(hits, key=lambda item: -item[1])
 
     def remove_publication(self, publication_id: str) -> None:
         """Retention: drop the publication from every point; points left without publications are deleted."""
@@ -225,12 +293,14 @@ class QdrantVectorIndex:
                         self._client.delete(name, models.PointIdsList(points=[point.id]), wait=True)
 
     def remove(self, representation_ids: Collection[str]) -> None:
-        ids = [point_id(key) for key in representation_ids]
+        ids = list(set(representation_ids))
         if not ids:
             return
-        with self._lock:
-            for name in self._collections():
-                self._client.delete(name, models.PointIdsList(points=ids), wait=True)
+        for name in self._collections():
+            with self._changing(name):
+                for start in range(0, len(ids), _BATCH):
+                    self._client.delete(name, models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(
+                        key="representation_id", match=models.MatchAny(any=ids[start:start + _BATCH]))])), wait=True)
 
     def remove_document(self, document_id: str) -> None:
         with self._lock:
