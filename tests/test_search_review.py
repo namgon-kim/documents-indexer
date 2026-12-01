@@ -47,10 +47,10 @@ def test_exact_match_finds_dataset_row_values_and_not_the_schema_text(world):
     [hit] = [item for item in response.hits.items if item.element_ref.document_id == document_id]
     assert hit.occurrence_count == 3  # the three 장비 rows of the dataset
     assert all(item.element_range.kind == "cell_range" for item in hit.occurrences)
-    # Image text of the sheet was never extracted (`may_contain = unknown`): the scope cannot be complete.
-    completeness = response.exact_coverage.scope_completeness
-    assert completeness.state == "partial" and completeness.unconfirmed_ranges
-    assert [item.outcome for item in response.channels_used] == ["partial"]
+    # The workbook has no image, chart, drawing or form part: nothing else could hold the value (`may_contain =
+    # no`), so the scan of its source content is complete.
+    assert response.exact_coverage.scope_completeness.state == "complete"
+    assert [item.outcome for item in response.channels_used] == ["ok"]
 
 
 # --- R02: normalization over the whole text, occurrences counted once ----------------------------------------

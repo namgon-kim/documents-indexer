@@ -72,11 +72,27 @@ def test_dataset_exact_match_checks_the_cells_it_read(world):
 # --- R08: a partial channel keeps its results --------------------------------------------------------------
 
 
+def _docx_with_image(text: str) -> bytes:
+    """A docx whose body holds `text` and one picture (its text is never extracted: `may_contain = unknown`)."""
+    import base64
+    import io
+
+    from docx import Document as DocxDocument
+    png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==")
+    document = DocxDocument()
+    document.add_paragraph(text)
+    document.add_picture(io.BytesIO(png))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
 def test_partial_exact_channel_keeps_confirmed_hits(world):
-    _budget(world)  # sheet image text was never extracted: the exact channel is `partial`
+    world.upload(_docx_with_image("장비 점검 기록"), name="photo.docx")
+    world.run()  # the picture's text was never extracted: the exact channel is `partial`
     runner = Runner(world)
     executed = runner.call("search", {"mode": "exact_match", "limit": 5, "exact_conditions": [
-        {"target": "name", "values": ["장비"], "normalization": ["unicode_nfc"], "match": "exact"}]})
+        {"target": "text", "values": ["장비"], "normalization": ["unicode_nfc"], "match": "token"}]})
     result = executed.result
     assert result.outcome == ToolOutcome.PARTIAL and executed.items
     assert result.performed.unprocessed_ranges and not result.performed.exhaustive
@@ -229,3 +245,18 @@ def test_a_call_past_its_deadline_fails_with_deadline_exceeded(world):
     result = executed.result
     assert result.outcome == ToolOutcome.ERROR and result.error.code == "DEADLINE_EXCEEDED"
     assert executed.items == [] and not result.performed.completed_ranges
+
+
+def test_only_kinds_the_file_cannot_hold_are_marked_absent(tmp_path):
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import absent_kinds
+
+    from tests.support.ingestion import docx_bytes
+    plain, picture, text = tmp_path / "a.docx", tmp_path / "b.docx", tmp_path / "c.txt"
+    plain.write_bytes(docx_bytes("본문"))
+    picture.write_bytes(_docx_with_image("본문"))
+    text.write_text("본문", encoding="utf-8")
+    assert {"image_text", "image_content", "form_value"} <= set(absent_kinds(plain, DocumentFormat.DOCX))
+    assert not {"image_text", "image_content"} & set(absent_kinds(picture, DocumentFormat.DOCX))
+    assert "image_text" in absent_kinds(text, DocumentFormat.TXT)
+    assert absent_kinds(tmp_path / "missing.docx", DocumentFormat.DOCX) == []  # unreadable: nothing decided
