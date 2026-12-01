@@ -19,15 +19,25 @@ CREATE TABLE {model}.embedding_records (
     representation_id text NOT NULL REFERENCES {model}.representations (representation_id) ON DELETE CASCADE,
     embedding_contract text NOT NULL,
     embedding_input_hash text NOT NULL,
+    split_bytes integer CHECK (split_bytes > 0),  -- the split plan's input limit (NULL: whole), fixed at the record
     record jsonb NOT NULL,
     PRIMARY KEY (representation_id, embedding_contract)
 );
 CREATE INDEX embedding_records_input ON {model}.embedding_records (embedding_contract, embedding_input_hash);
--- The input limit a space's provider showed by a length error (learned, only lowered): every later split in the
--- space uses it, so a retried or later indexing makes the same parts.
+-- Input limits a space's provider showed by length errors (learned, only lowered), with the time learned: a new
+-- split plan uses the lowest; a snapshot uses those learned before it was captured.
 CREATE TABLE {model}.space_input_limits (
-    embedding_contract text PRIMARY KEY,
-    max_input_bytes integer NOT NULL CHECK (max_input_bytes > 0)
+    embedding_contract text NOT NULL,
+    max_input_bytes integer NOT NULL CHECK (max_input_bytes > 0),
+    learned_at timestamptz NOT NULL,
+    PRIMARY KEY (embedding_contract, max_input_bytes)
+);
+-- A limit one run (its snapshot) lowered for its own queries after a length error.
+CREATE TABLE {model}.snapshot_input_limits (
+    snapshot_id text NOT NULL,
+    embedding_contract text NOT NULL,
+    max_input_bytes integer NOT NULL CHECK (max_input_bytes > 0),
+    PRIMARY KEY (snapshot_id, embedding_contract)
 );
 
 -- 5.1 memberships: the representations of one publication with the generation's attributes.
@@ -65,7 +75,7 @@ CREATE SCHEMA IF NOT EXISTS {search};
 -- `skeleton` its letters and digits only, for the exact-match candidate scan; `identifiers` are canonical
 -- identifiers of the text (`search.lexical_rules.identifiers`).
 CREATE TABLE {search}.lexical (
-    representation_id text PRIMARY KEY,
+    representation_id text PRIMARY KEY REFERENCES {model}.representations (representation_id) ON DELETE CASCADE,
     document_id text NOT NULL,
     text text NOT NULL,
     folded text NOT NULL,

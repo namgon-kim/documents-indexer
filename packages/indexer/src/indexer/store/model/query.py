@@ -26,12 +26,14 @@ Semantics (from the PoC `xlsx_query`, restated over typed dataset rows):
   the plan hash and the snapshot (no offset cap on the cursor path), or by `offset` (≤ 5000).
 - Joins (`ApprovedJoin`, `MappedJoin`) and grid tables (`representation = grid`) are not executed here yet:
   `CAPABILITY_UNAVAILABLE`.
-- Ranges (1.2 `CheckedRange` as `ElementRef` with a 2.5.2 `CellRange`; rows are `row_index`, columns
-  `ordinal`): `checked_ranges` are the cells the plan read — filter columns over every row in range (an empty
+- Ranges (1.2 `CheckedRange` as `ElementRef` with a 2.5.2 `CellRange`) are in table coordinates (`coordinates`:
+  a row by its `source_row`, a column by its `source_column`, row 0 = the table's first sheet row, header
+  included — never the dataset `row_index`): `checked_ranges` are the cells the plan read — filter columns over every row in range (an empty
   match still names them), operation columns (`column`, `group_by`, `sort`) over the matched rows, and for
   `rows` the projected columns of the returned page. `source_ranges` are the cells the result depends on: the
   operation columns over the matched rows (`count`: its filter columns), the returned page for `rows`. Rows are
-  given as contiguous runs, columns as contiguous ordinal runs; a range covering every column is a `row_range`,
+  given as contiguous table-row runs (excluded hidden or total rows split them), columns as contiguous
+  table-column runs; a range covering every column is a `row_range`,
   which is also the input of a `count` that reads no cell (the rows in range themselves). Unrelated columns and
   rows are never named (plan P-17).
 """
@@ -64,6 +66,7 @@ from indexer.contract.values import (
 )
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import store_error
+from indexer.store.model.coordinates import sheet_row_to_table, table_column, table_origin
 
 NUMERIC_TYPES = frozenset({ValueType.INTEGER, ValueType.DECIMAL, ValueType.PERCENT, ValueType.CURRENCY})
 TEMPORAL_TYPES = frozenset({ValueType.DATE, ValueType.DATETIME, ValueType.TIME})
@@ -279,8 +282,8 @@ class Summary:
     hidden_excluded: int = 0
     filtered: int = 0
     uncertain_matched: int = 0
-    checked_rows: list[tuple[int, int]] = field(default_factory=list)  # runs of the rows in range
-    matched_rows: list[tuple[int, int]] = field(default_factory=list)  # runs of the matched rows
+    checked_rows: list[tuple[int, int]] = field(default_factory=list)  # sheet-row (source_row) runs in range
+    matched_rows: list[tuple[int, int]] = field(default_factory=list)  # sheet-row runs of the matched rows
     filter_bases: dict[int, set[str]] = field(default_factory=dict)  # numeric filter column → bases in range
     key_bases: dict[int, set[str]] = field(default_factory=dict)  # key column → bases of the matched rows
     numbers: Numbers = field(default_factory=Numbers)
@@ -308,7 +311,7 @@ def evaluate_rows(compiled: Compiled, rows: Iterable[DatasetRow]) -> Summary:
         if row.hidden and not compiled.include_hidden:
             summary.hidden_excluded += 1
             continue
-        checked.append(row.row_index)
+        checked.append(row.source_row)
         for ordinal in compared:
             found = basis(row.values.get(ordinal))
             summary.filter_bases.setdefault(ordinal, set()).update(() if found is None else (found,))
@@ -318,7 +321,7 @@ def evaluate_rows(compiled: Compiled, rows: Iterable[DatasetRow]) -> Summary:
         matched.append(row)
     summary.matched = len(matched)
     summary.uncertain_matched = sum(row.row_kind == "uncertain_total" for row in matched)
-    summary.checked_rows, summary.matched_rows = runs(checked), runs(row.row_index for row in matched)
+    summary.checked_rows, summary.matched_rows = runs(checked), runs(row.source_row for row in matched)
     for ordinal in key_columns(compiled):
         summary.key_bases[ordinal] = {found for row in matched if (found := basis(row.values.get(ordinal)))
                                       is not None}
@@ -491,19 +494,22 @@ def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> Query
     continuation = Continuation(has_more=has_more,
                                 next_cursor=encode_cursor(str(next_position), compiled.binding) if has_more else None)
 
-    every = {column.ordinal for column in compiled.dataset.columns}
+    origin = table_origin(compiled.dataset.source_location.a1_range)
+    positions = {column.ordinal: table_column(column, origin) for column in compiled.dataset.columns}
+    every = set(positions)
     filtered = {rule.ordinal for rule in compiled.filters}
     used = ({compiled.column} if compiled.column is not None and operation != "count" else set()) | (
         {compiled.group} if compiled.group is not None else set()) | {ordinal for ordinal, _ in compiled.sort}
-    page = runs(row.row_index for row in values.get("rows", ()))
+    page = runs(row.source_row for row in values.get("rows", ()))
 
-    def cells(rows: list[tuple[int, int]], ordinals: set[int]) -> list[ElementRef]:
+    def cells(sheet_rows: list[tuple[int, int]], ordinals: set[int]) -> list[ElementRef]:
+        rows = [(sheet_row_to_table(first, origin), sheet_row_to_table(last, origin)) for first, last in sheet_rows]
         if ordinals == every:
             return [target.model_copy(update={"range": ElementRange(kind="row_range", row_range=RowRange(
                 start_row=first, end_row=last))}) for first, last in rows]
         return [target.model_copy(update={"range": ElementRange(kind="cell_range", cell_range=CellRange(
             start_row=first, end_row=last, start_col=low, end_col=high))})
-                for low, high in runs(ordinals) for first, last in rows]
+                for low, high in runs(positions[ordinal] for ordinal in ordinals) for first, last in rows]
 
     if operation == "rows":
         source = cells(page, every)

@@ -250,3 +250,84 @@ def test_every_selected_model_of_a_shared_space_stays_selectable(world):
     response = world.ingestion.search.search(ranked(snapshot, "교육혁신", channels=["dense"],
                                                     embedding_model_ids=["emb-c"]))
     assert len([item for item in response.channels_used if item.channel == SearchChannel.DENSE]) == 1
+
+
+# --- R11-1: split plans are fixed; a stored part of another plan is replaced ------------------------------------
+
+
+def _part(key, index, count, digest, start, end):
+    return VectorPoint(representation_id=key, document_id="d1", vector=[1.0, 0.0], embedding_input_hash=digest,
+                       kind="block_chunk", element_type="text", page_numbers=None, excluded_from_fact_search=False,
+                       part_index=index, part_count=count, char_start=start, char_end=end)
+
+
+def test_parts_of_another_split_plan_are_replaced_not_mixed():
+    client, space = QdrantClient(":memory:"), "sha256:space"
+    index = QdrantVectorIndex(client)
+    index.ensure_space(space, 2)
+    index.upsert(space, "P1", [_part("r1", 0, 2, "old-0", 0, 50)], [])  # interrupted: part 1 never stored
+    plan = [("new-0", 0, 25), ("new-1", 26, 50), ("new-2", 51, 75), ("new-3", 76, 100)]
+    index.upsert(space, "P1", [_part("r1", i, 4, digest, start, end) for i, (digest, start, end) in enumerate(plan)],
+                 [])
+    points = client.retrieve(index.collection(space), list(index.stored(space, ["r1"])["r1"].points.values()),
+                             with_payload=True)
+    assert sorted((p.payload["embedding_input_hash"], p.payload["part_count"]) for p in points) == [
+        (digest, 4) for digest, _, _ in plan]
+
+
+def test_recorded_split_plan_is_kept_after_the_space_limit_is_lowered(world):
+    _small_space_limit(world, 300)
+    words = " ".join(f"항목{index:03d}" for index in range(120))
+    document_id = _publish(world, words, model_selection={"embedding": ["emb-a"]})
+    manifest = _manifest(world, document_id)
+    keys = [item.representation_id for item in world.stores.publication.list_memberships(manifest.publication_id)]
+    space = next(item.embedding_contract for item in manifest.channels if item.channel == SearchChannel.DENSE)
+    assert set(world.stores.publication.embedding_splits(space, keys).values()) == {300}
+
+
+def _small_space_limit(w, limit):
+    from tests.support.models import model
+    w.models.service.put_model(model("emb-a", "loc-a", "embedding", settings={
+        "document_model": "doc-a", "query_model": "q-a", "dimension_count": 16, "batch_size": 4,
+        "max_input_bytes": limit}))
+
+
+# --- R16: lexical entries are written in the publication's write guard -------------------------------------------
+
+
+def test_late_lexical_write_after_deletion_writes_nothing(world):
+    from indexer.search.indexing import IndexWriter
+    from indexer.store.errors import StoreError
+    from indexer.store.jobs.interface import JobFence
+
+    document_id = _publish(world, "교육혁신 전략 문서")
+    manifest = _manifest(world, document_id)
+    publication = world.stores.publication
+    keys = [item.representation_id for item in publication.list_memberships(manifest.publication_id)]
+    representations = list(publication.get_representations(keys).values())
+    world.ingestion.control.cancel(context(USER), document_id)
+    world.run()  # the delete job removed the document's index entries
+    assert world.stores.indexes.lexical.count(keys) == 0
+    writer = IndexWriter(publication, world.stores.models, world.stores.indexes)
+    try:
+        writer.index_lexical(manifest, representations, JobFence("old-job", 1))
+    except StoreError:
+        pass
+    assert world.stores.indexes.lexical.count(keys) == 0
+
+
+# --- R17: a run's query split is fixed with its snapshot ------------------------------------------------------
+
+
+def test_limit_learned_after_the_snapshot_does_not_change_its_query_split(world):
+    _publish(world, "교육혁신 전략 문서")
+    search = world.ingestion.search
+    snapshot = search.capture_snapshot(context())
+    world.clock.advance(seconds=1)
+    [space] = snapshot.embedding_spaces
+    world.stores.publication.lower_space_input_limit(space.embedding_contract, 64)  # learned by another job
+    query = " ".join(["교육혁신 전략"] * 10)  # ~200 bytes: several parts under 64 bytes
+    before = len(world.embeddings.calls)
+    search.search(ranked(snapshot, query, channels=["dense"]))
+    [(model_name, inputs)] = world.embeddings.calls[before:]
+    assert model_name == "q-a" and inputs == 1  # the snapshot's limit (none learned before it): the query whole

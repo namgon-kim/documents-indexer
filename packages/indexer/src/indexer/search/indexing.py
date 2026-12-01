@@ -38,6 +38,7 @@ from indexer.element_types.represent import represent_elements
 from indexer.search.embedding import embedding_parts, length_error, record_hash, smaller_limit, space_limit
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
+from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
@@ -57,6 +58,10 @@ class SearchIndexes:
         self.lexical.remove_document(document_id)
         if self.vectors is not None:
             self.vectors.remove_document(document_id)
+
+
+def _plan(parts) -> list[tuple[str, int, int]]:
+    return [(part.input_hash, part.start, part.end) for part in parts]
 
 
 def generation_elements(models: ModelStore, document_id: DocumentId, generation: Generation) -> list[Element]:
@@ -111,7 +116,11 @@ class IndexWriter:
 
     def index_lexical(self, manifest: PublicationManifest, representations: list[Representation],
                       fence: JobFence) -> PublicationManifest:
-        self.indexes.lexical.add([LexicalEntry.of(item) for item in representations])
+        # In the publication's write guard: the document is not deleted, the publication still prepares and the
+        # job holds its lease — a late writer after a deletion writes nothing (the entries reference the stored
+        # representations, so a removed representation cannot come back either).
+        with self.publication.write_guard(manifest.publication_id, fence):
+            self.indexes.lexical.add([LexicalEntry.of(item) for item in representations])
         count = self.indexes.lexical.count([item.representation_id for item in representations])
         ready = count == len(representations)
         return self.publication.record_channel(manifest.publication_id, ChannelPublication(
@@ -172,12 +181,23 @@ class IndexWriter:
         vectors.ensure_space(space, dimension)
         ids = [item.representation_id for item in representations]
         records = self.publication.embedding_records(space, ids)
-        stored = vectors.existing(space, ids)
-        reused = [key for key in ids if key in records and key in stored]
+        recorded = self.publication.embedding_splits(space, ids)
+        stored = vectors.stored(space, ids)
+        # A representation with a record has a fixed split plan (the limit it was split with): retries and later
+        # publications split it the same way; a lowered limit applies to new plans only.
+        fixed: dict[str, list] = {}
+        for item in representations:
+            key = item.representation_id
+            if key in records:
+                fixed[key] = embedding_parts(item, recorded.get(key))
+                if record_hash(fixed[key]) != records[key].embedding_input_hash:
+                    raise store_error("INTERNAL_ERROR", "a recorded split plan does not reproduce its input hash")
+        reused = [key for key in fixed if key in stored and stored[key].matches(_plan(fixed[key]))]
         pending = [item for item in representations if item.representation_id not in reused]
         limit = space_limit(info.max_input_bytes, self.publication.space_input_limit(space))
         while True:
-            parts = {item.representation_id: embedding_parts(item, limit) for item in pending}
+            parts = {item.representation_id: fixed.get(item.representation_id) or embedding_parts(item, limit)
+                     for item in pending}
             known = vectors.find_vectors(space, {part.input_hash for found in parts.values() for part in found})
             missing = list({part.input_hash: part for found in parts.values() for part in found
                             if part.input_hash not in known}.values())
@@ -186,10 +206,12 @@ class IndexWriter:
             try:
                 result = self.gateway.embed_documents(decision, call, [part.text for part in missing])
             except Exception as error:
-                lower = smaller_limit([part.text for part in missing]) if length_error(error) else None
+                fixed_hashes = {part.input_hash for found in fixed.values() for part in found}
+                new_texts = [part.text for part in missing if part.input_hash not in fixed_hashes]
+                lower = smaller_limit(new_texts) if length_error(error) and new_texts else None
                 if lower is None:
-                    raise
-                limit = self.publication.lower_space_input_limit(space, lower)  # adaptive split, kept for retries
+                    raise  # not a length error, or only fixed plans failed: they are not split again
+                limit = self.publication.lower_space_input_limit(space, lower)  # adaptive split for new plans
                 continue
             for part, vector in zip(missing, result.value, strict=True):
                 known[part.input_hash] = vector
@@ -199,11 +221,12 @@ class IndexWriter:
                                   item.excluded_from_fact_search, part.index, len(parts[item.representation_id]),
                                   part.start, part.end)
                       for item in pending for part in parts[item.representation_id]]
+        new_plans = [item for item in pending if item.representation_id not in records and parts[item.representation_id]]
         self.publication.record_embeddings([EmbeddingRecord(
             representation_id=item.representation_id, embedding_model_id=info.embedding_model_id,
             embedding_contract=space, embedding_input_hash=record_hash(parts[item.representation_id]),
-            dimension_count=dimension) for item in pending
-            if item.representation_id not in records and parts[item.representation_id]], fence)
+            dimension_count=dimension) for item in new_plans], fence,
+            split_bytes={item.representation_id: limit for item in new_plans})
         publication_id = manifest.publication_id
 
         def accepts() -> bool:  # a late write (deleted document, released publication, lost lease) writes nothing

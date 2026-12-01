@@ -1,5 +1,6 @@
 """In-memory PublicationStore (reads the document, processing, security and model memory tables)."""
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 
@@ -54,6 +55,8 @@ COVERAGE = "model.coverage"
 REPRESENTATIONS = "model.representations"
 EMBEDDINGS = "model.embedding_records"
 SPACE_LIMITS = "model.space_input_limits"
+SNAPSHOT_LIMITS = "model.snapshot_input_limits"
+EMBEDDING_SPLITS = "model.embedding_splits"
 RELEASED = frozenset({PublicationStatus.ABORTED, PublicationStatus.RETIRED})
 MEMBERSHIPS = "publication.memberships"
 SNAPSHOTS = "publication.snapshots"
@@ -141,14 +144,17 @@ class MemoryPublicationStore:
         with self._db.transaction():
             return self._save(with_channel(self._writable(publication_id, fence), channel))
 
-    def record_embeddings(self, records: Sequence[EmbeddingRecord], fence: JobFence) -> None:
+    def record_embeddings(self, records: Sequence[EmbeddingRecord], fence: JobFence,
+                          split_bytes: Mapping[RepresentationId, int | None] | None = None) -> None:
         with self._db.transaction():
             verify_fence(self._db, fence, self._clock())
-            table = self._db.table(EMBEDDINGS)
+            table, splits = self._db.table(EMBEDDINGS), self._db.table(EMBEDDING_SPLITS)
             for record in records:
                 if record.representation_id not in self._db.table(REPRESENTATIONS):
                     raise store_error("INVALID_REQUEST", "embedding record of an unknown representation")
                 key = (record.representation_id, record.embedding_contract)
+                if key not in table:
+                    splits[key] = (split_bytes or {}).get(record.representation_id)
                 if not same_or_conflict(table.get(key), record, "embedding record"):
                     table[key] = record
 
@@ -159,15 +165,42 @@ class MemoryPublicationStore:
             return {rep_id: table[(rep_id, embedding_contract)] for rep_id in representation_ids
                     if (rep_id, embedding_contract) in table}
 
-    def space_input_limit(self, embedding_contract: str) -> int | None:
+    def embedding_splits(self, embedding_contract: str, representation_ids: Collection[RepresentationId]
+                         ) -> dict[RepresentationId, int | None]:
         with self._db.transaction():
-            return self._db.table(SPACE_LIMITS).get(embedding_contract)
+            splits = self._db.table(EMBEDDING_SPLITS)
+            return {rep_id: splits[(rep_id, embedding_contract)] for rep_id in representation_ids
+                    if (rep_id, embedding_contract) in splits}
+
+    def space_input_limit(self, embedding_contract: str, learned_by: datetime | None = None) -> int | None:
+        with self._db.transaction():
+            learned = [limit for limit, at in self._db.table(SPACE_LIMITS).get(embedding_contract, ())
+                       if learned_by is None or at <= learned_by]
+            return min(learned) if learned else None
 
     def lower_space_input_limit(self, embedding_contract: str, max_input_bytes: int) -> int:
         with self._db.transaction():
             table = self._db.table(SPACE_LIMITS)
-            table[embedding_contract] = min(table.get(embedding_contract, max_input_bytes), max_input_bytes)
-            return table[embedding_contract]
+            learned = table.get(embedding_contract, ())
+            if not learned or max_input_bytes < min(limit for limit, _ in learned):
+                table[embedding_contract] = (*learned, (max_input_bytes, self._clock()))
+            return min(limit for limit, _ in table[embedding_contract])
+
+    def snapshot_input_limit(self, snapshot_id: str, embedding_contract: str) -> int | None:
+        with self._db.transaction():
+            return self._db.table(SNAPSHOT_LIMITS).get((snapshot_id, embedding_contract))
+
+    def lower_snapshot_input_limit(self, snapshot_id: str, embedding_contract: str, max_input_bytes: int) -> int:
+        with self._db.transaction():
+            table, key = self._db.table(SNAPSHOT_LIMITS), (snapshot_id, embedding_contract)
+            table[key] = min(table.get(key, max_input_bytes), max_input_bytes)
+            return table[key]
+
+    @contextmanager
+    def write_guard(self, publication_id: PublicationId, fence: JobFence) -> Iterator[None]:
+        with self._db.transaction():  # memory transactions run one at a time
+            self._writable(publication_id, fence)
+            yield
 
     def writable(self, publication_id: PublicationId, fence: JobFence | None = None) -> bool:
         with self._db.transaction():

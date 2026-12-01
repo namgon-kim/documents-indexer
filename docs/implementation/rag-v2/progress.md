@@ -338,3 +338,11 @@
 - R14 재순위 직전 접근 재판정: 판별을 마친 뒤 모델 호출 직전에 입력 문서마다 현재 값으로 사전 필터(`filter_allows`)를 다시 적용해 통과한 문서만 보낸다.
 - R15 같은 공간의 모델: 스냅샷은 선택한 모델 ID를 모두 유지하고(같은 `embedding_contract`여도), 검색만 공간별로 한 번 실행.
 - 검증: ruff 통과, PostgreSQL 17 포함 1151 통과·1 건너뜀.
+
+### 리뷰 반영: 검색 3차(R11-1, R09-2, R16, R17)
+- 재현 테스트로 모두 실패를 확인한 뒤 고쳤다(R09-2는 위임 작업).
+- R11-1 분할 계획 고정: 표현·공간별 분할 계획을 기록과 함께 고정한다(`model.embedding_records.split_bytes`, `PublicationStore.embedding_splits`; 기록한 한도로 다시 나눠 `embedding_input_hash`가 재현되지 않으면 `INTERNAL_ERROR`). 재시도·이후 게시는 기록한 계획을 그대로 쓰고, 학습해 낮춘 한도는 새 계획에만 적용한다(고정된 계획의 길이 오류는 다시 나누지 않고 공간 실패). 완전한 색인은 조각 수·입력 해시·문자 범위가 계획과 모두 같을 때만(`StoredRepresentation.matches`); 다른 계획의 조각은 덮어쓰고, 계획보다 많은 조각은 지운다.
+- R17 실행별 질의 분할: 학습한 한도를 학습 시각과 함께 남기고(`model.space_input_limits.learned_at`) 질의는 스냅샷 생성 시각까지 학습된 한도만 쓴다. 실행 중 길이 오류는 그 스냅샷의 한도로 기록하고(`model.snapshot_input_limits`) 공간 한도도 낮춰 이후 스냅샷·새 계획에 반영한다.
+- R09-2 구조 질의 좌표(위임): 공통 변환 모듈 `store/model/coordinates.py`(`table_origin`, `table_row`, `table_column`, `sheet_cell`)를 정확 일치(`dataset_occurrences`)와 구조 질의가 함께 쓴다. `source_ranges`·`checked_ranges`는 표 좌표(머리글 포함 0행 = 표 첫 시트 행)의 행·열 구간이며, 행은 `source_row`에서, 열은 원본 열 문자에서 계산한다. 숨김·합계 행 제외로 구간이 나뉠 수 있다.
+- R16 어휘 색인 늦은 쓰기: 어휘 항목 쓰기를 게시의 쓰기 보호 트랜잭션(`PublicationStore.write_guard`: 문서 행 공유 잠금·삭제 확인, 게시 `preparing`, 작업 임대)에서 한다. 어휘 테이블은 표현에 외래 키(삭제 시 연쇄)를 둔다. 메모리 어휘 색인도 공유 메모리 트랜잭션 안에서 쓰고 지운다.
+- 검증: ruff 통과, PostgreSQL 17 포함 1160 통과·1 건너뜀.

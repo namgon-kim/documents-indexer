@@ -71,7 +71,9 @@ class MemoryLexicalIndex:
         self._entries: dict[str, tuple[LexicalEntry, str, str, frozenset[str]]] = {}
 
     def add(self, entries: Sequence[LexicalEntry]) -> None:
-        with self._lock:
+        # In the shared memory transaction: a guarded write (`PublicationStore.write_guard`) and a deletion of the
+        # document run one after the other, as in PostgreSQL.
+        with self._db.transaction(), self._lock:
             for entry in entries:
                 if entry.representation_id in self._entries:
                     continue
@@ -84,13 +86,13 @@ class MemoryLexicalIndex:
             return sum(1 for key in set(representation_ids) if key in self._entries)
 
     def remove(self, representation_ids: Collection[str]) -> None:
-        with self._lock:
+        with self._db.transaction(), self._lock:
             for key in representation_ids:
                 if self._entries.pop(key, None) is not None:
                     self._sql.execute("DELETE FROM words WHERE k = ?", (key,))
 
     def remove_document(self, document_id: str) -> None:
-        with self._lock:
+        with self._db.transaction(), self._lock:
             self.remove([key for key, (entry, *_) in self._entries.items() if entry.document_id == document_id])
 
     def scoped(self, scope: Scope) -> "_MemoryScoped":

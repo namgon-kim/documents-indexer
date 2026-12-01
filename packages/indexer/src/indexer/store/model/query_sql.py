@@ -136,11 +136,11 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
         count(*) FILTER (WHERE in_range AND ok) AS matched,
         count(*) FILTER (WHERE in_range AND ok AND row_kind = 'uncertain_total') AS uncertain{bases} FROM r""",
         params)
-    spans = db.all(conn, cte + """ SELECT matched, min(row_index) AS low, max(row_index) AS high FROM (
-            SELECT row_index, FALSE AS matched, row_index - row_number() OVER (ORDER BY row_index) AS g
+    spans = db.all(conn, cte + """ SELECT matched, min(source_row) AS low, max(source_row) AS high FROM (
+            SELECT source_row, FALSE AS matched, source_row - row_number() OVER (ORDER BY source_row) AS g
             FROM r WHERE in_range
-            UNION ALL SELECT row_index, TRUE, row_index - row_number() OVER (ORDER BY row_index) FROM m) x
-        GROUP BY matched, g ORDER BY matched, low""", params)  # contiguous runs (gaps and islands)
+            UNION ALL SELECT source_row, TRUE, source_row - row_number() OVER (ORDER BY source_row) FROM m) x
+        GROUP BY matched, g ORDER BY matched, low""", params)  # contiguous sheet-row runs (gaps and islands)
     summary = Summary(matched=row["matched"], total_rows=row["totals"], hidden_excluded=row["hidden"],
                       filtered=row["filtered"], uncertain_matched=row["uncertain"],
                       checked_rows=[(item["low"], item["high"]) for item in spans if not item["matched"]],

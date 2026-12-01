@@ -6,7 +6,8 @@ then the active pointer row (`FOR UPDATE`; for a first publication the pointer i
 the manifests, then the job row of the fence; the publish worker changes the processing phase in the same
 transaction first.
 """
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from datetime import datetime
 
 from indexer.contract.common import (
@@ -160,33 +161,57 @@ class PostgresPublicationStore:
         with self._db.transaction() as conn:
             return self._save(conn, with_channel(self._writable(conn, publication_id, fence), channel))
 
-    def record_embeddings(self, records: Sequence[EmbeddingRecord], fence: JobFence) -> None:
+    def record_embeddings(self, records: Sequence[EmbeddingRecord], fence: JobFence,
+                          split_bytes: Mapping[RepresentationId, int | None] | None = None) -> None:
         with self._db.transaction() as conn:
             verify_fence(self._db, conn, fence, self._clock())
             for record in records:
                 inserted = self._db.run(conn, """INSERT INTO {model}.embedding_records (representation_id,
-                    embedding_contract, embedding_input_hash, record) VALUES (%s, %s, %s, %s)
+                    embedding_contract, embedding_input_hash, split_bytes, record) VALUES (%s, %s, %s, %s, %s)
                     ON CONFLICT DO NOTHING""", (record.representation_id, record.embedding_contract,
-                                                record.embedding_input_hash, jsonb(record.to_contract())))
+                                                record.embedding_input_hash,
+                                                (split_bytes or {}).get(record.representation_id),
+                                                jsonb(record.to_contract())))
                 if not inserted:
                     stored = self._db.one(conn, """SELECT record FROM {model}.embedding_records
                         WHERE representation_id = %s AND embedding_contract = %s""",
                                           (record.representation_id, record.embedding_contract))
                     same_or_conflict(EmbeddingRecord.model_validate(stored["record"]), record, "embedding record")
 
-    def space_input_limit(self, embedding_contract: str) -> int | None:
+    def space_input_limit(self, embedding_contract: str, learned_by: datetime | None = None) -> int | None:
         with self._db.transaction() as conn:
-            row = self._db.one(conn, "SELECT max_input_bytes FROM {model}.space_input_limits WHERE embedding_contract = %s",
-                               (embedding_contract,))
-            return row["max_input_bytes"] if row else None
+            row = self._db.one(conn, """SELECT min(max_input_bytes) AS limit FROM {model}.space_input_limits
+                WHERE embedding_contract = %s AND (%s::timestamptz IS NULL OR learned_at <= %s)""",
+                               (embedding_contract, learned_by, learned_by))
+            return row["limit"]
 
     def lower_space_input_limit(self, embedding_contract: str, max_input_bytes: int) -> int:
         with self._db.transaction() as conn:
-            row = self._db.one(conn, """INSERT INTO {model}.space_input_limits (embedding_contract, max_input_bytes)
-                VALUES (%s, %s) ON CONFLICT (embedding_contract) DO UPDATE
-                SET max_input_bytes = least({model}.space_input_limits.max_input_bytes, EXCLUDED.max_input_bytes)
-                RETURNING max_input_bytes""", (embedding_contract, max_input_bytes))
+            self._db.run(conn, """INSERT INTO {model}.space_input_limits (embedding_contract, max_input_bytes,
+                learned_at) SELECT %s, %s, %s WHERE NOT EXISTS (SELECT 1 FROM {model}.space_input_limits
+                WHERE embedding_contract = %s AND max_input_bytes <= %s) ON CONFLICT DO NOTHING""",
+                         (embedding_contract, max_input_bytes, self._clock(), embedding_contract, max_input_bytes))
+            return self.space_input_limit(embedding_contract)
+
+    def snapshot_input_limit(self, snapshot_id: str, embedding_contract: str) -> int | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, """SELECT max_input_bytes FROM {model}.snapshot_input_limits
+                WHERE snapshot_id = %s AND embedding_contract = %s""", (snapshot_id, embedding_contract))
+            return row["max_input_bytes"] if row else None
+
+    def lower_snapshot_input_limit(self, snapshot_id: str, embedding_contract: str, max_input_bytes: int) -> int:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, """INSERT INTO {model}.snapshot_input_limits (snapshot_id, embedding_contract,
+                max_input_bytes) VALUES (%s, %s, %s) ON CONFLICT (snapshot_id, embedding_contract) DO UPDATE
+                SET max_input_bytes = least({model}.snapshot_input_limits.max_input_bytes, EXCLUDED.max_input_bytes)
+                RETURNING max_input_bytes""", (snapshot_id, embedding_contract, max_input_bytes))
             return row["max_input_bytes"]
+
+    @contextmanager
+    def write_guard(self, publication_id: PublicationId, fence: JobFence) -> Iterator[None]:
+        with self._db.transaction() as conn:
+            self._writable(conn, publication_id, fence)  # document row FOR SHARE, manifest FOR UPDATE, job fence
+            yield
 
     def writable(self, publication_id: PublicationId, fence: JobFence | None = None) -> bool:
         with self._db.transaction() as conn:
@@ -210,6 +235,14 @@ class PostgresPublicationStore:
                                 (embedding_contract, list(representation_ids)))
         records = [EmbeddingRecord.model_validate(row["record"]) for row in rows]
         return {record.representation_id: record for record in records}
+
+    def embedding_splits(self, embedding_contract: str, representation_ids: Collection[RepresentationId]
+                         ) -> dict[RepresentationId, int | None]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT representation_id, split_bytes FROM {model}.embedding_records
+                WHERE embedding_contract = %s AND representation_id = ANY(%s)""",
+                                (embedding_contract, list(representation_ids)))
+        return {row["representation_id"]: row["split_bytes"] for row in rows}
 
     def list_memberships(self, publication_id: PublicationId) -> list[RepresentationMembership]:
         with self._db.transaction() as conn:

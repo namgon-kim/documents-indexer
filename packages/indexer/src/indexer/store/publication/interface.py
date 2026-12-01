@@ -37,7 +37,8 @@ Retention (4.6; plan P-13)
   membership uses any more (their ids are returned so the search indexes drop them); `remove_document` removes
   the memberships and representations of a deleted document.
 """
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -224,16 +225,36 @@ class PublicationStore(Protocol):
     def record_channel(self, publication_id: PublicationId, channel: ChannelPublication, fence: JobFence
                        ) -> PublicationManifest: ...
 
-    def record_embeddings(self, records: Sequence[EmbeddingRecord], fence: JobFence) -> None: ...
+    def record_embeddings(self, records: Sequence[EmbeddingRecord], fence: JobFence,
+                          split_bytes: Mapping[RepresentationId, int | None] | None = None) -> None:
+        """Record each representation's embedding in a space once, with its split plan (`split_bytes`: the input
+        limit its parts were made with, None = whole). The plan is fixed with the record: later indexing and
+        retries split the representation the same way."""
+
+    def embedding_splits(self, embedding_contract: str, representation_ids: Collection[RepresentationId]
+                         ) -> dict[RepresentationId, int | None]:
+        """The recorded split plans (`split_bytes`) of the representations that have a record in the space."""
 
     def embedding_records(self, embedding_contract: str, representation_ids: Collection[RepresentationId]
                           ) -> dict[RepresentationId, EmbeddingRecord]: ...
 
-    def space_input_limit(self, embedding_contract: str) -> int | None:
-        """The input limit learned for the space from its provider's length error (None: none learned)."""
+    def space_input_limit(self, embedding_contract: str, learned_by: datetime | None = None) -> int | None:
+        """The lowest input limit learned for the space from its provider's length errors (`learned_by`: only
+        those learned at or before that time — a snapshot's capture). None: none learned."""
 
     def lower_space_input_limit(self, embedding_contract: str, max_input_bytes: int) -> int:
-        """Record a learned limit; a stored lower limit stays. Returns the limit in force."""
+        """Record a learned limit (now); a lower one already learned stays. Returns the lowest."""
+
+    def snapshot_input_limit(self, snapshot_id: str, embedding_contract: str) -> int | None:
+        """The limit one run lowered for its own queries (None: none)."""
+
+    def lower_snapshot_input_limit(self, snapshot_id: str, embedding_contract: str, max_input_bytes: int) -> int: ...
+
+    def write_guard(self, publication_id: PublicationId, fence: JobFence) -> AbstractContextManager:
+        """A transaction in which index entries of the publication are written: it checks first, with the rows
+        locked until it ends, that the document is not deleted, the publication is still `preparing` and the job
+        holds its lease (`DOCUMENT_NOT_FOUND`, `STALE_WORKER`, `INVALID_REQUEST`). Stores using the same database
+        join it, so a deletion waits for the write or the write sees the deletion."""
 
     def writable(self, publication_id: PublicationId, fence: JobFence | None = None) -> bool:
         """Whether index entries may still be written for the publication: its document is not deleted, it is

@@ -132,7 +132,7 @@ def test_distribution_dates_rows_and_cursor(loaded):
     last = run(world, snapshot, target, operation="rows", limit=2,
                sort=[{"column": col("금액(원)"), "direction": "desc"}], cursor=following.continuation.next_cursor)
     assert next(row.values[2].value for row in last.rows) is None and not last.continuation.has_more  # blanks last
-    assert page.source_ranges and page.source_ranges[0].range.row_range.start_row == 0
+    assert page.source_ranges and page.source_ranges[0].range.row_range.start_row == 1  # table row 1: below the header row
     with pytest.raises(StoreError) as caught:
         run(world, snapshot, target, operation="rows", limit=3, cursor=page.continuation.next_cursor)
     assert caught.value.code == "CURSOR_INVALID"

@@ -26,7 +26,7 @@ import uuid
 import warnings
 from collections.abc import Callable, Collection, Iterator, Sequence
 from contextlib import AbstractContextManager, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from indexer.search.scope import Scope
 from qdrant_client import QdrantClient, models
@@ -84,16 +84,31 @@ class VectorPoint:
     char_end: int = 0
 
 
+@dataclass(frozen=True)
+class StoredPart:
+    point_id: str
+    input_hash: str
+    start: int
+    end: int
+
+
 @dataclass
 class StoredRepresentation:
     """The points of one representation in a space."""
     part_count: int
     points: dict[int, str]  # part index → point id
     publications: set[str]
+    parts: dict[int, StoredPart] = field(default_factory=dict)
 
     @property
     def complete(self) -> bool:
-        return len(self.points) == self.part_count
+        return set(self.points) == set(range(self.part_count))
+
+    def matches(self, plan: Sequence[tuple[str, int, int]]) -> bool:
+        """All parts of the split plan stored, each with the plan's input hash and range — and nothing else."""
+        return self.part_count == len(plan) and set(self.parts) == set(range(len(plan))) and all(
+            (self.parts[index].input_hash, self.parts[index].start, self.parts[index].end) == expected
+            for index, expected in enumerate(plan))
 
 
 class QdrantVectorIndex:
@@ -140,12 +155,12 @@ class QdrantVectorIndex:
                 self._index_fields(name)
 
     def _index_fields(self, name: str) -> None:
-        for field, schema in (("publication_ids", models.PayloadSchemaType.KEYWORD),
+        for key, schema in (("publication_ids", models.PayloadSchemaType.KEYWORD),
                               ("representation_id", models.PayloadSchemaType.KEYWORD),
                               ("document_id", models.PayloadSchemaType.KEYWORD),
                               ("embedding_input_hash", models.PayloadSchemaType.KEYWORD),
                               ("page_numbers", models.PayloadSchemaType.INTEGER)):
-            self._client.create_payload_index(name, field, schema)
+            self._client.create_payload_index(name, key, schema)
 
     def find_vectors(self, embedding_contract: str, input_hashes: Collection[str]) -> dict[str, list[float]]:
         """Stored vectors of the same input in this space (5.1 reuse by `embedding_input_hash`)."""
@@ -167,8 +182,9 @@ class QdrantVectorIndex:
         found, offset = [], None
         while True:
             points, offset = self._client.scroll(name, scroll_filter=models.Filter(must=[condition]), limit=_BATCH,
-                                                 offset=offset, with_payload=["representation_id", "part_index",
-                                                                              "part_count", "publication_ids"])
+                                                 offset=offset, with_payload=[
+                                                     "representation_id", "part_index", "part_count", "publication_ids",
+                                                     "embedding_input_hash", "char_start", "char_end"])
             found += points
             if offset is None:
                 return found
@@ -188,7 +204,11 @@ class QdrantVectorIndex:
                     payload = point.payload
                     entry = result.setdefault(payload["representation_id"], StoredRepresentation(
                         int(payload.get("part_count", 1)), {}, set(payload.get("publication_ids") or [])))
-                    entry.points[int(payload.get("part_index", 0))] = point.id
+                    index = int(payload.get("part_index", 0))
+                    entry.points[index] = point.id
+                    entry.parts[index] = StoredPart(point.id, payload.get("embedding_input_hash", ""),
+                                                    int(payload.get("char_start", 0)), int(payload.get("char_end", 0)))
+                    entry.part_count = int(payload.get("part_count", 1))
                     entry.publications &= set(payload.get("publication_ids") or [])
         return result
 
@@ -211,9 +231,21 @@ class QdrantVectorIndex:
                 return False
             keys = {*members, *(point.representation_id for point in points)}
             current = self.stored(embedding_contract, keys)
-            new = [point for point in points
-                   if point_id(point.representation_id, point.part_index)
-                   not in current.get(point.representation_id, StoredRepresentation(0, {}, set())).points.values()]
+            # A stored part is kept only when it is the plan's part (same input hash and range); a part of another
+            # split (an interrupted earlier attempt) is overwritten, and parts beyond the plan are deleted.
+            new = []
+            for point in points:
+                stored = current.get(point.representation_id)
+                part = stored.parts.get(point.part_index) if stored else None
+                if part is None or (part.input_hash, part.start, part.end) != (
+                        point.embedding_input_hash, point.char_start, point.char_end) or (
+                        stored.part_count != point.part_count):
+                    new.append(point)
+            counts = {point.representation_id: point.part_count for point in points}
+            extra = [part.point_id for key, count in counts.items() if key in current
+                     for index, part in current[key].parts.items() if index >= count]
+            if extra:
+                self._client.delete(name, models.PointIdsList(points=extra), wait=True)
             for start in range(0, len(new), _BATCH):
                 self._client.upsert(name, [models.PointStruct(
                     id=point_id(point.representation_id, point.part_index), vector=point.vector,

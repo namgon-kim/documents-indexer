@@ -105,9 +105,10 @@ from indexer.security import assessment_value, make_item
 from indexer.store.base import decode_cursor, encode_cursor, utc_now
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
+from indexer.store.model.coordinates import sheet_cell, table_column, table_origin, table_row
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore, SnapshotDocument
-from openpyxl.utils import column_index_from_string, coordinate_to_tuple, get_column_letter
+from openpyxl.utils import get_column_letter
 
 FACT_KINDS = tuple(kind.value for kind in RepresentationKind)
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
@@ -315,7 +316,8 @@ class SearchService:
             return XLSX_RETRIEVAL_TOP_N, XLSX_RERANK_TOP_N
         return DEFAULT_RETRIEVAL_TOP_N, DEFAULT_RERANK_TOP_N
 
-    def _query_vectors(self, space: EmbeddingSpace, request: SearchRequest) -> list[list[float]]:
+    def _query_vectors(self, space: EmbeddingSpace, request: SearchRequest, snapshot: ReadSnapshot
+                       ) -> list[list[float]]:
         """The query's vectors in the space: one, or one per part when the space's model cannot take the query
         whole (split like a representation, `search.embedding`; nothing cut)."""
         from indexer.model_gateway import ModelCall
@@ -323,8 +325,13 @@ class SearchService:
         call = ModelCall(TaskType.EMBEDDING, request.request_context.data_policy)
         decision = self.gateway.pinned(call, space.query_model, space.query_connection_version,
                                        space.embedding_contract)
+        # The run's query split is fixed with its snapshot: limits learned after the capture do not change it; a
+        # length error during the run lowers the run's own limit (recorded per snapshot) and the space's limit for
+        # later snapshots and new split plans.
+        contract = space.embedding_contract
         limit = space_limit(self.gateway.embedding_space(decision).max_input_bytes,
-                            self.publication.space_input_limit(space.embedding_contract))
+                            self.publication.space_input_limit(contract, snapshot.captured_at))
+        limit = space_limit(limit, self.publication.snapshot_input_limit(snapshot.snapshot_id, contract))
         while True:
             parts = [part for part, _, _ in split_text_ranges(request.query, max_bytes=limit)]
             try:  # the query encoder, in the adapter's batches like document inputs
@@ -333,7 +340,8 @@ class SearchService:
                 lower = smaller_limit(parts) if length_error(error) else None
                 if lower is None:
                     raise
-                limit = self.publication.lower_space_input_limit(space.embedding_contract, lower)
+                limit = self.publication.lower_snapshot_input_limit(snapshot.snapshot_id, contract, lower)
+                self.publication.lower_space_input_limit(contract, lower)
 
     def _ranked(self, request: SearchRequest, snapshot: ReadSnapshot, targets: list[Target],
                 scope: Scope, run_id: str | None) -> SearchResponse:
@@ -414,7 +422,7 @@ class SearchService:
                     ids = (self.indexes.lexical.scoped(ready_scope).members()
                            if ready_scope.needs_membership_ids else None)
                     best: dict[str, float] = {}  # each representation once, by its best part and query part
-                    for vector in self._query_vectors(space, request):
+                    for vector in self._query_vectors(space, request, snapshot):
                         for key, score in self.indexes.vectors.search(space.embedding_contract, vector, ready_scope,
                                                                       retrieval_top_n, ids):
                             best[key] = max(score, best.get(key, score))
@@ -843,35 +851,24 @@ def dataset_occurrences(element: Element, dataset, rows: Iterable, conditions: S
     the sheet cell. Generated texts — the column names joined across header rows, the element text — are not
     source content."""
     location = element.source_locations[0]
-    top, left = _range_start(location.a1_range or dataset.source_location.a1_range)
+    origin = table_origin(location.a1_range or dataset.source_location.a1_range)
     extension = _REGISTRY[ElementType.TABLE].extension(element)
     found = [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
-                              cell.col + cell.col_span - 1, a1=_a1(top + cell.row, left + cell.col))
+                              cell.col + cell.col_span - 1,
+                              a1=f"{get_column_letter(origin[1] + cell.col)}{origin[0] + cell.row}")
              for cell in (extension.cells if extension else ()) if cell.is_header
              for _ in _all_spans(cell.value.raw or "", conditions)]
-    letters = {column.ordinal: column.source_column for column in dataset.columns}
+    columns = {column.ordinal: column for column in dataset.columns}
     for row in rows:
-        table_row = row.source_row - top
-        for column, value in sorted(row.values.items()):
+        row_at = table_row(row, origin)
+        for ordinal, value in sorted(row.values.items()):
             raw = value.raw if value.raw is not None else "" if value.value is None else str(value.value)
-            letter = letters.get(column)
-            col = (column_index_from_string(letter) - left) if letter else column
-            a1 = f"{letter}{row.source_row}" if letter else None
-            found += [_cell_occurrence(location, table_row, col, table_row, col, a1=a1)
+            column = columns.get(ordinal)
+            col = table_column(column, origin) if column else ordinal
+            a1 = sheet_cell(row, column) if column else None
+            found += [_cell_occurrence(location, row_at, col, row_at, col, a1=a1)
                       for _ in _all_spans(raw, conditions)]
     return found
-
-
-def _range_start(a1_range: str | None) -> tuple[int, int]:
-    """The (row, column) of the first cell of an A1 range (1-based); (1, 1) without a range."""
-    if not a1_range:
-        return 1, 1
-    row, column = coordinate_to_tuple(a1_range.split(":")[0].replace("$", ""))
-    return row, column
-
-
-def _a1(row: int, column: int) -> str:
-    return f"{get_column_letter(column)}{row}"
 
 
 def _cell_occurrence(location, start_row: int, start_col: int, end_row: int, end_col: int, *,

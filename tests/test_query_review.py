@@ -4,7 +4,8 @@ PostgreSQL stores, through the real XLSX ingestion path:
   `UNIT_MISMATCH`, an unconfirmed unit fails `QUERY_AMBIGUOUS` alone or mixed), and both stores key numbers
   numerically. Unitless columns (identifiers, calendar years: `unit_state = not_applicable`) compare normally.
 - R09: `checked_ranges` records the cells the conditions and the operation read (filter columns over the rows
-  in range, operation columns over the matched rows) and `source_ranges` the cells the result uses."""
+  in range, operation columns over the matched rows) and `source_ranges` the cells the result uses, in table
+  coordinates (row 0 = the table's first sheet row, header included; not the dataset `row_index`)."""
 import io
 import zipfile
 
@@ -177,21 +178,56 @@ def text(value):
 
 
 def test_checked_ranges_name_the_cells_the_conditions_and_the_operation_read(loaded):
+    # The table is A1:G6 with one header row: dataset row_index r is table row r + 1.
     none = run(loaded, operation="count", filters=where("부서", "eq", text("없음")))
     assert none.value.value == 0 and none.source_ranges == []
-    assert _cells(none.checked_ranges) == [((0, 4), (0, 0))]  # the filter column over every row in range
+    assert _cells(none.checked_ranges) == [((1, 5), (0, 0))]  # the filter column over every row in range
     one = run(loaded, operation="sum", column=col("단가(원)"), filters=where("부서", "eq", text("개발")))
     assert one.value.value == 30
-    assert _cells(one.source_ranges) == [((2, 2), (4, 4))]  # not 금액·코드·혼합·연도·번호
-    assert _cells(one.checked_ranges) == [((0, 4), (0, 0)), ((2, 2), (4, 4))]
+    assert _cells(one.source_ranges) == [((3, 3), (4, 4))]  # not 금액·코드·혼합·연도·번호
+    assert _cells(one.checked_ranges) == [((1, 5), (0, 0)), ((3, 3), (4, 4))]
     split = run(loaded, operation="sum", column=col("단가(원)"), filters=where("부서", "ne", text("개발")))
-    assert split.value.value == 120 and _cells(split.source_ranges) == [((0, 1), (4, 4)), ((3, 4), (4, 4))]
+    assert split.value.value == 120 and _cells(split.source_ranges) == [((1, 2), (4, 4)), ((4, 5), (4, 4))]
     grouped = run(loaded, operation="sum", column=col("단가(원)"), group_by=col("부서"))
-    assert _cells(grouped.source_ranges) == _cells(grouped.checked_ranges) == [((0, 4), (0, 0)), ((0, 4), (4, 4))]
+    assert _cells(grouped.source_ranges) == _cells(grouped.checked_ranges) == [((1, 5), (0, 0)), ((1, 5), (4, 4))]
     everything = run(loaded, operation="count")  # no cell is read: the rows in range are the input
-    assert _cells(everything.source_ranges) == _cells(everything.checked_ranges) == [((0, 4), None)]
+    assert _cells(everything.source_ranges) == _cells(everything.checked_ranges) == [((1, 5), None)]
     page = run(loaded, operation="rows", sort=[{"column": col("번호"), "direction": "desc"}],
                filters=where("부서", "eq", text("지원")), limit=1)
     assert [row.row_index for row in page.rows] == [4]
-    assert _cells(page.source_ranges) == [((4, 4), None)]  # the returned row, every column projected
-    assert _cells(page.checked_ranges) == [((0, 4), (0, 0)), ((4, 4), (1, 5)), ((3, 4), (6, 6))]  # cells read once
+    assert _cells(page.source_ranges) == [((5, 5), None)]  # the returned row, every column projected
+    assert _cells(page.checked_ranges) == [((1, 5), (0, 0)), ((5, 5), (1, 5)), ((4, 5), (6, 6))]  # cells read once
+
+
+def offset_xlsx() -> bytes:
+    """A table at C3:E9 (header row 3, data rows 4–8, a declared totals row 9) with sheet row 6 hidden."""
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "위치"
+    for index, row in enumerate([["이름", "금액(원)", "번호"], ["가", 10, 1], ["나", 20, 2], ["다", 30, 3],
+                                 ["라", 40, 4], ["마", 50, 5], ["합계", 150, None]]):
+        for column, value in enumerate(row):
+            sheet.cell(row=3 + index, column=3 + column, value=value)
+    sheet.row_dimensions[6].hidden = True
+    sheet.add_table(Table(displayName="Offset", ref="C3:E9", totalsRowCount=1))
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def test_ranges_are_table_coordinates_not_dataset_rows(world):
+    document_id = world.upload(offset_xlsx(), name="offset.xlsx").document_id
+    world.run()
+    tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
+    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"]
+    assert table.source_locations[0].a1_range == "C3:E9"
+    loaded = (world, element_ref(table), world.ingestion.search.capture_snapshot(context()))
+    # data rows 4, 5, 7, 8 are table rows 1, 2, 4, 5 (row 6 hidden, row 9 a confirmed total); C–E are columns 0–2
+    result = run(loaded, operation="sum", column=col("금액(원)"), include_hidden_rows=False,
+                 filters=where("이름", "ne", text("나")))
+    assert result.value.value == 100
+    assert _cells(result.source_ranges) == [((1, 1), (1, 1)), ((4, 5), (1, 1))]
+    assert _cells(result.checked_ranges) == [((1, 2), (0, 0)), ((4, 5), (0, 0)), ((1, 1), (1, 1)),
+                                             ((4, 5), (1, 1))]
+    page = run(loaded, operation="rows", sort=[{"column": col("번호"), "direction": "desc"}], limit=1)
+    assert [row.source_row for row in page.rows] == [8] and _cells(page.source_ranges) == [((5, 5), None)]
