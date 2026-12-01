@@ -1,10 +1,10 @@
-"""`DatasetStore.execute` review findings (contract 6.5, 1.2 `CheckedRange`) on memory and PostgreSQL stores,
-through the real XLSX ingestion path:
+"""`DatasetStore.execute` review findings (contract 6.5, 1.2 `CheckedRange`, 2.5.2 `CellRange`) on memory and
+PostgreSQL stores, through the real XLSX ingestion path:
 - R07: numeric filters, groups, distributions and sorts compare values only on one unit basis (mixed units fail
-  `UNIT_MISMATCH`, an unconfirmed unit mixed with another fails `QUERY_AMBIGUOUS`, a uniformly unconfirmed
-  column is compared with the `unconfirmed_unit` warning), and both stores key numbers numerically.
-- R09: `checked_ranges` records the rows the conditions and the operation read, apart from the matched rows in
-  `source_ranges`."""
+  `UNIT_MISMATCH`, an unconfirmed unit fails `QUERY_AMBIGUOUS` alone or mixed), and both stores key numbers
+  numerically. Unitless columns (identifiers, calendar years: `unit_state = not_applicable`) compare normally.
+- R09: `checked_ranges` records the cells the conditions and the operation read (filter columns over the rows
+  in range, operation columns over the matched rows) and `source_ranges` the cells the result uses."""
 import io
 import zipfile
 
@@ -22,14 +22,15 @@ from tests.support.search import search_world
 world = implementations(memory=lambda request: search_world(request, "memory"),
                         postgres=lambda request: search_world(request, "postgres"))
 
-# 금액(원): row 1 is a percent cell (100 %), the others are 원. 코드: no header unit (unconfirmed); row 1 is
-# stored as `1.0` (same number as row 0's `1`). 혼합: an unconfirmed 100 and a percent 100. 단가(원): all 원.
-ROWS = [["부서", "금액(원)", "코드", "혼합", "단가(원)"],
-        ["영업", 100, 1, 100, 10],
-        ["영업", 100, 1, 100, 20],
-        ["개발", 300, 2.5, 7, 30],
-        ["지원", 50, 3, 8, 40],
-        ["지원", 70, 4, 9, 50]]
+# 금액(원): row 1 is a percent cell (100 %), the others are 원. 코드: no header unit and a non-integral value
+# (unconfirmed). 혼합: an unconfirmed 100 and a percent 100. 단가(원): all 원. 연도: calendar years and 번호:
+# integral identifiers (unitless); 번호 row 1 is stored as `1.0` (same number as row 0's `1`).
+ROWS = [["부서", "금액(원)", "코드", "혼합", "단가(원)", "연도", "번호"],
+        ["영업", 100, 1, 100, 10, 2024, 1],
+        ["영업", 100, 1, 100, 20, 2024, 1],
+        ["개발", 300, 2.5, 7, 30, 2025, 2],
+        ["지원", 50, 3, 8, 40, 2025, 3],
+        ["지원", 70, 4, 9, 50, 2026, 4]]
 
 
 def xlsx_bytes() -> bytes:
@@ -40,7 +41,7 @@ def xlsx_bytes() -> bytes:
         sheet.append(row)
     sheet["B3"].number_format = "0%"
     sheet["D3"].number_format = "0%"
-    sheet.add_table(Table(displayName="Review", ref="A1:E6"))
+    sheet.add_table(Table(displayName="Review", ref="A1:G6"))
     buffer = io.BytesIO()
     book.save(buffer)
     source, patched = zipfile.ZipFile(buffer), io.BytesIO()
@@ -48,7 +49,7 @@ def xlsx_bytes() -> bytes:
         for info in source.infolist():
             data = source.read(info.filename)
             if info.filename == "xl/worksheets/sheet1.xml":
-                data = data.replace(b'r="C3" t="n"><v>1</v>', b'r="C3" t="n"><v>1.0</v>')
+                data = data.replace(b'r="G3" t="n"><v>1</v>', b'r="G3" t="n"><v>1.0</v>')
             target.writestr(info, data)
     return patched.getvalue()
 
@@ -61,7 +62,7 @@ def loaded(world):
     [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"]
     rows = world.stores.datasets.list_rows(table.extension.data["dataset_id"])
     assert (rows[1].values[1].unit, rows[1].values[2].value, rows[0].values[2].unit_state) == ("%", 1, "unconfirmed")
-    assert str(rows[1].values[2].value) == "1.0" and str(rows[0].values[2].value) == "1"
+    assert str(rows[1].values[6].value) == "1.0" and str(rows[0].values[6].value) == "1"
     return world, element_ref(table), world.ingestion.search.capture_snapshot(context())
 
 
@@ -92,6 +93,20 @@ def where(name, operator, value):
 # --- R07 --------------------------------------------------------------------------------------------------------
 
 
+def test_loader_marks_integral_identifier_and_year_columns_unitless(loaded):
+    world, target, _ = loaded
+    dataset_id = world.stores.models.get_element(target.document_id, target.generation, target.element_id) \
+        .extension.data["dataset_id"]
+    columns = {column.name: column for column in world.stores.datasets.get_dataset(dataset_id).dataset.columns}
+    assert (columns["번호"].is_identifier, columns["연도"].is_identifier, columns["코드"].is_identifier) == (
+        True, False, False)  # 코드 holds 2.5: not an integral identifier, its unit stays unconfirmed
+    rows = world.stores.datasets.list_rows(dataset_id)
+    assert {row.values[5].unit_state for row in rows} == {row.values[6].unit_state for row in rows} == {
+        "not_applicable"}
+    assert {row.values[2].unit_state for row in rows} == {row.values[3].unit_state for row in rows} - {
+        "confirmed"} == {"unconfirmed"}
+
+
 def test_numeric_filters_compare_on_one_unit_basis(loaded):
     fails(loaded, "UNIT_MISMATCH", operation="count", filters=where("금액(원)", "eq", number(100)))  # 원 and %
     fails(loaded, "QUERY_AMBIGUOUS", operation="count", filters=where("혼합", "eq", number(100)))  # ? and %
@@ -99,58 +114,84 @@ def test_numeric_filters_compare_on_one_unit_basis(loaded):
           filters=where("단가(원)", "gte", number(20, unit="%", unit_state="confirmed")))
     fails(loaded, "QUERY_AMBIGUOUS", operation="count",
           filters=where("코드", "gte", number(2, unit="원", unit_state="confirmed")))
+    fails(loaded, "UNIT_MISMATCH", operation="count",
+          filters=where("연도", "gte", number(2025, unit="원", unit_state="confirmed")))
     same = run(loaded, operation="count", filters=where("단가(원)", "gte", number(20, unit="원",
                                                                                 unit_state="confirmed")))
     plain = run(loaded, operation="count", filters=where("단가(원)", "gte", number(20)))
     assert same.value.value == plain.value.value == 4 and not plain.warnings
-    unknown = run(loaded, operation="count", filters=where("코드", "eq", number(1)))
-    assert unknown.value.value == 2 and unknown.warnings == ["unconfirmed_unit"]
+    fails(loaded, "QUERY_AMBIGUOUS", operation="count", filters=where("코드", "eq", number(1)))  # unknown unit
+    years = run(loaded, operation="count", filters=where("연도", "gte", number(2025)))
+    assert years.value.value == 3 and not years.warnings
+    kept = run(loaded, operation="count", filters=[{"column": col("코드"), "operator": "not_blank",
+                                                    "blanks": "exclude"}])
+    assert kept.value.value == 5  # blankness does not depend on the unit
     text = run(loaded, operation="count", filters=where("금액(원)", "eq", {"raw": "x", "value": "x",
                                                                           "value_type": "text"}))
     assert text.value.value == 0  # a text operand does not compare numbers: no unit dependency
 
 
 def test_groups_distributions_and_sorts_need_one_unit_basis(loaded):
-    fails(loaded, "UNIT_MISMATCH", operation="count", group_by=col("금액(원)"))
-    fails(loaded, "QUERY_AMBIGUOUS", operation="count", group_by=col("혼합"))
-    fails(loaded, "UNIT_MISMATCH", operation="distribution", column=col("금액(원)"))
-    fails(loaded, "QUERY_AMBIGUOUS", operation="distribution", column=col("혼합"))
-    fails(loaded, "UNIT_MISMATCH", operation="rows", sort=[{"column": col("금액(원)"), "direction": "asc"}])
-    fails(loaded, "QUERY_AMBIGUOUS", operation="rows", sort=[{"column": col("혼합"), "direction": "desc"}])
+    for name, code in (("금액(원)", "UNIT_MISMATCH"), ("혼합", "QUERY_AMBIGUOUS"), ("코드", "QUERY_AMBIGUOUS")):
+        fails(loaded, code, operation="count", group_by=col(name))
+        fails(loaded, code, operation="distribution", column=col(name))
+        fails(loaded, code, operation="rows", sort=[{"column": col(name), "direction": "desc"}])
     narrowed = run(loaded, operation="count", group_by=col("금액(원)"), filters=where("부서", "ne", {
         "raw": "영업", "value": "영업", "value_type": "text"}))  # only 원 values remain in the groups
     assert {group.key.value: group.row_count for group in narrowed.groups} == {300: 1, 50: 1, 70: 1}
     assert not narrowed.warnings
+    years = run(loaded, operation="sum", column=col("단가(원)"), group_by=col("연도"))
+    assert {group.key.value: group.value.value for group in years.groups} == {2024: 30, 2025: 70, 2026: 50}
+    assert not years.warnings and years.unit.unit == "원"
 
 
 def test_numbers_group_and_sort_numerically_on_both_stores(loaded):
-    groups = run(loaded, operation="count", group_by=col("코드"))
-    assert sorted((group.key.value, group.row_count) for group in groups.groups) == [
-        (1, 2), (2.5, 1), (3, 1), (4, 1)]
-    assert groups.warnings == ["unconfirmed_unit"]
-    buckets = run(loaded, operation="distribution", column=col("코드"))
+    groups = run(loaded, operation="count", group_by=col("번호"))
+    assert sorted((group.key.value, group.row_count) for group in groups.groups) == [(1, 2), (2, 1), (3, 1), (4, 1)]
+    buckets = run(loaded, operation="distribution", column=col("번호"))
     assert sorted((bucket.value.value, bucket.count) for bucket in buckets.buckets) == [
-        (1, 2), (2.5, 1), (3, 1), (4, 1)]
+        (1, 2), (2, 1), (3, 1), (4, 1)]
+    assert not groups.warnings and not buckets.warnings
     for direction, expected in (("asc", [0, 1, 2, 3, 4]), ("desc", [4, 3, 2, 0, 1])):
-        page = run(loaded, operation="rows", sort=[{"column": col("코드"), "direction": direction}])
-        assert [row.row_index for row in page.rows] == expected  # 1 and 1.0 tie: row order
-        assert page.warnings == ["unconfirmed_unit"]
+        page = run(loaded, operation="rows", sort=[{"column": col("번호"), "direction": direction}])
+        assert [row.row_index for row in page.rows] == expected and not page.warnings  # 1 and 1.0 tie: row order
 
 
 # --- R09 --------------------------------------------------------------------------------------------------------
 
 
-def _span(ranges):
-    return [(item.range.row_range.start_row, item.range.row_range.end_row) for item in ranges]
+def _cells(ranges):
+    """(rows, columns) per range; a `row_range` (every column of the rows) has columns None."""
+    found = []
+    for item in ranges:
+        if item.range.kind == "row_range":
+            found.append(((item.range.row_range.start_row, item.range.row_range.end_row), None))
+        else:
+            cells = item.range.cell_range
+            found.append(((cells.start_row, cells.end_row), (cells.start_col, cells.end_col)))
+    return sorted(found, key=lambda pair: (pair[1] or (-1, -1), pair[0]))
 
 
-def test_checked_ranges_cover_every_row_the_conditions_read(loaded):
-    none = run(loaded, operation="count", filters=where("부서", "eq", {"raw": "없음", "value": "없음",
-                                                                     "value_type": "text"}))
-    assert none.value.value == 0 and none.source_ranges == [] and _span(none.checked_ranges) == [(0, 4)]
-    one = run(loaded, operation="sum", column=col("단가(원)"), filters=where("부서", "eq", {
-        "raw": "개발", "value": "개발", "value_type": "text"}))
+def text(value):
+    return {"raw": value, "value": value, "value_type": "text"}
+
+
+def test_checked_ranges_name_the_cells_the_conditions_and_the_operation_read(loaded):
+    none = run(loaded, operation="count", filters=where("부서", "eq", text("없음")))
+    assert none.value.value == 0 and none.source_ranges == []
+    assert _cells(none.checked_ranges) == [((0, 4), (0, 0))]  # the filter column over every row in range
+    one = run(loaded, operation="sum", column=col("단가(원)"), filters=where("부서", "eq", text("개발")))
     assert one.value.value == 30
-    assert _span(one.source_ranges) == [(2, 2)] and _span(one.checked_ranges) == [(0, 4)]
-    everything = run(loaded, operation="count")
-    assert _span(everything.source_ranges) == _span(everything.checked_ranges) == [(0, 4)]
+    assert _cells(one.source_ranges) == [((2, 2), (4, 4))]  # not 금액·코드·혼합·연도·번호
+    assert _cells(one.checked_ranges) == [((0, 4), (0, 0)), ((2, 2), (4, 4))]
+    split = run(loaded, operation="sum", column=col("단가(원)"), filters=where("부서", "ne", text("개발")))
+    assert split.value.value == 120 and _cells(split.source_ranges) == [((0, 1), (4, 4)), ((3, 4), (4, 4))]
+    grouped = run(loaded, operation="sum", column=col("단가(원)"), group_by=col("부서"))
+    assert _cells(grouped.source_ranges) == _cells(grouped.checked_ranges) == [((0, 4), (0, 0)), ((0, 4), (4, 4))]
+    everything = run(loaded, operation="count")  # no cell is read: the rows in range are the input
+    assert _cells(everything.source_ranges) == _cells(everything.checked_ranges) == [((0, 4), None)]
+    page = run(loaded, operation="rows", sort=[{"column": col("번호"), "direction": "desc"}],
+               filters=where("부서", "eq", text("지원")), limit=1)
+    assert [row.row_index for row in page.rows] == [4]
+    assert _cells(page.source_ranges) == [((4, 4), None)]  # the returned row, every column projected
+    assert _cells(page.checked_ranges) == [((0, 4), (0, 0)), ((4, 4), (1, 5)), ((3, 4), (6, 6))]  # cells read once

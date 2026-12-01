@@ -229,6 +229,16 @@ class PublicationStore(Protocol):
     def embedding_records(self, embedding_contract: str, representation_ids: Collection[RepresentationId]
                           ) -> dict[RepresentationId, EmbeddingRecord]: ...
 
+    def space_input_limit(self, embedding_contract: str) -> int | None:
+        """The input limit learned for the space from its provider's length error (None: none learned)."""
+
+    def lower_space_input_limit(self, embedding_contract: str, max_input_bytes: int) -> int:
+        """Record a learned limit; a stored lower limit stays. Returns the limit in force."""
+
+    def writable(self, publication_id: PublicationId, fence: JobFence | None = None) -> bool:
+        """Whether index entries may still be written for the publication: its document is not deleted, it is
+        not released (`aborted`, `retired`) and, with `fence`, the writing job still holds its lease."""
+
     def list_memberships(self, publication_id: PublicationId) -> list[RepresentationMembership]: ...
 
     def memberships_of(self, pairs: Collection[tuple[PublicationId, RepresentationId]]

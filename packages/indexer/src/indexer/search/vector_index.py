@@ -120,15 +120,21 @@ class QdrantVectorIndex:
         return [item.name for item in self._client.get_collections().collections if item.name.startswith(self._prefix)]
 
     def ensure_space(self, embedding_contract: str, dimension: int) -> None:
+        """Create the space's collection once, under the membership lock (workers of other processes too). A
+        collection another writer created meanwhile is reused after checking its dimension; its payload indexes
+        are (re)declared, which is idempotent."""
         name = self.collection(embedding_contract)
-        with self._lock:
-            if self._client.collection_exists(name):
-                size = self._client.get_collection(name).config.params.vectors.size
-                if size != dimension:
-                    raise ValueError("the embedding space's dimension changed")
-                return
-            self._client.create_collection(name, vectors_config=models.VectorParams(
-                size=dimension, distance=models.Distance.COSINE))
+        with self._changing(name):
+            if not self._client.collection_exists(name):
+                try:
+                    self._client.create_collection(name, vectors_config=models.VectorParams(
+                        size=dimension, distance=models.Distance.COSINE))
+                except Exception:
+                    if not self._client.collection_exists(name):
+                        raise  # a real failure, not a concurrent creation
+            size = self._client.get_collection(name).config.params.vectors.size
+            if size != dimension:
+                raise ValueError("the embedding space's dimension changed")
             with warnings.catch_warnings():  # local mode ignores payload indexes
                 warnings.simplefilter("ignore", UserWarning)
                 self._index_fields(name)
@@ -303,7 +309,9 @@ class QdrantVectorIndex:
                         key="representation_id", match=models.MatchAny(any=ids[start:start + _BATCH]))])), wait=True)
 
     def remove_document(self, document_id: str) -> None:
-        with self._lock:
-            for name in self._collections():
+        """Delete the document's points under each space's membership lock: a late write that passed its check
+        finishes first and is deleted here; one that checks after sees the deletion (`accepts`)."""
+        for name in self._collections():
+            with self._changing(name):
                 self._client.delete(name, models.FilterSelector(filter=models.Filter(must=[models.FieldCondition(
                     key="document_id", match=models.MatchValue(value=document_id))])), wait=True)

@@ -23,6 +23,12 @@ CREATE TABLE {model}.embedding_records (
     PRIMARY KEY (representation_id, embedding_contract)
 );
 CREATE INDEX embedding_records_input ON {model}.embedding_records (embedding_contract, embedding_input_hash);
+-- The input limit a space's provider showed by a length error (learned, only lowered): every later split in the
+-- space uses it, so a retried or later indexing makes the same parts.
+CREATE TABLE {model}.space_input_limits (
+    embedding_contract text PRIMARY KEY,
+    max_input_bytes integer NOT NULL CHECK (max_input_bytes > 0)
+);
 
 -- 5.1 memberships: the representations of one publication with the generation's attributes.
 CREATE TABLE {publication}.memberships (

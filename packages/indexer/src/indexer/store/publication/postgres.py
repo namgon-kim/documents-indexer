@@ -33,7 +33,7 @@ from indexer.contract.publication import (
 from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
 from indexer.store.base import Clock, ensure_not_deleted, new_uuid7, same_or_conflict, utc_now
 from indexer.store.db import Database, jsonb
-from indexer.store.errors import store_error
+from indexer.store.errors import StoreError, store_error
 from indexer.store.jobs.interface import JobFence
 from indexer.store.jobs.postgres import verify_fence
 from indexer.store.publication.interface import (
@@ -173,6 +173,34 @@ class PostgresPublicationStore:
                         WHERE representation_id = %s AND embedding_contract = %s""",
                                           (record.representation_id, record.embedding_contract))
                     same_or_conflict(EmbeddingRecord.model_validate(stored["record"]), record, "embedding record")
+
+    def space_input_limit(self, embedding_contract: str) -> int | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, "SELECT max_input_bytes FROM {model}.space_input_limits WHERE embedding_contract = %s",
+                               (embedding_contract,))
+            return row["max_input_bytes"] if row else None
+
+    def lower_space_input_limit(self, embedding_contract: str, max_input_bytes: int) -> int:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, """INSERT INTO {model}.space_input_limits (embedding_contract, max_input_bytes)
+                VALUES (%s, %s) ON CONFLICT (embedding_contract) DO UPDATE
+                SET max_input_bytes = least({model}.space_input_limits.max_input_bytes, EXCLUDED.max_input_bytes)
+                RETURNING max_input_bytes""", (embedding_contract, max_input_bytes))
+            return row["max_input_bytes"]
+
+    def writable(self, publication_id: PublicationId, fence: JobFence | None = None) -> bool:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, """SELECT m.status, d.deleted_at FROM {publication}.manifests m
+                JOIN {documents}.documents d ON d.document_id = m.document_id WHERE m.publication_id = %s""",
+                               (publication_id,))
+            if row is None or row["deleted_at"] is not None or row["status"] in ("aborted", "retired"):
+                return False
+            if fence is not None:
+                try:
+                    verify_fence(self._db, conn, fence, self._clock())
+                except StoreError:
+                    return False
+            return True
 
     def embedding_records(self, embedding_contract: str, representation_ids: Collection[RepresentationId]
                           ) -> dict[RepresentationId, EmbeddingRecord]:

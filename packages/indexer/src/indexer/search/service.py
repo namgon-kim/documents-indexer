@@ -86,6 +86,7 @@ from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES
 from indexer.embedding_input import split_text_ranges
+from indexer.search.embedding import length_error, smaller_limit, space_limit
 from indexer.search.fusion import (
     DEFAULT_RERANK_TOP_N,
     DEFAULT_RETRIEVAL_TOP_N,
@@ -95,8 +96,6 @@ from indexer.search.fusion import (
 )
 from indexer.search.indexing import SearchIndexes
 from indexer.search.lexical_rules import (
-    IDENTIFIER,
-    canonical_identifier,
     identifiers,
     lexical_search,
     prioritize_identifiers,
@@ -108,6 +107,7 @@ from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore, SnapshotDocument
+from openpyxl.utils import column_index_from_string, coordinate_to_tuple, get_column_letter
 
 FACT_KINDS = tuple(kind.value for kind in RepresentationKind)
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
@@ -178,10 +178,12 @@ class SearchService:
             if model_ids:
                 raise SearchError(error.error) from error
             return []  # no default embedding model: the snapshot uses the lexical channel only
+        # Every selected model stays in the snapshot (the request may name any of them, 5.3); models sharing an
+        # `embedding_contract` are searched once (`_ranked`).
         spaces: dict[str, EmbeddingSpace] = {}
         for decision in decisions:
             info = self.gateway.embedding_space(decision)
-            spaces.setdefault(info.embedding_contract, EmbeddingSpace(
+            spaces.setdefault(info.embedding_model_id, EmbeddingSpace(
                 embedding_model_id=info.embedding_model_id, embedding_contract=info.embedding_contract,
                 query_model=info.model, query_connection_version=info.connection_version))
         return list(spaces.values())
@@ -321,9 +323,17 @@ class SearchService:
         call = ModelCall(TaskType.EMBEDDING, request.request_context.data_policy)
         decision = self.gateway.pinned(call, space.query_model, space.query_connection_version,
                                        space.embedding_contract)
-        limit = self.gateway.embedding_space(decision).max_input_bytes
-        parts = [part for part, _, _ in split_text_ranges(request.query, max_bytes=limit)]
-        return self.gateway.run(decision, call, lambda adapter: adapter.embed(parts, query=True)).value
+        limit = space_limit(self.gateway.embedding_space(decision).max_input_bytes,
+                            self.publication.space_input_limit(space.embedding_contract))
+        while True:
+            parts = [part for part, _, _ in split_text_ranges(request.query, max_bytes=limit)]
+            try:  # the query encoder, in the adapter's batches like document inputs
+                return self.gateway.embed_texts(decision, call, parts, query=True).value
+            except Exception as error:
+                lower = smaller_limit(parts) if length_error(error) else None
+                if lower is None:
+                    raise
+                limit = self.publication.lower_space_input_limit(space.embedding_contract, lower)
 
     def _ranked(self, request: SearchRequest, snapshot: ReadSnapshot, targets: list[Target],
                 scope: Scope, run_id: str | None) -> SearchResponse:
@@ -435,17 +445,28 @@ class SearchService:
                 continue
             ref = member.element_refs[0]
             handle = (ref.document_id, ref.generation, ref.element_id)
-            entry = candidates.setdefault(handle, {"ref": ref, "key": key, "score": score, "channels": set()})
+            entry = candidates.setdefault(handle, {"ref": ref, "key": key, "score": score, "channels": set(),
+                                                   "keys": []})
             entry["channels"].update(matched[key])
-        ordered = prioritize_identifiers(list(candidates), lambda handle: texts[candidates[handle]["key"]],
-                                         identifiers(request.query))[:retrieval_top_n]
+            entry["keys"].append(key)
+        # An element holds the query's identifiers when any of its representations does (not only the best one).
+        wanted = identifiers(request.query)
+        ordered = prioritize_identifiers(
+            list(candidates), lambda handle: "\n".join(texts[key] for key in candidates[handle]["keys"]),
+            wanted)[:retrieval_top_n]
         elements = {handle: self.models.get_element(*handle) for handle in ordered}
         ordered = [handle for handle in ordered if elements[handle] is not None]
         retrieved = len(ordered)
         reranked_count, rerank_error = None, None
         if request.rerank and ordered:
-            ordered, reranked_count, rerank_error = self._rerank(request, ordered, elements, candidates,
-                                                                 rerank_top_n, run_id)
+            protected = [handle for handle in ordered
+                         if _holds(wanted, [texts[key] for key in candidates[handle]["keys"]])]
+            ordered, reranked_count, rerank_error, allowed = self._rerank(request, ordered, elements, candidates,
+                                                                          rerank_top_n, run_id)
+            # Identifier protection survives reranking: candidates holding the query's identifiers that passed
+            # the checks stay first, whatever the reranker ranked or cut.
+            first = [handle for handle in protected if handle in allowed]
+            ordered = first + [handle for handle in ordered if handle not in first]
         # The reranking size limits the result only when reranking actually ran (5.5).
         result_limit = min(request.limit, rerank_top_n if reranked_count is not None else retrieval_top_n)
         hits = []
@@ -466,7 +487,7 @@ class SearchService:
             **({"rerank_error": rerank_error} if rerank_error else {}))
 
     def _rerank(self, request: SearchRequest, ordered: list[tuple], elements: dict, candidates: dict,
-                rerank_top_n: int, run_id: str | None) -> tuple[list[tuple], int | None, Error | None]:
+                rerank_top_n: int, run_id: str | None) -> tuple[list[tuple], int | None, Error | None, set]:
         """Pre-provision check (3.13, F-10) of every candidate, then the reranking model (1.10).
 
         The model receives exactly the content that was checked: the element's own content (`rerank_text`, the
@@ -474,7 +495,7 @@ class SearchService:
         elements. Skipped (no run to assess under, no fitting model) or failed reranking keeps the checked
         candidates in their search order with `reranked_count = null`; a failure is returned as its error."""
         if self.security is None or run_id is None:
-            return ordered, None, None
+            return ordered, None, None, set(ordered)
         context = request.request_context
         withheld = set()
         by_document: dict[str, list[tuple]] = {}
@@ -487,9 +508,12 @@ class SearchService:
             for handle, status in zip(handles, check.statuses, strict=True):
                 if status != "provisionable":
                     withheld.add(handle)
-        allowed = [handle for handle in ordered if handle not in withheld]
+        # The checks ran document by document: access may have changed meanwhile. Right before the model call,
+        # every input document is judged again with current values (4.9; the gateway's transfer policy does not
+        # replace it); a document no longer allowed gives nothing to the model or the result.
+        allowed = [handle for handle in ordered if handle not in withheld and self._still_allowed(request, handle[0])]
         if not allowed:
-            return [], None, None
+            return [], None, None, set()
         from indexer.model_gateway import ModelCall, ModelError
 
         call = ModelCall(TaskType.RERANKING, context.data_policy,
@@ -499,7 +523,7 @@ class SearchService:
         except ModelError:
             decision = None
         if decision is None:
-            return allowed, None, None  # no reranking model fits the combined policy: skipped (5.5)
+            return allowed, None, None, set(allowed)  # no reranking model fits the combined policy: skipped (5.5)
         take = min(rerank_top_n, len(allowed))
         documents = [rerank_text(elements[handle]) for handle in allowed]
         try:
@@ -512,10 +536,19 @@ class SearchService:
                 chosen.append(allowed[index])
                 candidates[allowed[index]]["rerank_score"] = score
         except Exception as error:  # noqa: BLE001 - the search results stay; the failure is reported (5.5)
-            return allowed, None, _error_of(error, "the reranking model failed")
+            return allowed, None, _error_of(error, "the reranking model failed"), set(allowed)
         for handle in chosen:
             candidates[handle]["score"] = candidates[handle].pop("rerank_score")
-        return chosen, len(chosen), None
+        return chosen, len(chosen), None, set(allowed)
+
+    def _still_allowed(self, request: SearchRequest, document_id: str) -> bool:
+        """The pre-filter of `_targets` on current values for one document (deletion, scope, approval, owner,
+        parent; the requested scope on the snapshot's values is unchanged and not re-read)."""
+        facts = self._facts(document_id)
+        if facts is None:
+            return False
+        access_filter = build_access_filter(request.request_context, AccessFilterRequested(), ())
+        return filter_allows(access_filter, facts, self._parent(facts), facts.document)
 
     # --- exact match ---------------------------------------------------------------------------------------------
 
@@ -641,6 +674,10 @@ class SearchService:
         return gaps
 
 
+def _holds(wanted: Sequence[str], texts: Sequence[str]) -> bool:
+    return bool(wanted) and bool(set(wanted) & {found for text in texts for found in identifiers(text)})
+
+
 def _ranges(targets: Sequence[Target]) -> list[SourceRange]:
     return [SourceRange(document_id=target.document_id) for target in targets]
 
@@ -733,10 +770,15 @@ def _spans(text: str, value: str, condition: ExactMatchCondition) -> list[tuple[
         return []
     found: list[tuple[int, int]] = []
     if condition.match == "exact" and condition.target == "identifier":
-        target = canonical_identifier(value)
-        for match in IDENTIFIER.finditer(norm):
-            if canonical_identifier(match.group()) == target:
-                found.append((match.start(), match.end()))
+        # An explicitly given identifier of any shape (ABC-123, ABC123, 20260001, …), compared only under the
+        # requested normalization, as a whole token: not inside a longer identifier (letters, digits, or a
+        # connector followed by more of them). The ranking's identifier guess (`lexical_rules`) is not used.
+        position = norm.find(wanted)
+        while position >= 0:
+            end = position + len(wanted)
+            if _token_edge(norm, position - 1, -1) and _token_edge(norm, end, 1):
+                found.append((position, end))
+            position = norm.find(wanted, position + 1)
     elif condition.match == "exact":
         stripped = norm.strip()
         if stripped == wanted:
@@ -755,6 +797,20 @@ def _spans(text: str, value: str, condition: ExactMatchCondition) -> list[tuple[
     return [(origin[start][0], origin[end - 1][1]) for start, end in found]
 
 
+_CONNECTORS = frozenset("-._/")
+
+
+def _token_edge(text: str, index: int, step: int) -> bool:
+    """Whether `text[index]` (the character just outside a match, looking away by `step`) ends the token."""
+    if index < 0 or index >= len(text):
+        return True
+    char = text[index]
+    if char.isalnum():
+        return False
+    beyond = index + step
+    return not (char in _CONNECTORS and 0 <= beyond < len(text) and text[beyond].isalnum())
+
+
 def _all_spans(text: str, conditions: Sequence[ExactMatchCondition]) -> list[tuple[int, int]]:
     """Distinct source spans matching any value of any condition (not `expansion_values`, 5.3): one place in
     the source is one occurrence however many values or conditions match it."""
@@ -769,8 +825,8 @@ def occurrences_in(element: Element, conditions: Sequence[ExactMatchCondition]) 
     """Occurrences in each cell of a grid table, otherwise in the element text — a table's serialized text is
     never counted besides its cells."""
     location = element.source_locations[0]
-    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
-    if extension is not None and extension.cells:
+    extension = _grid(element)
+    if extension is not None:
         return [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
                                  cell.col + cell.col_span - 1)
                 for cell in extension.cells for _ in _all_spans(cell.value.raw or "", conditions)]
@@ -781,32 +837,62 @@ def occurrences_in(element: Element, conditions: Sequence[ExactMatchCondition]) 
 
 def dataset_occurrences(element: Element, dataset, rows: Iterable, conditions: Sequence[ExactMatchCondition]
                         ) -> list[Occurrence]:
-    """Occurrences in a dataset table: the column labels (table row `header_row_count - 1`) and every row value
-    (table row `header_row_count + row_index`), in table coordinates; the element text (a generated column
-    summary) is not source content."""
+    """Occurrences in a dataset table, on its source cells only: the header cells the element keeps (contract
+    2.5: `cells` of a dataset table hold the header) and every row value at its source row. Positions are table
+    coordinates (`CellRange`, row 0 = the table's first sheet row) and each occurrence's `source_location` names
+    the sheet cell. Generated texts — the column names joined across header rows, the element text — are not
+    source content."""
     location = element.source_locations[0]
-    header = max(dataset.header_row_count - 1, 0)
-    found = [_cell_occurrence(location, header, column.ordinal, header, column.ordinal)
-             for column in dataset.columns for _ in _all_spans(column.name, conditions)]
+    top, left = _range_start(location.a1_range or dataset.source_location.a1_range)
+    extension = _REGISTRY[ElementType.TABLE].extension(element)
+    found = [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
+                              cell.col + cell.col_span - 1, a1=_a1(top + cell.row, left + cell.col))
+             for cell in (extension.cells if extension else ()) if cell.is_header
+             for _ in _all_spans(cell.value.raw or "", conditions)]
+    letters = {column.ordinal: column.source_column for column in dataset.columns}
     for row in rows:
-        table_row = dataset.header_row_count + row.row_index
+        table_row = row.source_row - top
         for column, value in sorted(row.values.items()):
             raw = value.raw if value.raw is not None else "" if value.value is None else str(value.value)
-            found += [_cell_occurrence(location, table_row, column, table_row, column)
+            letter = letters.get(column)
+            col = (column_index_from_string(letter) - left) if letter else column
+            a1 = f"{letter}{row.source_row}" if letter else None
+            found += [_cell_occurrence(location, table_row, col, table_row, col, a1=a1)
                       for _ in _all_spans(raw, conditions)]
     return found
 
 
-def _cell_occurrence(location, start_row: int, start_col: int, end_row: int, end_col: int) -> Occurrence:
+def _range_start(a1_range: str | None) -> tuple[int, int]:
+    """The (row, column) of the first cell of an A1 range (1-based); (1, 1) without a range."""
+    if not a1_range:
+        return 1, 1
+    row, column = coordinate_to_tuple(a1_range.split(":")[0].replace("$", ""))
+    return row, column
+
+
+def _a1(row: int, column: int) -> str:
+    return f"{get_column_letter(column)}{row}"
+
+
+def _cell_occurrence(location, start_row: int, start_col: int, end_row: int, end_col: int, *,
+                     a1: str | None = None) -> Occurrence:
+    if a1 is not None:  # the occurrence's own sheet cell
+        location = location.model_copy(update={"a1_range": a1})
     return Occurrence(source_location=location, element_range=ElementRange(kind="cell_range", cell_range=CellRange(
         start_row=start_row, start_col=start_col, end_row=end_row, end_col=end_col)))
+
+
+def _grid(element: Element):
+    """The table extension of a grid table with cells (a dataset table's cells are its header only)."""
+    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
+    return extension if extension is not None and extension.cells and extension.representation == "grid" else None
 
 
 def rerank_text(element: Element) -> str:
     """The content the reranker may see: exactly the values of the element's pre-provision check item
     (`assessment_item`) — the cell values of a grid table, otherwise the element text."""
-    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
-    if extension is not None and extension.cells:
+    extension = _grid(element)
+    if extension is not None:
         rows: dict[int, list[str]] = {}
         for cell in sorted(extension.cells, key=lambda cell: (cell.row, cell.col)):
             rows.setdefault(cell.row, []).append(cell.value.raw or "")
@@ -819,8 +905,8 @@ def assessment_item(element: Element):
     location = element.source_locations[0]
     source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
                                source_locations=[location])
-    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
-    if extension is not None and extension.cells:
+    extension = _grid(element)
+    if extension is not None:
         cells = [(f"{cell.row},{cell.col}", cell.value.raw or "") for cell in extension.cells]
         return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE,
                                                                                     cells=cells))

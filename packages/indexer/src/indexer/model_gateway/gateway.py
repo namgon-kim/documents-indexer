@@ -8,6 +8,7 @@ the `ModelUsage` to record. Callers never see providers, credentials or adapters
 Question-path input must already have passed access judgment and pre-delivery assessment (contract 4.9);
 the gateway only enforces the external-transfer policy of that input's source documents.
 """
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TypeVar
@@ -29,7 +30,23 @@ from indexer.model_registry.service import ModelRegistryService
 T = TypeVar("T")
 
 
+_TOO_LONG = re.compile(r"too long|too many tokens|maximum context|context length|max(imum)?[ _]?(input|sequence|token)|"
+                       r"token limit|exceeds? the (maximum|limit)|input length", re.IGNORECASE)
+
+
+def input_too_long(error: BaseException) -> bool:
+    """A provider's refusal of an input for its length (HTTP 400/413/422 whose message says so)."""
+    if not isinstance(error, httpx.HTTPStatusError) or error.response.status_code not in (400, 413, 422):
+        return False
+    try:
+        text = error.response.text
+    except Exception:  # noqa: BLE001 - an unreadable body is not a length error
+        return False
+    return bool(_TOO_LONG.search(text or ""))
+
+
 @dataclass(frozen=True)
+
 class ModelCall:
     """One model call's inputs to the decision (internal call interface, contract 11.1)."""
     task_type: TaskType
@@ -116,15 +133,30 @@ class ModelGateway:
             decision.provider.connection_version, int(settings["dimension_count"]),
             int(settings["max_input_bytes"]) if settings.get("max_input_bytes") else None)
 
-    def embed_documents(self, decision: Decision, call: ModelCall, texts: list[str]) -> GatewayResult[list[list[float]]]:
-        """Document embeddings in the adapter's batch size, under one call of the decided model."""
+    def embed_texts(self, decision: Decision, call: ModelCall, texts: list[str], *, query: bool = False
+                    ) -> GatewayResult[list[list[float]]]:
+        """Embeddings in the adapter's batch size under one call of the decided model; `query` selects the query
+        encoder (documents and queries keep their own encoders, one batching rule).
+
+        A provider rejecting an input as too long (`input_too_long`) is `INVALID_REQUEST` with
+        `details.reason = "input_too_long"`, so the caller can split further instead of failing the space."""
         def operation(adapter) -> list[list[float]]:
             size = max(1, int(getattr(adapter, "batch_size", 24)))
             vectors: list[list[float]] = []
             for start in range(0, len(texts), size):
-                vectors += adapter.embed(texts[start:start + size])
+                vectors += adapter.embed(texts[start:start + size], query=query)
             return vectors
-        return self.run(decision, call, operation)
+        try:
+            return self.run(decision, call, operation)
+        except httpx.HTTPStatusError as error:
+            if input_too_long(error):
+                raise model_error("INVALID_REQUEST", "the embedding provider rejected an input as too long",
+                                  model_id=decision.model.model_id, reason="input_too_long") from error
+            raise
+
+    def embed_documents(self, decision: Decision, call: ModelCall, texts: list[str]) -> GatewayResult[list[list[float]]]:
+        """Document embeddings (`embed_texts` with the document encoder)."""
+        return self.embed_texts(decision, call, texts)
 
     def pinned(self, call: ModelCall, model_ref: ModelRef, connection_version: int,
                expected_embedding_contract: str | None = None, selected_by: str = "request") -> Decision:

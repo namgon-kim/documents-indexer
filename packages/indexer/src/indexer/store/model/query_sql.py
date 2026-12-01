@@ -134,15 +134,17 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
         count(*) FILTER (WHERE row_kind <> 'total' AND NOT in_range) AS hidden,
         count(*) FILTER (WHERE in_range AND NOT ok) AS filtered,
         count(*) FILTER (WHERE in_range AND ok) AS matched,
-        count(*) FILTER (WHERE in_range AND ok AND row_kind = 'uncertain_total') AS uncertain,
-        min(row_index) FILTER (WHERE in_range AND ok) AS first_row,
-        max(row_index) FILTER (WHERE in_range AND ok) AS last_row,
-        min(row_index) FILTER (WHERE in_range) AS first_checked,
-        max(row_index) FILTER (WHERE in_range) AS last_checked{bases} FROM r""", params)
+        count(*) FILTER (WHERE in_range AND ok AND row_kind = 'uncertain_total') AS uncertain{bases} FROM r""",
+        params)
+    spans = db.all(conn, cte + """ SELECT matched, min(row_index) AS low, max(row_index) AS high FROM (
+            SELECT row_index, FALSE AS matched, row_index - row_number() OVER (ORDER BY row_index) AS g
+            FROM r WHERE in_range
+            UNION ALL SELECT row_index, TRUE, row_index - row_number() OVER (ORDER BY row_index) FROM m) x
+        GROUP BY matched, g ORDER BY matched, low""", params)  # contiguous runs (gaps and islands)
     summary = Summary(matched=row["matched"], total_rows=row["totals"], hidden_excluded=row["hidden"],
-                      filtered=row["filtered"], uncertain_matched=row["uncertain"], first_row=row["first_row"],
-                      last_row=row["last_row"], first_checked=row["first_checked"],
-                      last_checked=row["last_checked"],
+                      filtered=row["filtered"], uncertain_matched=row["uncertain"],
+                      checked_rows=[(item["low"], item["high"]) for item in spans if not item["matched"]],
+                      matched_rows=[(item["low"], item["high"]) for item in spans if item["matched"]],
                       filter_bases={o: _bases(row[f"f{o}"]) for o in compared},
                       key_bases={o: _bases(row[f"k{o}"]) for o in keys})
     operation, column = compiled.plan.operation, compiled.column

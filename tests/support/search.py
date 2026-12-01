@@ -33,11 +33,16 @@ class FakeEmbeddings:
     def __init__(self):
         self.failing: set[str] = set()
         self.calls: list[tuple[str, int]] = []  # (model, input count)
+        self.max_bytes: int | None = None  # the provider's own input limit (not registered): 400 above it
+        self.rejected = 0
 
     def __call__(self, request):
         data = json.loads(request.content)
         if request.url.host in self.failing:
             return 500, {"error": "down"}
+        if self.max_bytes is not None and any(len(text.encode()) > self.max_bytes for text in data["input"]):
+            self.rejected += 1
+            return 400, {"error": {"message": "This model's maximum context length is exceeded: input is too long"}}
         self.calls.append((data["model"], len(data["input"])))
         return 200, {"model": data["model"], "data": [
             {"index": index, "embedding": fake_vector(text, DIMENSIONS[data["model"]])}

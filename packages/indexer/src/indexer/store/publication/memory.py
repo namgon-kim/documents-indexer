@@ -23,7 +23,7 @@ from indexer.contract.publication import (
 )
 from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
 from indexer.store.base import Clock, MemoryDatabase, ensure_not_deleted, new_uuid7, same_or_conflict, utc_now
-from indexer.store.errors import store_error
+from indexer.store.errors import StoreError, store_error
 from indexer.store.jobs.interface import JobFence
 from indexer.store.jobs.memory import document_paused, verify_fence
 from indexer.store.publication.interface import (
@@ -53,6 +53,8 @@ SOURCE_UNITS = "model.source_units"
 COVERAGE = "model.coverage"
 REPRESENTATIONS = "model.representations"
 EMBEDDINGS = "model.embedding_records"
+SPACE_LIMITS = "model.space_input_limits"
+RELEASED = frozenset({PublicationStatus.ABORTED, PublicationStatus.RETIRED})
 MEMBERSHIPS = "publication.memberships"
 SNAPSHOTS = "publication.snapshots"
 SNAPSHOT_DOCUMENTS = "publication.snapshot_documents"
@@ -156,6 +158,31 @@ class MemoryPublicationStore:
             table = self._db.table(EMBEDDINGS)
             return {rep_id: table[(rep_id, embedding_contract)] for rep_id in representation_ids
                     if (rep_id, embedding_contract) in table}
+
+    def space_input_limit(self, embedding_contract: str) -> int | None:
+        with self._db.transaction():
+            return self._db.table(SPACE_LIMITS).get(embedding_contract)
+
+    def lower_space_input_limit(self, embedding_contract: str, max_input_bytes: int) -> int:
+        with self._db.transaction():
+            table = self._db.table(SPACE_LIMITS)
+            table[embedding_contract] = min(table.get(embedding_contract, max_input_bytes), max_input_bytes)
+            return table[embedding_contract]
+
+    def writable(self, publication_id: PublicationId, fence: JobFence | None = None) -> bool:
+        with self._db.transaction():
+            manifest = self._db.table(MANIFESTS).get(publication_id)
+            if manifest is None or manifest.status in RELEASED:
+                return False
+            document = self._db.table(DOCUMENTS).get(manifest.document_id)
+            if document is None or document.deleted_at is not None:
+                return False
+            if fence is not None:
+                try:
+                    verify_fence(self._db, fence, self._clock())
+                except StoreError:
+                    return False
+            return True
 
     def list_memberships(self, publication_id: PublicationId) -> list[RepresentationMembership]:
         with self._db.transaction():

@@ -30,21 +30,17 @@ from indexer.contract.publication import (
     ChannelPublication,
     PublicationEmbeddingSpace,
     PublicationManifest,
-    PublicationStatus,
 )
 from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
 from indexer.element_types import BundleRegistry, default_registry
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
-from indexer.search.embedding import embedding_parts, record_hash
+from indexer.search.embedding import embedding_parts, length_error, record_hash, smaller_limit, space_limit
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from indexer.store.jobs.interface import JobFence
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
-
-# Publications whose index entries are released (retention, abort): a late write must not bring them back.
-RELEASED = frozenset({PublicationStatus.ABORTED, PublicationStatus.RETIRED})
 
 
 @dataclass
@@ -179,14 +175,25 @@ class IndexWriter:
         stored = vectors.existing(space, ids)
         reused = [key for key in ids if key in records and key in stored]
         pending = [item for item in representations if item.representation_id not in reused]
-        parts = {item.representation_id: embedding_parts(item, info.max_input_bytes) for item in pending}
-        known = vectors.find_vectors(space, {part.input_hash for found in parts.values() for part in found})
-        missing = list({part.input_hash: part for found in parts.values() for part in found
-                        if part.input_hash not in known}.values())
-        if missing:
-            result = self.gateway.embed_documents(decision, call, [part.text for part in missing])
+        limit = space_limit(info.max_input_bytes, self.publication.space_input_limit(space))
+        while True:
+            parts = {item.representation_id: embedding_parts(item, limit) for item in pending}
+            known = vectors.find_vectors(space, {part.input_hash for found in parts.values() for part in found})
+            missing = list({part.input_hash: part for found in parts.values() for part in found
+                            if part.input_hash not in known}.values())
+            if not missing:
+                break
+            try:
+                result = self.gateway.embed_documents(decision, call, [part.text for part in missing])
+            except Exception as error:
+                lower = smaller_limit([part.text for part in missing]) if length_error(error) else None
+                if lower is None:
+                    raise
+                limit = self.publication.lower_space_input_limit(space, lower)  # adaptive split, kept for retries
+                continue
             for part, vector in zip(missing, result.value, strict=True):
                 known[part.input_hash] = vector
+            break
         new_points = [VectorPoint(item.representation_id, item.document_id, known[part.input_hash], part.input_hash,
                                   item.kind.value, str(item.element_type), item.page_numbers,
                                   item.excluded_from_fact_search, part.index, len(parts[item.representation_id]),
@@ -199,9 +206,8 @@ class IndexWriter:
             if item.representation_id not in records and parts[item.representation_id]], fence)
         publication_id = manifest.publication_id
 
-        def accepts() -> bool:  # a late write for an aborted or retired publication writes nothing
-            current = self.publication.get(publication_id)
-            return current is not None and current.status not in RELEASED
+        def accepts() -> bool:  # a late write (deleted document, released publication, lost lease) writes nothing
+            return self.publication.writable(publication_id, fence)
 
         vectors.upsert(space, publication_id, new_points, reused, accepts=accepts)
         return vectors.count(space, publication_id)
