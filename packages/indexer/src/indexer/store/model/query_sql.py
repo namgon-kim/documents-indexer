@@ -97,7 +97,7 @@ def condition(rule: Filter) -> tuple[str, list]:
                             [expected[1]]) if rule.operator in (FilterOperator.EQ, FilterOperator.NE)
                            else ("FALSE", []))
     else:
-        compare = f"({v}->>'value_type' = %s AND ({v}->>'value') {_OPS[rule.operator]} %s)"
+        compare = f"({v}->>'value_type' = %s AND ({v}->>'value') COLLATE pg_c_utf8 {_OPS[rule.operator]} %s)"
         params = [expected[0], expected[1]]
     return f"(CASE WHEN {blank(rule.ordinal)} THEN %s ELSE COALESCE({compare}, FALSE) END)", [rule.include_blanks,
                                                                                             *params]
@@ -183,8 +183,8 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
     elif column is not None and operation == "date_range":
         v = _v(column)
         temporal = f"(NOT {blank(column)} AND {v}->>'value_type' IN ('date', 'datetime'))"
-        found = db.one(conn, cte + f""" SELECT min({v}->>'value') FILTER (WHERE {temporal}) AS low,
-            max({v}->>'value') FILTER (WHERE {temporal}) AS high, count(*) FILTER (WHERE {temporal}) AS n,
+        found = db.one(conn, cte + f""" SELECT min(({v}->>'value') COLLATE pg_c_utf8) FILTER (WHERE {temporal}) AS low,
+            max(({v}->>'value') COLLATE pg_c_utf8) FILTER (WHERE {temporal}) AS high, count(*) FILTER (WHERE {temporal}) AS n,
             count(*) FILTER (WHERE NOT {temporal}) AS missing FROM m""", params)
         summary.missing, summary.temporal_count = found["missing"], found["n"]
         summary.temporal = (found["low"], found["high"]) if found["n"] else None
@@ -209,9 +209,11 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
         order = []
         for ordinal, descending in compiled.sort:
             direction = "DESC" if descending else "ASC"
+            # Strings compare by code point (`pg_c_utf8`, as Python does in memory), not the server's collation.
             other = (f"(CASE WHEN {kind(ordinal)} NOT IN ('number', 'text') THEN {_v(ordinal)}->>'value' END)"
-                     f" {direction}")  # numbers and folded text tie on equal keys, as in memory
-            order += [f"{blank(ordinal)} ASC", f"{kind(ordinal)} {direction}", f"{num(ordinal)} {direction}",
+                     f" COLLATE pg_c_utf8 {direction}")  # numbers and folded text tie on equal keys, as in memory
+            order += [f"{blank(ordinal)} ASC", f"{kind(ordinal)} COLLATE pg_c_utf8 {direction}",
+                      f"{num(ordinal)} {direction}",
                       f"{txt(ordinal)} {direction}", other]
         order.append("row_index ASC")
         rows = db.all(conn, cte + f""" SELECT row_index, source_row, row_kind, hidden, "values" FROM m
