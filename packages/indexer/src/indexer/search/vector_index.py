@@ -9,12 +9,19 @@ candidate A, publication membership marks).
   only match the committed publications of the snapshot (non-visible preparation, late writes harmless).
 - Searches filter by `publication_ids` ∈ the call's scope (and, for conditions the payload lacks, the exact
   representation ids) inside the Qdrant query: the access prefilter is applied before candidates exist.
+- `publication_ids` is changed by read-modify-write (Qdrant has no atomic array add/remove), so every change of a
+  space's memberships (new publication, late write of an earlier worker, retention cleanup) runs under that
+  space's membership lock. In one process the lock is shared by every index object on the same client; across
+  worker processes the store set installs a PostgreSQL advisory lock (`postgres_membership_lock`).
+- A space whose collection is missing is an error, not an empty result (`SpaceMissing`): the caller decides from
+  the publications' channel states whether the space should exist (5.5).
 Document access attributes are not copied into payloads (see `search.service`).
 """
 import threading
 import uuid
 import warnings
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 
 from indexer.search.scope import Scope
@@ -22,6 +29,35 @@ from qdrant_client import QdrantClient, models
 
 _NAMESPACE = uuid.UUID("6f1c3c2e-6c0b-4b5e-9a57-2f7e2d6d1a10")
 _BATCH = 256
+
+
+MembershipLock = Callable[[str], AbstractContextManager]
+_LOCAL_LOCKS: dict[tuple[int, str], threading.RLock] = {}
+_LOCAL_GUARD = threading.Lock()
+
+
+def local_membership_lock(client: QdrantClient) -> MembershipLock:
+    """One lock per (client, collection) in this process, shared by every index object on that client."""
+    @contextmanager
+    def lock(name: str) -> Iterator[None]:
+        with _LOCAL_GUARD:
+            held = _LOCAL_LOCKS.setdefault((id(client), name), threading.RLock())
+        with held:
+            yield
+    return lock
+
+
+def postgres_membership_lock(db) -> MembershipLock:
+    """A PostgreSQL advisory lock per collection on a connection of its own (`Database.advisory_lock`): it
+    serializes membership changes of every worker process and joins no caller transaction, so it is never part
+    of a row-lock cycle."""
+    def lock(name: str) -> AbstractContextManager:
+        return db.advisory_lock(f"vector-membership:{name}")
+    return lock
+
+
+class SpaceMissing(Exception):
+    """The space's collection does not exist."""
 
 
 def point_id(representation_id: str) -> str:
@@ -41,9 +77,21 @@ class VectorPoint:
 
 
 class QdrantVectorIndex:
-    def __init__(self, client: QdrantClient, *, prefix: str = "rep_"):
+    def __init__(self, client: QdrantClient, *, prefix: str = "rep_", membership_lock: MembershipLock | None = None):
         self._client, self._prefix = client, prefix
         self._lock = threading.RLock()  # local mode is not safe for concurrent writers
+        self._local = local_membership_lock(client)
+        self._membership = membership_lock or self._local
+
+    def use_membership_lock(self, lock: MembershipLock) -> None:
+        """Install the cross-process membership lock (the store set does, with its database)."""
+        self._membership = lock
+
+    @contextmanager
+    def _changing(self, name: str) -> Iterator[None]:
+        """Membership changes of one collection: the cross-process lock, then the in-process one."""
+        with self._membership(name), self._local(name), self._lock:
+            yield
 
     def collection(self, embedding_contract: str) -> str:
         return self._prefix + embedding_contract.removeprefix("sha256:")[:40]
@@ -107,7 +155,7 @@ class QdrantVectorIndex:
         """Write new points with this publication, and add the publication to existing member points
         (`members`: representation ids whose point exists and is reused). Idempotent."""
         name = self.collection(embedding_contract)
-        with self._lock:
+        with self._changing(name):
             current = self.existing(embedding_contract, [*members, *(point.representation_id for point in points)])
             new = [point for point in points if point.representation_id not in current]
             for start in range(0, len(new), _BATCH):
@@ -152,15 +200,15 @@ class QdrantVectorIndex:
             must.append(models.HasIdCondition(has_id=[point_id(key) for key in representation_ids]))
         with self._lock:
             if not self._client.collection_exists(name):
-                return []
+                raise SpaceMissing(name)
             response = self._client.query_points(name, query=vector, query_filter=models.Filter(must=must),
                                                  limit=limit, with_payload=["representation_id"])
         return [(point.payload["representation_id"], point.score) for point in response.points]
 
     def remove_publication(self, publication_id: str) -> None:
         """Retention: drop the publication from every point; points left without publications are deleted."""
-        with self._lock:
-            for name in self._collections():
+        for name in self._collections():
+            with self._changing(name):
                 found, offset = [], None
                 while True:
                     points, offset = self._client.scroll(name, scroll_filter=models.Filter(must=[

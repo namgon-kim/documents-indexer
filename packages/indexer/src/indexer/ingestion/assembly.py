@@ -35,7 +35,7 @@ class Ingestion:
         """The internal search service (contract 5; used by the `search` tool, no endpoint of its own, 10.2)."""
         runtime, stores = self.runtime, self.runtime.stores
         return SearchService(stores.documents, stores.publication, stores.models, stores.indexes, runtime.gateway,
-                             runtime.security, runtime.clock)
+                             runtime.security, runtime.clock, datasets=stores.datasets)
 
     def worker(self, *, owner: str | None = None, kinds: Collection[JobKind] | None = None) -> IngestWorker:
         if self.runtime.settings.quality is None:
@@ -91,6 +91,10 @@ def postgres_stores(db, objects_root: Path, *, clock: Clock = utc_now, vectors=N
     from indexer.store.security.postgres import PostgresSecurityStore
 
     models = PostgresModelStore(db, clock=clock)
+    if vectors is not None:  # membership changes of every worker process serialize on the database
+        from indexer.search.vector_index import postgres_membership_lock
+
+        vectors.use_membership_lock(postgres_membership_lock(db))
     return IngestionStores(db, PostgresDocumentStore(db, clock=clock), PostgresSecurityStore(db, clock=clock),
                            PostgresJobStore(db, clock=clock), models, PostgresPublicationStore(db, clock=clock),
                            FileSystemObjectStore(objects_root), PostgresDatasetStore(db, models),

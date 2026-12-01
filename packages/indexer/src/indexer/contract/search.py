@@ -212,6 +212,9 @@ class SearchResponse(ContractModel):
     channels_used: list[ChannelExecution]
     counts: SearchCounts
     exact_coverage: ExactMatchCoverage | None = None
+    # Implementation field (not in contract 5.5): the reranking model's failure; the search results are kept
+    # in their search order with `reranked_count = null`.
+    rerank_error: Error | None = None
 
     @model_validator(mode="after")
     def _check(self):

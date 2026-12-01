@@ -9,15 +9,24 @@ Semantics (from the PoC `xlsx_query`, restated over typed dataset rows):
   `is_blank`/`not_blank` test blankness. Numbers compare as `value × scale` (percentages as ratios), text as
   NFKC + case-folded strings (`contains` is a substring test), dates and times as ISO strings of the same type,
   booleans with `eq`/`ne` only. A value of another type does not match.
+- Unit basis (6.5 "수치 분포 및 수치 그룹·필터·정렬"): numbers are compared only on one unit basis — their unit,
+  none, or `unconfirmed`. A numeric filter checks every numeric value of its column in range (and the operand's
+  unit when it carries one; a unitless operand takes the column's basis); `group_by`, numeric `distribution` and
+  `sort` keys check the matched rows. Different confirmed bases fail `UNIT_MISMATCH`; an `unconfirmed` value
+  next to any other basis fails `QUERY_AMBIGUOUS`; a uniformly `unconfirmed` column is compared (its values share
+  whatever unit they have) with the `unconfirmed_unit` warning, so the result is not a confirmed one.
 - Numeric aggregates use `value × scale` of numeric cells. A value whose unit is `unconfirmed` is never a
   confirmed input: the plan fails `QUERY_AMBIGUOUS` (`unconfirmed_unit`); confirmed values with different units
   fail `UNIT_MISMATCH`. Blank or non-numeric values count as missing; formulas without a stored result count as
   missing with `formula_not_calculated`. An empty set has no value (never 0); `count` may be 0.
-- `distribution` and `group_by` keys are the typed values; groups and buckets are ordered by row count, then key.
-- `rows` are ordered by `sort` keys, then by row index; pages continue through a cursor bound to the plan hash
-  and the snapshot (no offset cap on the cursor path), or by `offset` (≤ 5000).
+- `distribution` and `group_by` keys are the typed values (numbers by `value × scale`, so `1` and `1.0` are one
+  key); groups and buckets are ordered by row count, then key.
+- `rows` are ordered by `sort` keys (equal keys tie), then by row index; pages continue through a cursor bound to
+  the plan hash and the snapshot (no offset cap on the cursor path), or by `offset` (≤ 5000).
 - Joins (`ApprovedJoin`, `MappedJoin`) and grid tables (`representation = grid`) are not executed here yet:
   `CAPABILITY_UNAVAILABLE`.
+- `source_ranges` spans the matched rows (what the result uses); `checked_ranges` spans the rows in range (what
+  the conditions and the operation read), so an empty match still names the rows it checked.
 """
 import unicodedata
 from collections.abc import Iterable
@@ -146,6 +155,44 @@ def comparable(value: TypedValue) -> tuple[str, object] | None:
     return None
 
 
+UNCONFIRMED_BASIS = "?"
+
+
+def basis(value: TypedValue | None) -> str | None:
+    """The unit basis of a numeric value (`""` unitless, the unit, `?` unconfirmed); None for other values. The
+    PostgreSQL form is `query_sql.basis`."""
+    if is_blank(value) or ValueType(value.value_type) not in NUMERIC_TYPES:
+        return None
+    if value.unit_state == "unconfirmed":
+        return UNCONFIRMED_BASIS
+    return value.unit or ""
+
+
+def compares_numbers(rule: Filter) -> bool:
+    """A filter whose outcome depends on the unit: an order or equality test against a numeric operand."""
+    return (rule.operator not in (FilterOperator.IS_BLANK, FilterOperator.NOT_BLANK, FilterOperator.CONTAINS)
+            and rule.value is not None and ValueType(rule.value.value_type) in NUMERIC_TYPES)
+
+
+def key_columns(compiled: "Compiled") -> set[int]:
+    """Columns whose numbers are compared with each other: `group_by`, numeric `distribution`, `rows` sort keys."""
+    keyed = {compiled.group} if compiled.group is not None else set()
+    if compiled.plan.operation == "distribution" and compiled.column is not None:
+        keyed.add(compiled.column)
+    if compiled.plan.operation == "rows":
+        keyed.update(ordinal for ordinal, _ in compiled.sort)
+    return keyed
+
+
+def one_basis(found: set[str]) -> bool:
+    """6.5: numbers compared together share one basis. True when that basis is `unconfirmed` (a warning)."""
+    if UNCONFIRMED_BASIS in found and len(found) > 1:
+        raise store_error("QUERY_AMBIGUOUS", "numbers with an unconfirmed unit cannot be compared with others (6.5)")
+    if len(found) > 1:
+        raise store_error("UNIT_MISMATCH", "numbers with different units cannot be compared (6.5)")
+    return UNCONFIRMED_BASIS in found
+
+
 def passes(rule: Filter, value: TypedValue | None) -> bool:
     if rule.operator == FilterOperator.IS_BLANK:
         return is_blank(value)
@@ -207,8 +254,12 @@ class Summary:
     hidden_excluded: int = 0
     filtered: int = 0
     uncertain_matched: int = 0
-    first_row: int | None = None
+    first_row: int | None = None  # matched rows (source_ranges)
     last_row: int | None = None
+    first_checked: int | None = None  # rows in range (checked_ranges)
+    last_checked: int | None = None
+    filter_bases: dict[int, set[str]] = field(default_factory=dict)  # numeric filter column → bases in range
+    key_bases: dict[int, set[str]] = field(default_factory=dict)  # key column → bases of the matched rows
     numbers: Numbers = field(default_factory=Numbers)
     units: set[str | None] = field(default_factory=set)
     unconfirmed: int = 0
@@ -225,6 +276,7 @@ def evaluate_rows(compiled: Compiled, rows: Iterable[DatasetRow]) -> Summary:
     """The memory evaluator: the reference meaning of every operation."""
     summary = Summary()
     matched: list[DatasetRow] = []
+    compared = {rule.ordinal for rule in compiled.filters if compares_numbers(rule)}
     for row in rows:
         if row.row_kind == "total":
             summary.total_rows += 1
@@ -232,6 +284,12 @@ def evaluate_rows(compiled: Compiled, rows: Iterable[DatasetRow]) -> Summary:
         if row.hidden and not compiled.include_hidden:
             summary.hidden_excluded += 1
             continue
+        if summary.first_checked is None:
+            summary.first_checked = row.row_index
+        summary.last_checked = row.row_index
+        for ordinal in compared:
+            found = basis(row.values.get(ordinal))
+            summary.filter_bases.setdefault(ordinal, set()).update(() if found is None else (found,))
         if not all(passes(rule, row.values.get(rule.ordinal)) for rule in compiled.filters):
             summary.filtered += 1
             continue
@@ -240,6 +298,9 @@ def evaluate_rows(compiled: Compiled, rows: Iterable[DatasetRow]) -> Summary:
     summary.uncertain_matched = sum(row.row_kind == "uncertain_total" for row in matched)
     if matched:
         summary.first_row, summary.last_row = matched[0].row_index, matched[-1].row_index
+    for ordinal in key_columns(compiled):
+        summary.key_bases[ordinal] = {found for row in matched if (found := basis(row.values.get(ordinal)))
+                                      is not None}
     operation = compiled.plan.operation
     groups: dict[tuple, list] = {}
     buckets: dict[tuple, list] = {}
@@ -349,8 +410,14 @@ def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> Query
             unit = ResultUnit(unit=found, scale=plan.target_unit.scale, unit_state="confirmed")
     elif operation in ("count", "rows", "distribution") and plan.target_unit is not None:
         raise store_error("INVALID_REQUEST", "target_unit applies to numeric aggregates")
-    elif operation == "distribution" and compiled.column is not None and any(
-            sample is not None and sample.unit_state == "unconfirmed" for _, sample, _ in summary.buckets):
+    unconfirmed = False
+    for rule in compiled.filters:
+        if compares_numbers(rule):
+            operand = basis(rule.value)
+            unconfirmed |= one_basis(summary.filter_bases.get(rule.ordinal, set()) | ({operand} if operand else set()))
+    for ordinal in key_columns(compiled):
+        unconfirmed |= one_basis(summary.key_bases.get(ordinal, set()))
+    if unconfirmed:
         warnings.append(QueryWarning.UNCONFIRMED_UNIT)
 
     def converted(value: Decimal | None) -> Decimal | None:
@@ -405,16 +472,20 @@ def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> Query
     next_position = compiled.start + page_size
     continuation = Continuation(has_more=has_more,
                                 next_cursor=encode_cursor(str(next_position), compiled.binding) if has_more else None)
-    ranges = []
-    if summary.first_row is not None:
-        ranges.append(target.model_copy(update={"range": ElementRange(kind="row_range", row_range=RowRange(
-            start_row=summary.first_row, end_row=summary.last_row))}))
+
+    def span(first: int | None, last: int | None) -> list[ElementRef]:
+        if first is None:
+            return []
+        return [target.model_copy(update={"range": ElementRange(kind="row_range", row_range=RowRange(
+            start_row=first, end_row=last))})]
+
     return QueryResult(
         plan_hash=compiled.plan_hash, matched_count=summary.matched, continuation=continuation,
         included_count=included,
         excluded_counts={"total_row": summary.total_rows, "hidden_row": summary.hidden_excluded,
                          "filter": summary.filtered},
-        missing_count=summary.missing, unit=unit, source_ranges=ranges, warnings=list(dict.fromkeys(warnings)),
+        missing_count=summary.missing, unit=unit, source_ranges=span(summary.first_row, summary.last_row),
+        checked_ranges=span(summary.first_checked, summary.last_checked), warnings=list(dict.fromkeys(warnings)),
         **values)
 
 

@@ -176,4 +176,8 @@ class QueryResult(ContractModel):
     missing_count: Annotated[int, Field(ge=0)]
     unit: ResultUnit
     source_ranges: list[ElementRef]
+    # Beyond the 6.5 table: the rows whose values the conditions and the operation read (`CheckedRange` as an
+    # `ElementRef`, 1.2), rows checked without a match included; `source_ranges` keeps the rows the result uses.
+    # The pre-provision check needs this input range (an empty match still read every row in range).
+    checked_ranges: list[ElementRef]
     warnings: list[QueryWarning | str]

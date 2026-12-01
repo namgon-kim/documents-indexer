@@ -78,6 +78,14 @@ class Database:
             finally:
                 self._current.reset(token)
 
+    @contextmanager
+    def advisory_lock(self, name: str) -> Iterator[None]:
+        """Hold a transaction-scoped advisory lock named `name` on a connection of its own, independent of any
+        transaction open in this context (it locks nothing else, so it cannot close a row-lock cycle)."""
+        with self._connect() as conn, conn.transaction():
+            conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (name,))
+            yield
+
     def one(self, conn: psycopg.Connection, text: str, params: Sequence | Mapping | None = None) -> dict | None:
         with conn.cursor(row_factory=dict_row) as cursor:
             cursor.execute(self.sql(text), params)

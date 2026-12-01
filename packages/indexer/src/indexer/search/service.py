@@ -28,10 +28,12 @@ value (identifiers: also equal canonical identifier) is a candidate — no ranki
 counted on the document model (element text, or table cells for grid tables, never both), results are paged by a
 cursor bound to the snapshot, the conditions, the result unit and the requester.
 """
+import json
 import unicodedata
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from dataclasses import dataclass, replace
 from datetime import datetime
+from itertools import pairwise
 from typing import Any
 
 from indexer.access import (
@@ -70,19 +72,20 @@ from indexer.contract.search import (
     SearchRequest,
     SearchResponse,
 )
-from indexer.contract.source_units import EvidenceKind
+from indexer.contract.source_units import EvidenceKind, SourceUnitKind
 from indexer.contract.values import (
     CellRange,
     CharSpan,
     Completeness,
     Continuation,
+    CoverageGapReason,
     ElementRange,
-    ElementRef,
     Page,
     SourceRange,
 )
 from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
+from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES
 from indexer.search.fusion import (
     DEFAULT_RERANK_TOP_N,
     DEFAULT_RETRIEVAL_TOP_N,
@@ -97,7 +100,6 @@ from indexer.search.lexical_rules import (
     identifiers,
     lexical_search,
     prioritize_identifiers,
-    skeleton,
 )
 from indexer.search.scope import Scope
 from indexer.security import assessment_value, make_item
@@ -111,6 +113,11 @@ FACT_KINDS = tuple(kind.value for kind in RepresentationKind)
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
 EXCERPT_CHARS = 600
 EXACT_MATCH = "search.exact_match"
+# Evidence kinds that can carry a value an exact match looks for (structure, connections, visual content and
+# derived mentions cannot).
+TEXT_EVIDENCE = frozenset({EvidenceKind.BODY_TEXT, EvidenceKind.TABLE_VALUE, EvidenceKind.CHART_VALUE,
+                           EvidenceKind.IMAGE_TEXT, EvidenceKind.FORM_VALUE, EvidenceKind.FORMULA,
+                           EvidenceKind.DATASET_ROW, EvidenceKind.ATTACHMENT_CONTENT})
 
 
 class SearchError(Exception):
@@ -144,6 +151,7 @@ class SearchService:
     gateway: Any = None  # model_gateway.ModelGateway
     security: Any = None  # security.SecurityService (pre-provision checks before reranking)
     clock: Callable[[], datetime] = utc_now
+    datasets: Any = None  # store.model DatasetStore: the rows of dataset tables (exact match reads them)
 
     # --- snapshots ---------------------------------------------------------------------------------------------
 
@@ -317,61 +325,93 @@ class SearchService:
                 scope: Scope, run_id: str | None) -> SearchResponse:
         retrieval_top_n, rerank_top_n = self._limits(request, targets)
         channels = set(request.channels or (SearchChannel.LEXICAL, SearchChannel.DENSE))
-        ranges = [SourceRange(document_id=target.document_id) for target in targets]
+        manifests = {target.publication_id: self.publication.get(target.publication_id) for target in targets}
         executions: list[ChannelExecution] = []
         rankings: dict[str, list[str]] = {}
         texts: dict[str, str] = {}
 
-        def record(channel, key, outcome, error=None, contract=None):
-            executions.append(ChannelExecution(
-                channel=channel, embedding_contract=contract, outcome=outcome, target_ranges=ranges,
-                completed_ranges=ranges if outcome in ("ok", "empty") else [], **({"error": error} if error else {})))
+        def split(channel: SearchChannel, contract: str | None) -> tuple[list[Target], list[Target], Error | None]:
+            """The targets whose publication indexed the channel (`ready`), failed to (`failed`, with the first
+            recorded error); a publication without the channel or space is not a target of it (5.5)."""
+            ready, failed, errors = [], [], []
+            for target in targets:
+                manifest = manifests.get(target.publication_id)
+                entry = next((item for item in (manifest.channels if manifest else ())
+                              if item.channel == channel and item.embedding_contract == contract), None)
+                if entry is None or entry.state == "not_applicable":
+                    continue
+                if entry.state == "ready":
+                    ready.append(target)
+                else:
+                    failed.append(target)
+                    errors.append(entry.error)
+            return ready, failed, next((error for error in errors if error is not None), None)
+
+        def run(channel: SearchChannel, name: str, contract: str | None,
+                search: Callable[[Scope], list[str]]) -> None:
+            ready, failed, failure = split(channel, contract)
+
+            def done(outcome: str, error: Error | None = None, completed: Sequence[Target] = ()) -> None:
+                executions.append(ChannelExecution(
+                    channel=channel, embedding_contract=contract, outcome=outcome,
+                    target_ranges=_ranges(ready + failed), completed_ranges=_ranges(completed),
+                    **({"error": error} if error else {})))
+
+            if not targets:
+                done("empty")  # nothing in scope: no candidate exists anywhere
+                return
+            if not ready and not failed:
+                done("not_applicable")  # no document in scope is indexed in this channel or space
+                return
+            failure = failure or make_error("DEPENDENCY_UNAVAILABLE", "the channel is not indexed for some documents")
+            if not ready:
+                done("error", failure)
+                return
+            try:
+                keys = search(replace(scope, publication_ids=tuple(target.publication_id for target in ready)))
+            except Exception as error:  # noqa: BLE001 - a channel's failure is its error, never an empty result
+                done("error", _error_of(error, f"the {name} channel could not be searched"))
+                return
+            rankings[name] = keys
+            if failed:
+                done("partial", failure, ready)
+            else:
+                done("ok" if keys else "empty", completed=ready)
 
         if SearchChannel.LEXICAL in channels:
-            if not targets:
-                record(SearchChannel.LEXICAL, "lexical", "empty")
-            else:
-                try:
-                    hits = lexical_search(self.indexes.lexical.scoped(scope), request.query, retrieval_top_n)
-                except Exception:  # noqa: BLE001 - an index failure is the channel's error, not an empty result (5.5)
-                    record(SearchChannel.LEXICAL, "lexical", "error",
-                           make_error("DEPENDENCY_UNAVAILABLE", "the lexical index failed"))
-                else:
-                    rankings["lexical"] = [key for key, _, _ in hits]
-                    texts.update({key: text for key, _, text in hits})
-                    record(SearchChannel.LEXICAL, "lexical", "ok" if hits else "empty")
+            def lexical(ready_scope: Scope) -> list[str]:
+                hits = lexical_search(self.indexes.lexical.scoped(ready_scope), request.query, retrieval_top_n)
+                texts.update({key: text for key, _, text in hits})
+                return [key for key, _, _ in hits]
+            run(SearchChannel.LEXICAL, "lexical", None, lexical)
         if SearchChannel.DENSE in channels:
             wanted = set(request.embedding_model_ids or ())
             spaces = [space for space in snapshot.embedding_spaces
                       if not wanted or space.embedding_model_id in wanted]
             if wanted - {space.embedding_model_id for space in snapshot.embedding_spaces}:
                 raise _fail("INVALID_REQUEST", "embedding models must be among the snapshot's spaces (5.3)")
-            done = set()
+            done_spaces = set()
             for space in spaces:
-                if space.embedding_contract in done:
+                if space.embedding_contract in done_spaces:
                     continue  # the same space under another model id is searched once (5.5)
-                done.add(space.embedding_contract)
-                if not targets:
-                    record(SearchChannel.DENSE, space.embedding_contract, "empty", contract=space.embedding_contract)
-                    continue
-                try:
-                    vector = self._query_vector(space, request)
-                    ids = self.indexes.lexical.scoped(scope).members() if scope.needs_membership_ids else None
-                    hits = self.indexes.vectors.search(space.embedding_contract, vector, scope, retrieval_top_n, ids)
-                except Exception as error:  # noqa: BLE001 - one space's failure stays in that space (5.5)
-                    found = getattr(error, "error", None)
-                    record(SearchChannel.DENSE, space.embedding_contract, "error",
-                           found if isinstance(found, Error) else make_error(
-                               "DEPENDENCY_UNAVAILABLE", "the embedding space could not be searched"),
-                           contract=space.embedding_contract)
-                    continue
-                rankings[f"dense:{space.embedding_contract}"] = [key for key, _ in hits]
-                record(SearchChannel.DENSE, space.embedding_contract, "ok" if hits else "empty",
-                       contract=space.embedding_contract)
-        for channel in channels - {SearchChannel.LEXICAL, SearchChannel.DENSE}:
-            record(channel, channel.value, "not_applicable")
+                done_spaces.add(space.embedding_contract)
 
-        fused = reciprocal_rank_fusion(list(rankings.values()), retrieval_top_n) if rankings else []
+                def dense(ready_scope: Scope, space=space) -> list[str]:
+                    vector = self._query_vector(space, request)
+                    ids = (self.indexes.lexical.scoped(ready_scope).members()
+                           if ready_scope.needs_membership_ids else None)
+                    hits = self.indexes.vectors.search(space.embedding_contract, vector, ready_scope,
+                                                       retrieval_top_n, ids)
+                    return [key for key, _ in hits]
+                run(SearchChannel.DENSE, f"dense:{space.embedding_contract}", space.embedding_contract, dense)
+        for channel in channels - {SearchChannel.LEXICAL, SearchChannel.DENSE}:
+            executions.append(ChannelExecution(channel=channel, outcome="not_applicable", target_ranges=[],
+                                               completed_ranges=[]))
+
+        # Every fused candidate is grouped by element and the identifiers are protected before the cut (5.5):
+        # an exact identifier the lexical channel found is never dropped by the rank fusion of other channels.
+        fused = reciprocal_rank_fusion(list(rankings.values()),
+                                       max(sum(len(item) for item in rankings.values()), 1))
         matched = {key: [name.split(":")[0] for name, ranking in rankings.items() if key in ranking]
                    for key, _ in fused}
         representations = self.publication.get_representations([key for key, _ in fused])
@@ -392,15 +432,16 @@ class SearchService:
             entry = candidates.setdefault(handle, {"ref": ref, "key": key, "score": score, "channels": set()})
             entry["channels"].update(matched[key])
         ordered = prioritize_identifiers(list(candidates), lambda handle: texts[candidates[handle]["key"]],
-                                         identifiers(request.query))
+                                         identifiers(request.query))[:retrieval_top_n]
         elements = {handle: self.models.get_element(*handle) for handle in ordered}
         ordered = [handle for handle in ordered if elements[handle] is not None]
         retrieved = len(ordered)
-        reranked_count = None
+        reranked_count, rerank_error = None, None
         if request.rerank and ordered:
-            ordered, reranked_count = self._rerank(request, ordered, elements, texts, candidates, rerank_top_n,
-                                                   run_id)
-        result_limit = min(request.limit, rerank_top_n if request.rerank else retrieval_top_n)
+            ordered, reranked_count, rerank_error = self._rerank(request, ordered, elements, candidates,
+                                                                 rerank_top_n, run_id)
+        # The reranking size limits the result only when reranking actually ran (5.5).
+        result_limit = min(request.limit, rerank_top_n if reranked_count is not None else retrieval_top_n)
         hits = []
         for rank, handle in enumerate(ordered[:result_limit], 1):
             entry, element = candidates[handle], elements[handle]
@@ -415,15 +456,21 @@ class SearchService:
             mode="ranked", hits=Page(items=hits, continuation=Continuation(has_more=False, next_cursor=None),
                                      total_count=None),
             channels_used=executions,
-            counts=SearchCounts(retrieved_count=retrieved, reranked_count=reranked_count, returned_count=len(hits)))
+            counts=SearchCounts(retrieved_count=retrieved, reranked_count=reranked_count, returned_count=len(hits)),
+            **({"rerank_error": rerank_error} if rerank_error else {}))
 
-    def _rerank(self, request: SearchRequest, ordered: list[tuple], elements: dict, texts: dict, candidates: dict,
-                rerank_top_n: int, run_id: str | None) -> tuple[list[tuple], int | None]:
-        """Pre-provision check (3.13, F-10) of every candidate, then the reranking model (1.10)."""
+    def _rerank(self, request: SearchRequest, ordered: list[tuple], elements: dict, candidates: dict,
+                rerank_top_n: int, run_id: str | None) -> tuple[list[tuple], int | None, Error | None]:
+        """Pre-provision check (3.13, F-10) of every candidate, then the reranking model (1.10).
+
+        The model receives exactly the content that was checked: the element's own content (`rerank_text`, the
+        values of the check item), not its search representation, which may carry headings or captions of other
+        elements. Skipped (no run to assess under, no fitting model) or failed reranking keeps the checked
+        candidates in their search order with `reranked_count = null`; a failure is returned as its error."""
         if self.security is None or run_id is None:
-            return ordered, None
+            return ordered, None, None
         context = request.request_context
-        allowed, withheld = [], set()
+        withheld = set()
         by_document: dict[str, list[tuple]] = {}
         for handle in ordered:
             by_document.setdefault(handle[0], []).append(handle)
@@ -436,7 +483,7 @@ class SearchService:
                     withheld.add(handle)
         allowed = [handle for handle in ordered if handle not in withheld]
         if not allowed:
-            return [], None
+            return [], None, None
         from indexer.model_gateway import ModelCall, ModelError
 
         call = ModelCall(TaskType.RERANKING, context.data_policy,
@@ -446,22 +493,32 @@ class SearchService:
         except ModelError:
             decision = None
         if decision is None:
-            return allowed, None  # no reranking model fits the combined policy: skipped (5.5)
+            return allowed, None, None  # no reranking model fits the combined policy: skipped (5.5)
         take = min(rerank_top_n, len(allowed))
-        documents = [texts[candidates[handle]["key"]] for handle in allowed]
-        result = self.gateway.run(decision, call, lambda adapter: adapter.rerank(request.query, documents, take)).value
-        chosen = []
-        for index, score in result[:take]:
-            if not 0 <= index < len(allowed) or allowed[index] in chosen:
-                raise _fail("DEPENDENCY_UNAVAILABLE", "the reranker returned an invalid candidate")
-            candidates[allowed[index]]["score"] = score
-            chosen.append(allowed[index])
-        return chosen, len(chosen)
+        documents = [rerank_text(elements[handle]) for handle in allowed]
+        try:
+            result = self.gateway.run(decision, call,
+                                      lambda adapter: adapter.rerank(request.query, documents, take)).value
+            chosen = []
+            for index, score in result[:take]:
+                if not 0 <= index < len(allowed) or allowed[index] in chosen:
+                    raise ValueError("the reranker returned an invalid candidate")
+                chosen.append(allowed[index])
+                candidates[allowed[index]]["rerank_score"] = score
+        except Exception as error:  # noqa: BLE001 - the search results stay; the failure is reported (5.5)
+            return allowed, None, _error_of(error, "the reranking model failed")
+        for handle in chosen:
+            candidates[handle]["score"] = candidates[handle].pop("rerank_score")
+        return chosen, len(chosen), None
 
     # --- exact match ---------------------------------------------------------------------------------------------
 
     def _exact(self, request: SearchRequest, snapshot: ReadSnapshot, targets: list[Target],
                scope: Scope) -> SearchResponse:
+        """Exact match over the source content of every element in scope (5.4): element text, grid table cells and
+        dataset rows (never a representation or a generated text such as a dataset's column summary). Units whose
+        content was not extracted completely are `unconfirmed_ranges` of a `partial` scope. Results are paged by
+        the key of the last returned row, so a row leaving the scope never shifts the rows after it."""
         unit = request.result_unit or "element"
         conditions = request.exact_conditions
         binding = canonical_hash({"operation": EXACT_MATCH, "snapshot": snapshot.snapshot_id, "unit": unit,
@@ -473,34 +530,13 @@ class SearchService:
             after = decode_cursor(request.cursor, binding)
         except StoreError as error:
             raise SearchError(error.error) from error
-        start = int(after) if after is not None else 0
-        by_publication = {target.document_id: target.publication_id for target in targets}
-        scoped = self.indexes.lexical.scoped(scope) if targets else None
-        keys: set[str] = set()
-        for condition in conditions:
-            for value in condition.values:
-                if scoped is None:
-                    break
-                exact_id = (canonical_identifier(value) if condition.target == "identifier"
-                            and condition.match == "exact" else None)
-                keys.update(scoped.scan(skeleton(value) or None, exact_id))
-        representations = self.publication.get_representations(keys)
-        memberships = self.publication.memberships_of(
-            [(by_publication[item.document_id], key) for key, item in representations.items()
-             if item.document_id in by_publication])
-        refs: dict[tuple, ElementRef] = {}
-        for member in memberships.values():
-            for ref in member.element_refs:
-                refs.setdefault((ref.document_id, ref.generation, ref.element_id), ref)
         matched: list[tuple[Element, list[Occurrence]]] = []
-        for handle in sorted(refs):
-            element = self.models.get_element(*handle)
-            if element is None:
-                continue
-            occurrences = [occurrence for condition in conditions for occurrence in occurrences_of(element, condition)]
-            if occurrences:
-                matched.append((element, occurrences))
-        matched.sort(key=lambda item: (item[0].document_id, _first_page(item[0]), item[0].element_id))
+        gaps: list[SourceRange] = []
+        for target in targets:
+            found, missing = self._scan(target, scope, conditions)
+            matched += found
+            gaps += missing
+        matched.sort(key=lambda item: _row_key(item[0], "element"))
         if unit == "document":
             firsts: dict[str, tuple] = {}
             for element, occurrences in matched:
@@ -508,46 +544,162 @@ class SearchService:
             rows = list(firsts.values())
         else:
             rows = matched
-        page = rows[start:start + request.limit]
-        has_more = start + len(page) < len(rows)
+        last = tuple(json.loads(after)) if after is not None else None
+        remaining = [row for row in rows if last is None or _row_key(row[0], unit) > last]
+        page = remaining[:request.limit]
+        has_more = len(remaining) > len(page)
         hits = [SearchHit(
             element_ref=element_ref(element), score=None, matched_channels=[SearchChannel.EXACT_MATCH],
             excerpt=element.text[:EXCERPT_CHARS], generated=False, source_locations=element.source_locations,
             provenance=element.provenance, quality_status=element.quality_status,
             **({"occurrences": occurrences, "occurrence_count": len(occurrences)} if unit == "occurrence" else {}))
             for element, occurrences in page]
-        ranges = [SourceRange(document_id=target.document_id) for target in targets]
+        gap_documents = {item.document_id for item in gaps}
+        ranges = _ranges(targets)
+        completed = _ranges([target for target in targets if target.document_id not in gap_documents])
+        completeness = (Completeness(state="complete", reasons=[]) if not gaps else Completeness(
+            state="partial", reasons=[CoverageGapReason.UNPROCESSED], unconfirmed_ranges=gaps))
         coverage = ExactMatchCoverage(
             conditions=list(conditions), scanned_document_count=len(targets),
             matched_document_count=len({element.document_id for element, _ in matched}),
             matched_element_count=len(matched),
             occurrence_count=sum(len(occurrences) for _, occurrences in matched) if unit == "occurrence" else None,
-            scope_completeness=Completeness(state="complete", reasons=[]), exhausted=not has_more)
+            scope_completeness=completeness, exhausted=not has_more)
+        outcome = "partial" if gaps else "ok" if matched else "empty"
+        next_cursor = encode_cursor(json.dumps(list(_row_key(page[-1][0], unit))), binding) if has_more else None
         return SearchResponse(
             mode="exact_match",
-            hits=Page(items=hits, continuation=Continuation(
-                has_more=has_more, next_cursor=encode_cursor(str(start + len(page)), binding) if has_more else None),
-                total_count=len(rows)),
-            channels_used=[ChannelExecution(channel=SearchChannel.EXACT_MATCH, outcome="ok" if matched else "empty",
-                                            target_ranges=ranges, completed_ranges=ranges)],
+            hits=Page(items=hits, continuation=Continuation(has_more=has_more, next_cursor=next_cursor),
+                      total_count=len(rows)),
+            channels_used=[ChannelExecution(channel=SearchChannel.EXACT_MATCH, outcome=outcome,
+                                            target_ranges=ranges, completed_ranges=completed)],
             counts=SearchCounts(retrieved_count=len(rows), reranked_count=None, returned_count=len(hits)),
             exact_coverage=coverage)
+
+    def _scan(self, target: Target, scope: Scope, conditions: Sequence[ExactMatchCondition]
+              ) -> tuple[list[tuple[Element, list[Occurrence]]], list[SourceRange]]:
+        """Matched elements of one document generation and the source units it could not confirm."""
+        elements: list[Element] = []
+        cursor = None
+        while True:
+            listed = self.models.list_elements(target.document_id, target.generation, cursor=cursor, limit=1000)
+            elements += listed.items
+            if not listed.continuation.has_more:
+                break
+            cursor = listed.continuation.next_cursor
+        by_id = {element.element_id: element for element in elements}
+        found: list[tuple[Element, list[Occurrence]]] = []
+        gaps: list[SourceRange] = []
+        for element in elements:
+            if not _in_scope(element, scope, by_id):
+                continue
+            extension = (_REGISTRY[ElementType.TABLE].extension(element)
+                         if element.element_type == ElementType.TABLE else None)
+            if extension is not None and extension.representation == "dataset":
+                record = self.datasets.get_dataset(extension.dataset_id) if self.datasets is not None else None
+                if record is None or record.status != "ready":
+                    gaps.append(SourceRange(document_id=element.document_id,
+                                            source_unit_ids=[element.source_locations[0].source_unit_id]))
+                    continue
+                occurrences = dataset_occurrences(element, record.dataset, self._rows(record.dataset), conditions)
+            else:
+                occurrences = occurrences_in(element, conditions)
+            if occurrences:
+                found.append((element, occurrences))
+        return found, gaps + self._unextracted(target, scope)
+
+    def _rows(self, dataset) -> Iterator:
+        start = 0
+        while True:
+            rows = self.datasets.list_rows(dataset.dataset_id, start, 1000)
+            yield from rows
+            if len(rows) < 1000:
+                return
+            start += len(rows)
+
+    def _unextracted(self, target: Target, scope: Scope) -> list[SourceRange]:
+        """Source units that may hold text the scan could not read: an evidence kind that can carry a searched value
+        (`TEXT_EVIDENCE`) is not extracted completely there (3.5 coverage; `may_contain = unknown` stays unconfirmed,
+        never `no` because nothing was detected). An exact match cannot confirm an absence in those units."""
+        units = {unit.source_unit_id: unit for unit in self.models.list_source_units(target.document_id,
+                                                                                       target.generation)}
+        gaps = []
+        for unit_id, items in sorted(self.models.get_evidence_coverage(target.document_id, target.generation).items()):
+            unit = units.get(unit_id)
+            if scope.page_range is not None and unit is not None and unit.unit_kind == SourceUnitKind.PAGE and not (
+                    scope.page_range[0] <= unit.ordinal <= scope.page_range[1]):
+                continue
+            if any(item.evidence_kind in TEXT_EVIDENCE and item.may_contain != "no"
+                   and item.extracted.state != "complete" for item in items):
+                gaps.append(SourceRange(document_id=target.document_id, source_unit_ids=[unit_id]))
+        return gaps
+
+
+def _ranges(targets: Sequence[Target]) -> list[SourceRange]:
+    return [SourceRange(document_id=target.document_id) for target in targets]
+
+
+def _error_of(error: BaseException, message: str) -> Error:
+    found = getattr(error, "error", None)
+    return found if isinstance(found, Error) else make_error("DEPENDENCY_UNAVAILABLE", message)
 
 
 def _first_page(element: Element) -> int:
     return min((location.page_number for location in element.source_locations if location.page_number), default=0)
 
 
+def _row_key(element: Element, unit: str) -> tuple:
+    """The stable order key of a result row (the cursor holds the last returned one)."""
+    if unit == "document":
+        return (element.document_id,)
+    return element.document_id, _first_page(element), element.element_id
+
+
+def _in_scope(element: Element, scope: Scope, by_id: dict[str, Element]) -> bool:
+    """The element conditions of the scope on the element itself (the representation rules of 5.1: page furniture
+    is never content, a table of contents only with `include_excluded`; representation kinds do not apply)."""
+    if element.text_role in NOT_REPRESENTED_ROLES:
+        return False
+    if element.text_role in NOT_FACT_ROLES and not scope.include_excluded:
+        return False
+    if scope.element_types is not None and str(element.element_type) not in scope.element_types:
+        return False
+    if scope.quality_statuses is not None and str(element.quality_status) not in scope.quality_statuses:
+        return False
+    if scope.page_range is not None:
+        start, end = scope.page_range
+        if not any(location.page_number is not None and start <= location.page_number <= end
+                   for location in element.source_locations):
+            return False
+    if scope.section_element_ids is not None:
+        sections, current = set(scope.section_element_ids), element
+        while current is not None and current.element_id not in sections:
+            current = by_id.get(current.parent_element_id) if current.parent_element_id else None
+        return current is not None
+    return True
+
+
 # --- exact-match occurrences (5.4) ---------------------------------------------------------------------------
 
 
-def normalized(text: str, normalization: Sequence[Normalization]) -> tuple[str, list[int]]:
-    """The normalized text and, for each of its characters, the index of the source character."""
+def _starter(char: str) -> bool:
+    """A character that starts a canonical segment (it never composes with the character before it)."""
+    code = ord(char)
+    return unicodedata.combining(char) == 0 and not (0x1161 <= code <= 0x1175 or 0x11A8 <= code <= 0x11C2)
+
+
+def normalized(text: str, normalization: Sequence[Normalization]) -> tuple[str, list[tuple[int, int]]]:
+    """The normalized text and, for each of its characters, the source characters `[start, end)` it comes from.
+
+    Normalization runs per canonical segment (a starter and the marks or Hangul vowel/final jamo that compose
+    with it), so decomposed text composes as a whole string would, and every output character maps back to the
+    whole segment it came from."""
     names = set(normalization)
     output: list[str] = []
-    origin: list[int] = []
-    for index, char in enumerate(text):
-        piece = char
+    origin: list[tuple[int, int]] = []
+    bounds = [index for index, char in enumerate(text) if index == 0 or _starter(char)] + [len(text)]
+    for start, end in pairwise(bounds):
+        piece = text[start:end]
         if Normalization.UNICODE_NFC in names:
             piece = unicodedata.normalize("NFC", piece)
         if Normalization.WIDTH_FOLD in names:
@@ -559,10 +711,11 @@ def normalized(text: str, normalization: Sequence[Normalization]) -> tuple[str, 
         for c in piece:
             if Normalization.WHITESPACE_COLLAPSE in names and c.isspace():
                 if output and output[-1] == " ":
+                    origin[-1] = (origin[-1][0], end)
                     continue
                 c = " "
             output.append(c)
-            origin.append(index)
+            origin.append((start, end))
     return "".join(output), origin
 
 
@@ -593,34 +746,66 @@ def _spans(text: str, value: str, condition: ExactMatchCondition) -> list[tuple[
                 position = norm.find(wanted, end)
             else:
                 position = norm.find(wanted, position + 1)
-    return [(origin[start], origin[end - 1] + 1) for start, end in found]
+    return [(origin[start][0], origin[end - 1][1]) for start, end in found]
+
+
+def _all_spans(text: str, conditions: Sequence[ExactMatchCondition]) -> list[tuple[int, int]]:
+    """Distinct source spans matching any value of any condition (not `expansion_values`, 5.3): one place in
+    the source is one occurrence however many values or conditions match it."""
+    spans = {span for condition in conditions for value in condition.values for span in _spans(text, value, condition)}
+    return sorted(spans)
 
 
 _REGISTRY = default_registry()
 
 
-def occurrences_of(element: Element, condition: ExactMatchCondition) -> list[Occurrence]:
-    """Occurrences of the condition's values (not its `expansion_values`, 5.3) in the element: in each cell of a
-    grid table, otherwise in the element text — a table's serialized text is never counted besides its cells."""
+def occurrences_in(element: Element, conditions: Sequence[ExactMatchCondition]) -> list[Occurrence]:
+    """Occurrences in each cell of a grid table, otherwise in the element text — a table's serialized text is
+    never counted besides its cells."""
     location = element.source_locations[0]
-    occurrences: list[Occurrence] = []
     extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
     if extension is not None and extension.cells:
-        for cell in extension.cells:
-            for value in condition.values:
-                for _ in _spans(cell.value.raw or "", value, condition):
-                    occurrences.append(Occurrence(source_location=location, element_range=ElementRange(
-                        kind="cell_range", cell_range=CellRange(
-                            start_row=cell.row, start_col=cell.col, end_row=cell.row + cell.row_span - 1,
-                            end_col=cell.col + cell.col_span - 1))))
-        return occurrences
-    for value in condition.values:
-        for start, end in _spans(element.text, value, condition):
-            occurrences.append(Occurrence(char_span=CharSpan(start=start, end=end), source_location=location,
-                                          element_range=ElementRange(kind="char_span",
-                                                                     char_span=CharSpan(start=start, end=end))))
-    occurrences.sort(key=lambda item: item.char_span.start if item.char_span else 0)
-    return occurrences
+        return [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
+                                 cell.col + cell.col_span - 1)
+                for cell in extension.cells for _ in _all_spans(cell.value.raw or "", conditions)]
+    return [Occurrence(char_span=CharSpan(start=start, end=end), source_location=location,
+                       element_range=ElementRange(kind="char_span", char_span=CharSpan(start=start, end=end)))
+            for start, end in _all_spans(element.text, conditions)]
+
+
+def dataset_occurrences(element: Element, dataset, rows: Iterable, conditions: Sequence[ExactMatchCondition]
+                        ) -> list[Occurrence]:
+    """Occurrences in a dataset table: the column labels (table row `header_row_count - 1`) and every row value
+    (table row `header_row_count + row_index`), in table coordinates; the element text (a generated column
+    summary) is not source content."""
+    location = element.source_locations[0]
+    header = max(dataset.header_row_count - 1, 0)
+    found = [_cell_occurrence(location, header, column.ordinal, header, column.ordinal)
+             for column in dataset.columns for _ in _all_spans(column.name, conditions)]
+    for row in rows:
+        table_row = dataset.header_row_count + row.row_index
+        for column, value in sorted(row.values.items()):
+            raw = value.raw if value.raw is not None else "" if value.value is None else str(value.value)
+            found += [_cell_occurrence(location, table_row, column, table_row, column)
+                      for _ in _all_spans(raw, conditions)]
+    return found
+
+
+def _cell_occurrence(location, start_row: int, start_col: int, end_row: int, end_col: int) -> Occurrence:
+    return Occurrence(source_location=location, element_range=ElementRange(kind="cell_range", cell_range=CellRange(
+        start_row=start_row, start_col=start_col, end_row=end_row, end_col=end_col)))
+
+
+def rerank_text(element: Element) -> str:
+    """The content the reranker may see: exactly the values of the element's pre-provision check item
+    (`assessment_item`) — the cell values of a grid table, otherwise the element text."""
+    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
+    if extension is not None and extension.cells:
+        rows: dict[int, list[str]] = {}
+        for cell in sorted(extension.cells, key=lambda cell: (cell.row, cell.col)):
+            rows.setdefault(cell.row, []).append(cell.value.raw or "")
+        return "\n".join(" | ".join(values) for values in rows.values())
+    return element.text
 
 
 def assessment_item(element: Element):
@@ -634,4 +819,3 @@ def assessment_item(element: Element):
         return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE,
                                                                                     cells=cells))
     return make_item(source_range, EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text=element.text))
-

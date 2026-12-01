@@ -1,13 +1,23 @@
 """PostgreSQL translation of a compiled query plan (`query.Compiled`): every row condition, aggregate, group,
 distribution and page is one parameterized statement over `{model}.dataset_rows` (values are JSONB maps of
 ordinal → `TypedValue`); the meaning is `query.evaluate_rows`. Ordinals come from the dataset's own columns
-(integers), never from request text; operands are bound parameters."""
+(integers), never from request text; operands are bound parameters. Numbers group and sort as `numeric`
+(`1` and `1.0` are one key, as in memory); unit bases are collected here and checked in `query.result_of`."""
 from decimal import Decimal
 
 from indexer.contract.model import DatasetRow
 from indexer.contract.query import NUMERIC_OPERATIONS, FilterOperator
 from indexer.contract.values import TypedValue
-from indexer.store.model.query import Compiled, Filter, Numbers, Summary, comparable
+from indexer.store.model.query import (
+    UNCONFIRMED_BASIS,
+    Compiled,
+    Filter,
+    Numbers,
+    Summary,
+    comparable,
+    compares_numbers,
+    key_columns,
+)
 
 _OPS = {FilterOperator.EQ: "=", FilterOperator.NE: "<>", FilterOperator.LT: "<", FilterOperator.LTE: "<=",
         FilterOperator.GT: ">", FilterOperator.GTE: ">="}
@@ -39,6 +49,20 @@ def kind(ordinal: int) -> str:
     v = _v(ordinal)
     return (f"(CASE WHEN {blank(ordinal)} THEN 'empty' WHEN {v}->>'value_type' IN ('integer', 'decimal', 'percent',"
             f" 'currency') THEN 'number' ELSE {v}->>'value_type' END)")
+
+
+def basis(ordinal: int) -> str:
+    """`query.basis` in SQL: NULL for non-numbers, `?` unconfirmed, else the unit (`''` unitless)."""
+    v = _v(ordinal)
+    return (f"(CASE WHEN {num(ordinal)} IS NULL THEN NULL WHEN {v}->>'unit_state' = 'unconfirmed'"
+            f" THEN '{UNCONFIRMED_BASIS}' ELSE coalesce({v}->>'unit', '') END)")
+
+
+def keyed(ordinal: int) -> str:
+    """Group/bucket key columns `class, nkey, key`: numbers by their numeric value, other values by text."""
+    v = _v(ordinal)
+    return (f"{kind(ordinal)} AS class, {num(ordinal)} AS nkey,"
+            f" (CASE WHEN {num(ordinal)} IS NULL THEN coalesce({txt(ordinal)}, {v}->>'value', '') END) AS key")
 
 
 def condition(rule: Filter) -> tuple[str, list]:
@@ -82,12 +106,16 @@ def _base(compiled: Compiled) -> tuple[str, list]:
             [compiled.include_hidden, *params, compiled.dataset.dataset_id])
 
 
-def _key(class_: str, value) -> tuple:
-    if class_ == "empty":
+def _key(item: dict) -> tuple:
+    if item["class"] == "empty":
         return ("empty", "")
-    if class_ == "number":
-        return ("number", Decimal(value).normalize())
-    return (class_, str(value))
+    if item["class"] == "number":
+        return ("number", Decimal(item["nkey"]).normalize())
+    return (item["class"], str(item["key"]))
+
+
+def _bases(found) -> set[str]:
+    return {item for item in found or () if item is not None}
 
 
 def _numbers(row: dict, prefix: str = "") -> Numbers:
@@ -97,16 +125,26 @@ def _numbers(row: dict, prefix: str = "") -> Numbers:
 
 def summarize(db, conn, compiled: Compiled) -> Summary:
     cte, params = _base(compiled)
-    row = db.one(conn, cte + """ SELECT count(*) FILTER (WHERE row_kind = 'total') AS totals,
+    compared = sorted({rule.ordinal for rule in compiled.filters if compares_numbers(rule)})
+    keys = sorted(key_columns(compiled))
+    bases = "".join(
+        [f", array_agg(DISTINCT {basis(o)}) FILTER (WHERE in_range) AS f{o}" for o in compared]
+        + [f", array_agg(DISTINCT {basis(o)}) FILTER (WHERE in_range AND ok) AS k{o}" for o in keys])
+    row = db.one(conn, cte + f""" SELECT count(*) FILTER (WHERE row_kind = 'total') AS totals,
         count(*) FILTER (WHERE row_kind <> 'total' AND NOT in_range) AS hidden,
         count(*) FILTER (WHERE in_range AND NOT ok) AS filtered,
         count(*) FILTER (WHERE in_range AND ok) AS matched,
         count(*) FILTER (WHERE in_range AND ok AND row_kind = 'uncertain_total') AS uncertain,
         min(row_index) FILTER (WHERE in_range AND ok) AS first_row,
-        max(row_index) FILTER (WHERE in_range AND ok) AS last_row FROM r""", params)
+        max(row_index) FILTER (WHERE in_range AND ok) AS last_row,
+        min(row_index) FILTER (WHERE in_range) AS first_checked,
+        max(row_index) FILTER (WHERE in_range) AS last_checked{bases} FROM r""", params)
     summary = Summary(matched=row["matched"], total_rows=row["totals"], hidden_excluded=row["hidden"],
                       filtered=row["filtered"], uncertain_matched=row["uncertain"], first_row=row["first_row"],
-                      last_row=row["last_row"])
+                      last_row=row["last_row"], first_checked=row["first_checked"],
+                      last_checked=row["last_checked"],
+                      filter_bases={o: _bases(row[f"f{o}"]) for o in compared},
+                      key_bases={o: _bases(row[f"k{o}"]) for o in keys})
     operation, column = compiled.plan.operation, compiled.column
     if column is not None and operation in NUMERIC_OPERATIONS:
         v = _v(column)
@@ -133,30 +171,30 @@ def summarize(db, conn, compiled: Compiled) -> Summary:
         summary.missing, summary.temporal_count = found["missing"], found["n"]
         summary.temporal = (found["low"], found["high"]) if found["n"] else None
     elif column is not None and operation == "distribution":
-        rows = db.all(conn, cte + f""" SELECT {kind(column)} AS class,
-            coalesce({num(column)}::text, {txt(column)}, {_v(column)}->>'value', '') AS key,
+        rows = db.all(conn, cte + f""" SELECT {keyed(column)},
             (array_agg({_v(column)} ORDER BY row_index))[1] AS sample, count(*) AS n
-            FROM m GROUP BY 1, 2""", params)
-        summary.buckets = [(_key(item["class"], item["key"]), TypedValue.model_validate(item["sample"])
+            FROM m GROUP BY 1, 2, 3""", params)
+        summary.buckets = [(_key(item), TypedValue.model_validate(item["sample"])
                             if item["sample"] else None, item["n"]) for item in rows]
     if compiled.group is not None:
         group = compiled.group
         value = num(column) if column is not None and operation in NUMERIC_OPERATIONS else "NULL::numeric"
         if column is not None and operation in NUMERIC_OPERATIONS:
             value = f"(CASE WHEN {_v(column)}->>'formula_value_state' = 'not_calculated' THEN NULL ELSE {value} END)"
-        rows = db.all(conn, cte + f""" SELECT {kind(group)} AS class,
-            coalesce({num(group)}::text, {txt(group)}, {_v(group)}->>'value', '') AS key,
+        rows = db.all(conn, cte + f""" SELECT {keyed(group)},
             (array_agg({_v(group)} ORDER BY row_index))[1] AS sample, count(*) AS n,
             count({value}) AS n_count, sum({value}) AS n_sum, min({value}) AS n_min, max({value}) AS n_max
-            FROM m GROUP BY 1, 2""", params)
-        summary.groups = [(_key(item["class"], item["key"]), TypedValue.model_validate(item["sample"])
+            FROM m GROUP BY 1, 2, 3""", params)
+        summary.groups = [(_key(item), TypedValue.model_validate(item["sample"])
                            if item["sample"] else None, item["n"], _numbers(item)) for item in rows]
     if operation == "rows":
         order = []
         for ordinal, descending in compiled.sort:
             direction = "DESC" if descending else "ASC"
+            other = (f"(CASE WHEN {kind(ordinal)} NOT IN ('number', 'text') THEN {_v(ordinal)}->>'value' END)"
+                     f" {direction}")  # numbers and folded text tie on equal keys, as in memory
             order += [f"{blank(ordinal)} ASC", f"{kind(ordinal)} {direction}", f"{num(ordinal)} {direction}",
-                      f"{txt(ordinal)} {direction}", f"({_v(ordinal)}->>'value') {direction}"]
+                      f"{txt(ordinal)} {direction}", other]
         order.append("row_index ASC")
         rows = db.all(conn, cte + f""" SELECT row_index, source_row, row_kind, hidden, "values" FROM m
             ORDER BY {', '.join(order)} OFFSET %s LIMIT %s""", [*params, compiled.start, compiled.limit + 1])
