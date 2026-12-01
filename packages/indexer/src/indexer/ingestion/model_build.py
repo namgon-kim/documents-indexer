@@ -112,7 +112,7 @@ class BuildOptions:
     attempt_id: AttemptId
     title: str | None = None  # document metadata title; else the first section title
     phase: ProcessingPhase = ProcessingPhase.EXTRACTING
-    validity: Validity = Validity.UNKNOWN
+    validity: Validity = Validity.EFFECTIVE  # the document's values (2.4); extract passes them
     effective_date: date | None = None
     image_object_key: Callable[[str], str] | None = None  # asset id → stored image key (figure extension)
 

@@ -9,8 +9,7 @@ Every search, before any channel runs (4.9 사전 필터):
 1. the snapshot's documents are re-judged with current values through the request's `AccessFilter`
    (`access.filter_allows`: deletion, front-end scope, approval, owner, parent, excluded ids — current; the
    requested scope on snapshot-time values) and the document part of `SearchFilter` (snapshot-time collection,
-   tags, validity; default validity `effective` and `unknown`, implementation decision: no revision lineage
-   exists yet, so `unknown` documents have no other valid version);
+   tags, validity; default validity `effective` only, 5.1);
 2. the remaining documents give the `Scope`: their visible publications plus the representation conditions;
 3. every channel generates candidates inside that scope only — the lexical engine joins it in its queries, the
    vector index filters by it inside Qdrant. Access attributes are not copied into index payloads, so a

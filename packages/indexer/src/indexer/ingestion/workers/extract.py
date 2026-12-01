@@ -162,6 +162,7 @@ def run(ctx: JobContext) -> None:
         raise RetryLater(make_error("INTERNAL_ERROR", "새 세대의 임대를 얻지 못했습니다."))
     try:
         options = BuildOptions(generation=generation, attempt_id=AttemptId(new_uuid7()), title=record.document.title,
+                               validity=record.document.validity, effective_date=record.document.effective_date,
                                phase=ProcessingPhase.BASIC_PUBLISHED)
         build = build_model(output, options)
     except (ValueError, TypeError) as error:  # parser output that cannot be placed on the source units

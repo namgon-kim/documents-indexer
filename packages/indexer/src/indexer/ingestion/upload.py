@@ -197,7 +197,10 @@ class UploadService:
             "title": None,
             "file": {"file_name": request.file_name, "media_type": media_type, "size_bytes": spooled.size,
                      "sha256": spooled.sha256, "object_key": key},
-            "format": document_format, "category_segments": None, "validity": Validity.UNKNOWN,
+            # A new upload revises nothing and has no effective date: `effective` (2.4). `superseded`/`scheduled`
+            # come from the revision feature; `unknown` is for documents whose state cannot be known (no such
+            # path exists: there is no migration of old documents).
+            "format": document_format, "category_segments": None, "validity": Validity.EFFECTIVE,
             "effective_date": None, "language": None, "access_tags": list(request.access_tags),
             "data_policy": _document_policy(request, self.runtime.settings.operator_policy),
             "owner": context.actor, "created_at": self.runtime.clock(),

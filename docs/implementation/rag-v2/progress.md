@@ -256,7 +256,7 @@
 - **P-10 어휘 색인 제품 → PostgreSQL.** SQLite FTS5(`bm25_index`)는 프로세스 로컬 파일이라 여러 무상태 작업자·API가 같은 색인을 쓰는 조건(구조 1.1-3)과 PostgreSQL 사전 필터 조인을 만족하지 못한다. PostgreSQL `{search}.lexical`: `tsvector`(`simple` 구성, NFKC·소문자) — 실측: 한국어 어절이 단어 토큰으로 분리됨(`'교육혁신'`, `'대학'`); 식별자 `ABC-123`은 `'abc'`,`'-123'`로 분리되어 구문 질의가 약하므로 식별자는 접힌 원문(`folded`)의 부분 문자열 채널과 `identifiers` 배열로 찾는다. 질의는 게시 소속·표현 속성과 같은 SQL에서 조인해 후보 생성 전에 범위를 적용한다. 순위 규칙은 PoC `bm25_index`를 엔진 독립 모듈 `search/lexical_rules.py`로 옮겼다(어절·식별자 구문·식별자/긴 어절 부분 문자열·짧은 어절 접두·한국어 부분 일치 trigram → RRF → 질의 포함 정도 재채점 → 식별자 우선). 메모리 저장소는 같은 규칙을 SQLite FTS5(인메모리, 범위 표 조인)로 실행한다(테스트·개발). 실측(5만 항목): 어절 질의 문서 범위 10/1,000/5,000 → 9/140/396ms, 부분 문자열 17–24ms(성능 목표 없음; 넓은 범위에서 `ts_rank` 정렬 비용이 커짐 — 기록만).
 - **P-12 접근 사전 필터·즉시 차단 → 색인에 접근 속성을 복사하지 않음.** 매 검색 호출에서 스냅샷 문서를 현재 값으로 `access.filter_allows`(새 함수, `AccessFilter` 적용: 삭제·앞단 범위·승인·소유자/타 문서 권한·상위 문서·제외 ID는 현재 값, 질문 범위 태그·컬렉션은 스냅샷 값)로 거른 뒤 남은 문서의 보이는 게시 ID 집합이 모든 채널의 후보 생성 조건이 된다. 근거: 반영 지연이 없으므로 삭제·승인 대기 전환·접근 태그 변경이 다음 호출부터 즉시 차단되고(색인 쓰기 없음), "반영 버전" 관리와 `excluded_document_ids`의 색인 지연분이 필요 없다(실행 중 제외분만 남음). 대가: 호출마다 스냅샷 문서 수에 비례하는 PostgreSQL 읽기와 필터 크기.
 - **C-4 기본 게시:** 어휘 채널은 필수(`required = true`), 임베딩 공간별 Dense 채널은 선택. 임베딩 모델이 결정되지 않으면(기본 모델 없음 등) BM25만으로 게시한다.
-- **기본 유효본 필터(구현 결정):** `include_validity` 생략 시 `effective`와 `unknown`. 개정 계보가 아직 없어 모든 업로드가 `unknown`이고, `unknown` 문서에는 대체할 다른 유효본이 없기 때문이다(5.1 "기본 검색은 effective만"과의 차이, 개정 관리 도입 때 재검토).
+- **기본 유효본 필터:** 계약 5.1대로 `include_validity` 생략 시 `effective`만. 새 업로드는 개정 관계·시행일이 없으므로 `effective`로 등록한다(아래 리뷰 반영 참고).
 
 ### 표현(P-06)
 - `element_types/represent.py`: `TypeBundle.represent`(필수 메서드로 등록 검사에 추가)와 문서 단위 `represent_elements`(섹션 경로·캡션 해석). `RepresentationId` = 5.1 불변 필드의 `canonical_hash`, `content_hash` = 본문·종류·규칙 버전. 규칙(`rep-1`): 본문은 제목 경로 접두(입력 예산의 1/3) + 1,000자·100자 겹침 분할(`split_text_ranges`, `MAX_INPUT_BYTES` 이내), 머리글·바닥글·쪽 번호는 표현하지 않고 목차는 `excluded_from_fact_search`, 섹션은 제목, 격자 표는 `table_summary`(캡션·열 라벨·크기) + `table_row`(행을 `라벨: 값`으로, 1,000자 단위 묶음), 데이터셋 표는 `table_summary` + `dataset_schema`, 그림은 캡션+그림 글자. 요소 하나당 표현(문단 병합 없음). 모델 생성 종류는 만들지 않는다.
@@ -313,3 +313,6 @@
 - 계약 대조 허용 차이: `SearchResponse: extra rerank_error` 추가.
 - 검증: ruff 통과, PostgreSQL 17 포함 1127 통과·1 건너뜀.
 - 사용자 확인 필요로 남긴 것(리뷰 4절): 기본 유효 상태에 `unknown` 포함(계약은 `effective`), 임베딩 입력 잘림 범위 기록 미구현, 게시 전략 후보 B는 측정 스크립트만.
+
+### 리뷰 4절 결정 반영
+- **유효 상태 `unknown` 제거(이행 잔재):** `unknown`은 유효 상태를 알 수 없는 문서(구버전 문서 이행) 용도인데, 이행을 하지 않기로 하면서 지웠어야 할 업로드 기본값(`upload.py`)과 모델 기본값(`BuildOptions.validity`)에 남아 있었다. 새 업로드는 `effective`, 모델의 `revision`은 문서 값을 그대로 쓴다. 기본 검색은 계약대로 `effective`만. `Validity.UNKNOWN` 열거값은 계약 타입이라 남기지만 만드는 경로는 없다.
