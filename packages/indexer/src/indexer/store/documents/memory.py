@@ -170,7 +170,7 @@ class MemoryDocumentStore:
             if fence is not None:
                 verify_fence(self._db, fence, self._clock())
             state = next_processing(row.state, phase, expected, document.deleted_at, self._clock(), failure,
-                                    quality_warnings)
+                                    quality_warnings, exact)
             if state is None:
                 return row.state
             self._db.table(PROCESSING)[document_id] = _Processing(state, row.version + 1)

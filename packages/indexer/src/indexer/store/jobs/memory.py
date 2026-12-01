@@ -89,7 +89,9 @@ class MemoryJobStore:
             if new.parent_job_id is not None and new.parent_job_id not in self._rows():
                 raise store_error("RESOURCE_NOT_FOUND", "parent job does not exist")
             now = self._clock()
-            status = JobStatus.PAUSED if document_paused(self._db, new.document_id) else JobStatus.QUEUED
+            # A deletion runs whatever the pause (3.14 cancel of a paused document): it is never parked.
+            paused = new.job_kind != JobKind.DELETE_DOCUMENT and document_paused(self._db, new.document_id)
+            status = JobStatus.PAUSED if paused else JobStatus.QUEUED
             row = _Job(JobId(new_uuid7()), NewJob(**{**new.__dict__, "payload": dict(new.payload)}), status,
                        LeaseState(), now, now, len(self._rows()))
             self._rows()[row.job_id] = row

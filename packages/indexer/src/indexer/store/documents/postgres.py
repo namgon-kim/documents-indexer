@@ -238,7 +238,7 @@ class PostgresDocumentStore:
                 verify_fence(self._db, conn, fence, self._clock())
             current = DocumentProcessingState.model_validate(row["record"])
             state = next_processing(current, phase, expected, document["deleted_at"], self._clock(), failure,
-                                    quality_warnings)
+                                    quality_warnings, exact)
             if state is None:
                 return current
             self._save_processing(conn, state, row["state_version"] + 1)

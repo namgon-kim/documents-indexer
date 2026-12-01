@@ -79,7 +79,9 @@ class PostgresJobStore:
             existing = self._db.one(conn, "SELECT * FROM {jobs}.jobs WHERE idempotency_key = %s",
                                     (new.idempotency_key,))
             if existing is None:
-                document = self._db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s",
+                # Lock order document row → processing row → job rows (the insert's foreign key check would take
+                # the document row after the processing row otherwise, against a control request's order).
+                document = self._db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR SHARE",
                                         (new.document_id,))
                 if document is None:
                     raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
@@ -88,7 +90,9 @@ class PostgresJobStore:
                 # Shared lock: a pause or resume in flight (`set_pause` holds the row) is seen, not missed.
                 paused = self._db.one(conn, """SELECT paused FROM {documents}.processing WHERE document_id = %s
                     FOR SHARE""", (new.document_id,))
-                status = JobStatus.PAUSED if paused and paused["paused"] else JobStatus.QUEUED
+                # A deletion runs whatever the pause (3.14 cancel of a paused document): it is never parked.
+                parked = new.job_kind != JobKind.DELETE_DOCUMENT and paused and paused["paused"]
+                status = JobStatus.PAUSED if parked else JobStatus.QUEUED
                 now = self._clock()
                 existing = self._db.one(conn, """INSERT INTO {jobs}.jobs (job_id, job_kind, document_id,
                     parent_job_id, region_ids, priority, status, idempotency_key, expected_generation, payload,

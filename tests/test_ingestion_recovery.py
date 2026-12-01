@@ -454,3 +454,49 @@ def test_job_enqueued_while_a_pause_commits_is_paused(request):
         thread.join(0.5)
     thread.join(10)
     assert created["status"] == JobStatus.PAUSED
+
+
+# --- R12, R13, R11-1 --------------------------------------------------------------------------------------
+
+
+def test_cancel_of_a_paused_document_still_deletes_it(world):
+    document_id = world.upload(docx_bytes("일반 본문")).document_id
+    world.ingestion.control.pause(context(USER), document_id)
+    world.ingestion.control.cancel(context(USER), document_id)
+    assert world.jobs(document_id)[-1] == ("delete_document", "queued")
+    world.run()
+    assert world.phase(document_id) == "deleted"
+    assert world.stores.objects.list_keys(f"documents/{document_id}") == []
+
+
+@pytest.mark.postgres
+def test_enqueue_takes_the_document_row_before_the_processing_row(request):
+    from indexer.ingestion.scheduler.pipeline import extract_after
+
+    w = postgres_world(request)
+    document_id = w.upload(docx_bytes("일반 본문")).document_id
+    [inspect_job] = w.stores.jobs.list_for_document(document_id)
+    db, dsn = w.stores.db, request.getfixturevalue("pg_dsn")
+    with psycopg.connect(dsn) as other:  # a control request holding the document row
+        other.execute(db.sql("SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR UPDATE"),
+                      (document_id,))
+        thread = threading.Thread(target=lambda: w.stores.jobs.enqueue(extract_after(document_id, inspect_job.job_id)))
+        thread.start()
+        thread.join(0.5)
+        assert thread.is_alive()
+        # the waiting enqueue holds nothing on the processing row, so the request can take it next (no cycle)
+        other.execute(db.sql("SELECT 1 FROM {documents}.processing WHERE document_id = %s FOR UPDATE NOWAIT"),
+                      (document_id,))
+        other.commit()
+    thread.join(10)
+    assert not thread.is_alive()
+
+
+def test_exact_transition_does_not_accept_the_target_phase_as_done(world):
+    document_id = world.upload(docx_bytes("일반 본문")).document_id
+    documents = world.stores.documents
+    documents.transition(document_id, "inspecting", expected={"uploaded"})
+    documents.transition(document_id, "inspecting", expected={"uploaded"})  # a worker retry: idempotent
+    with pytest.raises(StoreError) as error:
+        documents.transition(document_id, "inspecting", expected={"uploaded"}, exact=True)
+    assert error.value.code == "PHASE_MISMATCH"
