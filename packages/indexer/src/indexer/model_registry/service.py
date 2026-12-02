@@ -130,7 +130,8 @@ class ModelRegistryService:
 
     # Providers -------------------------------------------------------------------------------------------
 
-    def put_provider(self, provider: ModelProvider, credential: str | None = None) -> ModelProvider:
+    def put_provider(self, provider: ModelProvider, credential: str | None = None, *, create_only: bool = False,
+                     expected_updated_at: datetime | None = None) -> ModelProvider:
         """Create or change a connection. `credential` is write-only; omitted keeps the current one (10.2).
         `connection_version` and `updated_at` in the input are ignored (the store assigns them).
 
@@ -142,6 +143,8 @@ class ModelRegistryService:
         than running with another credential. The connection and
         the state of its models (availability, settings hash, capabilities) are written in one transaction
         (`_refresh_provider_models`): a failure leaves neither, and the new credential is discarded again."""
+        if create_only and expected_updated_at is not None:
+            raise model_error("INVALID_REQUEST", "create_only and expected_updated_at are mutually exclusive")
         if self.catalog.spec(provider.provider_kind) is None:
             raise model_error("INVALID_REQUEST", "provider_kind has no registered adapter")
         written = None
@@ -152,7 +155,9 @@ class ModelRegistryService:
         try:
             for attempt in range(2):
                 try:
-                    stored, replaced = self._change_provider(provider, written, last=attempt == 1)
+                    stored, replaced = self._change_provider(
+                        provider, written, last=attempt == 1, create_only=create_only,
+                        expected_updated_at=expected_updated_at)
                     break
                 except _RegisteredMeanwhile:
                     continue  # rolled back: the row another first registration created is locked and read now
@@ -164,19 +169,27 @@ class ModelRegistryService:
             self.secret_writer.discard(replaced)  # replaced and stored for this provider only: nobody may use it
         return stored
 
-    def _change_provider(self, provider: ModelProvider, written: str | None, *, last: bool
+    def _change_provider(self, provider: ModelProvider, written: str | None, *, last: bool, create_only: bool = False,
+                         expected_updated_at: datetime | None = None
                          ) -> tuple[ModelProvider, str | None]:
         """One transaction of `put_provider`: the stored connection and the credential it replaced."""
         with self.store.transaction():
             # The current connection is read under its lock: a concurrent change (a replaced credential, another
             # field) is never undone by values read before it.
             current = self.store.lock_provider(provider.provider_id, exclusive=True)
+            if expected_updated_at is not None and (current is None or current.updated_at != expected_updated_at):
+                raise model_error("STATE_VERSION_MISMATCH", "model service changed; read it again")
             kept = provider.credential_ref if current is None else current.credential_ref
             if current is None and kept and _SYSTEM_CREDENTIAL.fullmatch(kept):
                 # A credential this registry stored belongs to the one provider it was stored for: nobody else
                 # may refer to it, so discarding it after a replacement can never take it from another provider.
                 raise model_error("INVALID_REQUEST", "credential_ref names a credential stored for another provider")
-            stored = self.store.put_provider(provider.model_copy(update={"credential_ref": written or kept}))
+            candidate = provider.model_copy(update={"credential_ref": written or kept})
+            try:
+                stored = (self.store.put_provider(candidate, create_only=True) if create_only
+                          else self.store.put_provider(candidate))
+            except StoreError as error:
+                raise _converted(error) from None
             if current is None and stored.connection_version != 1 and not last:
                 # A concurrent first registration of the same id created the row (nothing was locked yet): this
                 # change was made on values read without it. Roll back and do it again on the locked row.
@@ -288,7 +301,8 @@ class ModelRegistryService:
             return current.availability
         return availability("ready")
 
-    def put_model(self, model: RegisteredModel) -> RegisteredModel:
+    def put_model(self, model: RegisteredModel, *, create_only: bool = False,
+                  expected_model_version: int | None = None, expected_enabled: bool | None = None) -> RegisteredModel:
         """Create or change a model. `model_version`, `settings_hash` and `availability` in the input are
         recomputed. Empty `capabilities` means the adapter's declaration for a new model or new execution
         conditions; with unchanged conditions the validated capabilities are kept (at most narrowed).
@@ -296,13 +310,17 @@ class ModelRegistryService:
         The provider is read under a shared lock held until the model is stored (lock order: provider, then
         model), so the hash is computed on the connection version the model is stored with: a connection change
         waits for this write or this write waits for it, and then `_refresh_provider_models` sees the model."""
+        if create_only and (expected_model_version is not None or expected_enabled is not None):
+            raise model_error("INVALID_REQUEST", "create_only and expected model state are mutually exclusive")
         with self.store.transaction():
             provider = self.store.lock_provider(model.provider_id, exclusive=False)
             if provider is None:
                 raise model_error("PROVIDER_NOT_FOUND", "provider is not registered")
-            return self._put_model(model, provider)
+            return self._put_model(model, provider, create_only=create_only, expected_model_version=expected_model_version,
+                                   expected_enabled=expected_enabled)
 
-    def _put_model(self, model: RegisteredModel, provider: ModelProvider) -> RegisteredModel:
+    def _put_model(self, model: RegisteredModel, provider: ModelProvider, *, create_only: bool = False,
+                   expected_model_version: int | None = None, expected_enabled: bool | None = None) -> RegisteredModel:
         spec = self._spec(provider)
         if model.model_type not in spec.model_types:
             raise model_error("MODEL_TYPE_MISMATCH", "the provider's adapter does not serve this model type")
@@ -315,6 +333,10 @@ class ModelRegistryService:
             raise model_error("INVALID_REQUEST", "capabilities exceed the adapter's declaration")
         hashed = settings_hash(provider, model.provider_model_name, dict(model.settings))
         current = self.store.lock_model(model.model_id)  # read under the lock it is written under
+        if ((expected_model_version is not None and
+             (current is None or current.model_version != expected_model_version)) or
+                (expected_enabled is not None and (current is None or current.enabled != expected_enabled))):
+            raise model_error("STATE_VERSION_MISMATCH", "model changed; read it again")
         if current is not None and current.settings_hash == hashed and current.model_type == model.model_type \
                 and current.provider_id == model.provider_id:
             # Same execution conditions: the capabilities a validation confirmed stay; a change of the name or
@@ -328,7 +350,8 @@ class ModelRegistryService:
         candidate = candidate.model_copy(
             update={"availability": self._availability_after_change(current, candidate, provider)})
         try:
-            return self.store.put_model(candidate)
+            return (self.store.put_model(candidate, create_only=True) if create_only
+                    else self.store.put_model(candidate))
         except StoreError as error:
             raise _converted(error) from None
 
@@ -455,7 +478,8 @@ class ModelRegistryService:
         except StoreError as error:
             raise _converted(error) from None
 
-    def put_task_defaults(self, items: list[tuple[TaskType, ModelId, list[ModelId]]], actor: Actor
+    def put_task_defaults(self, items: list[tuple[TaskType, ModelId, list[ModelId]]], actor: Actor,
+                          *, expected: dict[TaskType, datetime | None] | None = None
                           ) -> list[TaskModelDefault]:
         """Several task defaults at once: every item is checked first (`put_task_default`'s rules), then all are
         written in one transaction (compare-and-set on each stored `updated_at`); a failure keeps none."""
@@ -474,9 +498,16 @@ class ModelRegistryService:
             found = current.get(task_type)
             defaults.append((TaskModelDefault(task_type=task_type, model_id=model_id,
                                               fallback_model_ids=fallback_model_ids, updated_by=actor,
-                                              updated_at=self.clock()), found.updated_at if found else None))
+                                              updated_at=self.clock()),
+                             (expected or {}).get(task_type, found.updated_at if found else None)))
         try:
             return self.store.put_task_defaults_all(defaults)
+        except StoreError as error:
+            raise _converted(error) from None
+
+    def clear_task_default(self, task_type: TaskType, expected_updated_at: datetime) -> None:
+        try:
+            self.store.clear_task_default(task_type, expected_updated_at)
         except StoreError as error:
             raise _converted(error) from None
 

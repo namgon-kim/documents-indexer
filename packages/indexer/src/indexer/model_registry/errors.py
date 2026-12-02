@@ -7,6 +7,8 @@ MODEL_CODES: dict[str, ErrorCategory] = {
     "MODEL_TYPE_MISMATCH": ErrorCategory.INVALID_REQUEST,
     "MODEL_UNAVAILABLE": ErrorCategory.UNSUPPORTED,
     "MODEL_IN_USE": ErrorCategory.CONFLICT,
+    # Explicit operator edits may be rejected with this conflict; raw store signals stay internal.
+    "STATE_VERSION_MISMATCH": ErrorCategory.CONFLICT,
     "PROVIDER_VALIDATION_FAILED": ErrorCategory.INVALID_REQUEST,
 }
 

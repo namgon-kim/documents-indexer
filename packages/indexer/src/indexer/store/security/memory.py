@@ -1,5 +1,6 @@
 """In-memory SecurityStore."""
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from indexer.contract.common import DocumentId, SecurityAssessmentId
@@ -145,9 +146,13 @@ class MemorySecurityStore:
             revisions = self._db.table(SETTINGS)
             return revisions[max(revisions)] if revisions else None
 
-    def put_settings(self, settings: SecurityAssessmentSettings) -> SecurityAssessmentSettings:
+    def put_settings(self, settings: SecurityAssessmentSettings, *, check_revision: bool = False,
+                     expected_updated_at: datetime | None = None) -> SecurityAssessmentSettings:
         with self._db.transaction():
             revisions = self._db.table(SETTINGS)
             revision = max(revisions, default=0) + 1
-            revisions[revision] = settings_revision(settings, revision, self._clock())
+            previous = revisions.get(revision - 1)
+            if check_revision and (previous.updated_at if previous else None) != expected_updated_at:
+                raise store_error("STATE_VERSION_MISMATCH", "assessment settings changed; read them again")
+            revisions[revision] = settings_revision(settings, revision, self._clock(), previous)
             return revisions[revision]

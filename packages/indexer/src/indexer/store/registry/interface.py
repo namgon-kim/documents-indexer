@@ -52,7 +52,8 @@ def next_provider(current: ModelProvider | None, provider: ModelProvider, now: d
     if not new_version and _values(current, CURRENT_PROVIDER_FIELDS) == _values(provider, CURRENT_PROVIDER_FIELDS):
         return current, False
     version = current.connection_version + (1 if new_version else 0)
-    return provider.model_copy(update={"connection_version": version, "updated_at": now}), new_version
+    updated_at = max(now, current.updated_at + timedelta(microseconds=1))
+    return provider.model_copy(update={"connection_version": version, "updated_at": updated_at}), new_version
 
 
 def next_model(current: RegisteredModel | None, model: RegisteredModel) -> tuple[RegisteredModel, bool]:
@@ -150,14 +151,14 @@ class ModelRegistryStore(Protocol):
         connection, shared for a model write that depends on it. Lock order of every registry write: the
         provider, then its models."""
 
-    def put_provider(self, provider: ModelProvider) -> ModelProvider:
+    def put_provider(self, provider: ModelProvider, *, create_only: bool = False) -> ModelProvider:
         """`connection_version` and `updated_at` are assigned by the store."""
     def get_provider(self, provider_id: ProviderId, connection_version: int | None = None) -> ModelProvider | None:
         """A past connection version carries the provider's current `display_name` and `enabled`."""
     def list_providers(self) -> list[ModelProvider]:
         """Current connections in `provider_id` order (settings screen)."""
 
-    def put_model(self, model: RegisteredModel) -> RegisteredModel:
+    def put_model(self, model: RegisteredModel, *, create_only: bool = False) -> RegisteredModel:
         """`model_version` is assigned by the store. `PROVIDER_NOT_FOUND` for an unknown provider."""
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
                           capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False,
@@ -172,6 +173,8 @@ class ModelRegistryStore(Protocol):
     def list_models(self, model_type: ModelType | None = None, task_type: TaskType | None = None
                     ) -> list[RegisteredModel]: ...
     def get_task_defaults(self) -> list[TaskModelDefault]: ...
+    def clear_task_default(self, task_type: TaskType, expected_updated_at: datetime) -> None:
+        """Remove only the task default revision the caller read."""
     def delete_model(self, model_id: ModelId) -> None:
         """`MODEL_NOT_FOUND` when absent, `MODEL_IN_USE` while a task default refers to it."""
     def delete_provider(self, provider_id: ProviderId) -> None:

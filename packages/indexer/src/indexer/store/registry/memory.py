@@ -54,8 +54,10 @@ class MemoryModelRegistryStore:
         with self._db.transaction():  # the memory database serializes whole transactions
             return self._db.table(CURRENT_PROVIDERS).get(provider_id)
 
-    def put_provider(self, provider: ModelProvider) -> ModelProvider:
+    def put_provider(self, provider: ModelProvider, *, create_only: bool = False) -> ModelProvider:
         with self._db.transaction():
+            if create_only and provider.provider_id in self._db.table(CURRENT_PROVIDERS):
+                raise store_error("STATE_VERSION_MISMATCH", "provider ID is already registered")
             stored, new_version = next_provider(self._db.table(CURRENT_PROVIDERS).get(provider.provider_id), provider,
                                                 self._clock())
             if new_version:
@@ -76,10 +78,12 @@ class MemoryModelRegistryStore:
         with self._db.transaction():
             return [provider for _, provider in sorted(self._db.table(CURRENT_PROVIDERS).items())]
 
-    def put_model(self, model: RegisteredModel) -> RegisteredModel:
+    def put_model(self, model: RegisteredModel, *, create_only: bool = False) -> RegisteredModel:
         with self._db.transaction():
             if model.provider_id not in self._db.table(CURRENT_PROVIDERS):
                 raise store_error("PROVIDER_NOT_FOUND", "model refers to an unregistered provider")
+            if create_only and model.model_id in self._db.table(CURRENT_MODELS):
+                raise store_error("STATE_VERSION_MISMATCH", "model ID is already registered")
             stored, new_version = next_model(self._db.table(CURRENT_MODELS).get(model.model_id), model)
             if new_version:
                 self._db.table(MODELS)[(stored.model_id, stored.model_version)] = stored
@@ -132,6 +136,14 @@ class MemoryModelRegistryStore:
             stored = default.model_copy(update={"updated_at": next_updated_at(current, self._clock())})
             self._db.table(TASK_DEFAULTS)[default.task_type] = stored
             return stored
+
+    def clear_task_default(self, task_type: TaskType, expected_updated_at: datetime) -> None:
+        with self._db.transaction():
+            defaults = self._db.table(TASK_DEFAULTS)
+            current = defaults.get(task_type)
+            if current is None or current.updated_at != expected_updated_at:
+                raise store_error("STATE_VERSION_MISMATCH", "task default changed; read it again")
+            del defaults[task_type]
 
     def delete_model(self, model_id: ModelId) -> None:
         with self._db.transaction():

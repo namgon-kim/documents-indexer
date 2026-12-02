@@ -24,7 +24,7 @@ import uuid
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -236,13 +236,21 @@ class SecurityService:
                                            additional_instructions_version=saved.additional_instructions_version
                                            if saved and additional is not None else None), additional)
 
-    def save_settings(self, additional_instructions: str | None, updated_by: Actor) -> SecurityAssessmentSettings:
+    def save_settings(self, additional_instructions: str | None, updated_by: Actor, *, check_revision: bool = False,
+                      expected_updated_at: datetime | None = None) -> SecurityAssessmentSettings:
         """Save a settings revision (I-02). Every save gets a new `additional_instructions_version` (an integer
         string, by the store). Existing documents are not re-assessed (3.13). The caller has passed the
         settings access check of contract 10.1."""
-        return self._security.put_settings(SecurityAssessmentSettings(
-            base_instructions_version=self._base.version, additional_instructions=additional_instructions,
-            additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()))
+        try:
+            return self._security.put_settings(SecurityAssessmentSettings(
+                base_instructions_version=self._base.version, additional_instructions=additional_instructions,
+                additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()),
+                check_revision=check_revision, expected_updated_at=expected_updated_at)
+        except StoreError as error:
+            # A rejected operator revision is an explicit settings conflict, not an unhandled store signal.
+            if check_revision and error.code == "STATE_VERSION_MISMATCH":
+                raise SecurityServiceError(error.error) from None
+            raise
 
     def changed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[AssessmentItem]:
         """3.13 재처리: the items whose range and evidence kind were assessed before but not with this content

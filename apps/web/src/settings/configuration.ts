@@ -1,0 +1,133 @@
+import type { ModelProvider, RegisteredModel, Session, TaskModelDefault } from "../api";
+
+export type SettingValue = string | number | boolean;
+export interface FieldSpec { key: string; types: string[]; required: boolean }
+export interface TypeSpec { model_type: string; capabilities: string[]; settings: FieldSpec[] }
+export interface AdapterSpec {
+  provider_kind: string; requires_credential: boolean; validation_kind: "connection" | "configuration";
+  model_types: TypeSpec[];
+}
+export interface TaskSpec {
+  task_type: string; active: boolean; model_types: string[]; capabilities: string[]; fallback_supported: boolean;
+}
+export interface Configuration {
+  adapters: AdapterSpec[]; tasks: TaskSpec[]; providers: ModelProvider[];
+  models: RegisteredModel[]; defaults: TaskModelDefault[];
+}
+export type Page = "services" | "models" | "ingestion" | "embedding" | "search" | "agent" | "security";
+export interface ModelEditorRequest { providerId?: string; modelType?: string; model?: RegisteredModel }
+export interface ScreenProps {
+  data: Configuration; session: Session; busy: boolean;
+  perform: (action: () => Promise<void>) => Promise<boolean>;
+  navigate: (page: Page, service?: string, model?: string) => void;
+  openModel: (request: ModelEditorRequest) => void;
+}
+export const GROUPS: { label: string; pages: { page: Page; label: string }[] }[] = [
+  { label: "모델 관리", pages: [{ page: "services", label: "모델 서비스" }, { page: "models", label: "모델 목록" }] },
+  { label: "문서 처리", pages: [{ page: "ingestion", label: "문서 분석 및 텍스트 추출" }] },
+  { label: "검색 및 답변", pages: [{ page: "embedding", label: "임베딩 및 색인" }, { page: "search", label: "검색 및 재순위" },
+    { page: "agent", label: "Agent 및 답변 생성" }] },
+  { label: "보안 판별", pages: [{ page: "security", label: "판별 모델 및 지침" }] },
+];
+export const TASKS: Record<string, { page: Page; label: string; description: string }> = {
+  layout_analysis: { page: "ingestion", label: "문서 분석 모델", description: "페이지 레이아웃 분석 및 텍스트 추출에 사용합니다. 독립 OCR 모델은 현재 호출하지 않습니다." },
+  embedding: { page: "embedding", label: "기본 임베딩 모델", description: "신규 문서의 색인에 사용하는 기본 모델입니다. 기존 색인의 검색은 해당 공간과 호환되는 질의 인코더를 사용합니다." },
+  reranking: { page: "search", label: "재순위 모델", description: "검색 후보의 관련도를 다시 평가합니다. 사용할 수 없는 경우 기존 검색 순위를 유지할 수 있습니다." },
+  agent_reasoning: { page: "agent", label: "Agent 추론 모델", description: "목표 분석, 검색어 생성, 근거 판단 및 도구 선택에 사용합니다." },
+  answer_generation: { page: "agent", label: "답변 생성 모델", description: "확보한 근거를 바탕으로 최종 답변을 작성합니다." },
+  security_assessment: { page: "security", label: "보안 판별 모델", description: "문서 및 검색 근거의 보안 판별에 사용합니다. 일반 사용자가 변경할 수 없습니다." },
+};
+export const TYPE_LABELS: Record<string, string> = {
+  llm: "언어 모델 (LLM)", embedding: "임베딩 모델", document_parser: "문서 분석 모델",
+  reranker: "재순위 모델", ocr: "OCR", vlm: "비전 언어 모델",
+};
+export const ADAPTER_LABELS: Record<string, string> = {
+  openai_compatible: "OpenAI 호환 API", upstage: "Upstage", paddle_vl: "PaddleOCR-VL", cohere: "Cohere",
+};
+export const CAPABILITY_LABELS: Record<string, string> = {
+  text_generation: "텍스트 생성", structured_output: "구조화 출력", document_embedding: "문서 임베딩",
+  query_embedding: "질의 임베딩", layout_analysis: "레이아웃 분석", text_recognition: "텍스트 인식", reranking: "재순위",
+};
+export const FIELD_LABELS: Record<string, string> = {
+  context_tokens: "컨텍스트 토큰 수", document_model: "문서 인코더", query_model: "질의 인코더",
+  dimension_count: "벡터 차원 수", max_input_bytes: "최대 입력 크기 (바이트)", batch_size: "배치 크기",
+  mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)",
+};
+export const FIELD_HINTS: Record<string, string> = {
+  context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
+  batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
+  options: "key=value;key=value 형식 (예약 키 제외)", dimension_count: "문서와 질의 인코더의 호환 차원",
+};
+export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
+export const idValid = (id: string) => /^[A-Za-z0-9._:-]{1,128}$/.test(id);
+export const endpoint = (path: string, id: string, create = false) =>
+  path + "/" + encodeURIComponent(id) + (create ? "?create_only=true" : "");
+export const serviceEditEndpoint = (id: string, revision: string) =>
+  endpoint("/v1/model-providers", id) + "?expected_updated_at=" + encodeURIComponent(revision);
+export const modelEditEndpoint = (id: string, version: number, enabled: boolean) =>
+  endpoint("/v1/models", id) + "?expected_model_version=" + version + "&expected_enabled=" + enabled;
+export const modelName = (data: Configuration, id: string) => data.models.find(model => model.model_id === id)?.display_name ?? id;
+export const serviceName = (data: Configuration, id: string) => data.providers.find(provider => provider.provider_id === id)?.display_name ?? id;
+export const taskName = (id: string) => TASKS[id]?.label ?? id;
+export const usage = (data: Configuration, ids: string[]) => data.defaults.flatMap(item => {
+  const names = [item.model_id, ...item.fallback_model_ids].filter(id => ids.includes(id));
+  return names.length ? [{ task: item.task_type, page: TASKS[item.task_type]?.page, label: taskName(item.task_type),
+    names: names.map(id => modelName(data, id)), primary: ids.includes(item.model_id) }] : [];
+});
+export const compatible = (model: RegisteredModel, task: TaskSpec) =>
+  task.model_types.includes(model.model_type) && task.capabilities.every(cap => model.capabilities.includes(cap));
+export const statusLabel = (model: RegisteredModel) => model.availability.state === "disabled" ? "비활성" :
+  model.availability.state === "misconfigured" ? "설정 오류" :
+    model.availability.checked_at ? "사용 가능 후보 · 확인 기록 있음" : "사용 가능 후보 · 미확인";
+export function parseSettings(spec: TypeSpec, values: Record<string, string>): Record<string, SettingValue> {
+  const result: Record<string, SettingValue> = {};
+  for (const field of spec.settings) {
+    const value = values[field.key];
+    if (value === undefined || value === "") {
+      if (field.required) throw new Error((FIELD_LABELS[field.key] ?? field.key) + "을(를) 입력해 주세요.");
+      if (value === "" && field.types.includes("str")) result[field.key] = value;
+      continue;
+    }
+    if (field.types.includes("int")) {
+      const num = Number(value);
+      if (!/^[-+]?\d+$/.test(value) || !Number.isSafeInteger(num) || num <= 0)
+        throw new Error((FIELD_LABELS[field.key] ?? field.key) + "에는 양의 정수를 입력해 주세요.");
+      result[field.key] = num;
+    } else if (field.types.includes("bool")) {
+      if (value !== "true" && value !== "false") throw new Error("참/거짓 값을 선택해 주세요.");
+      result[field.key] = value === "true";
+    } else if (field.types.includes("float")) {
+      const num = Number(value);
+      if (!Number.isFinite(num)) throw new Error("숫자를 입력해 주세요.");
+      result[field.key] = num;
+    } else if (field.types.includes("str")) result[field.key] = value;
+    else throw new Error("지원하지 않는 설정 자료형입니다.");
+  }
+  return result;
+}
+export function moveFallback(ids: string[], index: number, direction: -1 | 1): string[] {
+  const target = index + direction;
+  if (index < 0 || index >= ids.length || target < 0 || target >= ids.length) return ids;
+  const result = [...ids];
+  [result[index], result[target]] = [result[target], result[index]];
+  return result;
+}
+
+/** Model purpose is a reusable model type; actual task defaults are set independently. */
+export const purposeTypes = (data: Configuration) => [...new Set(data.adapters.flatMap(adapter =>
+  adapter.model_types.map(spec => spec.model_type)))];
+export const providersForPurpose = (data: Configuration, modelType: string) =>
+  modelType ? data.providers.filter(provider => data.adapters.some(adapter => adapter.provider_kind === provider.provider_kind &&
+    adapter.model_types.some(spec => spec.model_type === modelType))) : [];
+export function providerForPurpose(data: Configuration, modelType: string, current: string): string {
+  const providers = providersForPurpose(data, modelType);
+  return providers.some(provider => provider.provider_id === current) ? current : providers.length === 1 ? providers[0].provider_id : "";
+}
+export const supportedPurposeNames = (data: Configuration, model: Pick<RegisteredModel, "model_type" | "capabilities">) =>
+  data.tasks.filter(task => task.active && task.model_types.includes(model.model_type) &&
+    task.capabilities.every(cap => model.capabilities.includes(cap))).map(task => taskName(task.task_type));
+export const activeUses = supportedPurposeNames;
+export function filterModels(models: RegisteredModel[], filters: { providerId: string; modelType: string; state: string }) {
+  return models.filter(model => (!filters.providerId || model.provider_id === filters.providerId) &&
+    (!filters.modelType || model.model_type === filters.modelType) && (!filters.state || model.availability.state === filters.state));
+}

@@ -326,3 +326,57 @@ label:has(> input[type="checkbox"]) { display: flex !important; align-items: cen
 .element-view { margin-top: 8px; }
 .element-view pre { margin: 6px 0 0; font-size: .76rem; white-space: pre-wrap; }
 .chat-scope-panel { max-height: min(70vh, 560px); overflow: auto; }
+
+
+/* Settings: operation-oriented navigation, with one active screen and compact resource sections. */
+.server-settings { max-width: 1200px; }
+.settings-layout { display: grid; grid-template-columns: minmax(190px, 222px) minmax(0, 1fr); gap: 22px; align-items: start; }
+.settings-navigation { position: sticky; top: 18px; display: grid; gap: 16px; padding: 16px 12px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow-sm); }
+.settings-nav-group { display: grid; gap: 4px; }
+.settings-nav-group h3 { margin: 0 10px 4px; font-size: .76rem; font-weight: 750; color: var(--muted); }
+.settings-nav-item { width: 100%; padding: 10px; border: 1px solid transparent; border-radius: 7px; background: transparent; text-align: left; color: var(--text-secondary); font-size: .86rem; white-space: normal; line-height: 1.45; }
+.settings-nav-item:hover:not(:disabled) { background: var(--surface-muted); color: var(--text-strong); }
+.settings-nav-item[aria-current="page"] { border-color: var(--line); background: var(--accent-soft); color: var(--accent-strong); font-weight: 750; }
+.settings-content, .settings-screen { min-width: 0; }
+.settings-screen > .section-heading { margin-bottom: 20px; align-items: start; }
+.settings-screen > .section-heading h2 { font-size: 1.12rem; }
+.settings-screen h3 { color: var(--text-strong); font-size: .96rem; }
+.settings-screen h4 { margin: 16px 0 6px; font-size: .87rem; color: var(--text-strong); }
+.settings-screen .hint { overflow-wrap: anywhere; }
+.settings-screen > .settings-notice { margin-bottom: 16px; }
+.settings-resource, .settings-editor { display: grid; gap: 10px; min-width: 0; padding: 18px 0; border-top: 1px solid var(--line); }
+.settings-editor { padding: 18px; margin: 0 0 16px; border: 1px solid var(--line-strong); border-radius: 12px; background: var(--surface-muted); }
+.settings-resource .section-heading { align-items: start; margin: 0; }
+.settings-resource .settings-grid, .settings-editor .settings-grid { margin: 6px 0; }
+.settings-grid > label { min-width: 0; display: grid; align-content: start; gap: 6px; font-size: .85rem; font-weight: 650; color: var(--text-secondary); }
+.settings-grid > label.check { display: flex; align-items: center; }
+.settings-grid > label small, .settings-uses .hint { font-weight: 400; }
+.settings-uses, .settings-fallbacks { display: grid; gap: 6px; padding: 12px; border: 1px solid var(--line-soft); border-radius: 8px; background: var(--surface-muted); font-size: .85rem; overflow-wrap: anywhere; }
+.settings-uses > strong, .settings-fallbacks > strong { font-size: .82rem; color: var(--text-strong); }
+.settings-uses > .text-button { justify-self: start; }
+.settings-category { margin-top: 16px; padding: 8px 0; color: var(--muted); }
+.settings-wrap { overflow-wrap: anywhere; }
+.settings-fallback { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line-soft); font-size: .86rem; }
+.settings-fallback > span { min-width: 0; overflow-wrap: anywhere; }
+.settings-fallback .actions { flex-wrap: wrap; }
+.settings-screen .actions { flex-wrap: wrap; }
+@media (max-width: 760px) {
+  .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .settings-navigation { position: static; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; padding: 12px; }
+  .settings-nav-item { padding: 7px 8px; }
+  .settings-editor { padding: 12px; }
+}
+
+.server-settings .settings-form-fields { margin: 0; padding: 0; min-width: 0; }
+.settings-resource details > summary { cursor: pointer; font-size: .85rem; color: var(--text-secondary); }
+
+/* Shared model registration dialog, used from both management pages and function settings. */
+.settings-model-dialog { width: min(720px, calc(100vw - 32px)); max-height: min(90vh, 900px); overflow: auto; padding: 0;
+  border: 1px solid var(--line-strong); border-radius: 14px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-lg); }
+.settings-model-dialog::backdrop { background: rgba(15, 23, 42, .46); }
+.settings-model-dialog .settings-editor { margin: 0; padding: 24px; background: var(--surface); border: 0; }
+.settings-model-dialog h3 { color: var(--text-strong); font-size: 1.12rem; }
+.settings-model-dialog .section-heading { margin: 0; }
+.settings-model-dialog .actions { flex-wrap: wrap; }
+.settings-list-summary { display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; color: var(--muted); font-size: .85rem; }
+.settings-resource[data-highlight="true"] { border-left: 3px solid var(--accent); padding-left: 12px; }

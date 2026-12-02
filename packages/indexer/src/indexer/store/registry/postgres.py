@@ -84,7 +84,7 @@ class PostgresModelRegistryStore:
         with self._db.transaction() as conn:
             return self._current_provider(conn, provider_id, "FOR UPDATE" if exclusive else "FOR SHARE")
 
-    def put_provider(self, provider: ModelProvider) -> ModelProvider:
+    def put_provider(self, provider: ModelProvider, *, create_only: bool = False) -> ModelProvider:
         with self._db.transaction() as conn:
             current = self._current_provider(conn, provider.provider_id, "FOR UPDATE")
             if current is None:
@@ -98,6 +98,8 @@ class PostgresModelRegistryStore:
                     return stored
                 # A concurrent first registration won; apply this one as a change of the row it created.
                 current = self._current_provider(conn, provider.provider_id, "FOR UPDATE")
+            if create_only:
+                raise store_error("STATE_VERSION_MISMATCH", "provider ID is already registered")
             stored, new_version = next_provider(current, provider, self._clock())
             if stored is current:
                 return current
@@ -122,7 +124,7 @@ class PostgresModelRegistryStore:
             return _provider(self._db.one(conn, f"{_PROVIDER} WHERE p.provider_id = %s AND v.connection_version = %s",
                                           (provider_id, connection_version)))
 
-    def put_model(self, model: RegisteredModel) -> RegisteredModel:
+    def put_model(self, model: RegisteredModel, *, create_only: bool = False) -> RegisteredModel:
         with self._db.transaction() as conn:  # lock order: provider, then model (as every registry write)
             if self._current_provider(conn, model.provider_id, "FOR SHARE") is None:
                 raise store_error("PROVIDER_NOT_FOUND", "model refers to an unregistered provider")
@@ -137,6 +139,8 @@ class PostgresModelRegistryStore:
                     return stored
                 # A concurrent first registration won; apply this one as a change of the row it created.
                 current = self._current_model(conn, model.model_id, "FOR UPDATE")
+            if create_only:
+                raise store_error("STATE_VERSION_MISMATCH", "model ID is already registered")
             return self._update_model(conn, current, model)
 
     def _update_model(self, conn, current: RegisteredModel, model: RegisteredModel) -> RegisteredModel:
@@ -236,6 +240,12 @@ class PostgresModelRegistryStore:
             if not written:
                 raise store_error("STATE_VERSION_MISMATCH", "task default changed; read it again")
             return stored
+
+    def clear_task_default(self, task_type: TaskType, expected_updated_at: datetime) -> None:
+        with self._db.transaction() as conn:
+            if not self._db.run(conn, """DELETE FROM {registry}.task_defaults
+                WHERE task_type = %s AND updated_at = %s""", (task_type.value, expected_updated_at)):
+                raise store_error("STATE_VERSION_MISMATCH", "task default changed; read it again")
 
     def delete_model(self, model_id: ModelId) -> None:
         """The model row is locked first; `put_task_defaults` reads models `FOR SHARE`, so a default cannot
