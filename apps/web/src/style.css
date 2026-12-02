@@ -315,3 +315,14 @@ label:has(> input[type="checkbox"]) { display: flex !important; align-items: cen
 .chat-stack > .pill { justify-self: start; }
 @media (max-width: 760px) { .list-row { grid-template-columns: minmax(0, 1fr); } }
 .document-details textarea { min-height: 72px; }
+.model-multi { display: grid; gap: 6px; min-width: 0; margin: 0; padding: 0; border: 0; }
+.model-multi legend { margin-bottom: 4px; padding: 0; color: var(--text-secondary); font-size: .87rem; font-weight: 650; }
+.model-multi legend small { color: var(--muted); font-weight: 500; }
+.model-multi label.check { display: flex; align-items: center; gap: 7px; font-weight: 500; }
+.chat-scope-panel .model-multi legend { font-size: .78rem; }
+.chat-coverage > summary { color: var(--text-secondary); font-size: .8rem; font-weight: 650; cursor: pointer; }
+.chat-coverage > .evidence { margin-top: 8px; }
+.chat-steps { display: grid; gap: 8px; margin: 8px 0 0; padding-left: 20px; font-size: .86rem; }
+.element-view { margin-top: 8px; }
+.element-view pre { margin: 6px 0 0; font-size: .76rem; white-space: pre-wrap; }
+.chat-scope-panel { max-height: min(70vh, 560px); overflow: auto; }

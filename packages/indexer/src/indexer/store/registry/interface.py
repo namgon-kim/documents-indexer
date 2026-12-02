@@ -154,3 +154,6 @@ class ModelRegistryStore(Protocol):
         """`PROVIDER_NOT_FOUND` when absent, `MODEL_IN_USE` while any model version refers to it."""
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault: ...
+    def put_task_defaults_all(self, items: list[tuple[TaskModelDefault, datetime | None]]
+                              ) -> list[TaskModelDefault]:
+        """Several task defaults (`put_task_defaults` each) in one transaction: all are written or none."""

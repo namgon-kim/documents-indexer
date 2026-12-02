@@ -316,3 +316,55 @@ def test_1_10_model_validation_during_a_connection_check_is_kept(stores, world):
     bad = stores.registry.get_model("bad")
     assert bad.availability.state == "misconfigured" and bad.availability.error.details["scope"] == "model"
     assert stores.registry.get_model("good").availability.state == "ready"
+
+
+# --- API review R14–R16 ------------------------------------------------------------------------------------------
+
+
+def test_task_defaults_are_written_all_or_none(world):  # R14
+    world.service.put_provider(provider("ext"))
+    world.service.put_model(model("m1"))
+    world.service.put_model(model("e1", model_type="embedding"))
+    with pytest.raises(ModelError) as caught:
+        world.service.put_task_defaults([(TaskType.ANSWER_GENERATION, "m1", []),
+                                         (TaskType.AGENT_REASONING, "m1", []),
+                                         (TaskType.EMBEDDING, "m1", [])], ADMIN)  # the last one does not fit
+    assert caught.value.code == "MODEL_TYPE_MISMATCH"
+    assert world.service.store.get_task_defaults() == []  # none of the earlier items was kept
+    stored = world.service.put_task_defaults([(TaskType.ANSWER_GENERATION, "m1", []),
+                                              (TaskType.EMBEDDING, "e1", [])], ADMIN)
+    assert {item.task_type for item in stored} == {TaskType.ANSWER_GENERATION, TaskType.EMBEDDING}
+
+
+def test_a_name_change_keeps_the_validated_capabilities(world):  # R15
+    from indexer.model_registry.service import availability
+    stored_provider = world.service.put_provider(provider("ext"))
+    first = world.service.put_model(model("m1"))
+    assert set(first.capabilities) == {"text_generation", "structured_output"}
+    # A validation confirmed only text generation.
+    world.service.store.record_validation(first, stored_provider, availability("ready", world.clock.now()),
+                                          ["text_generation"])
+    renamed = world.service.put_model(model("m1", display_name="새 이름"))  # capabilities not sent
+    assert renamed.capabilities == ["text_generation"]
+    asked = world.service.put_model(model("m1", display_name="또 다른 이름",
+                                          capabilities=["text_generation", "structured_output"]))
+    assert asked.capabilities == ["text_generation"]  # same conditions: never widened without a validation
+    changed = world.service.put_model(model("m1", settings={"context_tokens": 4096}))
+    assert set(changed.capabilities) == {"text_generation", "structured_output"}  # new conditions: check again
+    assert changed.availability.checked_at is None
+
+
+@pytest.mark.parametrize("change", ["address", "credential"])
+def test_a_connection_or_credential_change_voids_earlier_validations(world, change):  # R16
+    world.service.put_provider(provider("ext"), credential=SECRET)
+    world.service.put_model(model("m1"))
+    world.http.responses["/models"] = [(200, {"data": []})]
+    assert world.service.validate_provider("ext").ok
+    assert world.service.get_model("m1").availability.checked_at is not None
+    if change == "address":
+        world.service.put_provider(provider("ext", base_url="https://other.example/v1"))
+    else:  # the same file reference: the connection version does not move
+        stored = world.service.put_provider(provider("ext"), credential="another-secret-value")
+        assert stored.connection_version == 1
+    refreshed = world.service.get_model("m1").availability
+    assert refreshed.state == "ready" and refreshed.checked_at is None  # not the validated connection any more

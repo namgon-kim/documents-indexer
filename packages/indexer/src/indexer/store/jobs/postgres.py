@@ -176,6 +176,13 @@ class PostgresJobStore:
             self._store(conn, fence.job_id, JobStatus.LEASED, renew(_lease(row), fence.fencing_token, ttl,
                                                                      self._clock()))
 
+    def update_waiting_payload(self, job_id: JobId, payload: Mapping[str, Any]) -> JobRecord | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, "UPDATE {jobs}.jobs SET payload = %s, updated_at = %s WHERE job_id = %s"
+                                     " AND status IN ('queued', 'retry_wait') RETURNING *",
+                               (Jsonb(dict(payload)), self._clock(), job_id))
+            return self._record(row) if row else None
+
     def save_progress(self, fence: JobFence, progress: Mapping[str, Any]) -> JobRecord:
         with self._db.transaction() as conn:
             self._held(conn, fence)

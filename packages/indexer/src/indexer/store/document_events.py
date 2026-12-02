@@ -5,7 +5,10 @@ The stores append an event in the same transaction as the state change it report
 when the change was written: `document.phase` with a phase change (`DocumentStore.transition`),
 `document.control` with a recorded control or reprocess request (`DocumentStore.record_change`) and
 `document.security` with a change of the approval or assessment state (`SecurityStore.record_assessment`,
-`record_decision`). `document.region` is not produced: no region store exists yet.
+`record_decision`). `document.reprocess` reports the progress of a reprocess (its `ReprocessStatus.state`): the
+ingestion worker appends it after each step of a reprocess job (`DocumentStore.append_event`), since the
+document's own state does not change while the active generation stays published; the status view computes
+the state from the jobs, the event only tells the client to look again. `document.region` is not produced: no region store exists yet.
 
 Events carry no document content. Who may receive which event (10.3) is decided by the API at delivery time.
 """

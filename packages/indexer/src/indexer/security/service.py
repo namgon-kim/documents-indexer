@@ -242,6 +242,11 @@ class SecurityService:
             base_instructions_version=self._base.version, additional_instructions=additional_instructions,
             additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()))
 
+    def unassessed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[AssessmentItem]:
+        """The items whose range, evidence kind and content hash have no assessment (changed or new content)."""
+        return [item for item in items if not self._security.is_assessed(document_id, item.source_range,
+                                                                         item.evidence_kind, item.content_hash)]
+
     def refresh_coverage(self, document_id: DocumentId, unit_ids: Sequence[str], items: Sequence[AssessmentItem],
                          unreadable_unit_ids: Iterable[str], fence: JobFence) -> DocumentSecurityState:
         """Add the units of the document's current content that are not assessed to `assessment_coverage`
@@ -558,6 +563,26 @@ class SecurityService:
             if decision == "approved" and self._on_approved is not None:
                 self._on_approved(document_id, state)
         return state
+
+    def review_snapshot(self, context: RequestContext, document_id: DocumentId
+                        ) -> tuple[DocumentSecurityState, list[SecurityAssessment], list[SecurityDecision]]:
+        """The approval review view of one moment (4.9 관리 경로): the state and the history read so that they
+        belong together. Every assessment or decision record changes `state_version` in the same transaction,
+        so the history is read between two reads of the state and taken only when the version did not move
+        and every approval basis id is in it; otherwise it is read again. A decision made from this view is
+        then made on exactly the assessments it shows (`SECURITY_DECISION_STALE` catches a later change)."""
+        self._reviewable(context, document_id, deleted_is_stale=False)
+        for _ in range(self._cas_attempts):
+            before = self._security.get_state(document_id)
+            assessments = self._security.list_assessments(document_id)
+            decisions = self._security.list_decisions(document_id)
+            after = self._security.get_state(document_id)
+            if before is None or after is None:
+                raise SecurityServiceError(not_found_error())
+            shown = {item.assessment_id for item in assessments}
+            if before.state_version == after.state_version and set(after.approval_basis_assessment_ids) <= shown:
+                return after, assessments, decisions
+        raise SecurityServiceError(make_error("DEPENDENCY_UNAVAILABLE", "보안 상태가 변경 중입니다. 다시 시도해 주세요."))
 
     def review_history(self, context: RequestContext, document_id: DocumentId
                        ) -> tuple[list[SecurityAssessment], list[SecurityDecision]]:

@@ -75,8 +75,7 @@ def security_reviews(context: RequestContextDep, s: ServicesDep, approval_state:
 @router.get("/v1/documents/{doc}/security", dependencies=[Depends(signed_in)])
 def document_security(context: RequestContextDep, s: ServicesDep, doc: UUID):
     security = s.ingestion.security
-    assessments, decisions = security.review_history(context, document_id(doc))
-    state = security.state(document_id(doc))
+    state, assessments, decisions = security.review_snapshot(context, document_id(doc))  # one consistent view
     return {"state": state.to_contract(), "assessments": [item.to_contract() for item in assessments],
             "decisions": [item.to_contract() for item in decisions]}
 

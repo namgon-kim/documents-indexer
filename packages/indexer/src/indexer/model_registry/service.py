@@ -117,7 +117,11 @@ class ModelRegistryService:
                 raise model_error("INVALID_REQUEST", "credentials cannot be stored in this deployment")
             reference = self.secret_writer.store(credential_name(provider.provider_id), credential)
         stored = self.store.put_provider(provider.model_copy(update={"credential_ref": reference}))
-        self._refresh_provider_models(stored)
+        # A new connection (address, kind, credential reference, data location: a new `connection_version`) or a
+        # replaced credential — which may keep the same reference — is not the connection that was validated.
+        reconnected = credential is not None or current is None or \
+            stored.connection_version != current.connection_version
+        self._refresh_provider_models(stored, reconnected=reconnected)
         return stored
 
     def set_provider_enabled(self, provider_id: ProviderId, enabled: bool) -> ModelProvider:
@@ -141,14 +145,20 @@ class ModelRegistryService:
     def _provider_models(self, provider_id: ProviderId) -> list[RegisteredModel]:
         return [model for model in self.store.list_models() if model.provider_id == provider_id]
 
-    def _refresh_provider_models(self, provider: ModelProvider) -> None:
+    def _refresh_provider_models(self, provider: ModelProvider, *, reconnected: bool = False) -> None:
         """Availability after a connection change. Only `availability` is written, compare-and-swap on the
         model and connection read here (`record_validation`), so a model changed meanwhile is never re-saved
-        from this stale read (R12-1); a model's own settings failure is kept unless it is now disabled."""
+        from this stale read (R12-1); a model's own settings failure is kept unless it is now disabled.
+        `reconnected`: the connection or its credential changed, so every earlier validation result (and its
+        `checked_at`) of the provider's models is void — they are `ready` and not yet checked again. The model
+        is compared as it runs on the new connection (its `settings_hash` covers the connection address)."""
         for model in self._provider_models(provider.provider_id):
-            refreshed = self._availability_after_change(model, model, provider)
+            running = model.model_copy(update={"settings_hash": settings_hash(
+                provider, model.provider_model_name, dict(model.settings))})
+            refreshed = self._availability_after_change(None if reconnected else model, running, provider)
             if refreshed != model.availability:
-                self.store.record_validation(model, provider, refreshed, connection_scoped=True)
+                # On a new connection even a model's own settings failure was found on the old one: void too.
+                self.store.record_validation(model, provider, refreshed, connection_scoped=not reconnected)
 
     def delete_provider(self, provider_id: ProviderId) -> None:
         self._provider(provider_id)
@@ -181,7 +191,8 @@ class ModelRegistryService:
 
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         """Create or change a model. `model_version`, `settings_hash` and `availability` in the input are
-        recomputed. Empty `capabilities` means the adapter's declaration for the model type."""
+        recomputed. Empty `capabilities` means the adapter's declaration for a new model or new execution
+        conditions; with unchanged conditions the validated capabilities are kept (at most narrowed)."""
         provider = self._provider(model.provider_id)
         spec = self._spec(provider)
         if model.model_type not in spec.model_types:
@@ -190,13 +201,21 @@ class ModelRegistryService:
         if problem:
             raise model_error("INVALID_REQUEST", problem[0], keys=",".join(problem[1]))
         declared = spec.capabilities[model.model_type]
-        capabilities = list(model.capabilities) or sorted(declared)
-        if not set(capabilities) <= declared:
+        requested = list(model.capabilities)
+        if not set(requested) <= declared:
             raise model_error("INVALID_REQUEST", "capabilities exceed the adapter's declaration")
-        candidate = model.model_copy(update={
-            "capabilities": [ModelCapability(item) for item in capabilities],
-            "settings_hash": settings_hash(provider, model.provider_model_name, dict(model.settings))})
+        hashed = settings_hash(provider, model.provider_model_name, dict(model.settings))
         current = self.store.get_model(model.model_id)
+        if current is not None and current.settings_hash == hashed and current.model_type == model.model_type \
+                and current.provider_id == model.provider_id:
+            # Same execution conditions: the capabilities a validation confirmed stay; a change of the name or
+            # of the enabled flag never restores one it removed (it may only narrow them).
+            kept = set(current.capabilities)
+            capabilities = [item for item in requested if item in kept] if requested else sorted(kept)
+        else:
+            capabilities = requested or sorted(declared)  # new conditions: checked again by the next validation
+        candidate = model.model_copy(update={
+            "capabilities": [ModelCapability(item) for item in capabilities], "settings_hash": hashed})
         candidate = candidate.model_copy(
             update={"availability": self._availability_after_change(current, candidate, provider)})
         try:
@@ -318,6 +337,31 @@ class ModelRegistryService:
                                    updated_by=actor, updated_at=self.clock())
         try:
             return self.store.put_task_defaults(default, expected_updated_at)
+        except StoreError as error:
+            raise _converted(error) from None
+
+    def put_task_defaults(self, items: list[tuple[TaskType, ModelId, list[ModelId]]], actor: Actor
+                          ) -> list[TaskModelDefault]:
+        """Several task defaults at once: every item is checked first (`put_task_default`'s rules), then all are
+        written in one transaction (compare-and-set on each stored `updated_at`); a failure keeps none."""
+        if len({task_type for task_type, _, _ in items}) != len(items):
+            raise model_error("INVALID_REQUEST", "a task type appears twice")
+        current = {item.task_type: item for item in self.store.get_task_defaults()}
+        defaults = []
+        for task_type, model_id, fallback_model_ids in items:
+            ids = [model_id, *fallback_model_ids]
+            if len(set(ids)) != len(ids):
+                raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
+            for item in ids:
+                if not meets_task(self._model(item), task_type):
+                    raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
+                                      model_id=item, task_type=task_type.value)
+            found = current.get(task_type)
+            defaults.append((TaskModelDefault(task_type=task_type, model_id=model_id,
+                                              fallback_model_ids=fallback_model_ids, updated_by=actor,
+                                              updated_at=self.clock()), found.updated_at if found else None))
+        try:
+            return self.store.put_task_defaults_all(defaults)
         except StoreError as error:
             raise _converted(error) from None
 

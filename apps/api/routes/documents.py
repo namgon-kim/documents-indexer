@@ -25,10 +25,13 @@ from indexer.access import (
 from indexer.contract.common import Permission, RequestContext, access_fingerprint
 from indexer.contract.documents import Document
 from indexer.contract.errors import make_error
-from indexer.contract.values import Continuation, ElementRange, Page
+from indexer.contract.source_units import EvidenceKind
+from indexer.contract.values import Continuation, ElementRange, Page, SourceRange
 from indexer.ingestion.errors import IngestionError
-from indexer.search.service import assessment_item
+from indexer.security import assessment_value, make_item
 from indexer.store.base import cursor_binding, decode_cursor, encode_cursor
+from indexer.tools.common import ToolFailure
+from indexer.tools.query import element_check_items
 from indexer.tools.read import element_view
 from pydantic import Field, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
@@ -109,7 +112,7 @@ def list_documents(context: RequestContextDep, s: ServicesDep, cursor: str | Non
         if facts is None:
             continue
         parent = (s.ingestion.control.facts(document.parent.document_id) if document.parent else None)
-        view = build_status_view(context, facts, parent)
+        view = build_status_view(context, facts, parent, reprocess=s.ingestion.control.reprocess_status(facts))
         if view is None:
             continue
         item: dict[str, Any] = {"status": view.model_dump(mode="json")}
@@ -130,9 +133,9 @@ def _sse(event_id: int, name: str, data: dict) -> str:
 
 
 def deliverable(context: RequestContext, facts: DocumentFacts, parent: DocumentFacts | None, name: str) -> bool:
-    """10.3 per-recipient filter: phase and control for the progress-status path, security for the owner and
+    """10.3 per-recipient filter: phase, control and reprocess progress for the progress-status path, security for the owner and
     `document_approval`, regions for content access."""
-    if name in ("document.phase", "document.control"):
+    if name in ("document.phase", "document.control", "document.reprocess"):
         return True  # the stream stops as soon as the progress-status path no longer allows the requester
     if name == "document.security":
         return _owner_or_approver(context, facts.document)
@@ -188,16 +191,34 @@ async def document_events(context: RequestContextDep, s: ServicesDep, doc: UUID,
 def source_units(context: RequestContextDep, s: ServicesDep, doc: UUID, cursor: str | None = None):
     """`Page<SourceUnit>` of the pre-inspection (3.2); content access."""
     target = document_id(doc)
-    content_access(s, context, target)
+    _, path = content_access(s, context, target)
     binding = cursor_binding(LIST_SOURCE_UNITS, {"document_id": target, "fingerprint": access_fingerprint(context)})
     start = int(decode_cursor(cursor, binding) or 0)
     units = s.ingestion.runtime.stores.documents.list_source_units(target)
     chunk = units[start:start + PAGE_SIZE]
+    if path == "general":
+        chunk = _checked_labels(s, context, target, chunk)
     more = start + PAGE_SIZE < len(units)
     page = Page(items=chunk, continuation=Continuation(
         has_more=more, next_cursor=encode_cursor(str(start + PAGE_SIZE), binding) if more else None),
         total_count=len(units))
     return page.to_contract()
+
+
+def _checked_labels(s: Services, context: RequestContext, target, units: list) -> list:
+    """4.9 공통 제공 전 판별 of what a source unit carries from the source itself: a label that is not its
+    number (an XLSX sheet name, an HWP/HWPX section label). Structural identifiers (kind, ordinal, page or slide
+    numbers) are not content and are not sent for assessment. A label that does not pass is left out
+    (`label = null`); the unit itself stays listed. The approval review path keeps its exception."""
+    named = [unit for unit in units if unit.label and unit.label != str(unit.ordinal)]
+    if not named:
+        return units
+    items = [make_item(SourceRange(document_id=target, source_unit_ids=[unit.source_unit_id]), EvidenceKind.BODY_TEXT,
+                       assessment_value(EvidenceKind.BODY_TEXT, text=unit.label)) for unit in named]
+    check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context)
+    withheld = {unit.source_unit_id for unit, status in zip(named, check.statuses, strict=True)
+                if status != "provisionable"}
+    return [unit.model_copy(update={"label": None}) if unit.source_unit_id in withheld else unit for unit in units]
 
 
 def _no_region_store() -> IngestionError:
@@ -239,12 +260,20 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
     stored = stores.models.get_element(target, chosen, element_id)
     if stored is None:
         raise IngestionError(not_found_error("evidence"))
+    try:
+        view = element_view(stores.models, stored, element_range)
+        items = element_check_items(stored, stores.datasets)
+    except ToolFailure as failure:  # a range the view cannot apply, a dataset that is gone
+        raise IngestionError(failure.error) from failure
     if path == "general":
-        check = s.ingestion.security.ensure_assessed(target, [assessment_item(stored)], "direct_read", context,
-                                                     generation=chosen)
-        if check.statuses[0] != "provisionable":
+        # The same check items as the `read` tool (`element_check_items`): a dataset table by the header cells
+        # its summary is made of, never by the generated summary alone.
+        check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context, generation=chosen)
+        if any(status != "provisionable" for status in check.statuses):
             raise IngestionError(not_found_error("evidence"))
-    return element_view(stores.models, stored, element_range).to_contract()
+        if content_access(s, context, target)[1] != "general":  # access with the values current right now
+            raise IngestionError(not_found_error("evidence"))
+    return view.to_contract()
 
 
 # --- changes -------------------------------------------------------------------------------------------------

@@ -102,6 +102,11 @@ class MemoryModelRegistryStore:
         with self._db.transaction():
             return [default for _, default in sorted(self._db.table(TASK_DEFAULTS).items())]
 
+    def put_task_defaults_all(self, items: list[tuple[TaskModelDefault, datetime | None]]
+                              ) -> list[TaskModelDefault]:
+        with self._db.transaction():  # the writes below join it: one fails, none is kept
+            return [self.put_task_defaults(default, expected) for default, expected in items]
+
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault:
         with self._db.transaction():

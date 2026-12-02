@@ -97,6 +97,14 @@ class MemoryJobStore:
             self._rows()[row.job_id] = row
             return self._record(row)
 
+    def update_waiting_payload(self, job_id: JobId, payload: Mapping[str, Any]) -> JobRecord | None:
+        with self._db.transaction():
+            row = self._rows().get(job_id)
+            if row is None or row.status not in (JobStatus.QUEUED, JobStatus.RETRY_WAIT):
+                return None
+            new = NewJob(**{**row.new.__dict__, "payload": copy.deepcopy(dict(payload))})
+            return self._record(self._save(row, new=new))
+
     def get(self, job_id: JobId) -> JobRecord | None:
         with self._db.transaction():
             row = self._rows().get(job_id)

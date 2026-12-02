@@ -30,10 +30,11 @@ from indexer.access import (
     check_change_request,
     not_found_error,
 )
-from indexer.contract.access import DocumentStatusView
-from indexer.contract.common import DocumentId, RequestContext
+from indexer.contract.access import DocumentStatusView, ReprocessStatus
+from indexer.contract.common import DataPolicy, DocumentId, RequestContext
 from indexer.contract.errors import Error, make_error
 from indexer.contract.ingestion import (
+    ApprovalState,
     DocumentControlAction,
     DocumentSecurityState,
     ProcessingPause,
@@ -53,8 +54,10 @@ from indexer.ingestion.scheduler.pipeline import (
     delete_document,
     extract_after,
     reprocess_extract,
+    reprocess_status,
     retry_inspect,
 )
+from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError
 
@@ -90,10 +93,17 @@ class IngestionControl:
     def status(self, context: RequestContext, document_id: DocumentId) -> DocumentStatusView:
         """Progress-status path (4.9 관리 경로): `DOCUMENT_NOT_FOUND` when it does not allow the requester."""
         facts = self.facts(document_id)
-        view = build_status_view(context, facts) if facts is not None else None
+        view = build_status_view(context, facts, reprocess=self.reprocess_status(facts)) if facts is not None \
+            else None
         if view is None:
             raise IngestionError(not_found_error())
         return view
+
+    def reprocess_status(self, facts: DocumentFacts) -> ReprocessStatus | None:
+        """The latest reprocess of the document, apart from its active generation (`DocumentStatusView.reprocess`)."""
+        approval = facts.document.security.approval_state
+        return reprocess_status(self.runtime.stores.jobs.list_for_document(facts.document_id),
+                                approval_waiting=approval == ApprovalState.PENDING)
 
     # --- control (3.14) ---
 
@@ -208,11 +218,13 @@ class IngestionControl:
         another `from_step` and a reprocess-only model selection need the region store and step-wise reruns
         that do not exist yet: `CAPABILITY_UNAVAILABLE`, nothing enqueued. A document still in its first pass or
         with unfinished jobs is `CONTROL_NOT_ALLOWED`. A waiting request with the same target, reason, route,
-        model selection and step is merged into (3.12): `{accepted, job_ids, merged_into}`."""
+        model selection and step is merged into (3.12): `{accepted, job_ids, merged_into}`. The requester's
+        `data_policy` travels with the job (`payload.data_policy`; merged requests combine theirs) and every
+        model call of the reprocess (extract, assessment, embedding) uses it with the document's own policy."""
         request = ReprocessRequest(document_id=document_id, region_ids=list(region_ids) if region_ids else None,
                                    reason=reason, requested_by=ReprocessRequester(actor=context.actor),
-                                   requested_route=requested_route, from_step=from_step,
-                                   model_selection=model_selection or None)
+                                   data_policy=context.data_policy, requested_route=requested_route,
+                                   from_step=from_step, model_selection=model_selection or None)
         if request.region_ids or request.requested_route or request.model_selection or (
                 request.from_step not in (None, "extract")):
             unsupported = make_error("CAPABILITY_UNAVAILABLE",
@@ -242,8 +254,17 @@ class IngestionControl:
 
         def apply(facts: DocumentFacts, event_id: str) -> dict[str, Any]:
             if merged:
-                return {"accepted": True, "job_ids": [merged[0]], "merged_into": merged[0]}
-            record = stores.jobs.enqueue(reprocess_extract(document_id, event_id, key))
+                # The merged job runs under the combined policy of every request it serves (1.7: the more
+                # restrictive wins), so a request that denies external transfer is never lost in a merge.
+                waiting = stores.jobs.get(merged[0])
+                policy = combined_policy(DataPolicy.model_validate(waiting.payload["data_policy"]),
+                                         request.data_policy) if waiting.payload.get("data_policy") \
+                    else request.data_policy
+                if stores.jobs.update_waiting_payload(
+                        merged[0], {**waiting.payload, "data_policy": policy.to_contract()}) is not None:
+                    return {"accepted": True, "job_ids": [merged[0]], "merged_into": merged[0]}
+            record = stores.jobs.enqueue(reprocess_extract(document_id, event_id, key, request.data_policy,
+                                                           context.actor.to_contract()))
             return {"accepted": True, "job_ids": [record.job_id]}
 
         return self._control(context, document_id, "reprocess", apply, rule)
@@ -284,4 +305,4 @@ class IngestionControl:
                 return
             stores.documents.transition(document_id, ProcessingPhase.EXTRACTING,
                                         expected={ProcessingPhase.ASSESSING_SECURITY}, exact=True)
-            stores.jobs.enqueue(extract_after(document_id, assessments[-1].job_id))
+            stores.jobs.enqueue(extract_after(document_id, assessments[-1].job_id, assessments[-1].job.priority))

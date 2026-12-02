@@ -156,14 +156,10 @@ def get_task_defaults(s: ServicesDep):
 @router.put("/v1/task-model-defaults", dependencies=settings_only)
 def put_task_defaults(context: RequestContextDep, s: ServicesDep, body: TaskDefaultsBody):
     """Each listed task type gets its default and fallbacks (compare-and-set on the stored `updated_at`); task
-    types not listed keep theirs. Returns every stored default."""
+    types not listed keep theirs. All or nothing: one invalid item stores none. Returns every stored default."""
     service = registry(s)
-    if len({item.task_type for item in body.defaults}) != len(body.defaults):
-        raise model_error("INVALID_REQUEST", "a task type appears twice")
-    for item in body.defaults:
-        current = service.task_default(item.task_type)
-        service.put_task_default(item.task_type, item.model_id, item.fallback_model_ids, context.actor,
-                                 current.updated_at if current else None)
+    service.put_task_defaults([(item.task_type, item.model_id, item.fallback_model_ids) for item in body.defaults],
+                              context.actor)  # every item checked, then all written in one transaction
     return [item.to_contract() for item in service.store.get_task_defaults()]
 
 

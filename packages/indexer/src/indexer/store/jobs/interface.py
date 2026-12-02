@@ -116,6 +116,10 @@ class JobStore(Protocol):
 
     def renew(self, fence: JobFence, ttl: timedelta) -> None: ...
 
+    def update_waiting_payload(self, job_id: JobId, payload: Mapping[str, Any]) -> JobRecord | None:
+        """Replace the payload of a job nobody holds yet (`queued` or `retry_wait`): a request merged into it
+        (3.12) changes what it runs with. None when the job is no longer waiting."""
+
     def save_progress(self, fence: JobFence, progress: Mapping[str, Any]) -> JobRecord:
         """Replace the job's `progress` under the fence (`STALE_WORKER` otherwise): a later attempt reuses only
         outputs whose reference was written while their attempt held the lease."""

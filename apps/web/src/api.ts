@@ -15,6 +15,11 @@ export interface RequesterView {
   development: boolean;
 }
 
+export type ReprocessState = "waiting" | "running" | "publishing" | "approval_required" | "held_for_review" | "paused"
+  | "completed" | "failed" | "cancelled";
+// The latest reprocess of a document, apart from the searchable state of its active generation.
+export interface ReprocessStatus { state: ReprocessState; job_id: string; updated_at: string }
+
 export interface DocumentStatusView {
   document_id: string;
   file_name: string;
@@ -27,6 +32,7 @@ export interface DocumentStatusView {
   approval_state?: ApprovalState | null;
   warnings: string[];
   updated_at: string;
+  reprocess?: ReprocessStatus | null;
 }
 
 export interface DocumentAttributes {
@@ -134,11 +140,53 @@ export interface ModelOptions { models: ModelOption[]; default_model_id: string 
 export type RunStatus = "queued" | "running" | "answering" | "completed" | "cancelled" | "failed";
 export interface RunView { run_id: string; status: RunStatus; stop_reason: string | null; started_at: string; finished_at: string | null }
 
+export interface SourceLocation {
+  document_id: string; source_unit_id: string; unit_kind: string; page_number?: number | null; printed_page_label?: string | null;
+  sheet_name?: string | null; a1_range?: string | null; slide_number?: number | null;
+}
+export interface ElementRange { kind: string; [field: string]: unknown }
+export interface ElementRef { document_id: string; generation: number; element_id: string; element_type: string; range?: ElementRange | null }
+// A checked range (contract 1.5): an element reference or a source range of a document.
+export type CheckedRange = ElementRef | { document_id: string; source_unit_ids?: string[] | null; region_ids?: string[] | null;
+  source_locations?: SourceLocation[] | null };
+export interface TypedValue { raw: string | null; value: string | number | boolean | null; value_type: string; unit?: string | null;
+  formula?: string | null; display_format?: string | null; normalized_text?: string | null }
+
+export interface EvidenceRef {
+  kind: "element" | "query_result" | "calculation" | "check_result";
+  document_ids: string[];
+  excerpt?: string | null;
+  element_ref?: ElementRef | null;
+  inputs?: EvidenceRef[] | null;
+  values?: TypedValue[] | null;
+  source_locations: SourceLocation[];
+  quality_status: string;
+}
+
 export interface Citation {
   citation_id: string;
   number: number;
-  evidence_ref: { document_ids: string[]; excerpt?: string | null; element_ref?: { document_id: string; element_id: string; generation: number } | null };
+  evidence_ref: EvidenceRef;
   display: { document_title: string | null; location_label: string };
+}
+
+export type CoverageGapReason = "unprocessed" | "deferred" | "failed" | "degraded_property" | "not_classified" | "not_published"
+  | "attachment_pending" | "index_pending" | "method_incomplete" | "method_failed" | "capability_missing" | "limit_exhausted"
+  | "ambiguous_scope" | "unknown";
+export interface Completeness { state: "complete" | "partial" | "unknown"; reasons: CoverageGapReason[]; unconfirmed_ranges?: CheckedRange[] | null }
+export interface RequirementCoverage { scope: Completeness; source_processing: Completeness; execution: Completeness }
+export interface CoverageReport {
+  requirement_id: string;
+  coverage: RequirementCoverage;
+  checked_ranges: CheckedRange[];
+  unconfirmed: { range: CheckedRange; reason: CoverageGapReason }[];
+  checks: { check_type: string; state: string; terms: string[] }[];
+  not_found_in_checked_range: boolean;
+}
+
+export interface Claim {
+  claim_id: string; text: string; goal_id: string; citation_numbers: number[]; support: string;
+  derived_from?: { run_id: string; tool_call_id: string } | null;
 }
 
 export interface Answer {
@@ -146,9 +194,13 @@ export interface Answer {
   answer_status: "answered" | "partial" | "not_found" | "ambiguous" | "conflicting" | "out_of_scope" | "indeterminate";
   body: string;
   citations: Citation[];
+  claims: Claim[];
+  steps?: { goal_id: string; claim_ids: string[] }[] | null;
   goals: { goal_id: string; statement: string; verdict: string; missing: string[] }[];
+  coverage: CoverageReport[];
   clarifications: { goal_id: string; question: string; candidates: { label: string }[] }[];
   stop_reason: string;
+  completed_at?: string;
 }
 
 export interface RunResult { run: RunView; answer: Answer | null }
@@ -237,21 +289,25 @@ export async function download(path: string, session: Session, filename: string)
 }
 
 export interface StreamEvent { id: number; event: string; data: unknown }
+// The caller's position in an event stream: advanced on every received event, so a reconnection after an
+// abnormal disconnect resumes after the last event actually handled.
+export interface StreamCursor { last: number }
 
 // Server-sent events over fetch (10.3): EventSource cannot send headers, so the stream is read directly and
-// `Last-Event-ID` is sent on reconnection. Resolves with the last event id when the server ends the stream.
-export async function streamEvents(path: string, session: Session, lastEventId: number,
-                                   onEvent: (event: StreamEvent) => void, signal: AbortSignal): Promise<number> {
+// `Last-Event-ID` is sent on reconnection. Events at or before `cursor.last` are dropped (no event is handled
+// twice); resolves when the server ends the stream.
+export async function streamEvents(path: string, session: Session, cursor: StreamCursor,
+                                   onEvent: (event: StreamEvent) => void, signal: AbortSignal): Promise<void> {
   const response = await fetch(appUrl(path), {
-    headers: { ...authHeaders(session), ...(lastEventId ? { "Last-Event-ID": String(lastEventId) } : {}) },
+    headers: { ...authHeaders(session), ...(cursor.last ? { "Last-Event-ID": String(cursor.last) } : {}) },
     credentials: "same-origin", signal,
   });
   if (!response.ok || !response.body) throw await failure(response, "진행 상황을 받을 수 없습니다.");
   const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buffer = "", last = lastEventId;
+  let buffer = "";
   for (;;) {
     const { value, done } = await reader.read();
-    if (done) return last;
+    if (done) return;
     buffer += value;
     let end: number;
     while ((end = buffer.indexOf("\n\n")) >= 0) {
@@ -263,12 +319,34 @@ export async function streamEvents(path: string, session: Session, lastEventId: 
         const colon = line.indexOf(": ");
         if (colon > 0) fields[line.slice(0, colon)] = line.slice(colon + 2);
       }
-      if (fields.event && fields.id) {
-        last = Number(fields.id);
-        onEvent({ id: last, event: fields.event, data: JSON.parse(fields.data || "null") });
+      const id = Number(fields.id);
+      if (fields.event && Number.isFinite(id) && id > cursor.last) {
+        cursor.last = id;
+        onEvent({ id, event: fields.event, data: JSON.parse(fields.data || "null") });
       }
     }
   }
+}
+
+// Every page of a paged list (`continuation.next_cursor`), in the order the server returns them.
+export async function allPages<T, R = Page<T>>(path: string, session: Session, pick: (value: R) => Page<T> = value => value as unknown as Page<T>) {
+  const items: T[] = [];
+  let cursor: string | null = null;
+  do {
+    const separator = path.includes("?") ? "&" : "?";
+    const page: Page<T> = pick(await get<R>(path + (cursor ? `${separator}cursor=${encodeURIComponent(cursor)}` : ""), session));
+    items.push(...page.items);
+    cursor = page.continuation.has_more ? page.continuation.next_cursor : null;
+  } while (cursor);
+  return items;
+}
+
+// Waits before the next reconnection: 1, 2, 4 … up to 30 seconds.
+export function backoff(attempt: number, signal?: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, Math.min(30000, 1000 * 2 ** Math.min(attempt, 5)));
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
 }
 
 // --- labels --------------------------------------------------------------------------------------------------
@@ -304,8 +382,51 @@ export const RUN_STATUS_LABELS: Record<RunStatus, string> = {
   queued: "대기 중", running: "확인 중", answering: "답변 작성 중", completed: "완료", cancelled: "중단됨", failed: "실패",
 };
 
-export const UPLOAD_TASKS = ["layout_analysis", "embedding"] as const;
-export const QUESTION_TASKS = ["answer_generation", "agent_reasoning"] as const;
+export const REPROCESS_LABELS: Record<ReprocessState, string> = {
+  waiting: "재처리 대기", running: "재처리 중", publishing: "재처리 반영 중", approval_required: "재처리 보안 승인 대기",
+  held_for_review: "재처리 품질 검토 대기", paused: "재처리 일시 중단", completed: "재처리 완료", failed: "재처리 실패",
+  cancelled: "재처리 취소됨",
+};
+// Reprocess states that are still moving (the event stream stays open); held_for_review waits for a person.
+export const REPROCESS_ACTIVE = new Set<ReprocessState>(["waiting", "running", "publishing", "approval_required", "paused"]);
+
+export const STOP_REASON_LABELS: Record<string, string> = {
+  goals_resolved: "확인할 목표를 모두 판단함", no_executable_action: "더 실행할 확인 방법이 없음", no_progress: "더 진전이 없어 멈춤",
+  cycle_detected: "같은 확인이 반복되어 멈춤", limit_exhausted: "실행 한도에 도달함", cancelled: "사용자가 중단함",
+  internal_error: "내부 오류",
+};
+
+export const COVERAGE_GAP_LABELS: Record<CoverageGapReason, string> = {
+  unprocessed: "처리되지 않은 부분", deferred: "처리가 미뤄진 부분", failed: "처리에 실패한 부분", degraded_property: "품질이 낮은 속성",
+  not_classified: "분류되지 않은 부분", not_published: "아직 검색에 반영되지 않음", attachment_pending: "첨부 처리 대기",
+  index_pending: "색인 반영 대기", method_incomplete: "확인 방법이 끝나지 않음", method_failed: "확인 방법이 실패함",
+  capability_missing: "필요한 처리 능력이 없음", limit_exhausted: "실행 한도에 도달함", ambiguous_scope: "범위가 모호함",
+  unknown: "알 수 없음",
+};
+
+export const COMPLETENESS_LABELS: Record<Completeness["state"], string> = { complete: "완전", partial: "일부", unknown: "알 수 없음" };
+
+export const CHECK_TYPE_LABELS: Record<string, string> = {
+  scope_resolution: "범위 확인", target_identification: "대상 식별", ranked_search: "검색", exact_match_scan: "정확 일치 확인",
+  entity_occurrence_scan: "개체 출현 확인", structured_query: "구조 질의", range_scan: "범위 훑기", content_read: "내용 읽기",
+  relation_lookup: "관계 조회", calculation: "계산", candidate_judgment: "후보 판단",
+};
+
+export function locationLabel(location: SourceLocation) {
+  if (location.page_number) return `${location.printed_page_label ?? location.page_number}쪽`;
+  if (location.sheet_name) return `${location.sheet_name} 시트${location.a1_range ? ` ${location.a1_range}` : ""}`;
+  if (location.slide_number) return `슬라이드 ${location.slide_number}`;
+  return location.unit_kind === "whole_file" ? "파일 전체" : "원본 단위";
+}
+
+export const UPLOAD_TASKS = ["layout_analysis", "ocr", "table_recognition", "chart_recognition", "diagram_recognition",
+  "formula_recognition", "form_recognition", "image_description", "embedding"] as const;
+export const QUESTION_TASKS = ["answer_generation", "agent_reasoning", "query_rewrite", "embedding", "reranking"] as const;
+// Task types that take several models in one request (1.10 ModelSelection): only embedding.
+export const MULTI_MODEL_TASKS = new Set<string>(["embedding"]);
+export const ALL_TASKS = ["agent_reasoning", "answer_generation", "query_rewrite", "security_assessment", "layout_analysis", "ocr",
+  "table_recognition", "chart_recognition", "diagram_recognition", "formula_recognition", "image_description", "form_recognition",
+  "semantic_relation_extraction", "table_structure_inference", "embedding", "reranking"] as const;
 export const TASK_LABELS: Record<string, string> = {
   layout_analysis: "문서 파서", ocr: "OCR", embedding: "임베딩", answer_generation: "답변 모델", agent_reasoning: "추론 모델",
   query_rewrite: "질의 재작성", reranking: "재순위", security_assessment: "보안 판별", table_recognition: "표 인식",

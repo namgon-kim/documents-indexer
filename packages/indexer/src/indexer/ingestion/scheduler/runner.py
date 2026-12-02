@@ -17,11 +17,17 @@ import threading
 from collections.abc import Callable, Collection, Mapping
 
 from indexer.contract.errors import Error, ErrorCategory, make_error
-from indexer.contract.ingestion import DocumentFailure, FailureReason, ProcessingPhase, UserAction
+from indexer.contract.ingestion import (
+    ApprovalState,
+    DocumentFailure,
+    FailureReason,
+    ProcessingPhase,
+    UserAction,
+)
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
 from indexer.ingestion.runtime import IngestionRuntime
-from indexer.ingestion.scheduler.pipeline import FAILABLE_PHASES
+from indexer.ingestion.scheduler.pipeline import FAILABLE_PHASES, reprocess_status
 from indexer.ingestion.workers import assess, delete, extract, inspect, publish
 from indexer.ingestion.workers.context import JobContext
 from indexer.store.base import new_uuid7
@@ -60,6 +66,7 @@ class IngestWorker:
             return None
         record, fence = claimed
         ctx = JobContext(self.runtime, record, fence, self.owner)
+        self._report_reprocess(record)
         try:
             with ctx.keep_alive():  # the lease is renewed for as long as the handler runs
                 self.handlers[record.job.job_kind](ctx)
@@ -88,7 +95,26 @@ class IngestWorker:
             else:
                 LOG.exception("job %s failed", record.job_id)
                 self._fail(ctx, _internal(error), retryable=True, reason=FailureReason.INTERNAL)
+        self._report_reprocess(record)
         return self.runtime.stores.jobs.get(record.job_id)
+
+    def _report_reprocess(self, record: JobRecord) -> None:
+        """`document.reprocess` with the reprocess state after a step of one of its jobs (3.12, 10.3)."""
+        if record.payload.get("reprocess") is None:
+            return
+        stores = self.runtime.stores
+        try:
+            found = stores.documents.get_document(record.job.document_id)
+            if found is None or found.deleted_at is not None:
+                return
+            approval = found.document.security.approval_state
+            status = reprocess_status(stores.jobs.list_for_document(record.job.document_id),
+                                      approval_waiting=approval == ApprovalState.PENDING)
+            if status is not None:
+                stores.documents.append_event(record.job.document_id, "document.reprocess",
+                                              {"state": status.state, "job_id": status.job_id})
+        except StoreError:
+            LOG.exception("reprocess progress of job %s was not reported", record.job_id)
 
     def run_until_idle(self, max_jobs: int = 10_000) -> int:
         """Run jobs until none is eligible (tests and one-shot runs)."""

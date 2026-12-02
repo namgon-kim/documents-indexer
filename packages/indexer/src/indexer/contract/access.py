@@ -1,8 +1,9 @@
 """Contract 4.9 access filter and document status view (types only; access judgment lives in indexer.access)."""
 from datetime import datetime
+from typing import Literal
 
 from indexer.contract.base import ContractModel
-from indexer.contract.common import AccessScope, CollectionId, DocumentId, UserId
+from indexer.contract.common import AccessScope, CollectionId, DocumentId, JobId, UserId
 from indexer.contract.ingestion import (
     ApprovalState,
     AssessmentState,
@@ -33,6 +34,15 @@ class DocumentFailureSummary(ContractModel):
     user_action: UserAction
 
 
+class ReprocessStatus(ContractModel):
+    """The latest reprocess of the document (3.12), apart from the searchable state of its active generation
+    (which stays searchable while the reprocess runs). Ahead of the contract text: an implementation field."""
+    state: Literal["waiting", "running", "publishing", "approval_required", "held_for_review", "paused",
+                   "completed", "failed", "cancelled"]
+    job_id: JobId
+    updated_at: datetime
+
+
 class DocumentStatusView(ContractModel):
     document_id: DocumentId
     file_name: str
@@ -46,3 +56,5 @@ class DocumentStatusView(ContractModel):
     # Ahead of the contract text (0.5.0): `DocumentProcessingState.quality_warnings` (3.1), empty when none.
     warnings: list[str]
     updated_at: datetime
+    # Ahead of the contract text: the latest reprocess, None when the document was never reprocessed.
+    reprocess: ReprocessStatus | None = None

@@ -1,14 +1,22 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { TASK_LABELS, get, post, put, remove } from "./api";
+import { ALL_TASKS, TASK_LABELS, get, post, put, remove } from "./api";
 import type { ModelProvider, RegisteredModel, SecurityAssessmentSettings, Session, TaskModelDefault, Validation } from "./api";
 
 const PROVIDER_KINDS = ["openai_compatible", "upstage", "paddle_vl", "cohere"];
 const MODEL_TYPES = ["llm", "embedding", "reranker", "document_parser", "ocr", "vlm"];
 const EMPTY_PROVIDER = { provider_id: "", provider_kind: "openai_compatible", display_name: "", base_url: "",
   data_location: "external" as "external" | "local", enabled: true, credential: "" };
+// `capabilities` of a model being edited is sent back unchanged (null for a new model: the registry fills them).
 const EMPTY_MODEL = { model_id: "", provider_id: "", model_type: "llm", provider_model_name: "", display_name: "",
-  settings: "{}", enabled: true };
+  settings: "{}", enabled: true, capabilities: null as string[] | null };
+
+// Only the writable fields of the settings API (`ProviderFields`, `ModelFields` forbid others): read-only values
+// such as `connection_version`, `updated_at`, `model_version` or `availability` are never sent back.
+function providerFields(form: typeof EMPTY_PROVIDER) {
+  return { provider_kind: form.provider_kind, display_name: form.display_name, base_url: form.base_url,
+    data_location: form.data_location, enabled: form.enabled };
+}
 
 function availability(model: RegisteredModel) {
   return model.availability.state === "ready" ? (model.availability.checked_at ? "사용 가능" : "사용 가능 · 검증 전")
@@ -23,11 +31,11 @@ function Providers({ session, providers, reload, onError }: {
 
   async function save(event: FormEvent) {
     event.preventDefault();
-    const { provider_id, credential, ...provider } = form;
+    const { provider_id, credential } = form;
     try {
       // The credential is write-only: sent once, never shown again; leaving it blank keeps the current one.
       await put(`/v1/model-providers/${encodeURIComponent(provider_id)}`, session,
-        { provider, ...(credential ? { credential } : {}) });
+        { provider: providerFields(form), ...(credential ? { credential } : {}) });
       setForm(EMPTY_PROVIDER); setMessage("저장했습니다."); reload();
     } catch (reason) { onError(reason); }
   }
@@ -47,10 +55,10 @@ function Providers({ session, providers, reload, onError }: {
         · 인증 정보 {item.credential_ref ? "설정됨" : "없음"}{item.enabled ? "" : " · 사용 중지"} · 연결 버전 {item.connection_version}</p></div>
       <div className="actions">
         <button className="secondary" onClick={() => void validate(item.provider_id)}>연결 검증</button>
-        <button className="secondary" onClick={() => setForm({ ...EMPTY_PROVIDER, ...item, credential: "" })}>수정</button>
+        <button className="secondary" onClick={() => setForm({ provider_id: item.provider_id, provider_kind: item.provider_kind, display_name: item.display_name,
+          base_url: item.base_url, data_location: item.data_location, enabled: item.enabled, credential: "" })}>수정</button>
         <button className="secondary" onClick={() => void put(`/v1/model-providers/${encodeURIComponent(item.provider_id)}`, session,
-          { provider: { provider_kind: item.provider_kind, display_name: item.display_name, base_url: item.base_url,
-            data_location: item.data_location, enabled: !item.enabled } }).then(reload).catch(onError)}>{item.enabled ? "사용 중지" : "사용"}</button>
+          { provider: providerFields({ ...item, credential: "", enabled: !item.enabled }) }).then(reload).catch(onError)}>{item.enabled ? "사용 중지" : "사용"}</button>
         <button className="secondary" onClick={() => void remove(`/v1/model-providers/${encodeURIComponent(item.provider_id)}`, session)
           .then(reload).catch(onError)}>삭제</button>
       </div></div>)}
@@ -79,9 +87,10 @@ function Models({ session, providers, models, reload, onError }: {
     event.preventDefault();
     let settings: Record<string, unknown>;
     try { settings = JSON.parse(form.settings || "{}"); } catch { return setMessage("모델 설정은 JSON 객체로 입력해 주세요."); }
-    const { model_id, settings: _, ...model } = form;
+    const model = { provider_id: form.provider_id, model_type: form.model_type, provider_model_name: form.provider_model_name,
+      display_name: form.display_name, settings, enabled: form.enabled, ...(form.capabilities ? { capabilities: form.capabilities } : {}) };
     try {
-      await put(`/v1/models/${encodeURIComponent(model_id)}`, session, { model: { ...model, settings } });
+      await put(`/v1/models/${encodeURIComponent(form.model_id)}`, session, { model });
       setForm(EMPTY_MODEL); setMessage("저장했습니다."); reload();
     } catch (reason) { onError(reason); }
   }
@@ -102,7 +111,8 @@ function Models({ session, providers, models, reload, onError }: {
       <div className="actions">
         <button className="secondary" onClick={() => void validate(item.model_id)}>검증</button>
         <button className="secondary" onClick={() => setForm({ model_id: item.model_id, provider_id: item.provider_id, model_type: item.model_type,
-          provider_model_name: item.provider_model_name, display_name: item.display_name, settings: JSON.stringify(item.settings), enabled: item.enabled })}>수정</button>
+          provider_model_name: item.provider_model_name, display_name: item.display_name, settings: JSON.stringify(item.settings), enabled: item.enabled,
+          capabilities: item.capabilities })}>수정</button>
         <button className="secondary" onClick={() => void remove(`/v1/models/${encodeURIComponent(item.model_id)}`, session).then(reload).catch(onError)}>삭제</button>
       </div></div>)}
     <form className="settings-grid" onSubmit={event => void save(event)}>
@@ -115,13 +125,14 @@ function Models({ session, providers, models, reload, onError }: {
       <label>표시 이름<input required value={form.display_name} onChange={event => setForm({ ...form, display_name: event.target.value })}/></label>
       <label>모델 설정 (JSON, 비밀값 제외)<input value={form.settings} onChange={event => setForm({ ...form, settings: event.target.value })}/></label>
       <label><input type="checkbox" checked={form.enabled} onChange={event => setForm({ ...form, enabled: event.target.checked })}/> 사용</label>
+      {form.capabilities && <p className="hint">능력 {form.capabilities.join(", ") || "없음"} (수정해도 그대로 유지)</p>}
       <button className="primary settings-save">모델 저장</button>
     </form>
   </fieldset></details>;
 }
 
-const DEFAULT_TASKS = ["agent_reasoning", "answer_generation", "query_rewrite", "security_assessment", "layout_analysis",
-  "ocr", "embedding", "reranking", "table_structure_inference", "image_description"];
+// Every task type of the contract (model_refs.TaskType) can have a default model.
+const DEFAULT_TASKS = ALL_TASKS;
 
 function TaskDefaults({ session, models, defaults, reload, onError }: {
   session: Session; models: RegisteredModel[]; defaults: TaskModelDefault[]; reload: () => void; onError: (reason: unknown) => void;

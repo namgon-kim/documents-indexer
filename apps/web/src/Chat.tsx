@@ -1,13 +1,28 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
-import { ANSWER_STATUS_LABELS, QUESTION_TASKS, RUN_STATUS_LABELS, TASK_LABELS, get, post, streamEvents } from "./api";
-import type { Answer, Citation, DocumentListItem, ModelOptions, Page, RunResult, RunStatus, Session } from "./api";
+import {
+  ANSWER_STATUS_LABELS, ApiError, CHECK_TYPE_LABELS, COMPLETENESS_LABELS, COVERAGE_GAP_LABELS, QUESTION_TASKS, RUN_STATUS_LABELS,
+  STOP_REASON_LABELS, TASK_LABELS, allPages, backoff, get, locationLabel, post, streamEvents,
+} from "./api";
+import type {
+  Answer, CheckedRange, Citation, Completeness, CoverageReport, DocumentListItem, ModelOptions, RequirementCoverage, RunResult,
+  RunStatus, RunView, Session, StreamCursor,
+} from "./api";
+import { ElementView, ModelChoice, selectedModels } from "./Documents";
 
-interface Turn { question: string; runId?: string; status?: RunStatus; actions: string[]; answer?: Answer | null; error?: string }
-interface OpenedCitation { key: string; text: string }
+interface Turn {
+  question: string; runId?: string; status?: RunStatus; actions: string[]; answer?: Answer | null; error?: string;
+  coverage: Record<string, RequirementCoverage>;  // run.coverage events while the run is going
+  stopReason?: string | null; reconnecting?: boolean;
+}
+interface OpenedCitation { id: string; citation?: Citation; text: string; element?: boolean }
+interface PendingRun { runId: string; question: string }
+interface HistoryItem { turn: { run_id: string; question: string }; answer: Answer | null }
 
 const CONVERSATION_KEY = "indexer.conversation";
+const PENDING_KEY = "indexer.pending-run.";
 const FINISHED = new Set<RunStatus>(["completed", "cancelled", "failed"]);
+const QUESTION_LABELS: Record<string, string> = { embedding: "질의 임베딩" };
 
 function conversationId() {
   try {
@@ -19,33 +34,142 @@ function conversationId() {
   } catch { return crypto.randomUUID(); }
 }
 
-function Sources({ turn, session, onError }: { turn: Turn; session: Session; onError: (reason: unknown) => void }) {
-  const [opened, setOpened] = useState<OpenedCitation>();
-  if (!turn.answer?.citations.length || !turn.runId) return null;
-  async function open(citation: Citation) {
-    const key = `${turn.runId}:${citation.number}`;
-    if (opened?.key === key) return setOpened(undefined);
-    try {
-      const result = await get<{ citation: Citation }>(`/v1/citations/${turn.runId}/${citation.number}`, session);
-      setOpened({ key, text: result.citation.evidence_ref.excerpt || "표시할 원문 발췌가 없습니다." });
-    } catch (reason) { onError(reason); }
-  }
-  return <div className="chat-sources"><div className="chat-source-strip">
-    {turn.answer.citations.map(citation => <button key={citation.number} className="chat-source-chip" onClick={() => void open(citation)}>
-      <b>{citation.number}</b><span>{citation.display.document_title || "문서"} · {citation.display.location_label}</span></button>)}
-  </div>{opened && <div className="evidence"><p className="result-text">{opened.text}</p></div>}</div>;
+// The run of a conversation that is still going, kept across reloads and page changes so it can be followed again.
+function loadPending(conversation: string): PendingRun | undefined {
+  try {
+    const saved = localStorage.getItem(PENDING_KEY + conversation);
+    return saved ? JSON.parse(saved) as PendingRun : undefined;
+  } catch { return undefined; }
+}
+function savePending(conversation: string, pending: PendingRun) {
+  try { localStorage.setItem(PENDING_KEY + conversation, JSON.stringify(pending)); } catch { /* storage may be unavailable */ }
+}
+function forgetPending(conversation: string, runId: string) {
+  try { if (loadPending(conversation)?.runId === runId) localStorage.removeItem(PENDING_KEY + conversation); } catch { /* storage may be unavailable */ }
 }
 
-export function Chat({ session, documents, onError }: { session: Session; documents: DocumentListItem[]; onError: (reason: unknown) => void }) {
+function gaps(value: Completeness) {
+  return value.reasons.map(reason => COVERAGE_GAP_LABELS[reason] ?? reason).join(", ");
+}
+
+function completeness(name: string, value: Completeness) {
+  return `${name} ${COMPLETENESS_LABELS[value.state]}${value.reasons.length ? `(${gaps(value)})` : ""}`;
+}
+
+function coverageLine(coverage: RequirementCoverage) {
+  return [completeness("범위", coverage.scope), completeness("원본 처리", coverage.source_processing), completeness("실행", coverage.execution)].join(" · ");
+}
+
+function Coverage({ reports, names }: { reports: CoverageReport[]; names: Map<string, string> }) {
+  if (!reports.length) return <p className="hint">확인 범위 정보가 없습니다. 답변이 모든 범위를 확인했는지 알 수 없습니다.</p>;
+  const range = (value: CheckedRange) => {
+    const name = names.get(value.document_id) ?? "문서";
+    if ("element_id" in value) return `${name} · 요소 ${value.element_type}`;
+    const locations = value.source_locations?.map(locationLabel) ?? [];
+    return `${name}${locations.length ? ` · ${locations.join(", ")}` : value.source_unit_ids?.length ? ` · 원본 단위 ${value.source_unit_ids.length}개` : ""}`;
+  };
+  const incomplete = reports.some(report => report.unconfirmed.length || Object.values(report.coverage).some(item => item.state !== "complete"));
+  const checkedDocuments = new Set(reports.flatMap(report => report.checked_ranges.map(item => item.document_id)));
+  const unconfirmed = reports.reduce((sum, report) => sum + report.unconfirmed.length, 0);
+  return <details className="chat-coverage" open={incomplete}>
+    <summary>확인 범위 · 문서 {checkedDocuments.size}개 확인{unconfirmed ? ` · 확인하지 못한 곳 ${unconfirmed}곳` : ""}{incomplete ? " · 일부만 확인됨" : ""}</summary>
+    {reports.map(report => <div key={report.requirement_id} className="evidence">
+      <p className="hint">{coverageLine(report.coverage)}</p>
+      {report.checks.length > 0 && <p className="hint">확인 방법: {report.checks.map(check =>
+        `${CHECK_TYPE_LABELS[check.check_type] ?? check.check_type}${check.terms.length ? `(${check.terms.join(", ")})` : ""}`).join(" · ")}</p>}
+      {report.checked_ranges.length > 0 && <p className="hint">확인한 범위: {report.checked_ranges.map(range).join(" / ")}</p>}
+      {report.unconfirmed.map((item, index) => <p key={index} className="hint">확인하지 못함: {range(item.range)} — {COVERAGE_GAP_LABELS[item.reason] ?? item.reason}</p>)}
+      {(["scope", "source_processing", "execution"] as const).flatMap(name => report.coverage[name].unconfirmed_ranges ?? []).map((item, index) =>
+        <p key={`r${index}`} className="hint">확인하지 못함: {range(item)}</p>)}
+      {report.not_found_in_checked_range && <p className="hint">확인한 범위 안에서는 찾지 못했습니다.</p>}
+    </div>)}
+  </details>;
+}
+
+function Steps({ answer }: { answer: Answer }) {
+  if (!answer.steps?.length) return null;
+  const goals = new Map(answer.goals.map(goal => [goal.goal_id, goal]));
+  const claims = new Map(answer.claims.map(claim => [claim.claim_id, claim]));
+  return <details className="chat-coverage"><summary>계산·판단 단계 {answer.steps.length}개</summary>
+    <ol className="chat-steps">{answer.steps.map(step => <li key={step.goal_id}>
+      <strong>{goals.get(step.goal_id)?.statement ?? step.goal_id}</strong>
+      {step.claim_ids.map(id => claims.get(id)).filter(Boolean).map(claim => <p key={claim!.claim_id} className="hint">
+        {claim!.text}{claim!.citation_numbers.length ? ` [${claim!.citation_numbers.join(", ")}]` : ""}{claim!.derived_from ? " · 계산 결과" : ""}</p>)}
+    </li>)}</ol>
+  </details>;
+}
+
+function Sources({ turn, session, onAnswer, onError }: {
+  turn: Turn; session: Session; onAnswer: (answer: Answer | null) => void; onError: (reason: unknown) => void;
+}) {
+  const [opened, setOpened] = useState<OpenedCitation>();
+  if (!turn.answer?.citations.length || !turn.runId) return null;
+  const runId = turn.runId;
+
+  async function fetchCitation(number: number) {
+    return (await get<{ citation: Citation }>(`/v1/citations/${runId}/${number}`, session)).citation;
+  }
+
+  // Citation numbers change when access changes (an earlier citation dropped): the opened one must be the one shown.
+  async function open(citation: Citation) {
+    if (opened?.id === citation.citation_id) return setOpened(undefined);
+    const gone = { id: citation.citation_id, text: "이 근거는 더 이상 제공되지 않습니다." };
+    try {
+      let found: Citation | undefined;
+      try {
+        const result = await fetchCitation(citation.number);
+        if (result.citation_id === citation.citation_id) found = result;
+      } catch (reason) {
+        if (!(reason instanceof ApiError && (reason.status === 404 || reason.code === "EVIDENCE_NOT_FOUND"))) throw reason;
+      }
+      if (!found) {
+        const view = await get<RunResult>(`/v1/runs/${runId}`, session);
+        onAnswer(view.answer);
+        const renumbered = view.answer?.citations.find(item => item.citation_id === citation.citation_id);
+        if (!renumbered) return setOpened(gone);
+        const result = await fetchCitation(renumbered.number);
+        if (result.citation_id !== citation.citation_id) return setOpened(gone);
+        found = result;
+      }
+      setOpened({ id: citation.citation_id, citation: found, text: found.evidence_ref.excerpt || "표시할 원문 발췌가 없습니다." });
+    } catch (reason) {
+      if (reason instanceof ApiError && (reason.status === 404 || reason.code === "EVIDENCE_NOT_FOUND")) setOpened(gone);
+      else onError(reason);
+    }
+  }
+
+  const ref = opened?.citation?.evidence_ref;
+  return <div className="chat-sources"><div className="chat-source-strip">
+    {turn.answer.citations.map(citation => <button key={citation.citation_id} className="chat-source-chip" onClick={() => void open(citation)}>
+      <b>{citation.number}</b><span>{citation.display.document_title || "문서"} · {citation.display.location_label}</span></button>)}
+  </div>{opened && <div className="evidence">
+    <p className="result-text">{opened.text}</p>
+    {ref?.values?.length ? <p className="hint">값: {ref.values.map(value => `${value.normalized_text ?? value.raw ?? String(value.value ?? "")}${value.unit ? ` ${value.unit}` : ""}${value.formula ? ` (식 ${value.formula})` : ""}`).join(" · ")}</p> : null}
+    {ref?.inputs?.length ? <p className="hint">계산에 쓴 근거: {ref.inputs.map(input => input.source_locations.map(locationLabel).join(", ") || input.kind).join(" / ")}</p> : null}
+    {ref && ref.quality_status !== "accepted" && <p className="hint">근거 품질: {ref.quality_status}</p>}
+    {ref?.element_ref && <button className="link-button" onClick={() => setOpened({ ...opened, element: !opened.element })}>
+      {opened.element ? "요소 구조 닫기" : "요소 구조 보기"}</button>}
+    {ref?.element_ref && opened.element && <ElementView reference={ref.element_ref} session={session}/>}
+  </div>}</div>;
+}
+
+export function Chat({ session, documents, collections, onError }: {
+  session: Session; documents: DocumentListItem[]; collections: string[]; onError: (reason: unknown) => void;
+}) {
   const [conversation, setConversation] = useState(conversationId);
   const [turns, setTurns] = useState<Turn[]>([]);
   const [question, setQuestion] = useState("");
   const [scope, setScope] = useState("");
+  const [collection, setCollection] = useState("");
+  const [tags, setTags] = useState<string[]>([]);
   const [options, setOptions] = useState<Record<string, ModelOptions>>({});
-  const [selection, setSelection] = useState<Record<string, string>>({});
-  const running = turns.some(turn => turn.runId && turn.status && !FINISHED.has(turn.status));
+  const [selection, setSelection] = useState<Record<string, string[]>>({});
+  const [creating, setCreating] = useState(false);
+  const running = creating || turns.some(turn => turn.runId && turn.status && !FINISHED.has(turn.status));
   const abort = useRef<AbortController | undefined>(undefined);
   const thread = useRef<HTMLDivElement>(null);
+  const names = new Map(documents.map(item => [item.status.document_id, (item.document?.title || item.status.file_name).normalize("NFC")]));
+  const knownTags = [...new Set(documents.flatMap(item => item.document?.tags ?? []))].sort();
 
   useEffect(() => {
     for (const task of QUESTION_TASKS) {
@@ -54,81 +178,126 @@ export function Chat({ session, documents, onError }: { session: Session; docume
     }
   }, [session]);
 
-  // History comes from the server (plan X-07): re-shown answers get the current access judgment (9.5).
-  useEffect(() => {
-    void get<{ turns: Page<{ turn: { run_id: string; question: string }; answer: Answer | null }> }>(
-      `/v1/conversations/${conversation}`, session)
-      .then(value => setTurns(value.turns.items.map(item => ({ question: item.turn.question, runId: item.turn.run_id,
-        status: "completed", actions: [], answer: item.answer }))))
-      .catch(() => setTurns([]));
-  }, [conversation, session]);
-
-  useEffect(() => { thread.current?.scrollTo({ top: thread.current.scrollHeight }); }, [turns]);
-  useEffect(() => () => abort.current?.abort(), []);
-
   function update(runId: string, change: (turn: Turn) => Turn) {
     setTurns(current => current.map(turn => turn.runId === runId ? change(turn) : turn));
   }
 
-  async function follow(runId: string) {
-    const controller = new AbortController();
-    abort.current = controller;
-    let last = 0;
-    for (let attempt = 0; attempt < 20; attempt++) {
+  function settle(runId: string, view: RunView, answer: Answer | null) {
+    // The server's final view as it is: an answer withdrawn after `answer.completed` (access changed) is not kept.
+    update(runId, turn => ({ ...turn, status: view.status, stopReason: view.stop_reason, answer, reconnecting: false }));
+  }
+
+  // Follows a run until the server's run view is finished: the event stream is reopened after each end or
+  // disconnection (from the last handled event), and the run view is read in between.
+  async function track(target: string, runId: string, signal: AbortSignal) {
+    const cursor: StreamCursor = { last: 0 };
+    for (let attempt = 0; !signal.aborted;) {
+      let failed = false;
       try {
-        last = await streamEvents(`/v1/runs/${runId}/events`, session, last, event => {
+        await streamEvents(`/v1/runs/${runId}/events`, session, cursor, event => {
           const data = event.data as Record<string, unknown>;
-          if (event.event === "run.status") update(runId, turn => ({ ...turn, status: data.status as RunStatus }));
+          if (event.event === "run.status" && !FINISHED.has(data.status as RunStatus))
+            update(runId, turn => ({ ...turn, status: data.status as RunStatus, reconnecting: false }));
           if (event.event === "run.action") update(runId, turn => ({ ...turn, actions: [...turn.actions, String(data.summary ?? data.tool)].slice(-4) }));
+          if (event.event === "run.coverage") update(runId, turn => ({ ...turn,
+            coverage: { ...turn.coverage, [String(data.requirement_id)]: data.coverage as RequirementCoverage } }));
           if (event.event === "answer.completed") update(runId, turn => ({ ...turn, answer: data as unknown as Answer }));
-        }, controller.signal);
-      } catch (reason) { if (controller.signal.aborted) return; }
-      const result = await get<RunResult>(`/v1/runs/${runId}`, session);
-      update(runId, turn => ({ ...turn, status: result.run.status, answer: result.answer ?? turn.answer }));
-      if (FINISHED.has(result.run.status)) return;
+        }, signal);
+      } catch { failed = true; }
+      if (signal.aborted) return;
+      try {
+        const result = await get<RunResult>(`/v1/runs/${runId}`, session);
+        if (signal.aborted) return;
+        if (FINISHED.has(result.run.status)) {
+          settle(runId, result.run, result.answer);
+          forgetPending(target, runId);
+          return;
+        }
+        update(runId, turn => ({ ...turn, status: result.run.status, reconnecting: failed }));
+      } catch (reason) {
+        if (signal.aborted) return;
+        if (reason instanceof ApiError && reason.status === 404) {
+          update(runId, turn => ({ ...turn, status: "failed", reconnecting: false, error: "질문 실행을 찾을 수 없습니다." }));
+          forgetPending(target, runId);
+          return;
+        }
+        failed = true;
+        update(runId, turn => ({ ...turn, reconnecting: true }));
+      }
+      if (failed) await backoff(attempt++, signal);
+      else attempt = 0;
     }
   }
+
+  // History comes from the server (plan X-07): re-shown answers get the current access judgment (9.5). Pages run
+  // from the oldest turn, so every page is read to reach the latest turns. A run still going is followed again.
+  useEffect(() => {
+    const controller = new AbortController();
+    abort.current?.abort();
+    abort.current = controller;
+    const pending = loadPending(conversation);
+    void (async () => {
+      let restored: Turn[] = [];
+      try {
+        const items = await allPages<HistoryItem, { turns: { items: HistoryItem[]; continuation: { has_more: boolean; next_cursor: string | null }; total_count: number | null } }>(
+          `/v1/conversations/${conversation}`, session, value => value.turns);
+        restored = items.map(item => ({ question: item.turn.question, runId: item.turn.run_id, status: "completed" as RunStatus,
+          actions: [], coverage: {}, answer: item.answer, stopReason: item.answer?.stop_reason }));
+      } catch (reason) {
+        if (!(reason instanceof ApiError && reason.status === 404)) onError(reason);  // 404: nothing asked yet
+      }
+      if (controller.signal.aborted) return;
+      const follow = pending && !restored.some(turn => turn.runId === pending.runId);
+      if (pending && !follow) forgetPending(conversation, pending.runId);
+      if (follow) restored.push({ question: pending.question, runId: pending.runId, status: "queued", actions: [], coverage: {} });
+      setTurns(restored);
+      if (follow) void track(conversation, pending.runId, controller.signal);
+    })();
+    return () => controller.abort();
+  }, [conversation, session]);
+
+  useEffect(() => { thread.current?.scrollTo({ top: thread.current.scrollHeight }); }, [turns]);
 
   async function ask(event: FormEvent) {
     event.preventDefault();
     const text = question.trim();
     if (!text || running) return;
-    setQuestion("");
-    const selected = Object.fromEntries(Object.entries(selection).filter(([, id]) => id).map(([task, id]) => [task, [id]]));
+    setCreating(true);
+    const selected = selectedModels(selection);
+    const requested = {
+      ...(scope ? { document_ids: [scope] } : {}), ...(collection ? { collection_ids: [collection] } : {}), ...(tags.length ? { tags } : {}),
+    };
+    let runId: string;
     try {
       const created = await post<{ run_id: string }>("/v1/runs", session, {
         question: text, conversation_id: conversation, wait: false,
-        ...(scope ? { requested_scope: { document_ids: [scope] } } : {}),
+        ...(Object.keys(requested).length ? { requested_scope: requested } : {}),
         ...(Object.keys(selected).length ? { model_options: { model_selection: selected } } : {}),
       });
-      setTurns(current => [...current, { question: text, runId: created.run_id, status: "queued", actions: [] }]);
-      await follow(created.run_id);
+      runId = created.run_id;
     } catch (reason) {
-      setTurns(current => [...current, { question: text, actions: [], error: reason instanceof Error ? reason.message : "질문하지 못했습니다." }]);
-    }
+      setTurns(current => [...current, { question: text, actions: [], coverage: {}, error: reason instanceof Error ? reason.message : "질문하지 못했습니다." }]);
+      return;
+    } finally { setCreating(false); }
+    setQuestion("");
+    savePending(conversation, { runId, question: text });
+    setTurns(current => [...current, { question: text, runId, status: "queued", actions: [], coverage: {} }]);
+    if (abort.current) void track(conversation, runId, abort.current.signal);
   }
 
   async function cancel(runId: string) {
     try {
       const result = await post<RunResult>(`/v1/runs/${runId}/cancel`, session, {});
-      update(runId, turn => ({ ...turn, status: result.run.status, answer: result.answer }));
+      if (FINISHED.has(result.run.status)) { settle(runId, result.run, result.answer); forgetPending(conversation, runId); }
+      else update(runId, turn => ({ ...turn, status: result.run.status }));
     } catch (reason) { onError(reason); }
   }
 
+  const scopeSummary = [scope ? names.get(scope) ?? "문서 1개" : "", collection, ...tags.map(tag => `#${tag}`)].filter(Boolean).join(" · ") || "모든 문서";
+  const chosenModels = Object.values(selectedModels(selection)).length;
+
   return <section className="chat" aria-label="문서 대화">
-    <div className="chat-top"><div className="chat-title"><h2>문서와 대화하기</h2>
-      <div className="chat-meta chat-model-controls">
-        {QUESTION_TASKS.map(task => <label key={task}>{TASK_LABELS[task]}
-          <select value={selection[task] ?? ""} onChange={event => setSelection(current => ({ ...current, [task]: event.target.value }))}>
-            <option value="">기본</option>
-            {options[task]?.models.map(item => <option key={item.model_id} value={item.model_id}>{item.display_name}</option>)}
-          </select></label>)}
-        <label>문서<select value={scope} onChange={event => setScope(event.target.value)}>
-          <option value="">모든 문서</option>
-          {documents.filter(item => item.status.searchable).map(item =>
-            <option key={item.status.document_id} value={item.status.document_id}>{item.status.file_name.normalize("NFC")}</option>)}
-        </select></label>
-      </div></div>
+    <div className="chat-top"><div className="chat-title"><h2>문서와 대화하기</h2></div>
       <button className="text-button" disabled={running} onClick={() => {
         const next = crypto.randomUUID();
         try { sessionStorage.setItem(CONVERSATION_KEY, next); } catch { /* storage may be unavailable */ }
@@ -142,21 +311,48 @@ export function Chat({ session, documents, onError }: { session: Session; docume
         <div className="chat-row assistant"><div className="chat-stack">
           {turn.error && <div className="chat-bubble">{turn.error}</div>}
           {turn.status && !FINISHED.has(turn.status) && <div className="chat-typing"><span className="chat-dots"><i/><i/><i/></span>
-            {RUN_STATUS_LABELS[turn.status]}{turn.actions.length ? ` · ${turn.actions[turn.actions.length - 1]}` : ""}
+            {turn.reconnecting ? "연결이 끊겨 다시 연결하는 중" : RUN_STATUS_LABELS[turn.status]}
+            {turn.actions.length ? ` · ${turn.actions[turn.actions.length - 1]}` : ""}
             {turn.runId && <button className="link-button" onClick={() => void cancel(turn.runId!)}>검색 중단</button>}</div>}
+          {turn.status && !FINISHED.has(turn.status) && Object.keys(turn.coverage).length > 0 &&
+            Object.entries(turn.coverage).map(([id, coverage]) => <p key={id} className="hint">확인 중인 범위: {coverageLine(coverage)}</p>)}
           {turn.answer && <>
             <span className="pill">{ANSWER_STATUS_LABELS[turn.answer.answer_status]}</span>
             <div className="chat-bubble">{turn.answer.body || "표시할 답변이 없습니다."}</div>
             {turn.answer.clarifications.map(item => <p key={item.goal_id} className="hint">확인 필요: {item.question} {item.candidates.map(candidate => candidate.label).join(" · ")}</p>)}
-            {turn.answer.goals.filter(goal => goal.missing.length).map(goal => <p key={goal.goal_id} className="hint">확인하지 못한 범위: {goal.missing.join(", ")}</p>)}
-            <Sources turn={turn} session={session} onError={onError}/>
+            {turn.answer.goals.filter(goal => goal.missing.length).map(goal => <p key={goal.goal_id} className="hint">확인하지 못한 내용: {goal.missing.join(", ")}</p>)}
+            <Coverage reports={turn.answer.coverage ?? []} names={names}/>
+            <Steps answer={turn.answer}/>
+            <p className="hint">멈춘 이유: {STOP_REASON_LABELS[turn.answer.stop_reason] ?? turn.answer.stop_reason}</p>
+            <Sources turn={turn} session={session} onError={onError}
+              onAnswer={answer => update(turn.runId!, current => ({ ...current, answer }))}/>
           </>}
-          {turn.status && FINISHED.has(turn.status) && !turn.answer && !turn.error &&
-            <div className="chat-bubble">{turn.status === "cancelled" ? "검색을 중단했습니다. 확인된 답변이 없습니다." : turn.status === "failed" ? "답변을 만들지 못했습니다." : "표시할 수 있는 답변이 없습니다."}</div>}
+          {turn.status && FINISHED.has(turn.status) && !turn.answer && !turn.error && <>
+            <div className="chat-bubble">{turn.status === "cancelled" ? "검색을 중단했습니다. 확인된 답변이 없습니다." : turn.status === "failed" ? "답변을 만들지 못했습니다." : "표시할 수 있는 답변이 없습니다."}</div>
+            {turn.stopReason && <p className="hint">멈춘 이유: {STOP_REASON_LABELS[turn.stopReason] ?? turn.stopReason}</p>}
+          </>}
         </div></div>
       </div>)}
     </div>
     <form className="chat-composer" onSubmit={event => void ask(event)}>
+      <details className="chat-scope"><summary>질문 범위 <b>{scopeSummary}</b>{chosenModels ? ` · 모델 ${chosenModels}개 지정` : ""}</summary>
+        <div className="chat-scope-panel">
+          <label>컬렉션<select value={collection} onChange={event => setCollection(event.target.value)}>
+            <option value="">모든 컬렉션</option>
+            {collections.map(item => <option key={item} value={item}>{item}</option>)}</select></label>
+          <label>문서<select value={scope} onChange={event => setScope(event.target.value)}>
+            <option value="">모든 문서</option>
+            {documents.filter(item => item.status.searchable).map(item =>
+              <option key={item.status.document_id} value={item.status.document_id}>{item.status.file_name.normalize("NFC")}</option>)}
+          </select></label>
+          {knownTags.length > 0 && <fieldset className="model-multi wide"><legend>태그 <small>{tags.length ? `${tags.length}개 선택` : "제한 없음"}</small></legend>
+            {knownTags.map(tag => <label key={tag} className="check"><input type="checkbox" checked={tags.includes(tag)}
+              onChange={event => setTags(current => event.target.checked ? [...current, tag] : current.filter(item => item !== tag))}/> {tag}</label>)}
+          </fieldset>}
+          {QUESTION_TASKS.map(task => <ModelChoice key={task} task={task} label={QUESTION_LABELS[task] ?? TASK_LABELS[task]} options={options[task]}
+            value={selection[task] ?? []} onChange={value => setSelection(current => ({ ...current, [task]: value }))}/>)}
+        </div>
+      </details>
       <div className="chat-box"><label className="sr-only" htmlFor="question">질문</label>
         <textarea id="question" rows={1} value={question} maxLength={2000} placeholder="문서에 대해 질문하세요"
           onChange={event => setQuestion(event.target.value)}

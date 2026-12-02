@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
-import { ApiError, get, post, route } from "./api";
-import type { DocumentListItem, Page, RequesterView, Session } from "./api";
+import { ApiError, allPages, get, post, route } from "./api";
+import type { DocumentListItem, RequesterView, Session } from "./api";
 import { Chat } from "./Chat";
 import { Documents } from "./Documents";
 import { SecurityReviews } from "./SecurityReviews";
@@ -84,7 +84,8 @@ function App() {
   useEffect(() => {
     if (!session) return;
     void get<RequesterView>("/v1/context", session).then(setRequester).catch(showError);
-    if (page === "chat") void get<Page<DocumentListItem>>("/v1/documents", session).then(value => setDocuments(value.items)).catch(showError);
+    // Every page of the list: the question scope may name any document, collection or tag the requester can see.
+    if (page === "chat") void allPages<DocumentListItem>("/v1/documents", session).then(setDocuments).catch(showError);
   }, [session]);
 
   async function login(event: FormEvent) {
@@ -129,7 +130,8 @@ function App() {
       </form>}
     </section> : !requester ? <section className="card"><p className="hint">요청 문맥을 확인하는 중입니다. 앞단이 요청 문맥을 전달하지 않으면 문서 기능을 쓸 수 없습니다.</p></section> : <>
       {page === "documents" && <Documents session={session} requester={requester} onError={showError}/>}
-      {page === "chat" && <Chat session={session} documents={documents} onError={showError}/>}
+      {page === "chat" && <Chat session={session} documents={documents} onError={showError}
+        collections={requester.collection_ids ?? [...new Set(documents.flatMap(item => item.document ? [item.document.collection_id] : []))].sort()}/>}
       {page === "reviews" && (approver ? <SecurityReviews session={session} onError={showError}/>
         : <section className="card"><p className="hint">보안 승인 권한이 없습니다.</p></section>)}
       {page === "settings" && <Settings session={session} onError={showError}/>}

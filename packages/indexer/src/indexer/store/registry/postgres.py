@@ -165,6 +165,11 @@ class PostgresModelRegistryStore:
             rows = self._db.all(conn, "SELECT * FROM {registry}.task_defaults ORDER BY task_type")
             return [TaskModelDefault.model_validate(row) for row in rows]
 
+    def put_task_defaults_all(self, items: list[tuple[TaskModelDefault, datetime | None]]
+                              ) -> list[TaskModelDefault]:
+        with self._db.transaction():  # the writes below join it: one fails, none is kept
+            return [self.put_task_defaults(default, expected) for default, expected in items]
+
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault:
         """Create when `expected_updated_at` is None, else replace the row the caller read. The condition is

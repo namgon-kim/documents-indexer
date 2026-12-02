@@ -92,15 +92,37 @@ def _structure(element: Element, datasets: DatasetStore) -> dict | None:
                       for cell in cells[:400]], "cells_truncated": len(cells) > 400}
 
 
+def _ranged(element: Element, element_range: ElementRange) -> Element:
+    """The part of `element` that `element_range` names (see `element_view`)."""
+    cell_based = _cell_based(element)
+    if element_range.kind == "char_span" and not cell_based:
+        span = element_range.char_span
+        return element.model_copy(update={"text": element.text[span.start:span.end]})
+    data = element.extension.data if element.extension is not None else {}
+    if element_range.kind in ("cell_range", "row_range") and cell_based and data.get("representation") != "dataset":
+        cells = [cell for cell in data.get("cells") or () if covers(element_range, cell.get("row"), cell.get("col"))]
+        if not cells:
+            raise fail("EVIDENCE_NOT_FOUND", "근거를 찾을 수 없습니다.")
+        rows: dict[int, list[str]] = {}
+        for cell in sorted(cells, key=lambda item: (item.get("row"), item.get("col"))):
+            rows.setdefault(cell.get("row"), []).append(str((cell.get("value") or {}).get("raw") or ""))
+        extension = element.extension.model_copy(update={"data": {**data, "cells": cells}})
+        return element.model_copy(update={"text": "\n".join(" | ".join(values) for values in rows.values()),
+                                          "extension": extension})
+    raise fail("CAPABILITY_UNAVAILABLE", "이 범위는 요소 열람에서 제공할 수 없습니다.")
+
+
 def element_view(models: ModelStore, element: Element, element_range: ElementRange | None = None,
                  before: int = 0, after: int = 0) -> ReadView:
-    """The `ReadView` of one stored element (6.4): the range of it when given (`char_span` cuts the text), the
-    sibling context and the type bundle's capabilities. Shared by the `read` tool and the element view
-    endpoint (10.2); access and the pre-provision check belong to the caller."""
-    shown = element
-    if element_range is not None and element_range.kind == "char_span":
-        span = element_range.char_span
-        shown = element.model_copy(update={"text": element.text[span.start:span.end]})
+    """The `ReadView` of one stored element (6.4): the range of it when given, the sibling context and the type
+    bundle's capabilities. Shared by the `read` tool and the element view endpoint (10.2); access and the
+    pre-provision check belong to the caller.
+
+    Ranges are applied, never widened to the whole element: a `char_span` of a text element cuts its text; a cell
+    or row range of a grid table keeps the cells in it (their text, row by row). A range the view cannot apply
+    (a span of a table, cells of a dataset table — its rows are read with `query` —, diagram nodes, form fields)
+    is `CAPABILITY_UNAVAILABLE`."""
+    shown = _ranged(element, element_range) if element_range is not None else element
     context_elements: list[Element] = []
     if before or after:
         siblings = models.list_elements(element.document_id, element.generation,

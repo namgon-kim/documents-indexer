@@ -52,8 +52,18 @@ def local_content_key(document: Document) -> str:
     return f"{document_prefix(document.document_id)}/extract/local-{document.file.sha256}.json"
 
 
+_LOCAL_PROGRESS = "local_content_key"
+
+
 def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
-    """The stored local content, or read it from the source now and store it (immutable key)."""
+    """The stored local content, or read it from the source now and store it (immutable key).
+
+    An explicit reprocess (3.12) reads the source again with the current readers: an improved reader must not
+    find the content of an earlier pass. Its result is kept under the attempt's own key and confirmed in the
+    job's `progress` under the lease, so only a recovery of the same reprocess job reuses it (the fenced reuse
+    of the layout parser result)."""
+    if ctx.payload.get("reprocess") is not None:
+        return _reprocess_local_content(ctx, record)
     objects, key = ctx.runtime.stores.objects, local_content_key(record.document)
     try:
         with objects.get(key) as stream:
@@ -64,6 +74,24 @@ def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
     with ctx.source_file(record) as path:
         content = read_local(path, record.document.format)
     ctx.put_object(key, BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
+    return content
+
+
+def _reprocess_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
+    objects, progress = ctx.runtime.stores.objects, ctx.record.progress or {}
+    if confirmed := progress.get(_LOCAL_PROGRESS):
+        with objects.get(confirmed) as stream:
+            return LocalContent.from_json(json.loads(stream.read()))
+    with ctx.source_file(record) as path:
+        content = read_local(path, record.document.format)
+    key = ctx.put_object(f"{document_prefix(ctx.document_id)}/extract/local/{ctx.record.job_id}/"
+                         f"attempt-{ctx.fence.fencing_token}.json",
+                         BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
+    try:
+        ctx.runtime.stores.jobs.save_progress(ctx.fence, progress | {_LOCAL_PROGRESS: key})
+    except StoreError:
+        ctx.runtime.stores.objects.delete(key)  # this attempt's own key: nobody else references it
+        raise
     return content
 
 
@@ -145,7 +173,7 @@ def _decide_next(runtime: IngestionRuntime, ctx: JobContext, approval: ApprovalS
     if approval in (ApprovalState.NOT_REQUIRED, ApprovalState.APPROVED):
         ctx.finish(result, phase=ProcessingPhase.EXTRACTING,
                    expected={ProcessingPhase.ASSESSING_SECURITY, ProcessingPhase.EXTRACTING},
-                   next_jobs=[extract_after(ctx.document_id, ctx.record.job_id)])
+                   next_jobs=[extract_after(ctx.document_id, ctx.record.job_id, ctx.record.job.priority)])
     elif approval in (ApprovalState.PENDING, ApprovalState.REJECTED):
         ctx.finish(result)  # held for the decision (3.13); no extract job before it
     else:

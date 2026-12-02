@@ -175,6 +175,10 @@ class DocumentStore(Protocol):
 
     def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]: ...
 
+    def append_event(self, document_id: DocumentId, event: str, data: dict[str, Any]) -> None:
+        """Append a progress event that no document row change carries (`document.reprocess`: the job progress
+        of a reprocess while the document's own state stays `basic_published`)."""
+
     def list_events(self, document_id: DocumentId, after_event_id: int = 0) -> list[DocumentEvent]:
         """Progress events after `after_event_id` in id order (contract 10.3; appended by the state changes,
         `store.document_events`)."""

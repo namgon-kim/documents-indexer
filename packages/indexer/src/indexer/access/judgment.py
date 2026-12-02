@@ -279,7 +279,7 @@ def compute_excluded_document_ids(context: RequestContext, unsynced: Iterable[Do
 
 
 def build_status_view(context: RequestContext, document: DocumentFacts,
-                      parent: DocumentFacts | None = None) -> DocumentStatusView | None:
+                      parent: DocumentFacts | None = None, reprocess=None) -> DocumentStatusView | None:
     """`DocumentStatusView` for the progress-status path, or None when that path does not allow it.
 
     Security fields are only for the owner and `document_approval`. Internal objects are not returned.
@@ -299,6 +299,8 @@ def build_status_view(context: RequestContext, document: DocumentFacts,
         "warnings": list(processing.quality_warnings),
         "updated_at": processing.updated_at,
     }
+    if reprocess is not None:  # `ReprocessStatus` of the latest reprocess (the caller reads the jobs)
+        view["reprocess"] = reprocess
     if _is_owner(context, document.document) or has_permission(context, Permission.DOCUMENT_APPROVAL):
         view["assessment_state"] = document.document.security.assessment_state
         view["approval_state"] = document.document.security.approval_state
