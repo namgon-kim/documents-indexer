@@ -14,10 +14,6 @@ from indexer.parsing.normalization import parse_table_html
 
 
 class PaddleVLParser:
-    supports_pdf_page_subset = True
-    supported_formats = frozenset({"pdf"})
-    supports_dpi = False
-    supports_force_ocr = False
 
     def __init__(self, config, client):
         self.config = config

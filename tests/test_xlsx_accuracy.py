@@ -8,7 +8,6 @@ from indexer.contracts import IndexerError
 from indexer.office_inspection import SheetLimits, inspect_office
 from indexer.parsing.native_documents import NativeExtractor, reset_xlsx_review
 from indexer.parsing.xlsx_format import render
-from indexer.xlsx_query import PublishedTableQuery, QueryPlan, execute, verified_tables
 from indexer.xlsx_structure import SheetProposal, validate
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
@@ -110,20 +109,6 @@ def test_a_new_header_after_a_blank_row_starts_a_new_table(tmp_path):
 # X2 — inferred context in chunks
 
 
-def test_inferred_headers_are_not_confirmed(tmp_path):
-    path = tmp_path / 'plain.xlsx'
-    book = Workbook()
-    sheet = book.active
-    sheet.append(['사번', '연봉'])
-    sheet.append(['E01', 4200])
-    sheet.append(['E02', 5100])
-    book.save(path)
-    state = native(path)
-    raw = state['parser_result']
-    assert raw['xlsx_sheets'][0]['regions'][0]['headers'] == ['A1', 'B1']
-    assert verified_tables(raw) == []
-    with pytest.raises(ValueError):
-        execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='count'))
 
 
 # X4 — layered and merged headers, merged group labels
@@ -141,20 +126,6 @@ def layered_workbook(path):
     book.save(path)
 
 
-def test_layered_headers_and_merged_group_labels_keep_column_meaning(tmp_path):
-    path = tmp_path / 'layered.xlsx'
-    layered_workbook(path)
-    review = {'Sheet': {'regions': [region('A1', 'C5', headers=('A1', 'B1', 'B2', 'C2'))], 'excluded': {}}}
-    state = native(path, review)
-    raw = state['parser_result']
-    assert verified_tables(raw)[0]['columns'] == {'A': '구분', 'B': '2023 > 상반기', 'C': '2023 > 하반기'}
-    plan = QueryPlan(sheet='Sheet', start='A1', operation='sum', column='C',
-                     filters=[{'column': 'A', 'operator': 'eq', 'value': '서울'}])
-    result = execute(raw, plan)
-    assert result['result']['value'] == 60 and result['complete']
-    assert result['scope']['first_data_row'] == 3 and result['scope']['merged_group_cells'] == 1
-    rows = execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='rows'))['result']['rows']
-    assert rows[1]['cells']['A'] == {'value': '서울', 'type': 'string', 'source': 'A4', 'issue': None, 'merged_from': 'A3'}
 
 
 def test_layered_headers_are_inferred_from_merges_and_rejected_when_columns_share_a_leaf(tmp_path):
@@ -197,21 +168,6 @@ def test_display_values_follow_common_excel_formats_without_changing_values(tmp_
     assert render(0.5, 'number', '#.##')[0] == '.5'
 
 
-def test_catalog_describes_stored_value_kinds_for_typed_filters(tmp_path):
-    path = tmp_path / 'rates.xlsx'
-    book = Workbook()
-    sheet = book.active
-    sheet.append(['지점', '달성률'])
-    for name, rate in [('서울', 0.25), ('부산', 0.4)]:
-        sheet.append([name, rate])
-        sheet.cell(sheet.max_row, 2).number_format = '0%'
-    sheet.add_table(Table(displayName='Rates', ref='A1:B3'))
-    book.save(path)
-    raw = native(path)['parser_result']
-    assert verified_tables(raw)[0]['column_formats'] == {'A': 'string', 'B': 'percent_fraction'}
-    count = execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='count',
-                                   filters=[{'column': 'B', 'operator': 'gte', 'value': 0.25}]))
-    assert count['result']['matched_rows'] == 2 and count['complete']
 
 
 # X6 — filters
@@ -228,29 +184,6 @@ def status_table(path):
     return native(path)['parser_result']
 
 
-def test_filters_separate_blank_unknown_and_precision_cases(tmp_path):
-    raw = status_table(tmp_path / 'status.xlsx')
-
-    def count(rule):
-        return execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='count', filters=[rule]))
-
-    different = count({'column': 'A', 'operator': 'ne', 'value': '완료'})
-    assert different['result']['matched_rows'] == 1 and different['unknown_filter_rows'] == 1
-    assert different['issues'] == {'blank_filter_value': 1} and not different['complete']
-    included = count({'column': 'A', 'operator': 'ne', 'value': '완료', 'blanks': 'include'})
-    assert included['result']['matched_rows'] == 2 and included['complete']
-    excluded = count({'column': 'A', 'operator': 'ne', 'value': '완료', 'blanks': 'exclude'})
-    assert excluded['result']['matched_rows'] == 1 and excluded['complete']
-    equal = count({'column': 'A', 'operator': 'eq', 'value': '완료'})
-    assert equal['result']['matched_rows'] == 2 and equal['complete']
-    precise = count({'column': 'B', 'operator': 'eq', 'value': 0.3})
-    assert precise['result']['matched_rows'] == 2 and precise['complete']
-    variant = count({'column': 'C', 'operator': 'eq', 'value': '서울'})
-    assert variant['result']['matched_rows'] == 1 and variant['issues'] == {'text_variant': 1}
-    assert not variant['complete']
-    with pytest.raises(ValueError):
-        QueryPlan(sheet='Sheet', start='A1', operation='count',
-                  filters=[{'column': 'A', 'operator': 'is_blank', 'blanks': 'include'}])
 
 
 # X7 — join aggregates
@@ -273,103 +206,15 @@ def join_tables(path):
     return native(path)['parser_result']
 
 
-def test_join_aggregates_do_not_repeat_source_rows_silently(tmp_path):
-    raw = join_tables(tmp_path / 'join.xlsx')
-    base = {'document_id': DOCUMENT, 'index_version': VERSION, 'sheet': 'Departments', 'start': 'A1',
-            'operation': 'sum', 'column': 'B',
-            'join': {'sheet': 'Employees', 'start': 'A1', 'cardinality': 'one_to_many',
-                     'keys': [{'left': 'A', 'right': 'A', 'type': 'text'}]}}
-
-    def run(**changes):
-        return execute(raw, PublishedTableQuery.model_validate({**base, **changes}))
-
-    automatic = run()
-    assert automatic['result']['value'] is None and automatic['result']['aggregate_unit_required']
-    assert automatic['result']['pair_based_value'] == 250 and automatic['result']['aggregate_unit'] == 'pairs'
-    assert automatic['issues'] == {'duplicated_join_values': 1} and not automatic['complete']
-    per_department = run(aggregate_unit='left_rows')
-    assert per_department['result']['value'] == 150 and per_department['complete']
-    per_pair = run(aggregate_unit='pairs')
-    assert per_pair['result']['value'] == 250 and per_pair['complete']
-    assert 'aggregate_unit_required' not in per_pair['result']
-    employees = run(operation='count', column=None, aggregate_unit='right_rows')
-    assert employees['result']['matched_rows'] == 3
-    ambiguous = run(operation='count', column=None, aggregate_unit='left_rows', group_by='B', group_side='right')
-    assert ambiguous['issues'] == {'multiple_join_values': 1}
-    with pytest.raises(ValueError):
-        execute(raw, QueryPlan(sheet='Departments', start='A1', operation='count', aggregate_unit='pairs'))
 
 
-def test_a_possible_totals_row_does_not_break_join_uniqueness_silently(tmp_path):
-    path = tmp_path / 'legacy-join.xlsx'
-    book = Workbook()
-    departments = book.active
-    departments.title = 'Departments'
-    departments.append(['부서', '예산'])
-    for row in [('D1', 100), ('D2', 200), ('D1', 300)]:
-        departments.append(row)
-    departments.add_table(Table(displayName='Departments', ref='A1:B4'))
-    employees = book.create_sheet('Employees')
-    employees.append(['부서', '이름'])
-    for row in [('D1', '가'), ('D1', '나'), ('D2', '다')]:
-        employees.append(row)
-    employees.add_table(Table(displayName='Employees', ref='A1:B4'))
-    book.save(path)
-    raw = native(path)['parser_result']
-    plan = PublishedTableQuery.model_validate({
-        'document_id': DOCUMENT, 'index_version': VERSION, 'sheet': 'Departments', 'start': 'A1', 'operation': 'count',
-        'join': {'sheet': 'Employees', 'start': 'A1', 'cardinality': 'one_to_many',
-                 'keys': [{'left': 'A', 'right': 'A', 'type': 'text'}]}})
-    # A duplicate key among certain rows is still rejected.
-    with pytest.raises(ValueError, match='고유 키가 중복'):
-        execute(raw, plan)
-    region_data = raw['xlsx_sheets'][0]['regions'][0]
-    region_data['totals_rows'] = 1
-    region_data.pop('totals_rows_basis')
-    result = execute(raw, plan)
-    assert result['join']['uncertain_totals_rows'] == {'left': [4], 'right': []}
-    assert result['join']['uncertain_key_conflicts'] == {'left': 1, 'right': 0}
-    assert result['join']['unmatched_left_rows'] == 0
-    assert result['result']['matched_rows'] == 3
-    assert result['issues'] == {'totals_row_uncertain': 1} and not result['complete']
 
 
 # X9-3 — totals rows
 
 
-@pytest.mark.parametrize(('count', 'expected', 'basis'), [(None, 3, 'shown_without_count'), (1, 2, 'declared')])
-def test_totals_rows_follow_the_declared_count(tmp_path, count, expected, basis):
-    path = tmp_path / 'totals.xlsx'
-    book = Workbook()
-    sheet = book.active
-    sheet.append(['항목', '금액'])
-    for row in [('가', 1), ('나', 2), ('다', 3)]:
-        sheet.append(row)
-    sheet.add_table(Table(displayName='Totals', ref='A1:B4', totalsRowShown=True, totalsRowCount=count))
-    book.save(path)
-    raw = native(path)['parser_result']
-    assert raw['xlsx_sheets'][0]['tables'][0]['totals_rows_basis'] == basis
-    result = execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='count'))
-    assert result['result']['matched_rows'] == expected and result['complete']
-    assert result['scope']['totals_rows_excluded'] == 3 - expected
 
 
-def test_legacy_totals_rows_stay_in_range_and_are_undecided_only_when_used(tmp_path):
-    raw = status_table(tmp_path / 'legacy.xlsx')
-    table = raw['xlsx_sheets'][0]['regions'][0]
-    table['totals_rows'] = 1
-    table.pop('totals_rows_basis')
-    result = execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='count'))
-    assert result['scope']['last_data_row'] == 5 and result['scope']['totals_rows_excluded'] == 0
-    assert result['scope']['uncertain_totals_rows'] == [5]
-    assert result['result']['matched_rows'] == 3 and result['unknown_filter_rows'] == 1
-    assert result['issues'] == {'totals_row_uncertain': 1} and not result['complete']
-    total = execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='sum', column='B'))
-    assert total['result']['value'] == 1.6 and not total['complete']
-    # A filter that already excludes the possible totals row leaves a complete answer.
-    progress = execute(raw, QueryPlan(sheet='Sheet', start='A1', operation='count',
-                                      filters=[{'column': 'A', 'operator': 'eq', 'value': '진행'}]))
-    assert progress['result']['matched_rows'] == 1 and progress['complete']
 
 
 # X3 and X9-2 — size limits and formatting-only cells

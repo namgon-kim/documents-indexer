@@ -6,8 +6,6 @@ from bs4 import BeautifulSoup, Comment, NavigableString, Tag
 
 BLOCK_TAGS = {"p", "li", "ul", "ol", "div", "caption", "figcaption", "table", "tr", "td", "th", "pre",
               "blockquote", "section", "h1", "h2", "h3", "h4", "h5", "h6"}
-FIGURES = {"figure", "chart"}
-PAGE_FURNITURE = {"header", "footer", "page_header", "page_footer", "page_number"}
 NON_CONTENT = {"script", "style", "iframe", "object", "template"}
 WHITE_SPACE = re.compile(r"(?:^|;)\s*white-space\s*:\s*(pre-wrap|break-spaces|pre)\s*(?:!important\s*)?(?:;|$)", re.IGNORECASE)
 
@@ -70,22 +68,6 @@ def readable(tag):
     return ''.join(parts)
 
 
-def image_alternatives(soup):
-    return dict.fromkeys(clean(image.get("alt", "")) for image in soup.find_all("img"))
-
-
-def list_items_from(soup):
-    items = []
-    paths = {}
-    for node in soup.find_all("li"):
-        parent_path = paths.get(id(node.find_parent("li")), [])
-        text = clean("".join(str(word) for word in node.strings if word.find_parent("li") is node))
-        paths[id(node)] = [*parent_path, text] if text else parent_path
-        if text:
-            items.append({"ancestors": parent_path, "text": text})
-    return items
-
-
 @dataclass(frozen=True)
 class Cell:
     row: int
@@ -99,44 +81,5 @@ class Cell:
     @cached_property
     def search_text(self):
         return clean(self.text)
-
-
-def cells_from(table):
-    rows = [row for row in table.find_all("tr") if row.find_parent("table") is table]
-    if not rows or len(rows) > 5000:
-        return []
-    occupied = set()
-    cells = []
-    for row_index, row in enumerate(rows):
-        column = 0
-        for node in row.find_all(["td", "th"], recursive=False):
-            while (row_index, column) in occupied:
-                column += 1
-            try:
-                rowspan = int(node.get("rowspan", 1))
-                colspan = int(node.get("colspan", 1))
-            except ValueError:
-                return []
-            if not 1 <= rowspan <= len(rows) - row_index or not 1 <= colspan <= 100 - column:
-                return []
-            positions = {
-                (r, c) for r in range(row_index, row_index + rowspan) for c in range(column, column + colspan)
-            }
-            if occupied & positions or len(occupied) + len(positions) > 25_000:
-                return []
-            occupied |= positions
-            cells.append(
-                Cell(
-                    row_index,
-                    column,
-                    rowspan,
-                    colspan,
-                    readable(node),
-                    node.name == "th",
-                    str(node.get("scope", "")),
-                )
-            )
-            column += colspan
-    return cells
 
 

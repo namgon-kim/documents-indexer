@@ -7,7 +7,6 @@ from html import escape
 
 from indexer.contracts import IndexerError
 
-HWP_NESTED_TABLE_NOTICE = 'HWP 중첩 표는 별도 표로 추출했습니다.'
 HWP_NESTED_TABLE_LIMITATION = 'HWP 중첩 표는 별도 표로 추출되어 원래의 상위 셀 관계가 보존되지 않습니다.'
 
 

@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -16,25 +16,6 @@ class ParserConfig:
     # Named parser connection the credential came from (`parser_profiles`; "environment" for the server's own
     # settings). Not secret; stored in job snapshots so reprocessing resolves the same credential.
     profile_id: str | None = None
-
-
-def parser_config_snapshot(config: ParserConfig) -> dict[str, Any]:
-    """Serializable parser settings without the credential (contract 4.7)."""
-    data = asdict(config)
-    data.pop("api_key", None)
-    return data
-
-
-def restore_parser_config(data: dict[str, Any], credential_for: Callable[[str, str, str | None], str]
-                          ) -> ParserConfig:
-    """Rebuild a saved parser config; the credential comes from current settings, never the snapshot.
-
-    `credential_for(provider, base_url, profile_id)` gets the snapshot's profile id (None for snapshots saved
-    before profile ids were recorded) and raises `ValueError` when it cannot tell which credential applies.
-    """
-    values = {key: value for key, value in data.items() if key != "api_key"}
-    profile_id = values.get("profile_id")
-    return ParserConfig(**values, api_key=credential_for(values["provider"], values["base_url"], profile_id) or "")
 
 
 @dataclass(frozen=True)

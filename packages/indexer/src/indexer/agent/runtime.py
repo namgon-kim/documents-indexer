@@ -314,8 +314,11 @@ class RunExecution:
         try:
             reply = call(task, self.context.data_policy, self._selection(), documents, system, payload,
                          max_tokens=output, timeout=seconds)
-        except AgentModelError:
+        except AgentModelError as error:
             self.budget.settle({"max_model_tokens": 0}, max_model_calls=1, max_model_tokens=tokens)
+            # The operator's only trace of a missing or failing model (no default model for the task, provider
+            # down): the task and the error code, never the content sent.
+            LOG.warning("run %s: %s model call failed: %s", self.run.run_id, task.value, error.error.code)
             raise
         self.budget.settle({"max_model_tokens": reply.tokens}, max_model_calls=1, max_model_tokens=tokens)
         if reply.prompt_tokens:

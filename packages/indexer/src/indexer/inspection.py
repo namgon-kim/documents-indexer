@@ -4,7 +4,7 @@ from pathlib import Path, PurePosixPath
 from zipfile import BadZipFile, ZipFile
 
 import olefile
-from pypdf import PdfReader, PdfWriter
+from pypdf import PdfReader
 from pypdf.errors import PdfReadError
 from pypdf.generic import DictionaryObject
 
@@ -121,10 +121,3 @@ def inspect_hwpx(path: Path):
                 raise IndexerError("ENCRYPTED_FILE", "암호가 설정된 문서입니다.")
 
 
-def copy_pages(source: Path, target: Path, page_numbers: list[int]):
-    with source.open("rb") as stream, target.open("wb") as output:
-        reader = PdfReader(stream)
-        writer = PdfWriter()
-        for number in page_numbers:
-            writer.add_page(reader.pages[number - 1])
-        writer.write(output)

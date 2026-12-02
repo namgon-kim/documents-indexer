@@ -105,9 +105,6 @@ class PostgresRunStore:
             self._writable(conn, run_id, fencing_token)
             return self.leases.renew((run_id,), fencing_token, ttl)
 
-    def release_lease(self, run_id: RunId, fencing_token: int) -> None:
-        self.leases.release((run_id,), fencing_token)
-
     def set_status(self, run_id: RunId, status: RunStatus, fencing_token: int) -> Run:
         with self._db.transaction() as conn:
             check_status_change(self._run(self._writable(conn, run_id, fencing_token)), status)

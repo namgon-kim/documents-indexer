@@ -16,7 +16,6 @@ from indexer.embedding_input import embedding_text
 from indexer.search.fusion import reciprocal_rank_fusion
 
 _IDENTIFIER = re.compile(r'(?<![A-Za-z0-9_.‐‑–-])(?:[A-Za-z]*\d+[A-Za-z0-9]*|[A-Za-z]{1,20})(?:\s*[-‐‑–]\s*[A-Za-z0-9]+|\.[A-Za-z0-9]+)+(?![A-Za-z0-9_]|[-‐‑–]\s*[A-Za-z0-9]|\.[A-Za-z0-9])')
-IDENTIFIER = _IDENTIFIER
 _SEPARATOR = re.compile(r'\s*([-‐‑–.])\s*')
 _HANGUL4 = re.compile(r'[가-힣]{4,}')
 MAX_IDENTIFIERS = 64

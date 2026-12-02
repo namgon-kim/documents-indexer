@@ -110,10 +110,6 @@ class MemoryRunStore:
             self._writable(run_id, fencing_token)
             return self.leases.renew((run_id,), fencing_token, ttl)
 
-    def release_lease(self, run_id: RunId, fencing_token: int) -> None:
-        with self._db.transaction():
-            self.leases.release((run_id,), fencing_token)
-
     def set_status(self, run_id: RunId, status: RunStatus, fencing_token: int) -> Run:
         with self._db.transaction():
             row = self._writable(run_id, fencing_token)

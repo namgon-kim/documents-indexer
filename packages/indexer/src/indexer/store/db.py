@@ -160,6 +160,9 @@ def load_migrations(directory: Path = MIGRATIONS_DIR) -> list[Migration]:
     versions = [migration.version for migration in found]
     if len(set(versions)) != len(versions):
         raise ValueError("duplicate migration version")
+    if not found:
+        # An installed package without its migration files would otherwise start against an empty schema.
+        raise ValueError(f"no migration files in {directory}")
     return found
 
 

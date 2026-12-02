@@ -20,8 +20,8 @@ Representations and channels (5.1, 4.2; plan P-06, P-07)
   the publication is `preparing` (`PUBLICATION_NOT_PREPARING`). `representation_count` follows the memberships.
 - `record_embedding_space`, `record_channel` add or replace an embedding space / a channel entry of a preparing
   manifest; `record_embeddings` stores `EmbeddingRecord`s (one per representation and space, idempotent).
-- `verify_components` reads the stored results behind the declared components (sealed model, coverage of every
-  source unit, memberships against `representation_count`, required channels); `mark_ready` requires all.
+- `mark_ready` reads the stored results behind the declared components (sealed model, coverage of every source
+  unit, memberships against `representation_count`, required channels) and requires all.
 
 Read snapshots (4.4; plan P-08 candidate A, P-09)
 - `capture_snapshot` fixes, in one transaction, the documents the caller (`access`) found accessible: their
@@ -92,7 +92,7 @@ def with_status(manifest: PublicationManifest, status: PublicationStatus, now: d
 
 @dataclass(frozen=True)
 class ComponentCheck:
-    """`verify_components`: what the stored results show for the declared components (4.2, 4.5)."""
+    """What the stored results show for the declared components (4.2, 4.5), checked by `mark_ready`."""
     sealed: bool
     units_without_coverage: int
     membership_count: int
@@ -276,8 +276,6 @@ class PublicationStore(Protocol):
 
     def get_representations(self, representation_ids: Collection[RepresentationId]
                             ) -> dict[RepresentationId, Representation]: ...
-
-    def verify_components(self, publication_id: PublicationId, fence: JobFence) -> ComponentCheck: ...
 
     def mark_ready(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest: ...
 

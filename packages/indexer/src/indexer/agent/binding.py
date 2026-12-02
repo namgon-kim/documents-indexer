@@ -64,7 +64,6 @@ _NEGATION = re.compile(r"않|없|아니|못하|못 |불가")
 _CLAUSE = re.compile(r"\n+|;|(?<!\d),|,(?!\d)|(?<=[.!?。])\s+")
 _LIST_MARKER = re.compile(r"^\s*(?:[-*+]|\d{1,3}[.)])\s+")
 _COPULAS = frozenset({"이다", "입니다", "이며", "이고", "였다", "이었다", "이에요", "예요"})
-DERIVED = frozenset({"query_result", "calculation"})
 
 
 @dataclass(frozen=True)

@@ -33,10 +33,6 @@ def _paddle_vl(config, client, remote_timeout, job_timeout):
 PROVIDERS = {"upstage": _upstage, "paddle_vl": _paddle_vl}
 
 
-def provider_names():
-    return frozenset(PROVIDERS)
-
-
 def build_registry(client, *, remote_timeout, job_timeout):
     registry = ParserRegistry()
     for name, factory in PROVIDERS.items():

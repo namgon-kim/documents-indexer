@@ -769,22 +769,6 @@ def _rebuild_xlsx_sheets(raw, elements, names, update):
             'xlsx_row_relations_complete': complete}, extractor.elements
 
 
-def apply_xlsx_review(raw, elements, reviews):
-    """Apply user reviews to an existing parse while retaining the base job's visual analysis."""
-    from indexer.xlsx_structure import SheetProposal, review_basis, validate
-
-    state = dict(raw.get('xlsx_review_state') or {})
-
-    def update(sheet):
-        proposal = SheetProposal.model_validate(reviews[sheet['name']])
-        sheet.update(regions=validate(sheet, proposal, 'user'), excluded=proposal.excluded,
-                     analysis_status='reviewed')
-        state[sheet['name']] = {'status': 'applied', 'basis': review_basis(sheet)}
-
-    raw, elements = _rebuild_xlsx_sheets(raw, elements, set(reviews), update)
-    return {**raw, 'xlsx_review_state': state}, elements
-
-
 def reset_xlsx_review(raw, elements, names):
     """Discard reviews of selected sheets and use a fresh local structure analysis."""
     from indexer.xlsx_structure import safe_local_structure

@@ -257,12 +257,6 @@ class MemoryPublicationStore:
         return ComponentCheck(row is not None and row.status == "sealed", len(set(units) - covered), stored,
                               manifest.representation_count, unready_channels(manifest))
 
-    def verify_components(self, publication_id: PublicationId, fence: JobFence) -> ComponentCheck:
-        with self._db.transaction():
-            manifest = self._manifest(publication_id)
-            verify_fence(self._db, fence, self._clock())
-            return self._check(manifest)
-
     def mark_ready(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest:
         with self._db.transaction():
             manifest = self._manifest(publication_id)

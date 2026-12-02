@@ -45,7 +45,7 @@ from indexer.access import (
 )
 from indexer.contract.access import AccessFilterRequested
 from indexer.contract.base import canonical_hash
-from indexer.contract.capabilities import RepresentationKind, SearchChannel
+from indexer.contract.capabilities import SearchChannel
 from indexer.contract.common import (
     DocumentId,
     ModelId,
@@ -110,7 +110,6 @@ from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore, SnapshotDocument
 from openpyxl.utils import get_column_letter
 
-FACT_KINDS = tuple(kind.value for kind in RepresentationKind)
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
 EXCERPT_CHARS = 600
 EXACT_MATCH = "search.exact_match"

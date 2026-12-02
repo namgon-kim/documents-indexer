@@ -11,8 +11,6 @@ from indexer.parsing.contracts import ParserConfig, ParseRequest, ParseResult
 class UpstageParser:
     """Document Parse 요청과 장문 결과 조회를 담당하는 어댑터."""
 
-    supports_pdf_page_subset = True
-    supported_formats = frozenset({'pdf', 'hwp', 'hwpx', 'xlsx', 'pptx'})
     max_pdf_pages = 2000
 
     def __init__(self, config: ParserConfig, client: httpx.Client, *, remote_timeout=90, job_timeout=900):
