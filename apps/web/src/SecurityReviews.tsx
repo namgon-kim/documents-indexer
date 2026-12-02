@@ -1,4 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { createCounter, createLatest } from "./ordering";
+
+const nextRead = createCounter();
 import { APPROVAL_LABELS, ApiError, download, get, post } from "./api";
 import type {
   ApprovalState, DocumentSecurityState, Page, SecurityAssessment, SecurityDecision, SecurityReviewItem, Session,
@@ -18,10 +21,16 @@ function ReviewDetail({ item, session, onDecided, onError }: {
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
 
+  // Only the latest started read is shown (`createLatest`): a slower read for an earlier session or document
+  // never replaces it.
+  const reads = useRef(createLatest()).current;
   async function load() {
-    setDetail(await get<Detail>(`/v1/documents/${item.document_id}/security`, session));
+    const request = nextRead();
+    const value = await get<Detail>(`/v1/documents/${item.document_id}/security`, session);
+    if (reads.accept(request)) setDetail(value);
   }
-  useEffect(() => { void load().catch(onError); }, [item.document_id]);
+  // Read again for every session (the app's `AccessGate` also mounts the screen afresh for another requester).
+  useEffect(() => { setDetail(undefined); void load().catch(onError); }, [item.document_id, session]);
 
   // The decision is made on what is shown: every basis assessment must be loaded in this view.
   const loaded = new Set(detail?.assessments.map(assessment => assessment.assessment_id) ?? []);
@@ -85,9 +94,13 @@ export function SecurityReviews({ session, onError }: { session: Session; onErro
   const [open, setOpen] = useState<string>();
   const [cursor, setCursor] = useState<string | null>(null);
 
+  // A full read starts a new list; a page of an older list, or a slower older full read, is dropped.
+  const lists = useRef(0);
   async function load(next?: string) {
+    const list = next ? lists.current : ++lists.current;
     const page = await get<Page<SecurityReviewItem>>(`/v1/security-reviews?approval_state=${state}`
       + (next ? `&cursor=${encodeURIComponent(next)}` : ""), session);
+    if (list !== lists.current) return;
     setItems(current => next ? [...current, ...page.items] : page.items);
     setCursor(page.continuation.has_more ? page.continuation.next_cursor : null);
   }

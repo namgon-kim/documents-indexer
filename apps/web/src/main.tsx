@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
+import { AccessGate, forSession, identityOf } from "./AccessGate";
 import { ApiError, allPages, get, post, route } from "./api";
 import type { DocumentListItem, RequesterView, Session } from "./api";
 import { Chat } from "./Chat";
@@ -28,7 +29,9 @@ function App() {
   const [authStatus, setAuthStatus] = useState("확인 중");
   const [accessKey, setAccessKey] = useState("");
   const [error, setError] = useState("");
-  const [documents, setDocuments] = useState<DocumentListItem[]>([]);
+  // The question scope's choices, kept with the session they were read for (`forSession`).
+  const [heldDocuments, setDocuments] = useState<{ session: Session; value: DocumentListItem[] }>();
+  const documents = forSession(heldDocuments, session, [] as DocumentListItem[]);
 
   function showError(reason: unknown) {
     if (reason instanceof ApiError && reason.status === 401) {
@@ -93,7 +96,8 @@ function App() {
       setContextFor(session);
     }).catch(showError);
     // Every page of the list: the question scope may name any document, collection or tag the requester can see.
-    if (page === "chat") void allPages<DocumentListItem>("/v1/documents", session).then(setDocuments).catch(showError);
+    if (page === "chat") void allPages<DocumentListItem>("/v1/documents", session)
+      .then(value => { if (latestSession.current === session) setDocuments({ session, value }); }).catch(showError);
   }, [session]);
 
   async function login(event: FormEvent) {
@@ -106,7 +110,12 @@ function App() {
     } catch (reason) { showError(reason); }
   }
 
-  const approver = requester?.permissions.includes("document_approval") ?? false;
+  // Menus and notes about the requester follow only the requester confirmed for this session.
+  const current = contextFor === session ? requester : undefined;
+  const approver = current?.permissions.includes("document_approval") ?? false;
+  // Inside the gate the screens follow the requester they were mounted for (hidden while a renewal is confirmed),
+  // so a token renewal does not unmount the review screen and lose what it holds.
+  const reviewer = requester?.permissions.includes("document_approval") ?? false;
   const settingsAllowed = !session || !("token" in session);  // the settings access check refuses embed tokens
   const intro = page === "settings" ? undefined : INTRO[page];
 
@@ -127,7 +136,7 @@ function App() {
       <div><span className="eyebrow">{intro[0]}</span><h1>{intro[1]}</h1><p>{intro[2]}</p></div>
       <div className="intro-accent" aria-hidden="true"><span/><span/><span/></div>
     </div>}
-    {requester?.development && <p className="hint" role="note">개발용 요청 문맥으로 동작 중 · {requester.actor.user_id} ({requester.actor.role})</p>}
+    {current?.development && <p className="hint" role="note">개발용 요청 문맥으로 동작 중 · {current.actor.user_id} ({current.actor.role})</p>}
     {error && <div className="alert" role="alert">{error}<button onClick={() => setError("")} aria-label="닫기">×</button></div>}
     {!session ? <section className="card login">
       <h2>{authStatus}</h2>
@@ -136,15 +145,15 @@ function App() {
         <input id="key" type="password" value={accessKey} onChange={event => setAccessKey(event.target.value)} autoComplete="current-password"/>
         <button className="primary">로그인</button>
       </form>}
-    </section> : !requester ? <section className="card"><p className="hint">요청 문맥을 확인하는 중입니다. 앞단이 요청 문맥을 전달하지 않으면 문서 기능을 쓸 수 없습니다.</p></section> : <>
-      {page === "documents" && <Documents session={session} requester={requester} confirmed={contextFor === session}
-        onError={showError}/>}
+    </section> : !requester ? <section className="card"><p className="hint">요청 문맥을 확인하는 중입니다. 앞단이 요청 문맥을 전달하지 않으면 문서 기능을 쓸 수 없습니다.</p></section> : <AccessGate
+      confirmed={contextFor === session} identity={identityOf(requester)}>
+      {page === "documents" && <Documents session={session} requester={requester} onError={showError}/>}
       {page === "chat" && <Chat session={session} documents={documents} onError={showError}
         collections={requester.collection_ids ?? [...new Set(documents.flatMap(item => item.document ? [item.document.collection_id] : []))].sort()}/>}
-      {page === "reviews" && (approver ? <SecurityReviews session={session} onError={showError}/>
+      {page === "reviews" && (reviewer ? <SecurityReviews session={session} onError={showError}/>
         : <section className="card"><p className="hint">보안 승인 권한이 없습니다.</p></section>)}
       {page === "settings" && <Settings session={session} onError={showError}/>}
-    </>}
+    </AccessGate>}
   </main>;
 }
 

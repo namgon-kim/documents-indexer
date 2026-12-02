@@ -2,7 +2,7 @@
 // Run with `npm test` (node's test runner, types stripped).
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createCounter, createGeneration, createLatest, createTargetOrder } from "./ordering.ts";
+import { createCounter, createGeneration, createLatest, createTargetOrder } from "./ordering";
 
 // A response whose arrival the test decides.
 function deferred<T>() {

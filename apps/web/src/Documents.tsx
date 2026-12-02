@@ -386,60 +386,43 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
   </article>;
 }
 
-// Who the list was read for: the same user and scope across token renewals, another one after a change of user.
-const identityOf = (requester: RequesterView) =>
-  JSON.stringify([requester.actor.user_id, requester.actor.role, requester.collection_ids ?? null]);
-
-export function Documents({ session, requester, confirmed, onError }: {
-  session: Session; requester: RequesterView; confirmed: boolean; onError: (reason: unknown) => void;
+// Rendered inside the app's `AccessGate`: hidden until the session's requester is confirmed, mounted afresh for
+// another requester.
+export function Documents({ session, requester, onError }: {
+  session: Session; requester: RequesterView; onError: (reason: unknown) => void;
 }) {
-  // Each listed item keeps the number of the request that read it (see `nextRequest`) and who it was read for.
-  const [items, setItems] = useState<{ item: DocumentListItem; seq: number; identity: string }[]>([]);
-  const identity = identityOf(requester);
+  // Each listed item keeps the number of the request that read it (see `nextRequest`).
+  const [items, setItems] = useState<{ item: DocumentListItem; seq: number }[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
   const listLoad = useRef(0);  // the latest full reload; an older reload or a page appended to an older list is dropped
   const [reload, setReload] = useState(0);  // completed full reloads: open source structures are checked again
-  // Decided while rendering: only items read for the current requester are drawn, and none while the session's
-  // context is not confirmed yet (a token renewal hides the rows, keeping their state; another user drops them).
-  const shown = items.filter(entry => entry.identity === identity);
   const canUpload = requester.permissions.includes("document_upload");
   const approver = requester.permissions.includes("document_approval");
 
   async function load(next?: string) {
-    if (!confirmed) return;  // the requester is confirmed for this session first
     const list = next ? listLoad.current : ++listLoad.current;
     const seq = nextRequest();
-    const readFor = identity;
     const page = await get<Page<DocumentListItem>>("/v1/documents" + (next ? `?cursor=${encodeURIComponent(next)}` : ""), session);
     if (list !== listLoad.current) return;
     if (!next) setReload(value => value + 1);
-    const read = page.items.map(item => ({ item, seq, identity: readFor }));
+    const read = page.items.map(item => ({ item, seq }));
     setItems(current => next ? [...current.filter(entry => !read.some(item => item.item.status.document_id === entry.item.status.document_id)), ...read] : read);
     setCursor(page.continuation.has_more ? page.continuation.next_cursor : null);
   }
 
-  const listedFor = useRef(identity);
-  useEffect(() => {
-    if (listedFor.current !== identity) { listedFor.current = identity; setCursor(null); }  // another user's cursor
-    void load().catch(onError);
-  }, [session, identity, confirmed]);
+  useEffect(() => { void load().catch(onError); }, [session]);
 
   return <div className="grid">
     {canUpload ? <UploadCard session={session} requester={requester} onUploaded={() => void load().catch(onError)} onError={onError}/>
       : <section className="card"><p className="hint">문서 등록 권한이 없습니다.</p></section>}
     <section className="card documents-card" aria-labelledby="documents-title">
       <div className="section-heading"><div><span className="section-kicker">DOCUMENTS</span>
-        <h2 id="documents-title">문서 <span className="count-pill">{confirmed ? shown.length : "…"}</span></h2></div>
+        <h2 id="documents-title">문서 <span className="count-pill">{items.length}</span></h2></div>
         <button className="text-button" onClick={() => void load().catch(onError)}>새로 고침</button></div>
-      {!confirmed && <p className="hint" role="status">요청 문맥을 다시 확인하는 중입니다.</p>}
-      {confirmed && !shown.length && <div className="empty-state"><strong>등록된 문서가 없습니다</strong><p>문서를 등록하면 처리 상태가 여기에 표시됩니다.</p></div>}
-      {/* Hidden, not unmounted, until the context is confirmed: a renewal of the same user's token keeps the rows. */}
-      <div hidden={!confirmed}>
-        {shown.map(({ item, seq }) => <DocumentRow key={`${identity}:${item.status.document_id}`} item={item} seq={seq}
-          reload={reload} session={session} approver={approver}
-          onChanged={() => void load().catch(onError)} onError={onError}/>)}
-      </div>
-      {confirmed && cursor && <button className="secondary" onClick={() => void load(cursor).catch(onError)}>더 보기</button>}
+      {!items.length && <div className="empty-state"><strong>등록된 문서가 없습니다</strong><p>문서를 등록하면 처리 상태가 여기에 표시됩니다.</p></div>}
+      {items.map(({ item, seq }) => <DocumentRow key={item.status.document_id} item={item} seq={seq} reload={reload}
+        session={session} approver={approver} onChanged={() => void load().catch(onError)} onError={onError}/>)}
+      {cursor && <button className="secondary" onClick={() => void load(cursor).catch(onError)}>더 보기</button>}
     </section>
   </div>;
 }
