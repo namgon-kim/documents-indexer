@@ -99,9 +99,10 @@ function Steps({ answer }: { answer: Answer }) {
   </details>;
 }
 
-// `begin()` marks the start of a request and returns whether the session/restore it started in is still the
-// current one; a response from an earlier one writes nothing.
-type Begin = () => () => boolean;
+// `begin(runId?)` marks the start of a request and returns whether its response may still be written: the
+// session/restore it started in is still the current one, and — for a request about a run — no request about
+// that run started after it has written already (a later permission check is never undone by an earlier one).
+type Begin = (runId?: string) => () => boolean;
 
 function Sources({ turn, session, begin, onAnswer, onError }: {
   turn: Turn; session: Session; begin: Begin; onAnswer: (answer: Answer | null) => void; onError: (reason: unknown) => void;
@@ -122,7 +123,7 @@ function Sources({ turn, session, begin, onAnswer, onError }: {
   async function open(citation: Citation) {
     if (opened?.id === citation.citation_id) return setOpened(undefined);
     const gone = { id: citation.citation_id, text: "이 근거는 더 이상 제공되지 않습니다.", gone: true };
-    const alive = begin();
+    const alive = begin(runId);
     const show = (value: OpenedCitation) => { if (alive()) setOpened(value); };
     try {
       let found: Citation | undefined;
@@ -198,7 +199,20 @@ export function Chat({ session, documents, collections, onError }: {
   const abort = useRef<AbortController | undefined>(undefined);
   // One generation per session/restore: every async request that writes a turn captures it when it starts.
   const generation = useRef(0);
-  const begin: Begin = () => { const started = generation.current; return () => generation.current === started; };
+  // Per run: requests that write its status or answer, in the order they started. A response is written only
+  // when no request about the same run that started after it has written already.
+  const order = useRef(new Map<string, { issued: number; written: number }>());
+  function ticket(runId: string): () => boolean {
+    const entry = order.current.get(runId) ?? { issued: 0, written: 0 };
+    order.current.set(runId, entry);
+    const mine = ++entry.issued;
+    return () => { if (mine < entry.written) return false; entry.written = mine; return true; };
+  }
+  const begin: Begin = runId => {
+    const started = generation.current;
+    const fresh = runId ? ticket(runId) : () => true;
+    return () => generation.current === started && fresh();
+  };
   const shownConversation = useRef<string | undefined>(undefined);  // the conversation whose turns are on screen
   const conversationNow = useRef(conversation);
   conversationNow.current = conversation;
@@ -213,6 +227,8 @@ export function Chat({ session, documents, collections, onError }: {
         .then(value => setOptions(current => ({ ...current, [task]: value }))).catch(onError);
     }
   }, [session]);
+
+  const both = (first: () => boolean, second: () => boolean) => () => first() && second();
 
   // Writes a turn only while the request's generation (`alive`) is still the current one.
   function update(alive: () => boolean, runId: string, change: (turn: Turn) => Turn) {
@@ -243,17 +259,20 @@ export function Chat({ session, documents, collections, onError }: {
         await streamEvents(`/v1/runs/${runId}/events`, session, cursor, event => {
           const data = event.data as Record<string, unknown>;
           if (event.event === "run.status" && !FINISHED.has(data.status as RunStatus))
-            update(alive, runId, turn => ({ ...turn, status: data.status as RunStatus, reconnecting: false }));
+            update(both(alive, ticket(runId)), runId, turn => ({ ...turn, status: data.status as RunStatus, reconnecting: false }));
           if (event.event === "run.action") update(alive, runId, turn => ({ ...turn, actions: [...turn.actions, String(data.summary ?? data.tool)].slice(-4) }));
           if (event.event === "run.coverage") update(alive, runId, turn => ({ ...turn,
             coverage: { ...turn.coverage, [String(data.requirement_id)]: data.coverage as RequirementCoverage } }));
-          if (event.event === "answer.completed") update(alive, runId, turn => ({ ...turn, answer: data as unknown as Answer }));
+          if (event.event === "answer.completed")
+            update(both(alive, ticket(runId)), runId, turn => ({ ...turn, answer: data as unknown as Answer }));
         }, signal);
       } catch { failed = true; }
       if (!alive()) return;
+      const fresh = ticket(runId);  // this run-view read, ordered against the other writers of the run
       try {
         const result = await get<RunResult>(`/v1/runs/${runId}`, session);
         if (!alive()) return;
+        if (!fresh()) continue;  // a later write of this run came first: read the run view again, never stop here
         if (FINISHED.has(result.run.status)) {
           settle(alive, runId, result.run, result.answer);
           forgetPending(target, runId);
@@ -262,7 +281,10 @@ export function Chat({ session, documents, collections, onError }: {
         update(alive, runId, turn => ({ ...turn, status: result.run.status, reconnecting: failed }));
       } catch (reason) {
         if (!alive()) return;
-        if (reason instanceof ApiError && reason.status === 404) return lost(alive, target, runId);
+        if (reason instanceof ApiError && reason.status === 404) {
+          if (!fresh()) continue;
+          return lost(alive, target, runId);
+        }
         failed = true;
         update(alive, runId, turn => ({ ...turn, reconnecting: true }));
       }
@@ -355,7 +377,7 @@ export function Chat({ session, documents, collections, onError }: {
   }
 
   async function cancel(runId: string) {
-    const alive = begin();
+    const alive = begin(runId);
     const target = conversation;
     try {
       const result = await post<RunResult>(`/v1/runs/${runId}/cancel`, session, {});
