@@ -116,11 +116,13 @@ class ModelRegistryService:
             if self.secret_writer is None:
                 raise model_error("INVALID_REQUEST", "credentials cannot be stored in this deployment")
             reference = self.secret_writer.store(credential_name(provider.provider_id), credential)
-        stored = self.store.put_provider(provider.model_copy(update={"credential_ref": reference}))
-        # A new connection (address, kind, credential reference, data location: a new `connection_version`) or a
-        # replaced credential — which may keep the same reference — is not the connection that was validated.
-        reconnected = credential is not None or current is None or \
-            stored.connection_version != current.connection_version
+        # A replaced credential is a new connection even when its reference stays the same: the store gives it
+        # a new `connection_version`, so a validation of the old credential that finishes later is discarded.
+        stored = self.store.put_provider(provider.model_copy(update={"credential_ref": reference}),
+                                         reconnect=credential is not None and current is not None)
+        # A new connection (address, kind, credential reference or credential, data location) is not the one
+        # that was validated.
+        reconnected = current is None or stored.connection_version != current.connection_version
         self._refresh_provider_models(stored, reconnected=reconnected)
         return stored
 
@@ -150,15 +152,21 @@ class ModelRegistryService:
         model and connection read here (`record_validation`), so a model changed meanwhile is never re-saved
         from this stale read (R12-1); a model's own settings failure is kept unless it is now disabled.
         `reconnected`: the connection or its credential changed, so every earlier validation result (and its
-        `checked_at`) of the provider's models is void — they are `ready` and not yet checked again. The model
-        is compared as it runs on the new connection (its `settings_hash` covers the connection address)."""
+        `checked_at`) of the provider's models is void, a stored validation failure included — they take the
+        state the connection's structure gives (`ready` and not yet checked, or disabled/misconfigured by the
+        current values). The model is compared and stored as it runs on the new connection (its `settings_hash`
+        covers the connection address): a new model version when the hash changed, earlier versions unchanged."""
         for model in self._provider_models(provider.provider_id):
-            running = model.model_copy(update={"settings_hash": settings_hash(
-                provider, model.provider_model_name, dict(model.settings))})
+            hashed = settings_hash(provider, model.provider_model_name, dict(model.settings))
+            running = model.model_copy(update={"settings_hash": hashed})
+            if reconnected:  # results of the old connection are no input of the new state (structure is)
+                running = running.model_copy(update={"availability": availability("ready")})
             refreshed = self._availability_after_change(None if reconnected else model, running, provider)
-            if refreshed != model.availability:
+            if refreshed != model.availability or hashed != model.settings_hash:
                 # On a new connection even a model's own settings failure was found on the old one: void too.
-                self.store.record_validation(model, provider, refreshed, connection_scoped=not reconnected)
+                # The hash it now runs with becomes a new model version (`ModelUsage.settings_hash`).
+                self.store.record_validation(model, provider, refreshed, connection_scoped=not reconnected,
+                                             settings_hash=hashed)
 
     def delete_provider(self, provider_id: ProviderId) -> None:
         self._provider(provider_id)

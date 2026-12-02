@@ -38,7 +38,7 @@ class ReprocessStatus(ContractModel):
     """The latest reprocess of the document (3.12), apart from the searchable state of its active generation
     (which stays searchable while the reprocess runs). Ahead of the contract text: an implementation field."""
     state: Literal["waiting", "running", "publishing", "approval_required", "held_for_review", "paused",
-                   "completed", "failed", "cancelled"]
+                   "completed", "failed", "cancelled", "rejected"]
     job_id: JobId
     updated_at: datetime
 

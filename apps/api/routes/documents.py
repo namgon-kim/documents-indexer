@@ -198,6 +198,8 @@ def source_units(context: RequestContextDep, s: ServicesDep, doc: UUID, cursor: 
     chunk = units[start:start + PAGE_SIZE]
     if path == "general":
         chunk = _checked_labels(s, context, target, chunk)
+        if content_access(s, context, target)[1] != "general":  # access with the values current right now
+            raise not_found()
     more = start + PAGE_SIZE < len(units)
     page = Page(items=chunk, continuation=Continuation(
         has_more=more, next_cursor=encode_cursor(str(start + PAGE_SIZE), binding) if more else None),

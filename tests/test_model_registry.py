@@ -363,8 +363,38 @@ def test_a_connection_or_credential_change_voids_earlier_validations(world, chan
     assert world.service.get_model("m1").availability.checked_at is not None
     if change == "address":
         world.service.put_provider(provider("ext", base_url="https://other.example/v1"))
-    else:  # the same file reference: the connection version does not move
+    else:  # the same file reference, but a new connection version all the same (R20)
         stored = world.service.put_provider(provider("ext"), credential="another-secret-value")
-        assert stored.connection_version == 1
+        assert stored.credential_ref == "file:provider-ext" and stored.connection_version == 2
     refreshed = world.service.get_model("m1").availability
     assert refreshed.state == "ready" and refreshed.checked_at is None  # not the validated connection any more
+
+
+def test_a_new_connection_clears_an_old_validation_failure(world):  # R16-1
+    world.service.put_provider(provider("ext"), credential=SECRET)
+    world.service.put_model(model("m1"))
+    world.http.responses["/models"] = [(401, {"error": "bad key"})]
+    assert not world.service.validate_model("m1").ok
+    assert world.service.get_model("m1").availability.state == "misconfigured"
+    world.service.put_provider(provider("ext"), credential="a-correct-secret-value")
+    fixed = world.service.get_model("m1").availability
+    assert fixed.state == "ready" and fixed.checked_at is None  # the old failure is no input of the new state
+
+
+def test_a_connection_change_records_the_hash_the_model_runs_with(world):  # R19
+    world.service.put_provider(provider("ext"))
+    first = world.service.put_model(model("m1"))
+    world.service.put_provider(provider("ext", base_url="https://other.example/v1"))
+    moved = world.service.get_model("m1")
+    assert moved.settings_hash != first.settings_hash and moved.model_version == first.model_version + 1
+    assert world.service.get_model(ModelRef(model_id="m1", model_version=first.model_version)).settings_hash \
+        == first.settings_hash  # the earlier version keeps the hash it ran with
+
+
+def test_a_late_validation_of_a_replaced_credential_is_discarded(world):  # R20
+    from indexer.model_registry.service import availability
+    old_connection = world.service.put_provider(provider("ext"), credential=SECRET)
+    read = world.service.put_model(model("m1"))
+    world.service.put_provider(provider("ext"), credential="a-replaced-secret-value")
+    late = world.service.store.record_validation(read, old_connection, availability("ready", world.clock.now()))
+    assert late is None and world.service.get_model("m1").availability.checked_at is None

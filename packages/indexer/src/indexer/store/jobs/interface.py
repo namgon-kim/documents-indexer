@@ -140,6 +140,9 @@ class JobStore(Protocol):
     def cancel_document(self, document_id: DocumentId, *, keep: Collection[JobKind] = (JobKind.DELETE_DOCUMENT,)
                         ) -> int: ...
 
+    def cancel_jobs(self, job_ids: Collection[JobId]) -> int:
+        """Cancel the listed jobs that are not finished (a leased one loses its token); the others stay."""
+
     def reclaim_expired(self) -> int: ...
 
 

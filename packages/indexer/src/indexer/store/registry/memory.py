@@ -38,10 +38,10 @@ class MemoryModelRegistryStore:
     def __init__(self, db: MemoryDatabase, *, clock: Clock = utc_now):
         self._db, self._clock = db, clock
 
-    def put_provider(self, provider: ModelProvider) -> ModelProvider:
+    def put_provider(self, provider: ModelProvider, *, reconnect: bool = False) -> ModelProvider:
         with self._db.transaction():
             stored, new_version = next_provider(self._db.table(CURRENT_PROVIDERS).get(provider.provider_id), provider,
-                                                self._clock())
+                                                self._clock(), reconnect)
             if new_version:
                 self._db.table(PROVIDERS)[(stored.provider_id, stored.connection_version)] = stored
             self._db.table(CURRENT_PROVIDERS)[stored.provider_id] = stored
@@ -71,8 +71,8 @@ class MemoryModelRegistryStore:
             return stored
 
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
-                          ) -> RegisteredModel | None:
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False,
+                          settings_hash: str | None = None) -> RegisteredModel | None:
         with self._db.transaction():
             current = self._db.table(CURRENT_MODELS).get(read.model_id)
             if not validation_applies(read, provider, current,
@@ -80,7 +80,7 @@ class MemoryModelRegistryStore:
                 return None
             if keeps_current(current, availability, connection_scoped):
                 return None
-            return self.put_model(validated(current, availability, capabilities))
+            return self.put_model(validated(current, availability, capabilities, settings_hash))
 
     def get_model(self, model_ref: ModelRef | ModelId) -> RegisteredModel | None:
         with self._db.transaction():

@@ -123,18 +123,13 @@ def _without_parser(ctx: JobContext, record: DocumentRecord, pages: list[int]) -
 def _assess_changes(ctx: JobContext, record: DocumentRecord, output: ParserOutput) -> None:
     """3.13 재처리: the content a reprocess changed in ranges that were assessed is assessed (`trigger =
     reprocess`, the requester's policy) before the new generation can be published — only the items whose range
-    was assessed before (a source unit outside the unconfirmed coverage) and whose content hash is not assessed;
-    no whole re-assessment. A result that needs approval makes the `publish` job wait for the decision (3.12):
+    and evidence kind were assessed before and whose content hash is not (`SecurityService.changed`, per item,
+    not per page or sheet); no whole re-assessment. A result that needs approval makes the `publish` job wait for the decision (3.12):
     the new generation is published only once the approval condition holds."""
     stores, security = ctx.runtime.stores, ctx.runtime.security
     units = stores.documents.list_source_units(ctx.document_id)
     items, _ = content_items(ctx.document_id, units, output)
-    state = security.state(ctx.document_id)
-    coverage = state.assessment_coverage if state is not None else None
-    unconfirmed = {unit_id for found in ((coverage.unconfirmed_ranges or ()) if coverage is not None else ())
-                   for unit_id in (getattr(found, "source_unit_ids", None) or ())}
-    changed = security.unassessed(ctx.document_id, [item for item in items
-                                                    if not set(item.source_range.source_unit_ids) & unconfirmed])
+    changed = security.changed(ctx.document_id, items)
     if not changed:
         return
     requested = ctx.payload.get("requested_by")

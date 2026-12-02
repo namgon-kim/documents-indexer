@@ -40,12 +40,14 @@ def _values(model, fields: tuple[str, ...]) -> dict:
     return {name: value for name, value in model.model_dump(mode="json").items() if name in fields}
 
 
-def next_provider(current: ModelProvider | None, provider: ModelProvider, now: datetime
+def next_provider(current: ModelProvider | None, provider: ModelProvider, now: datetime, reconnect: bool = False
                   ) -> tuple[ModelProvider, bool]:
-    """The provider to store and whether a new connection version row is needed."""
+    """The provider to store and whether a new connection version row is needed. `reconnect`: the credential
+    was replaced (its reference may stay the same): a new connection version all the same, so a validation of
+    the old credential that finishes later no longer matches (`validation_applies`)."""
     if current is None:
         return provider.model_copy(update={"connection_version": 1, "updated_at": now}), True
-    new_version = _values(current, CONNECTION_FIELDS) != _values(provider, CONNECTION_FIELDS)
+    new_version = reconnect or _values(current, CONNECTION_FIELDS) != _values(provider, CONNECTION_FIELDS)
     if not new_version and _values(current, CURRENT_PROVIDER_FIELDS) == _values(provider, CURRENT_PROVIDER_FIELDS):
         return current, False
     version = current.connection_version + (1 if new_version else 0)
@@ -88,11 +90,15 @@ def keeps_current(current: RegisteredModel, availability: ModelAvailability, con
 
 
 def validated(current: RegisteredModel, availability: ModelAvailability,
-              capabilities: list[ModelCapability] | None) -> RegisteredModel:
-    """The current model with only the validation fields replaced."""
+              capabilities: list[ModelCapability] | None, settings_hash: str | None = None) -> RegisteredModel:
+    """The current model with only the validation fields replaced. `settings_hash`: the hash of the model as it
+    runs on its provider's current connection (a connection change); a different one makes a new model version,
+    so earlier versions keep the hash they ran with."""
     update: dict = {"availability": availability}
     if capabilities is not None:
         update["capabilities"] = capabilities
+    if settings_hash is not None:
+        update["settings_hash"] = settings_hash
     return current.model_copy(update=update)
 
 
@@ -126,8 +132,9 @@ def next_updated_at(current: TaskModelDefault | None, now: datetime) -> datetime
 
 
 class ModelRegistryStore(Protocol):
-    def put_provider(self, provider: ModelProvider) -> ModelProvider:
-        """`connection_version` and `updated_at` are assigned by the store."""
+    def put_provider(self, provider: ModelProvider, *, reconnect: bool = False) -> ModelProvider:
+        """`connection_version` and `updated_at` are assigned by the store; `reconnect` forces a new
+        connection version (a replaced credential, `next_provider`)."""
     def get_provider(self, provider_id: ProviderId, connection_version: int | None = None) -> ModelProvider | None:
         """A past connection version carries the provider's current `display_name` and `enabled`."""
     def list_providers(self) -> list[ModelProvider]:
@@ -136,8 +143,8 @@ class ModelRegistryStore(Protocol):
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         """`model_version` is assigned by the store. `PROVIDER_NOT_FOUND` for an unknown provider."""
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
-                          ) -> RegisteredModel | None:
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False,
+                          settings_hash: str | None = None) -> RegisteredModel | None:
         """Store a validation result (availability, and confirmed capabilities when given) on the current model
         only, compare-and-swap on what the validation read (`validation_applies`). Returns None, writing
         nothing, when the model was deleted, disabled or changed or its connection changed meanwhile. Also the

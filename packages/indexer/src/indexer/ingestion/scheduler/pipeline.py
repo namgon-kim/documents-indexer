@@ -11,7 +11,7 @@ from typing import Any
 
 from indexer.contract.access import ReprocessStatus
 from indexer.contract.common import DataPolicy, DocumentId, Generation, JobId
-from indexer.contract.ingestion import ProcessingPhase
+from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.store.jobs.interface import JobRecord, NewJob
 
@@ -73,10 +73,11 @@ def delete_document(document_id: DocumentId) -> NewJob:
     return _job(JobKind.DELETE_DOCUMENT, document_id, f"delete_document:{document_id}", priority=PRIORITY_DELETE)
 
 
-def reprocess_status(jobs: list[JobRecord], approval_waiting: bool) -> ReprocessStatus | None:
+def reprocess_status(jobs: list[JobRecord], approval: ApprovalState) -> ReprocessStatus | None:
     """The latest reprocess of a document from its jobs (3.12): its `extract` job and the `publish` job that
-    follows it. `approval_waiting`: the document's approval is pending, so a queued publish waits for the
-    decision. None when the document was never reprocessed."""
+    follows it. `approval`: the document's approval state — a queued publish of a `pending` document waits for
+    the decision, and a reprocess cancelled by a rejection is `rejected`. None when never reprocessed."""
+    approval_waiting = approval == ApprovalState.PENDING
     extracts = [record for record in jobs if record.job.job_kind == JobKind.EXTRACT
                 and record.payload.get("reprocess") is not None]
     if not extracts:
@@ -99,4 +100,6 @@ def reprocess_status(jobs: list[JobRecord], approval_waiting: bool) -> Reprocess
             state = "publishing"  # the publish job is being enqueued with the extract's completion
     else:
         state = {JobStatus.PAUSED: "paused", JobStatus.FAILED: "failed", JobStatus.CANCELLED: "cancelled"}[status]
+        if status == JobStatus.CANCELLED and approval == ApprovalState.REJECTED:
+            state = "rejected"
     return ReprocessStatus(state=state, job_id=current.job_id, updated_at=current.job.updated_at)

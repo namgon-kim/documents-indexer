@@ -240,6 +240,17 @@ class MemoryJobStore:
                 self._save(row, status=JobStatus.CANCELLED, lease=lease)
             return len(rows)
 
+    def cancel_jobs(self, job_ids: Collection[JobId]) -> int:
+        with self._db.transaction():
+            rows = [row for job_id in job_ids if (row := self._rows().get(job_id)) is not None
+                    and row.status in UNFINISHED]
+            for row in rows:
+                lease = row.lease
+                if row.status == JobStatus.LEASED:
+                    lease = replace(lease, owner=None, expires_at=None, fencing_token=lease.fencing_token + 1)
+                self._save(row, status=JobStatus.CANCELLED, lease=lease)
+            return len(rows)
+
     def reclaim_expired(self) -> int:
         with self._db.transaction():
             return self._housekeeping(self._clock())

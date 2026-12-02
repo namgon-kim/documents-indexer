@@ -14,8 +14,8 @@ const ACTIVE = new Set(["uploaded", "inspecting", "assessing_security", "extract
 const PAUSABLE = new Set(["uploaded", "inspecting", "assessing_security", "extracting", "refining"]);
 const REPROCESSABLE = new Set(["basic_published", "completed", "held_for_review"]);
 
-// Live while the document's own processing moves, or while a reprocess job is unfinished (the active
-// generation stays searchable meanwhile, so the phase alone does not show it).
+// Live while the document's own processing moves, or while a reprocess job is unfinished (the phase alone does
+// not show it). Whether the document is searchable is only ever read from the server's `searchable`.
 function isLive(view: DocumentStatusView) {
   return (ACTIVE.has(view.phase) && !view.paused) || (!!view.reprocess && REPROCESS_ACTIVE.has(view.reprocess.state));
 }
@@ -23,19 +23,21 @@ function isLive(view: DocumentStatusView) {
 function reprocessBadge(view: DocumentStatusView) {
   const state = view.reprocess?.state;
   if (!state) return "";
-  if (state === "failed") return "badge failed";
+  if (state === "failed" || state === "rejected") return "badge failed";
   if (state === "held_for_review" || state === "approval_required" || state === "paused") return "badge partial";
   if (REPROCESS_ACTIVE.has(state)) return "badge processing";
   return state === "completed" ? "badge completed" : "badge";
 }
 
+// What happened to the reprocess; searchability is shown separately from `searchable` (never inferred from here).
 const REPROCESS_RESULTS: Partial<Record<string, string>> = {
   completed: "재처리 결과가 반영되었습니다.",
-  failed: "재처리에 실패했습니다. 이전 결과는 그대로 검색됩니다. 다시 재처리할 수 있습니다.",
-  held_for_review: "재처리 결과가 품질 검토를 기다립니다. 검토 전까지 이전 결과로 검색됩니다.",
-  approval_required: "재처리 결과가 보안 승인을 기다립니다. 승인 전까지 이전 결과로 검색됩니다.",
-  cancelled: "재처리가 취소되었습니다. 이전 결과로 검색됩니다.",
-  paused: "재처리가 일시 중단되었습니다. 이전 결과로 검색됩니다.",
+  failed: "재처리에 실패했습니다. 다시 재처리할 수 있습니다.",
+  held_for_review: "재처리 결과가 품질 검토를 기다립니다.",
+  approval_required: "재처리 결과가 보안 승인을 기다립니다.",
+  cancelled: "재처리가 취소되었습니다.",
+  paused: "재처리가 일시 중단되었습니다.",
+  rejected: "재처리 결과의 보안 승인이 거부되어 남은 재처리 작업이 취소되었습니다.",
 };
 
 // Model choice per task type: one model, or several for the task types that take several (embedding).
@@ -260,7 +262,12 @@ function DocumentRow({ item, session, approver, onChanged, onError }: {
           setView(fresh);
           attempt = 0;
           if (!isLive(fresh)) return;
-        } catch { if (!controller.signal.aborted) await backoff(attempt++, controller.signal); }
+        } catch (reason) {
+          if (controller.signal.aborted) return;
+          // Deleted or no longer visible to the requester: stop following it and read the list again.
+          if (reason instanceof ApiError && reason.status === 404) { onChanged(); return; }
+          await backoff(attempt++, controller.signal);  // transient: reconnect after a pause
+        }
       }
     })();
     return () => controller.abort();
@@ -290,9 +297,8 @@ function DocumentRow({ item, session, approver, onChanged, onError }: {
       {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {USER_ACTION_LABELS[view.failure.user_action] ?? ""}</p>}
       <p className="hint">현재 결과: {view.searchable ? "검색 가능" : "검색되지 않음"}
         {view.reprocess && ` · 재처리: ${REPROCESS_LABELS[view.reprocess.state]} (${new Date(view.reprocess.updated_at).toLocaleString("ko-KR")})`}</p>
-      {view.reprocess && (reprocessing && view.reprocess.state !== "approval_required" && view.reprocess.state !== "paused"
-        ? <p className="hint">재처리하는 동안에도 이전 결과로 검색됩니다.</p>
-        : REPROCESS_RESULTS[view.reprocess.state] && <p className={view.reprocess.state === "failed" ? "settings-inline-notice" : "hint"}>{REPROCESS_RESULTS[view.reprocess.state]}</p>)}
+      {view.reprocess && REPROCESS_RESULTS[view.reprocess.state] && <p className={view.reprocess.state === "failed"
+        || view.reprocess.state === "rejected" ? "settings-inline-notice" : "hint"}>{REPROCESS_RESULTS[view.reprocess.state]}</p>}
       {view.approval_state && <p className="hint">보안: {APPROVAL_LABELS[view.approval_state]}
         {view.approval_state === "pending" && (approver ? " · 보안 승인 화면에서 검토할 수 있습니다." : " · 승인되기 전에는 검색되지 않습니다.")}</p>}
       <div className="actions">

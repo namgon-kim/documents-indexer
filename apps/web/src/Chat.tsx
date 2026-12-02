@@ -15,7 +15,7 @@ interface Turn {
   coverage: Record<string, RequirementCoverage>;  // run.coverage events while the run is going
   stopReason?: string | null; reconnecting?: boolean;
 }
-interface OpenedCitation { id: string; citation?: Citation; text: string; element?: boolean }
+interface OpenedCitation { id: string; citation?: Citation; text: string; element?: boolean; gone?: boolean }
 interface PendingRun { runId: string; question: string }
 interface HistoryItem { turn: { run_id: string; question: string }; answer: Answer | null }
 
@@ -103,8 +103,12 @@ function Sources({ turn, session, onAnswer, onError }: {
   turn: Turn; session: Session; onAnswer: (answer: Answer | null) => void; onError: (reason: unknown) => void;
 }) {
   const [opened, setOpened] = useState<OpenedCitation>();
+  // The answer as it is now (a fetch may finish after the answer was refreshed).
+  const latest = useRef(turn.answer);
+  latest.current = turn.answer;
   if (!turn.answer?.citations.length || !turn.runId) return null;
   const runId = turn.runId;
+  const present = (id: string) => !!latest.current?.citations.some(item => item.citation_id === id);
 
   async function fetchCitation(number: number) {
     return (await get<{ citation: Citation }>(`/v1/citations/${runId}/${number}`, session)).citation;
@@ -113,7 +117,7 @@ function Sources({ turn, session, onAnswer, onError }: {
   // Citation numbers change when access changes (an earlier citation dropped): the opened one must be the one shown.
   async function open(citation: Citation) {
     if (opened?.id === citation.citation_id) return setOpened(undefined);
-    const gone = { id: citation.citation_id, text: "이 근거는 더 이상 제공되지 않습니다." };
+    const gone = { id: citation.citation_id, text: "이 근거는 더 이상 제공되지 않습니다.", gone: true };
     try {
       let found: Citation | undefined;
       try {
@@ -131,6 +135,7 @@ function Sources({ turn, session, onAnswer, onError }: {
         if (result.citation_id !== citation.citation_id) return setOpened(gone);
         found = result;
       }
+      if (!present(citation.citation_id)) return setOpened(gone);
       setOpened({ id: citation.citation_id, citation: found, text: found.evidence_ref.excerpt || "표시할 원문 발췌가 없습니다." });
     } catch (reason) {
       if (reason instanceof ApiError && (reason.status === 404 || reason.code === "EVIDENCE_NOT_FOUND")) setOpened(gone);
@@ -138,18 +143,20 @@ function Sources({ turn, session, onAnswer, onError }: {
     }
   }
 
-  const ref = opened?.citation?.evidence_ref;
+  // An excerpt is shown only while its citation is still in the current answer.
+  const shown = opened && (opened.gone || present(opened.id)) ? opened : undefined;
+  const ref = shown?.citation?.evidence_ref;
   return <div className="chat-sources"><div className="chat-source-strip">
     {turn.answer.citations.map(citation => <button key={citation.citation_id} className="chat-source-chip" onClick={() => void open(citation)}>
       <b>{citation.number}</b><span>{citation.display.document_title || "문서"} · {citation.display.location_label}</span></button>)}
-  </div>{opened && <div className="evidence">
-    <p className="result-text">{opened.text}</p>
+  </div>{shown && <div className="evidence">
+    <p className="result-text">{shown.text}</p>
     {ref?.values?.length ? <p className="hint">값: {ref.values.map(value => `${value.normalized_text ?? value.raw ?? String(value.value ?? "")}${value.unit ? ` ${value.unit}` : ""}${value.formula ? ` (식 ${value.formula})` : ""}`).join(" · ")}</p> : null}
     {ref?.inputs?.length ? <p className="hint">계산에 쓴 근거: {ref.inputs.map(input => input.source_locations.map(locationLabel).join(", ") || input.kind).join(" / ")}</p> : null}
     {ref && ref.quality_status !== "accepted" && <p className="hint">근거 품질: {ref.quality_status}</p>}
-    {ref?.element_ref && <button className="link-button" onClick={() => setOpened({ ...opened, element: !opened.element })}>
-      {opened.element ? "요소 구조 닫기" : "요소 구조 보기"}</button>}
-    {ref?.element_ref && opened.element && <ElementView reference={ref.element_ref} session={session}/>}
+    {ref?.element_ref && <button className="link-button" onClick={() => setOpened({ ...shown, element: !shown.element })}>
+      {shown.element ? "요소 구조 닫기" : "요소 구조 보기"}</button>}
+    {ref?.element_ref && shown.element && <ElementView reference={ref.element_ref} session={session}/>}
   </div>}</div>;
 }
 
@@ -165,7 +172,8 @@ export function Chat({ session, documents, collections, onError }: {
   const [options, setOptions] = useState<Record<string, ModelOptions>>({});
   const [selection, setSelection] = useState<Record<string, string[]>>({});
   const [creating, setCreating] = useState(false);
-  const running = creating || turns.some(turn => turn.runId && turn.status && !FINISHED.has(turn.status));
+  const [restoring, setRestoring] = useState(true);  // no question until the history (and a run still going) is back
+  const running = creating || restoring || turns.some(turn => turn.runId && turn.status && !FINISHED.has(turn.status));
   const abort = useRef<AbortController | undefined>(undefined);
   const thread = useRef<HTMLDivElement>(null);
   const names = new Map(documents.map(item => [item.status.document_id, (item.document?.title || item.status.file_name).normalize("NFC")]));
@@ -236,6 +244,7 @@ export function Chat({ session, documents, collections, onError }: {
     abort.current?.abort();
     abort.current = controller;
     const pending = loadPending(conversation);
+    setRestoring(true);
     void (async () => {
       let restored: Turn[] = [];
       try {
@@ -249,8 +258,16 @@ export function Chat({ session, documents, collections, onError }: {
       if (controller.signal.aborted) return;
       const follow = pending && !restored.some(turn => turn.runId === pending.runId);
       if (pending && !follow) forgetPending(conversation, pending.runId);
-      if (follow) restored.push({ question: pending.question, runId: pending.runId, status: "queued", actions: [], coverage: {} });
-      setTurns(restored);
+      // Merged by run id with the turns already on screen: a turn the history does not hold yet (a run still
+      // going, a question that failed to start) is kept rather than overwritten.
+      setTurns(current => {
+        const known = new Set(restored.map(turn => turn.runId));
+        const kept = current.filter(turn => !turn.runId || !known.has(turn.runId));
+        const queued: Turn[] = follow && !kept.some(turn => turn.runId === pending.runId)
+          ? [{ question: pending.question, runId: pending.runId, status: "queued", actions: [], coverage: {} }] : [];
+        return [...restored, ...kept, ...queued];
+      });
+      setRestoring(false);
       if (follow) void track(conversation, pending.runId, controller.signal);
     })();
     return () => controller.abort();
@@ -305,7 +322,8 @@ export function Chat({ session, documents, collections, onError }: {
       }}>새 대화</button>
     </div>
     <div className="chat-thread" ref={thread}>
-      {!turns.length && <div className="chat-empty"><strong>무엇을 확인할까요?</strong><p>답변은 근거를 확인한 내용만 담고, 확인하지 못한 범위를 함께 알려 줍니다.</p></div>}
+      {restoring && <p className="hint" role="status">대화 기록을 불러오는 중입니다.</p>}
+      {!turns.length && !restoring && <div className="chat-empty"><strong>무엇을 확인할까요?</strong><p>답변은 근거를 확인한 내용만 담고, 확인하지 못한 범위를 함께 알려 줍니다.</p></div>}
       {turns.map((turn, index) => <div key={turn.runId ?? index}>
         <div className="chat-row user"><div className="chat-stack"><div className="chat-bubble">{turn.question}</div></div></div>
         <div className="chat-row assistant"><div className="chat-stack">

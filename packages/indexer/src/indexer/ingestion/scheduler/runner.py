@@ -18,7 +18,6 @@ from collections.abc import Callable, Collection, Mapping
 
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.ingestion import (
-    ApprovalState,
     DocumentFailure,
     FailureReason,
     ProcessingPhase,
@@ -107,9 +106,8 @@ class IngestWorker:
             found = stores.documents.get_document(record.job.document_id)
             if found is None or found.deleted_at is not None:
                 return
-            approval = found.document.security.approval_state
             status = reprocess_status(stores.jobs.list_for_document(record.job.document_id),
-                                      approval_waiting=approval == ApprovalState.PENDING)
+                                      found.document.security.approval_state)
             if status is not None:
                 stores.documents.append_event(record.job.document_id, "document.reprocess",
                                               {"state": status.state, "job_id": status.job_id})

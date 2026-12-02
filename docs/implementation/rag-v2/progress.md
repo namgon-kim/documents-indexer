@@ -536,6 +536,14 @@
 - 남은 점: 문서의 요소 목록 API가 없어 요소 구조는 인용에서만 연다. 재처리 모델 선택은 백엔드가 아직 `CAPABILITY_UNAVAILABLE`. 웹은 빌드만 확인했고 브라우저 실행 확인은 하지 않았다.
 - 검증: ruff 통과, `npm run build` 통과, PostgreSQL 17 포함 1422 통과·1 건너뜀.
 
+### 리뷰 반영: API·웹 2차(R01-1, R02-1, R04-1, R05-1, R10-1, R16-1, R18-1, R19–R22) + CI
+- CI 실패: 새 테스트 파일의 fixture import가 ruff F811에 걸렸다(지난번 ruff를 `apps`·`packages`에만 돌림). 모듈 별칭으로 fixture를 가져오고 저장소 전체 `ruff check`로 확인.
+- 모두 재현해 타당성 확인 후 수정(새 백엔드 테스트 8개는 이전 코드에서 실패).
+- R01-1 병합 대상이 확인과 갱신 사이에 임대되면 새 작업을 등록하지 않고 `CONTROL_NOT_ALLOWED`(실행 중 재처리 거부 규칙 유지). R02-1 변경 판정은 페이지·시트 완전성이 아니라 판별 기록의 범위·종류·해시 단위(`SecurityService.changed`). R10-1 승인 거부 시 그 결정의 트랜잭션에서 재처리의 미완료 작업을 취소하고 상태 `rejected`(이벤트 포함, `on_rejected`, `JobStore.cancel_jobs`). R18-1 원본 단위 조회도 라벨 판별 후 접근 재확인.
+- 모델 등록: R16-1 연결이 바뀌면 이전 검증 실패를 새 상태의 입력으로 쓰지 않음(구조적 설정만 반영). R19 새 연결에서 실제로 쓰는 `settings_hash`를 새 모델 버전으로 기록(이전 버전 불변, `ModelUsage.settings_hash` 일치). R20 인증 정보 교체는 참조가 같아도 새 `connection_version`(`put_provider(reconnect=True)`)이라 이전 인증 정보의 늦은 검증 결과는 버려진다.
+- 웹: R04-1 현재 답변에 없는 인용 발췌는 표시하지 않음(비동기 조회 완료 시에도 확인). R05-1 대화 복구 중 질문 차단 + 복구 결과를 `run_id` 기준 병합. R10-1 `rejected` 표시, 검색 가능 여부는 서버 `searchable`로만 안내. R21 실행 조건(유형·공급자·모델 이름·설정)이 같을 때만 기존 능력 전송. R22 문서 이벤트 404면 추적 종료 후 목록 재조회.
+- 검증: 저장소 전체 ruff 통과, `npm run build` 통과, PostgreSQL 17 포함 1433 통과·1 건너뜀. 웹은 브라우저 실행 확인 안 함.
+
 ## Stacked branches summary
 
 검토 순서대로 쌓인 브랜치(각각 앞 브랜치 위):

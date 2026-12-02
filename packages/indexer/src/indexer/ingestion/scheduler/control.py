@@ -34,7 +34,6 @@ from indexer.contract.access import DocumentStatusView, ReprocessStatus
 from indexer.contract.common import DataPolicy, DocumentId, RequestContext
 from indexer.contract.errors import Error, make_error
 from indexer.contract.ingestion import (
-    ApprovalState,
     DocumentControlAction,
     DocumentSecurityState,
     ProcessingPause,
@@ -59,7 +58,7 @@ from indexer.ingestion.scheduler.pipeline import (
 )
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
-from indexer.store.errors import StoreError
+from indexer.store.errors import StoreError, store_error
 
 PAUSABLE = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY,
                       ProcessingPhase.EXTRACTING, ProcessingPhase.REFINING})
@@ -101,9 +100,8 @@ class IngestionControl:
 
     def reprocess_status(self, facts: DocumentFacts) -> ReprocessStatus | None:
         """The latest reprocess of the document, apart from its active generation (`DocumentStatusView.reprocess`)."""
-        approval = facts.document.security.approval_state
         return reprocess_status(self.runtime.stores.jobs.list_for_document(facts.document_id),
-                                approval_waiting=approval == ApprovalState.PENDING)
+                                facts.document.security.approval_state)
 
     # --- control (3.14) ---
 
@@ -263,6 +261,10 @@ class IngestionControl:
                 if stores.jobs.update_waiting_payload(
                         merged[0], {**waiting.payload, "data_policy": policy.to_contract()}) is not None:
                     return {"accepted": True, "job_ids": [merged[0]], "merged_into": merged[0]}
+                # A worker took the job between the check and the merge: a reprocess that is running refuses a
+                # new one (rule above), so the request is refused rather than run beside it.
+                if any(job.status in _WAITING for job in stores.jobs.list_for_document(document_id)):
+                    raise store_error("PHASE_MISMATCH", "the waiting reprocess started meanwhile")
             record = stores.jobs.enqueue(reprocess_extract(document_id, event_id, key, request.data_policy,
                                                            context.actor.to_contract()))
             return {"accepted": True, "job_ids": [record.job_id]}
@@ -290,6 +292,17 @@ class IngestionControl:
         return self._control(context, document_id, "set_access_tags", apply, lambda facts: None)
 
     # --- approval hook (3.13 승인 → 멈춘 단계부터 재개) ---
+
+    def on_rejected(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
+        """Runs inside the rejection's transaction: a reprocess held for this decision (its `publish` waiting
+        for approval, 3.12) will never run, so its unfinished jobs end `cancelled` and its state reads
+        `rejected` (`reprocess_status`); the active generation is left as it is."""
+        stores = self.runtime.stores
+        held = [job.job_id for job in stores.jobs.list_for_document(document_id)
+                if job.payload.get("reprocess") is not None and job.status in _WAITING]
+        if held:
+            stores.jobs.cancel_jobs(held)
+            stores.documents.append_event(document_id, "document.reprocess", {"state": "rejected", "job_id": held[-1]})
 
     def on_approved(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
         """Runs inside the decision's transaction (`SecurityService.decide`)."""

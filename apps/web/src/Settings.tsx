@@ -7,9 +7,16 @@ const PROVIDER_KINDS = ["openai_compatible", "upstage", "paddle_vl", "cohere"];
 const MODEL_TYPES = ["llm", "embedding", "reranker", "document_parser", "ocr", "vlm"];
 const EMPTY_PROVIDER = { provider_id: "", provider_kind: "openai_compatible", display_name: "", base_url: "",
   data_location: "external" as "external" | "local", enabled: true, credential: "" };
-// `capabilities` of a model being edited is sent back unchanged (null for a new model: the registry fills them).
+// The execution conditions a model's capabilities were found under: model type, connection, provider model and settings.
+interface ModelBasis { provider_id: string; model_type: string; provider_model_name: string; settings: string; capabilities: string[] }
+// `basis` of a model being edited (null for a new model: the registry fills the capabilities).
 const EMPTY_MODEL = { model_id: "", provider_id: "", model_type: "llm", provider_model_name: "", display_name: "",
-  settings: "{}", enabled: true, capabilities: null as string[] | null };
+  settings: "{}", enabled: true, basis: null as ModelBasis | null };
+
+// Settings compared regardless of key order.
+function canonical(settings: Record<string, unknown>) {
+  return JSON.stringify(Object.keys(settings).sort().map(key => [key, settings[key]]));
+}
 
 // Only the writable fields of the settings API (`ProviderFields`, `ModelFields` forbid others): read-only values
 // such as `connection_version`, `updated_at`, `model_version` or `availability` are never sent back.
@@ -87,8 +94,13 @@ function Models({ session, providers, models, reload, onError }: {
     event.preventDefault();
     let settings: Record<string, unknown>;
     try { settings = JSON.parse(form.settings || "{}"); } catch { return setMessage("모델 설정은 JSON 객체로 입력해 주세요."); }
+    // The current capabilities are kept only under the same execution conditions; otherwise they are left out and
+    // the registry takes the new adapter's declaration (an LLM's list does not fit an embedding model).
+    const basis = form.basis;
+    const same = !!basis && basis.provider_id === form.provider_id && basis.model_type === form.model_type
+      && basis.provider_model_name === form.provider_model_name && basis.settings === canonical(settings);
     const model = { provider_id: form.provider_id, model_type: form.model_type, provider_model_name: form.provider_model_name,
-      display_name: form.display_name, settings, enabled: form.enabled, ...(form.capabilities ? { capabilities: form.capabilities } : {}) };
+      display_name: form.display_name, settings, enabled: form.enabled, ...(same ? { capabilities: basis.capabilities } : {}) };
     try {
       await put(`/v1/models/${encodeURIComponent(form.model_id)}`, session, { model });
       setForm(EMPTY_MODEL); setMessage("저장했습니다."); reload();
@@ -112,7 +124,8 @@ function Models({ session, providers, models, reload, onError }: {
         <button className="secondary" onClick={() => void validate(item.model_id)}>검증</button>
         <button className="secondary" onClick={() => setForm({ model_id: item.model_id, provider_id: item.provider_id, model_type: item.model_type,
           provider_model_name: item.provider_model_name, display_name: item.display_name, settings: JSON.stringify(item.settings), enabled: item.enabled,
-          capabilities: item.capabilities })}>수정</button>
+          basis: { provider_id: item.provider_id, model_type: item.model_type, provider_model_name: item.provider_model_name,
+            settings: canonical(item.settings), capabilities: item.capabilities } })}>수정</button>
         <button className="secondary" onClick={() => void remove(`/v1/models/${encodeURIComponent(item.model_id)}`, session).then(reload).catch(onError)}>삭제</button>
       </div></div>)}
     <form className="settings-grid" onSubmit={event => void save(event)}>
@@ -125,7 +138,7 @@ function Models({ session, providers, models, reload, onError }: {
       <label>표시 이름<input required value={form.display_name} onChange={event => setForm({ ...form, display_name: event.target.value })}/></label>
       <label>모델 설정 (JSON, 비밀값 제외)<input value={form.settings} onChange={event => setForm({ ...form, settings: event.target.value })}/></label>
       <label><input type="checkbox" checked={form.enabled} onChange={event => setForm({ ...form, enabled: event.target.checked })}/> 사용</label>
-      {form.capabilities && <p className="hint">능력 {form.capabilities.join(", ") || "없음"} (수정해도 그대로 유지)</p>}
+      {form.basis && <p className="hint">능력 {form.basis.capabilities.join(", ") || "없음"} · 연결·유형·공급자 모델·설정을 바꾸지 않으면 그대로 유지하고, 바꾸면 새 기준으로 다시 정합니다.</p>}
       <button className="primary settings-save">모델 저장</button>
     </form>
   </fieldset></details>;

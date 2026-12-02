@@ -210,12 +210,14 @@ class SecurityService:
                  lease_ttl: timedelta = timedelta(minutes=5), wait: Callable[[float], None] = time.sleep,
                  poll_seconds: float = 0.5, max_polls: int = 60, cas_attempts: int = 5,
                  on_approved: Callable[[DocumentId, DocumentSecurityState], None] | None = None,
+                 on_rejected: Callable[[DocumentId, DocumentSecurityState], None] | None = None,
                  transaction: Callable[[], AbstractContextManager] = nullcontext):
         """`transaction` is the stores' transaction (`Database.transaction`): an approval and its `on_approved`
         resume signal are written in it together, so a crash between them leaves neither (I-02 재개 신호)."""
         self._security, self._documents, self._base, self._assessor = security, documents, base_instructions, assessor
         self._clock, self._ttl, self._wait, self._poll, self._max_polls = clock, lease_ttl, wait, poll_seconds, max_polls
         self._cas_attempts, self._on_approved, self._transaction = cas_attempts, on_approved, transaction
+        self._on_rejected = on_rejected
 
     # --- state and settings ------------------------------------------------------------------------------
 
@@ -242,10 +244,18 @@ class SecurityService:
             base_instructions_version=self._base.version, additional_instructions=additional_instructions,
             additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()))
 
-    def unassessed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[AssessmentItem]:
-        """The items whose range, evidence kind and content hash have no assessment (changed or new content)."""
-        return [item for item in items if not self._security.is_assessed(document_id, item.source_range,
-                                                                         item.evidence_kind, item.content_hash)]
+    def changed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[AssessmentItem]:
+        """3.13 재처리: the items whose range and evidence kind were assessed before but not with this content
+        hash — content a reprocess changed in what was already assessed. Decided per item on the assessment
+        records (range, kind, hash), never by the completeness of a whole page or sheet; content in a range
+        never assessed (an image not read yet) is not among them and stays for the pre-provision check."""
+        targets = {(source_range_key(target.source_range), str(target.evidence_kind))
+                   for assessment in self._security.list_assessments(document_id)
+                   for target in assessment.target.items}
+        return [item for item in items
+                if (source_range_key(item.source_range), str(item.evidence_kind)) in targets
+                and not self._security.is_assessed(document_id, item.source_range, item.evidence_kind,
+                                                   item.content_hash)]
 
     def refresh_coverage(self, document_id: DocumentId, unit_ids: Sequence[str], items: Sequence[AssessmentItem],
                          unreadable_unit_ids: Iterable[str], fence: JobFence) -> DocumentSecurityState:
@@ -562,6 +572,8 @@ class SecurityService:
                 decision=decision, reason=reason, decided_by=context.actor, decided_at=self._clock()))
             if decision == "approved" and self._on_approved is not None:
                 self._on_approved(document_id, state)
+            if decision == "rejected" and self._on_rejected is not None:
+                self._on_rejected(document_id, state)  # work held for this decision ends (e.g. a reprocess)
         return state
 
     def review_snapshot(self, context: RequestContext, document_id: DocumentId

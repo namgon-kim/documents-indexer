@@ -53,7 +53,7 @@ class PostgresModelRegistryStore:
         return _model(self._db.one(conn, f"{_MODEL} WHERE m.model_id = %s AND v.model_version = m.current_version {lock}",
                                    (model_id,)))
 
-    def put_provider(self, provider: ModelProvider) -> ModelProvider:
+    def put_provider(self, provider: ModelProvider, *, reconnect: bool = False) -> ModelProvider:
         with self._db.transaction() as conn:
             current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
             if current is None:
@@ -67,7 +67,7 @@ class PostgresModelRegistryStore:
                     return stored
                 # A concurrent first registration won; apply this one as a change of the row it created.
                 current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
-            stored, new_version = next_provider(current, provider, self._clock())
+            stored, new_version = next_provider(current, provider, self._clock(), reconnect)
             if stored is current:
                 return current
             self._db.run(conn, """UPDATE {registry}.providers SET current_connection_version = %s,
@@ -119,8 +119,8 @@ class PostgresModelRegistryStore:
         return stored
 
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
-                          ) -> RegisteredModel | None:
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False,
+                          settings_hash: str | None = None) -> RegisteredModel | None:
         """The model row is locked and the provider row shared-locked, so a concurrent disable, change,
         deletion or model validation either happens before (the result is discarded or, for a model-scoped
         failure, kept) or waits for this write."""
@@ -131,7 +131,7 @@ class PostgresModelRegistryStore:
                 return None
             if keeps_current(current, availability, connection_scoped):
                 return None
-            return self._update_model(conn, current, validated(current, availability, capabilities))
+            return self._update_model(conn, current, validated(current, availability, capabilities, settings_hash))
 
     def _insert_model_version(self, conn, stored: RegisteredModel) -> None:
         self._db.run(conn, """INSERT INTO {registry}.model_versions (model_id, model_version, provider_id,

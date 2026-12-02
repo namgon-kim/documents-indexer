@@ -7,9 +7,12 @@ import json
 from indexer.contract.jobs import JobKind
 from indexer.ingestion.workers.context import JobContext
 
+from tests import test_api_documents as documents
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import ADMIN, context, docx_bytes
-from tests.test_api_documents import api, first_element, published, world  # noqa: F401 (fixtures)
+
+world, api = documents.world, documents.api  # the document endpoint fixtures (memory and PostgreSQL)
+first_element, published = documents.first_element, documents.published
 
 
 def _jobs(world, document_id, kind):
@@ -162,3 +165,78 @@ def test_approval_review_view_is_read_consistently(api, world, monkeypatch):
     assert len(calls) >= 4  # read again after the version moved
     shown = {item["assessment_id"] for item in detail["assessments"]}
     assert set(detail["state"]["approval_basis_assessment_ids"]) <= shown
+
+
+# --- Round 2 ------------------------------------------------------------------------------------------------------
+
+
+def test_a_merge_target_that_started_meanwhile_refuses_the_request(api, world, monkeypatch):  # R01-1
+    from datetime import timedelta
+    document_id = published(api, world)
+    control, jobs = world.ingestion.control, world.stores.jobs
+    first = control.reprocess(context(), document_id, reason="user_request")
+    original = jobs.update_waiting_payload
+
+    def claimed_first(job_id, payload):  # a worker leases the job between the check and the merge
+        jobs.claim("worker", timedelta(minutes=5))
+        return original(job_id, payload)
+    monkeypatch.setattr(jobs, "update_waiting_payload", claimed_first)
+    refused = api.send("POST", f"/v1/documents/{document_id}/reprocess", reason="user_request")
+    assert refused.status_code == 409 and refused.json()["error"]["code"] == "CONTROL_NOT_ALLOWED"
+    extracts = [item.job_id for item in _jobs(world, document_id, JobKind.EXTRACT)
+                if item.payload.get("reprocess") is not None]
+    assert extracts == first["job_ids"]  # no second reprocess beside the running one
+
+
+def test_changed_items_are_judged_by_the_assessment_records(api, world):  # R02-1
+    from indexer.contract.source_units import EvidenceKind
+    from indexer.contract.values import SourceRange
+    from indexer.security import assessment_value, make_item
+    document_id = published(api, world)
+    [assessment] = world.stores.security.list_assessments(document_id)
+    target = assessment.target.items[0]
+
+    def item(source_range, text):
+        return make_item(source_range, target.evidence_kind, assessment_value(EvidenceKind.BODY_TEXT, text=text))
+    same_range = item(target.source_range, "바뀐 본문입니다.")
+    other_range = item(SourceRange(document_id=document_id, source_unit_ids=["elsewhere"]), "다른 범위")
+    changed = world.ingestion.security.changed(document_id, [same_range, other_range])
+    assert changed == [same_range]  # per record (range, kind, hash), whatever the page or sheet coverage
+
+
+def test_a_rejected_reprocess_ends(api, world, tmp_path, monkeypatch):  # R10-1
+    from indexer.access import is_processing
+    from indexer.ingestion.routes import local
+    from indexer.ingestion.workers import assess
+    document_id = published(api, world)
+    changed = tmp_path / "changed.docx"
+    changed.write_bytes(docx_bytes("기밀 계약 조건"))
+    monkeypatch.setattr(assess, "read_local", lambda path, fmt: local.read_local(changed, fmt))
+    world.ingestion.control.reprocess(context(), document_id, reason="operator")
+    world.run()
+    assert world.ingestion.control.status(context(), document_id).reprocess.state == "approval_required"
+    state = world.stores.security.get_state(document_id)
+    decided = api.send("POST", f"/v1/documents/{document_id}/security/decisions", ADMIN,
+                       assessment_ids=state.approval_basis_assessment_ids,
+                       expected_state_version=state.state_version, decision="rejected", reason="거부")
+    assert decided.status_code == 200, decided.text
+    status = world.ingestion.control.status(context(), document_id)
+    assert status.reprocess.state == "rejected"
+    assert not is_processing(world.ingestion.control.facts(document_id))  # nothing left waiting
+    assert any(event.event == "document.reprocess" and event.data["state"] == "rejected"
+               for event in world.stores.documents.list_events(document_id))
+
+
+def test_source_units_check_access_again_after_the_label_check(api, world, monkeypatch):  # R18-1
+    document_id = api.upload(budget_xlsx(), name="budget.xlsx").json()["document_id"]
+    world.run()
+    security = world.ingestion.security
+    original = security.ensure_assessed
+
+    def deleted_meanwhile(document_id_, items, *args, **kwargs):
+        found = original(document_id_, items, *args, **kwargs)
+        world.ingestion.control.cancel(context(), document_id_)  # the document is deleted during the check
+        return found
+    monkeypatch.setattr(security, "ensure_assessed", deleted_meanwhile)
+    response = api.get(f"/v1/documents/{document_id}/source-units")
+    assert response.status_code == 404

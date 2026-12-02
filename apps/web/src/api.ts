@@ -16,7 +16,7 @@ export interface RequesterView {
 }
 
 export type ReprocessState = "waiting" | "running" | "publishing" | "approval_required" | "held_for_review" | "paused"
-  | "completed" | "failed" | "cancelled";
+  | "completed" | "failed" | "cancelled" | "rejected";
 // The latest reprocess of a document, apart from the searchable state of its active generation.
 export interface ReprocessStatus { state: ReprocessState; job_id: string; updated_at: string }
 
@@ -385,7 +385,7 @@ export const RUN_STATUS_LABELS: Record<RunStatus, string> = {
 export const REPROCESS_LABELS: Record<ReprocessState, string> = {
   waiting: "재처리 대기", running: "재처리 중", publishing: "재처리 반영 중", approval_required: "재처리 보안 승인 대기",
   held_for_review: "재처리 품질 검토 대기", paused: "재처리 일시 중단", completed: "재처리 완료", failed: "재처리 실패",
-  cancelled: "재처리 취소됨",
+  cancelled: "재처리 취소됨", rejected: "재처리 보안 승인 거부",
 };
 // Reprocess states that are still moving (the event stream stays open); held_for_review waits for a person.
 export const REPROCESS_ACTIVE = new Set<ReprocessState>(["waiting", "running", "publishing", "approval_required", "paused"]);
