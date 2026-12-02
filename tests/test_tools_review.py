@@ -615,3 +615,19 @@ def test_a_read_view_keeps_no_content_that_did_not_pass(world, monkeypatch):  # 
     assert gone.outcome != ToolOutcome.OK
     assert "교육혁신" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T2"), ensure_ascii=False)
 
+
+
+def test_a_calculation_over_an_unconfirmed_query_result_is_unconfirmed(world):  # R23
+    from indexer.contract.agent import EvidenceItem
+    table = _dataset_table(world, _budget(world))
+    runner = Runner(world)
+    total = runner.call("query", {"target": element_ref(table).to_contract(), "operation": "sum",
+                                  "column": {"column_name": "금액(원)"}})
+    [item] = total.items
+    runner.evidence["E1"] = EvidenceItem(evidence_id="E1", evidence_ref=item.evidence, assessments=[])
+    stored = world.agent.runs.get_tool_result(runner.run.run_id, total.result.tool_call_id)
+    warned = {**stored, "output": {**stored["output"], "warnings": ["formula_not_calculated"]}}
+    result = runner.call("calculate", {"operation": "round", "rounding": {"mode": "half_up", "digits": 0},
+                                       "operands": [{"source": {"evidence_id": "E1"}}]},
+                         tool_result=lambda call_id: warned if call_id == total.result.tool_call_id else None).result
+    assert result.outcome == ToolOutcome.OK and result.output["warnings"] == ["formula_not_calculated"]

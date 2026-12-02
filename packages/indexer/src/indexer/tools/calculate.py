@@ -44,6 +44,7 @@ from indexer.tools.common import (
     fail,
     performed,
 )
+from indexer.tools.query import UNCONFIRMED_RESULT_WARNINGS
 
 NUMERIC = frozenset({ValueType.INTEGER, ValueType.DECIMAL, ValueType.PERCENT, ValueType.CURRENCY,
                      ValueType.DURATION})
@@ -252,6 +253,13 @@ def run_calculate(scope: RunScope, tool_call_id: str, request: CalculateInput) -
     warnings: list[str] = []
     if any(number.unconfirmed_formula for number in numbers):
         warnings.append("formula_not_calculated")
+    # An operand taken from an unconfirmed query or calculation result leaves the result unconfirmed as well.
+    for _, ref in resolved:
+        if ref is not None and ref.kind in ("query_result", "calculation") and ref.tool_call_id:
+            stored = scope.tool_result(ref.tool_call_id) or {}
+            for warning in (stored.get("output") or {}).get("warnings") or ():
+                if warning in UNCONFIRMED_RESULT_WARNINGS and warning not in warnings:
+                    warnings.append(warning)
     if operation in ("round", "convert_unit"):
         unit, state = numbers[0].unit, numbers[0].unit_state
     else:
@@ -270,6 +278,7 @@ def run_calculate(scope: RunScope, tool_call_id: str, request: CalculateInput) -
     result = TypedValue(raw=None, value=amount, value_type=ValueType.PERCENT if percent else ValueType.DECIMAL,
                         **({"unit": unit} if unit else {}), **({"scale": scale} if scale is not None else {}),
                         unit_state=state)
+    warnings = list(dict.fromkeys(warnings))
     sources = [ref for _, ref in resolved if ref is not None]
     # The operands and the result as the amounts they mean (`TypedValue.amount_text`: `value × scale`, a percent
     # ratio as %), the same amounts the result is compared by.

@@ -902,3 +902,50 @@ def test_r20_1_the_run_checks_a_verified_empty_result_again_before_answering(wor
     run = ask(world, "QQ-777 사업은 없는가?")
     answer = stored_answer(world, run.run_id)
     assert not any(citation["evidence_ref"]["kind"] == "check_result" for citation in answer.get("citations") or ())
+
+
+# --- Round 5 ------------------------------------------------------------------------------------------------------
+
+
+def _derived(kind, values, content):
+    ledger = Ledger.empty("r1", "s1")
+    goal_ = ledger.add_goal(parent=None, goal_type=GoalType.AGGREGATION, required=True, statement="건수",
+                            conditions=[], depends_on=[], change="registered")
+    requirement = ledger.add_requirement(goal_.goal_id, "건수", "standard")
+    extra = {"query_plan_hash": "h"} if kind == "query_result" else {}
+    ref = make_evidence(kind=kind, document_ids=["d1"], run_id="r1", tool_call_id="T1", snapshot_id="s1",
+                        source_locations=[], excerpt="generated", values=values,
+                        provenance={"origin": "source", "confidence": None}, quality_status="accepted", **extra)
+    item, _ = ledger.add_evidence(ref, "T1")
+    ledger.assess(item.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "model")
+    mapping = {1: item.evidence_id}
+
+    def outcomes(text):
+        return [(claim.support, claim.needs_judgment) for claim in verify_text(
+            text, mapping, ledger, set(ledger.evidence), lambda evidence_id: content).verified]
+    return outcomes
+
+
+def test_r22_query_conditions_are_told_apart_from_result_values():
+    count = {"raw": None, "value": "30", "value_type": "integer", "unit_state": "not_applicable"}
+    year = {"raw": "2025", "value": "2025", "value_type": "integer", "unit_state": "not_applicable"}
+    outcomes = _derived("query_result", [count], {
+        "operation": "count", "matched_count": 30, "value": count,
+        "unit": {"unit": None, "scale": None, "unit_state": "not_applicable"},
+        "filters": [{"column": {"column_name": "계약연도"}, "operator": "eq", "value": year, "blanks": "exclude"}]})
+    unsupported = (ClaimSupport.UNSUPPORTED, False)
+    assert outcomes("2025년 계약 건수는 30건이다.[1]")[0] != unsupported  # the condition is stated, not bound
+    assert outcomes("계약 건수는 2025건이다.[1]") == [unsupported]  # a condition is never a result value
+    assert outcomes("2024년 계약 건수는 30건이다.[1]") == [unsupported]
+
+
+def test_r23_an_unconfirmed_derived_value_is_never_promoted_by_entailment():
+    from decimal import Decimal
+
+    from indexer.contract.values import TypedValue
+    value = TypedValue(raw=None, value=Decimal(3), value_type="decimal", unit_state="not_applicable")
+    outcomes = _derived("calculation", [value], {"result": value.to_contract(), "warnings":
+                                                 ["formula_not_calculated"]})
+    assert outcomes("합계는 3이다.[1]") == [(ClaimSupport.UNVERIFIABLE, False)]  # not left to the model
+    confirmed = _derived("calculation", [value], {"result": value.to_contract(), "warnings": []})
+    assert confirmed("합계는 3이다.[1]") == [(ClaimSupport.UNVERIFIABLE, True)]  # a meaning question only

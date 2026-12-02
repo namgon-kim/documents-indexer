@@ -408,8 +408,14 @@ class _Ordered:
 
 
 def _decimal_value(value: Decimal | None, unit: ResultUnit) -> TypedValue | None:
+    """A numeric aggregate as a typed value. Percent values are stored as ratios with the unit `%` (10 % is 0.1):
+    their aggregate is the same kind of ratio and stays `percent` (an average of 0.1 and 0.2 is 15 %), so the
+    rule of `TypedValue.amount` reads it as 15 %, never as 0.15 %."""
     if value is None:
         return None
+    if unit.unit == "%":
+        return TypedValue(raw=None, value=value.normalize(), value_type=ValueType.PERCENT, unit=unit.unit,
+                          scale=unit.scale, unit_state=unit.unit_state)
     integral = value == value.to_integral_value()
     return TypedValue(raw=None, value=value.normalize() if not integral else value.quantize(Decimal(1)),
                       value_type=ValueType.INTEGER if integral else ValueType.DECIMAL, unit=unit.unit,
@@ -444,7 +450,7 @@ def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> Query
         unit = ResultUnit(unit=found, scale=Decimal(1) if found else None,
                           unit_state="confirmed" if found else "not_applicable")
         if plan.target_unit is not None:
-            if found != plan.target_unit.unit:
+            if found != plan.target_unit.unit or (found == "%" and plan.target_unit.scale != 1):
                 raise store_error("UNIT_MISMATCH", "the result cannot be converted to the target unit")
             unit = ResultUnit(unit=found, scale=plan.target_unit.scale, unit_state="confirmed")
     elif operation in ("count", "rows", "distribution") and plan.target_unit is not None:

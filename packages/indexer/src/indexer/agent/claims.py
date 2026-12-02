@@ -14,7 +14,9 @@ fact stays outside `body_spans` — only formatting does. Each claim is verified
   judgment, or by code for query and calculation results): evidence judged `irrelevant` or never judged →
   `unsupported`; only `context` → `unverifiable`;
 - cited `supports` and `refutes` of one requirement → `conflicting`;
-- a derived value whose unit is unconfirmed → `unverifiable`;
+- a cited derived result whose value is not confirmed (a value of an unconfirmed unit, an unconfirming warning
+  such as an uncalculated formula) → `unverifiable`, never left to the entailment judgment: meaning and the
+  confirmation of the source value are separate questions;
 - what passes: a claim restating whole sentences of a cited element is `supported` by code (`binding.restates`);
   any other wording,
   and a target or negation the binding cannot settle, is a question of meaning — `unverifiable` with
@@ -31,19 +33,19 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from indexer.agent.binding import bind, evidence_statements, quantities, restates
+from indexer.agent.binding import bind, evidence_statements, restates
 from indexer.agent.citation_text import (
     CITATION,
     Unit,
     citation_numbers,
     has_malformed_citation,
-    strip_citations,
 )
 from indexer.agent.ledger import Ledger
 from indexer.contract.agent import Stance
 from indexer.contract.answer import ClaimSupport
 from indexer.contract.common import DocumentId, EvidenceId, GoalId
 from indexer.contract.values import EvidenceRef
+from indexer.tools.query import UNCONFIRMED_RESULT_WARNINGS
 
 Content = Callable[[EvidenceId], dict[str, Any] | None]
 
@@ -106,7 +108,6 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
     if binding.support == ClaimSupport.UNSUPPORTED:
         base.reason = binding.reason
         return base
-    stated = bool(quantities(strip_citations(unit.text)))
     derived = next((ref for ref in refs if ref.kind in ("query_result", "calculation")), None)
     if derived is not None:
         base.derived_from = (derived.run_id, derived.tool_call_id)
@@ -120,8 +121,9 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
     if any(found == {Stance.SUPPORTS, Stance.REFUTES} for found in deciding.values()):
         base.support = ClaimSupport.CONFLICTING
         return base
-    if derived is not None and stated and any(value.unit_state == "unconfirmed" for value in derived.values or ()):
-        base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value's unit is not confirmed"
+    if any(_unconfirmed(evidence_id, ref, content) for evidence_id, ref in zip(evidence_ids, refs, strict=True)):
+        # What the value is, not what the claim means: no entailment judgment makes it a confirmed value.
+        base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value is not confirmed"
         return base
     if binding.support is None and restates(unit.text, refs):
         base.support = ClaimSupport.SUPPORTED
@@ -129,6 +131,17 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
     base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True
     base.reason = binding.reason or "the meaning of the claim needs a judgment"
     return base
+
+
+def _unconfirmed(evidence_id: EvidenceId, ref: EvidenceRef, content: Content) -> bool:
+    """A `query`/`calculate` result whose value is not confirmed: a value of an unconfirmed unit, or an
+    unconfirming warning of the result (an uncalculated formula, ambiguous total rows, ...; the same warnings that
+    keep its check `exhausted`)."""
+    if ref.kind not in ("query_result", "calculation"):
+        return False
+    if any(value.unit_state == "unconfirmed" for value in ref.values or ()):
+        return True
+    return bool(set((content(evidence_id) or {}).get("warnings") or ()) & UNCONFIRMED_RESULT_WARNINGS)
 
 
 def _dependencies(claim: Verified, ledger: Ledger, refs: list[EvidenceRef], deciding: dict) -> None:

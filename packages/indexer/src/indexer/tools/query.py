@@ -41,6 +41,9 @@ VIEW_ROWS = 20
 # Warnings after which a successful execution is still not a confirmed complete result (6.5, 7.3, 7.6).
 UNCONFIRMING_WARNINGS = frozenset({"ambiguous_total_rows", "formula_not_calculated", "degraded_cells_used",
                                    "duplicated_join_values", "mixed_units"})
+# Warnings after which a query or calculation result is not a confirmed value at all (a value of an unconfirmed
+# unit included): it may be shown as a reference, never confirmed (6.5, 6.8, 9.4).
+UNCONFIRMED_RESULT_WARNINGS = UNCONFIRMING_WARNINGS | {"unconfirmed_unit"}
 
 
 def parse_plan(data: dict) -> QueryPlan:

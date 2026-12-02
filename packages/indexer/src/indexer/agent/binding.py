@@ -11,7 +11,9 @@ The cited evidence is read into statements, each a set of target words bound to 
   as the `ModelView`), never only the bare `EvidenceRef.values`: one statement per group (its key), bucket (its
   label) and row (its text cells and column names), and one for the whole-result value or range. The excerpt
   is a summary generated from that result and is never read as a number source of its own. Filter values and
-  the operation are shared targets of the result.
+  the operation are shared targets of the result. The numbers of its filters are conditions, kept apart from
+  its values: a claim may state them as what the result was asked for (`2025년 계약 건수는 30건`), but a claim
+  whose only numbers are conditions states a condition as the result (`계약 건수는 2025건`) → `unsupported`.
 
 A quantity is a number with its unit after the scale word (`100만원` = 1,000,000 원); a unit is compared only
 when both sides state one. A typed value gives exactly one comparison quantity, its actual amount (1.6: `value ×
@@ -82,6 +84,7 @@ class Statement:
     quantities: list[Quantity] = field(default_factory=list)
     negated: bool = False
     needs_target: bool = True  # False for a whole-result value: its target is the plan the check confirmed
+    condition: bool = False  # the values of a query's filters: what the result was asked for, not its values
 
     def holds(self, quantity: Quantity) -> bool:
         return any(quantity.same(item) for item in self.quantities)
@@ -189,6 +192,10 @@ def result_statements(content: dict[str, Any]) -> list[Statement]:
             return []
 
     found: list[Statement] = []
+    conditions = [item for rule in content.get("filters") or () for item in _rule_quantities(rule)]
+    if conditions:
+        found.append(Statement(targets=shared_words, words=shared_words, quantities=conditions, needs_target=False,
+                               condition=True))
     whole = [*typed(content.get("value")), *typed(content.get("result"))]
     for key in ("min", "max"):
         whole += typed((content.get("range") or {}).get(key))
@@ -212,6 +219,18 @@ def result_statements(content: dict[str, Any]) -> list[Statement]:
         found.append(Statement(targets=shared_words | words(text), words=shared_words | words(text),
                                quantities=[item for value in cells.values() for item, _ in quantities(value)]))
     return found
+
+
+def _rule_quantities(rule: dict[str, Any]) -> list[Quantity]:
+    """The quantities a filter value states: its typed amount and the numbers written in its text."""
+    data = rule.get("value")
+    if not isinstance(data, dict):
+        return []
+    try:
+        found = _typed(TypedValue.model_validate(data))
+    except ValueError:
+        found = []
+    return found + [item for item, _ in quantities(label(data))]
 
 
 def evidence_statements(ref: EvidenceRef, content: dict[str, Any] | None) -> list[Statement]:
@@ -247,15 +266,22 @@ def bind(text: str, statements: list[Statement]) -> Binding:
     claim_words = words(cleaned)
     mentioned = _mentioned(claim, statements)
     resting: list[Statement] = []
-    for quantity in stated:
-        holders = [statement for statement in statements if statement.holds(quantity)]
+    values = [statement for statement in statements if not statement.condition]
+    conditions = [statement for statement in statements if statement.condition]
+    as_condition = [quantity for quantity in stated if not any(statement.holds(quantity) for statement in values)
+                    and any(statement.holds(quantity) for statement in conditions)]
+    if as_condition and len(as_condition) == len(stated):
+        return Binding(ClaimSupport.UNSUPPORTED, "a condition of the query is stated as its result value")
+    stated = [quantity for quantity in stated if not any(quantity is item for item in as_condition)]
+    for quantity in stated:  # a condition the result was asked for (`2025년 계약 건수`) is not bound to it
+        holders = [statement for statement in values if statement.holds(quantity)]
         if not holders:
             other_unit = any(item.value == quantity.value for statement in statements
                              for item in statement.quantities)
             return Binding(ClaimSupport.UNSUPPORTED, "a stated value is held under another unit" if other_unit
                            else "a stated number is not a value of the cited evidence")
         bound = [statement for statement in holders
-                 if not _elsewhere(statement, quantity, stated, mentioned, statements)]
+                 if not _elsewhere(statement, quantity, stated, mentioned, values)]
         if not bound:
             return Binding(ClaimSupport.UNSUPPORTED, "a stated value belongs to another target in the evidence")
         targeted = [statement for statement in bound if not statement.needs_target
@@ -263,7 +289,7 @@ def bind(text: str, statements: list[Statement]) -> Binding:
         if not targeted:
             return Binding(ClaimSupport.UNVERIFIABLE, "the target of a stated value is not confirmed by code")
         resting += targeted
-    if not stated:
+    if not stated and not as_condition:
         resting = [statement for statement in statements if statement.words & claim_words
                    or any(word in claim for word in statement.words)]
         if claim_words and not resting:

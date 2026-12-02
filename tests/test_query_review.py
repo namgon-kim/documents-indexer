@@ -301,3 +301,37 @@ def test_blank_values_keep_row_order_when_sorted(texts):
     page = run(texts, operation="rows", sort=[{"column": col("이름"), "direction": "asc"}])
     blanks = [row.row_index for row in page.rows if row.values[0].value is None or not str(row.values[0].value).strip()]
     assert blanks == [1, 2, 3]  # tab, empty cell, no-break space: row order, as in memory
+
+
+# --- R21: a percent aggregate stays a percent ----------------------------------------------------------------------
+
+
+def _percent_xlsx() -> bytes:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "비율"
+    for row in [["부서", "달성률"], ["영업", 0.1], ["영업", 0.2], ["개발", 0.3]]:
+        sheet.append(row)
+    for cell in ("B2", "B3", "B4"):
+        sheet[cell].number_format = "0%"
+    sheet.add_table(Table(displayName="Rates", ref="A1:B4"))
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def test_a_percent_aggregate_keeps_its_percent_type(world):
+    from decimal import Decimal
+    document_id = world.upload(_percent_xlsx(), name="rates.xlsx").document_id
+    world.run()
+    tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
+    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"]
+    loaded = (world, element_ref(table), world.ingestion.search.capture_snapshot(context()))
+    average = run(loaded, operation="average", column=col("달성률"))
+    assert average.value.value_type == "percent" and average.value.value == Decimal("0.2")
+    assert average.value.amount_text() == "20 %"  # 10 %, 20 %, 30 % average to 20 %, never 0.2 %
+    grouped = run(loaded, operation="average", column=col("달성률"), group_by=col("부서"))
+    assert {group.key.value: group.value.amount_text() for group in grouped.groups} == {"영업": "15 %",
+                                                                                         "개발": "30 %"}
+    fails(loaded, "UNIT_MISMATCH", operation="sum", column=col("달성률"),
+          target_unit={"unit": "%", "scale": "1000"})

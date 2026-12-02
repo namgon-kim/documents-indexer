@@ -97,15 +97,14 @@ from indexer.store.model.query import dataset_of
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, accessible, make_evidence
-from indexer.tools.query import UNCONFIRMING_WARNINGS
+from indexer.tools.query import UNCONFIRMED_RESULT_WARNINGS
 
 LOG = logging.getLogger(__name__)
 SEARCHING = frozenset({CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION, CheckType.EXACT_MATCH_SCAN,
                        CheckType.RANGE_SCAN, CheckType.CONTENT_READ, CheckType.RELATION_LOOKUP})
 STRUCTURED = frozenset({CheckType.STRUCTURED_QUERY, CheckType.CALCULATION})
 DERIVED_KINDS = frozenset({"query_result", "calculation"})
-# Warnings after which a query or calculation result is not confirmed (a value of an unconfirmed unit included).
-RESULT_UNCONFIRMING = UNCONFIRMING_WARNINGS | {"unconfirmed_unit"}
+
 UNSETTLED_CHECK = frozenset({CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CONTINUATION})
 DONE = frozenset({CheckState.COMPLETED, CheckState.SUBSTITUTED})
 
@@ -1172,7 +1171,7 @@ class RunExecution:
             warnings = set((result.output or {}).get("warnings") or ())
             whole = check.check_type == CheckType.CALCULATION or (performed.exhaustive
                                                                   and not performed.unprocessed_ranges)
-            state = CheckState.COMPLETED if whole and not warnings & RESULT_UNCONFIRMING else CheckState.EXHAUSTED
+            state = CheckState.COMPLETED if whole and not warnings & UNCONFIRMED_RESULT_WARNINGS else CheckState.EXHAUSTED
         else:
             state = CheckState.COMPLETED
         if check.state != CheckState.RUNNING:
