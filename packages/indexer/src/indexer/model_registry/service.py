@@ -107,6 +107,9 @@ def credential_name(provider_id: str) -> str:
     return "provider-" + hashlib.sha256(provider_id.encode()).hexdigest()[:32]
 
 
+_SYSTEM_CREDENTIAL = re.compile(r"file:provider-[A-Za-z0-9_.-]+-[0-9a-f]{16}")
+
+
 def system_credential(provider_id: str, credential_ref: str | None) -> bool:
     """A credential this registry stored for the provider (`file:<credential_name>-<16 hex>`), the only kind it
     may discard; a reference an operator set (a mounted or shared secret) is never removed by it."""
@@ -134,8 +137,9 @@ class ModelRegistryService:
         A new credential is stored under its own new reference (`SecretWriter.store`), so the connection
         version that refers to it is the only one that uses it; the reference is confirmed with that version in
         the store, and only then the replaced credential is discarded — when this registry stored it for this
-        provider and no other provider refers to it (`system_credential`) — so a call pinned to an older
-        connection version fails `MODEL_UNAVAILABLE` rather than running with another credential. The connection and
+        provider (`system_credential`); such a reference can never be set on another provider, so no other
+        provider loses it — and a call pinned to an older connection version fails `MODEL_UNAVAILABLE` rather
+        than running with another credential. The connection and
         the state of its models (availability, settings hash, capabilities) are written in one transaction
         (`_refresh_provider_models`): a failure leaves neither, and the new credential is discarded again."""
         if self.catalog.spec(provider.provider_kind) is None:
@@ -148,7 +152,7 @@ class ModelRegistryService:
         try:
             for attempt in range(2):
                 try:
-                    stored, replaced, shared = self._change_provider(provider, written, last=attempt == 1)
+                    stored, replaced = self._change_provider(provider, written, last=attempt == 1)
                     break
                 except _RegisteredMeanwhile:
                     continue  # rolled back: the row another first registration created is locked and read now
@@ -156,19 +160,22 @@ class ModelRegistryService:
             if written is not None:
                 self.secret_writer.discard(written)
             raise
-        if replaced and replaced != written and not shared and system_credential(provider.provider_id, replaced):
-            self.secret_writer.discard(replaced)  # replaced, ours and nobody else's: no version may use it now
+        if replaced and replaced != written and system_credential(provider.provider_id, replaced):
+            self.secret_writer.discard(replaced)  # replaced and stored for this provider only: nobody may use it
         return stored
 
     def _change_provider(self, provider: ModelProvider, written: str | None, *, last: bool
-                         ) -> tuple[ModelProvider, str | None, bool]:
-        """One transaction of `put_provider`: the stored connection, the credential it replaced and whether
-        another provider still refers to that one."""
+                         ) -> tuple[ModelProvider, str | None]:
+        """One transaction of `put_provider`: the stored connection and the credential it replaced."""
         with self.store.transaction():
             # The current connection is read under its lock: a concurrent change (a replaced credential, another
             # field) is never undone by values read before it.
             current = self.store.lock_provider(provider.provider_id, exclusive=True)
             kept = provider.credential_ref if current is None else current.credential_ref
+            if current is None and kept and _SYSTEM_CREDENTIAL.fullmatch(kept):
+                # A credential this registry stored belongs to the one provider it was stored for: nobody else
+                # may refer to it, so discarding it after a replacement can never take it from another provider.
+                raise model_error("INVALID_REQUEST", "credential_ref names a credential stored for another provider")
             stored = self.store.put_provider(provider.model_copy(update={"credential_ref": written or kept}))
             if current is None and stored.connection_version != 1 and not last:
                 # A concurrent first registration of the same id created the row (nothing was locked yet): this
@@ -179,10 +186,7 @@ class ModelRegistryService:
             reconnected = current is None or stored.connection_version != current.connection_version
             self._refresh_provider_models(stored, reconnected=reconnected)
             replaced = current.credential_ref if current is not None and written is not None else None
-            shared = replaced is not None and any(item.credential_ref == replaced for item in
-                                                  self.store.list_providers()
-                                                  if item.provider_id != provider.provider_id)
-        return stored, replaced, shared
+        return stored, replaced
 
     def set_provider_enabled(self, provider_id: ProviderId, enabled: bool) -> ModelProvider:
         with self.store.transaction():

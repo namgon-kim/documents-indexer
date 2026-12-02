@@ -45,12 +45,22 @@ class PostgresModelRegistryStore:
     def __init__(self, db: Database, *, clock: Clock = utc_now):
         self._db, self._clock = db, clock
 
+    # A locking read locks the base row on its own and reads the current version after the lock is held. A
+    # `FOR UPDATE OF m` on the join would re-check the join after waiting (READ COMMITTED) with the version row
+    # found before the wait: once the holder committed a new current version, a row that exists is not found.
+
     def _current_provider(self, conn, provider_id: str, lock: str = "") -> ModelProvider | None:
+        if lock and not self._db.one(conn, f"SELECT 1 FROM {{registry}}.providers WHERE provider_id = %s {lock}",
+                                     (provider_id,)):
+            return None
         return _provider(self._db.one(conn, f"""{_PROVIDER} WHERE p.provider_id = %s
-            AND v.connection_version = p.current_connection_version {lock}""", (provider_id,)))
+            AND v.connection_version = p.current_connection_version""", (provider_id,)))
 
     def _current_model(self, conn, model_id: str, lock: str = "") -> RegisteredModel | None:
-        return _model(self._db.one(conn, f"{_MODEL} WHERE m.model_id = %s AND v.model_version = m.current_version {lock}",
+        if lock and not self._db.one(conn, f"SELECT 1 FROM {{registry}}.models WHERE model_id = %s {lock}",
+                                     (model_id,)):
+            return None
+        return _model(self._db.one(conn, f"{_MODEL} WHERE m.model_id = %s AND v.model_version = m.current_version",
                                    (model_id,)))
 
     def transaction(self):
@@ -58,15 +68,15 @@ class PostgresModelRegistryStore:
 
     def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
         with self._db.transaction() as conn:
-            return self._current_model(conn, model_id, "FOR UPDATE OF m")
+            return self._current_model(conn, model_id, "FOR UPDATE")
 
     def lock_provider(self, provider_id: ProviderId, *, exclusive: bool) -> ModelProvider | None:
         with self._db.transaction() as conn:
-            return self._current_provider(conn, provider_id, "FOR UPDATE OF p" if exclusive else "FOR SHARE OF p")
+            return self._current_provider(conn, provider_id, "FOR UPDATE" if exclusive else "FOR SHARE")
 
     def put_provider(self, provider: ModelProvider) -> ModelProvider:
         with self._db.transaction() as conn:
-            current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
+            current = self._current_provider(conn, provider.provider_id, "FOR UPDATE")
             if current is None:
                 stored, _ = next_provider(None, provider, self._clock())
                 if self._db.run(conn, """INSERT INTO {registry}.providers (provider_id, current_connection_version,
@@ -77,7 +87,7 @@ class PostgresModelRegistryStore:
                     self._insert_provider_version(conn, stored)
                     return stored
                 # A concurrent first registration won; apply this one as a change of the row it created.
-                current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
+                current = self._current_provider(conn, provider.provider_id, "FOR UPDATE")
             stored, new_version = next_provider(current, provider, self._clock())
             if stored is current:
                 return current
@@ -104,9 +114,9 @@ class PostgresModelRegistryStore:
 
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         with self._db.transaction() as conn:  # lock order: provider, then model (as every registry write)
-            if self._current_provider(conn, model.provider_id, "FOR SHARE OF p") is None:
+            if self._current_provider(conn, model.provider_id, "FOR SHARE") is None:
                 raise store_error("PROVIDER_NOT_FOUND", "model refers to an unregistered provider")
-            current = self._current_model(conn, model.model_id, "FOR UPDATE OF m")
+            current = self._current_model(conn, model.model_id, "FOR UPDATE")
             if current is None:
                 stored, _ = next_model(None, model)
                 if self._db.run(conn, """INSERT INTO {registry}.models (model_id, current_version, enabled,
@@ -116,7 +126,7 @@ class PostgresModelRegistryStore:
                     self._insert_model_version(conn, stored)
                     return stored
                 # A concurrent first registration won; apply this one as a change of the row it created.
-                current = self._current_model(conn, model.model_id, "FOR UPDATE OF m")
+                current = self._current_model(conn, model.model_id, "FOR UPDATE")
             return self._update_model(conn, current, model)
 
     def _update_model(self, conn, current: RegisteredModel, model: RegisteredModel) -> RegisteredModel:
@@ -137,8 +147,8 @@ class PostgresModelRegistryStore:
         disable, change, deletion or model validation either happens before (the result is discarded or, for a
         model-scoped failure, kept) or waits for this write, and never deadlocks with it."""
         with self._db.transaction() as conn:
-            current_provider = self._current_provider(conn, read.provider_id, "FOR SHARE OF p")
-            current = self._current_model(conn, read.model_id, "FOR UPDATE OF m")
+            current_provider = self._current_provider(conn, read.provider_id, "FOR SHARE")
+            current = self._current_model(conn, read.model_id, "FOR UPDATE")
             if not validation_applies(read, provider, current, current_provider):
                 return None
             if keeps_current(current, availability, connection_scoped):

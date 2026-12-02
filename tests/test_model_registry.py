@@ -642,3 +642,38 @@ def test_a_credential_file_that_cannot_be_removed_does_not_fail_the_change(world
     monkeypatch.setattr(pathlib.Path, "unlink", refuse)
     second = world.service.put_provider(provider("ext"), credential="the-second-secret")
     assert second.connection_version == 2 and world.service.provider("ext") == second
+
+
+def test_a_model_locked_while_its_version_changes_is_still_found(stores, world):  # R19-3
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"))
+    service.put_model(model("m1", settings={"context_tokens": 8192}))
+    # `first` holds the model's lock and makes a new current version; `second` waits for the lock meanwhile.
+    results = _race(lambda: service.put_model(model("m1", settings={"context_tokens": 4096})),
+                    lambda: service.set_model_enabled("m1", False),
+                    stores.registry, ["lock_model"])
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+    current = service.get_model("m1")
+    assert current.enabled is False and current.settings == {"context_tokens": 4096}
+
+
+def test_a_provider_locked_while_its_connection_changes_is_still_found(stores, world):  # R19-3
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"))
+    results = _race(lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+                    lambda: service.put_model(model("m1")),
+                    stores.registry, ["lock_provider"])
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+    from indexer.model_registry.service import settings_hash
+    stored, connection = service.get_model("m1"), service.provider("ext")
+    assert connection.connection_version == 2
+    assert stored.settings_hash == settings_hash(connection, stored.provider_model_name, dict(stored.settings))
+
+
+def test_a_stored_credential_cannot_be_referred_to_by_another_provider(world):  # R26-1
+    first = world.service.put_provider(provider("a"), credential=SECRET)
+    with pytest.raises(ModelError) as caught:
+        world.service.put_provider(provider("b", credential_ref=first.credential_ref))
+    assert caught.value.code == "INVALID_REQUEST"
+    world.service.put_provider(provider("a"), credential="a-replaced-secret")  # discarding it hurts nobody
+    assert world.service.store.get_provider("b") is None
