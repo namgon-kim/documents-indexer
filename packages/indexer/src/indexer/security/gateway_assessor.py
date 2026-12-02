@@ -12,6 +12,7 @@
   model call, since there is nothing to send.
 """
 import json
+import logging
 from collections.abc import Callable
 from typing import Any
 
@@ -19,6 +20,8 @@ from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.model_refs import TaskType
 from indexer.model_gateway import ModelCall, ModelGateway
 from indexer.security.service import AssessmentRequest, Assessor, AssessorReply
+
+LOG = logging.getLogger(__name__)
 
 OUTPUT_FORMAT = """Answer with one JSON object only:
 {"classification": "general" | "sensitive" | "undetermined", "confidence": number 0-1 | null,
@@ -93,15 +96,20 @@ class GatewayAssessor:
             decision = self._gateway.decide(call)
         except Exception as error:  # noqa: BLE001 - the gateway's decision error (contract 1.10 rules 3-4)
             self._defer(request, error)
-            return AssessorReply(status="no_model", error=_contract_error(error, "보안 판별 모델을 고르지 못했습니다."),
-                                 request_only=self._gateway.request_only_restriction(call))
+            reply = AssessorReply(status="no_model", error=_contract_error(error, "보안 판별 모델을 고르지 못했습니다."),
+                                  request_only=self._gateway.request_only_restriction(call))
+            # The operator's trace of a missing security assessment model (documents then wait for approval).
+            LOG.warning("document %s: no security assessment model: %s", request.document_id, reply.error.code)
+            return reply
         payload = self._payload(request)
         try:
             result = self._gateway.run(decision, call, lambda adapter: adapter.complete(payload,
                                                                                          timeout=self._timeout))
         except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries
             self._defer(request, error)
-            return AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))
+            reply = AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))
+            LOG.warning("document %s: security assessment call failed: %s", request.document_id, reply.error.code)
+            return reply
         try:
             content = result.value["choices"][0]["message"]["content"]
             output = json.loads(content) if isinstance(content, str) else content

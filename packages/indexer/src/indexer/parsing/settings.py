@@ -1,11 +1,6 @@
 import csv
 import io
-import os
 import re
-
-import httpx
-
-from indexer.parsing.contracts import ParserConfig
 
 KEY = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
 RESERVED = {"model", "mode", "document", "ocr", "dpi", "api_key", "authorization", "base_url"}
@@ -31,15 +26,3 @@ def parse_options(value: str) -> dict[str, str]:
     return options
 
 
-def from_env() -> ParserConfig:
-    base_url = os.getenv("PARSER_BASE_URL", "https://api.upstage.ai/v1").strip()
-    try:
-        url = httpx.URL(base_url)
-        if url.scheme not in {"http", "https"} or not url.host or url.userinfo or url.query or url.fragment:
-            raise ValueError("invalid URL")
-    except (httpx.InvalidURL, ValueError) as error:
-        raise ValueError("PARSER_BASE_URL을 확인해 주세요") from error
-    return ParserConfig(provider=os.getenv("PARSER_PROVIDER", "upstage"), base_url=base_url.rstrip("/"),
-                        api_key=os.getenv("PARSER_API_KEY", ""), model=os.getenv("PARSER_MODEL", "document-parse-260930"),
-                        mode=os.getenv("PARSER_MODE", "enhanced"), options=parse_options(os.getenv("PARSER_OPTIONS", "")),
-                        sync_timeout=int(os.getenv("PARSER_SYNC_TIMEOUT_SECONDS", "900")))

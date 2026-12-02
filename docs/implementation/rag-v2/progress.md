@@ -423,7 +423,7 @@
 
 ### 남은 일
 - 핵심 근거가 `degraded`·`unprocessed`일 때의 재처리 필요 기록(A-16, 단계 1-A~2는 기록만)과 실행·인용 참조에 따른 스냅샷 보존 연장·삭제 문서 이력 정리(A-17).
-- `run-worker`의 주기적 종료 복구(누락된 완료 이벤트·대화 턴을 찾는 저장소 조회 필요; 실행 하나의 복구 `AgentService.recover`는 있음), `answer.delta` 조각 전송.
+- `run-worker`의 주기적 종료 복구(누락된 완료 이벤트·대화 턴을 찾는 저장소 조회와 복구 진입점 필요; 호출되지 않던 `AgentService.recover`는 미사용 코드 정리에서 삭제), `answer.delta` 조각 전송.
 - 조인 질의, 개체 색인(L1)과 `lookup_entity`, 의미 관계(L3), 개정 계보 확인(`revision_lineage`; 시점·버전 비교 목표는 지금 일반 탐색으로 등록), `LatestResolution`, 영역 이미지.
 - 고위험 주장의 함의 검증 기준과 `ExecutionLimits`·`no_progress` 묶음 수·`ModelView`/답변 입력 예산 수치(측정 후 결정), 묶음 안 병렬 실행.
 - 계획 조정은 기존 목표에 연결된 하위 목표·요구 추가만 반영한다(`plan_changes.checks`는 쓰지 않음).
@@ -597,6 +597,15 @@
 - 재검토에서 고친 것: 승인 화면의 권한 판정을 확인된 요청자 기준으로만 하면 토큰 갱신 중 화면이 "권한 없음"으로 바뀌어 상태를 잃음 → 게이트 안 화면은 마운트된 요청자 기준(숨김 상태), 메뉴만 확인된 요청자 기준.
 - 웹 테스트: 테스트를 esbuild(Vite에 포함)로 묶어 Node 테스트 러너로 실행(`npm test`, `scripts/test.mjs`)해 실제 TSX 컴포넌트를 React 렌더러로 검사(게이트의 숨김·표시, 요청자 식별, 세션별 보관 데이터) + 순서 규칙 테스트. 새 패키지는 설치하지 않았다. 브라우저 DOM에서의 상호작용(세션 전환 중 상태 변화) 테스트는 DOM 테스트 도구가 없어 아직 없다.
 - 검증: 저장소 전체 ruff, `npm run build`·`npm test`(7). 파이썬 코드는 변경 없음.
+
+## chore/operator-docs-cleanup
+
+- 운영 문서 재작성: README, 사용자 안내 01(구성·요구 사항·개발 1–6단계·운영 1–7단계·요청 문맥과 앞단 프록시·운영·품질 게이트·워커 옵션·환경 변수 표)·02·03(엔드포인트 표를 실제 라우트와 대조), 구현 문서 03·05·08·02, `external_tools.md`. 보안 판별 기본 지침 예시 `deploy/security-base-instructions.example.md`를 추가.
+- 실행 경로 정리: `make ingest-worker`/`make run-worker`가 `.env`의 객체·인증 정보 경로, 기본 지침, 품질 게이트 값을 그대로 쓰고, API의 모델 게이트웨이도 `INDEXER_SECRETS_DIR`(`config.secrets_root`)를 따른다. `.env.example`은 `make dev-db`의 DB 주소와 작은따옴표로 감싼 `INDEXER_DEV_ACTOR`를 담는다(따옴표 없으면 `uv --env-file`이 JSON 따옴표를 지워 API가 시작하지 못함).
+- 운영 이미지 결함 수정: 휠 설치(`--no-editable`)에 마이그레이션 SQL이 빠져 `migrate()`가 0건을 적용하고 성공해, 워커가 `jobs.jobs`/`runs.runs` 없음으로 반복 실패했다. `package-data`로 SQL을 포함하고, 마이그레이션 파일이 없으면 시작을 거부한다.
+- 진단 로그: 모델 호출 실패(`agent` 런타임)와 보안 판별 모델 없음·호출 실패를 WARNING으로 남긴다(이전에는 운영자가 원인을 볼 수 없었음).
+- 미사용 코드 삭제(vulture, 진입점 기준 import 도달성, `tsc --noUnusedLocals`): 도달하지 않는 모듈 9개와 그 테스트, 쓰이지 않는 함수·상수, 웹 `Chat.tsx`의 순서 처리를 `ordering.createGeneration`으로 통일.
+- 검증: 문서 절차를 격리 환경에서 실제로 따라 함. 개발(DB·API·워커·로그인·업로드·모델 등록·게시), 운영 compose(`config -q`, `up --build --wait`, 접근 키 로그인과 요청 문맥으로 업로드 → 모델 없음 승인 대기 → 설정 API로 모델 등록 → 게시·검색 가능, 백업 후 빈 상태에서 복원 → 문서 3건 유지). 저장소 전체 ruff, pytest(PostgreSQL 17) 1451 통과·2 건너뜀, `npm test`(7)·`npm run build`, tsc 미사용 검사.
 
 ## Stacked branches summary
 

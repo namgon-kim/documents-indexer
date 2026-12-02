@@ -1,55 +1,35 @@
 # 저장·인덱스·운영
 
-## 저장 경계
+실행·백업 절차는 [설정·실행·운영](../user-guide/01-setup-build.md#운영)에 있다. 이 문서는 무엇이 어디에 저장되는지 다룬다.
 
-`DATA_DIR`에는 인증 코드 DB, 임시 업로드, 원본 문서, 작업 상태와 파생 파일, 검색 버전 및 임베딩 캐시가 저장된다. 기본 경로는 `data`다.
+## 저장 위치
 
-```text
-DATA_DIR/
-  auth.sqlite3, instance.lock, server-settings.json, embedding-profiles.json
-  staging/                                  # 업로드 임시 파일
-  ingestion/documents/<document_id>/
-    source.<format>, document.json
-    jobs/<job_id>/processing.json           # 상태·설정·범위
-    jobs/<job_id>/parser_result.json, parser_elements.json, elements.json, chunks.json
-    jobs/<job_id>/parse_attempts.json, source_details.json, provider/
-  ingestion/search-indexes/
-    active*.json, deleted-documents.json, embedding-cache.sqlite3
-    <index_version>/manifest.json, chunks.json, bm25.sqlite3
-  qdrant/                                   # QDRANT_URL이 비어 있을 때만
-```
+| 위치 | 내용 |
+|---|---|
+| PostgreSQL (`INDEXER_DATABASE_URL`) | 스키마 `documents`, `security`, `runs`, `registry`, `model`, `jobs`, `publication`, `search`와 마이그레이션 기록 `meta.schema_migrations`. 문서·처리 상태, 보안 판별과 결정, 질문 실행과 대화, 모델 등록, 작업 대기열, 추출 모델, 게시본, 키워드 색인(`search.lexical`) |
+| 객체 디렉터리 (`INDEXER_OBJECTS_DIR`, 기본 `DATA_DIR/objects`) | 문서별 `documents/<document_id>/` 아래 원본(`source/<sha256>`), 파서 원 응답(`raw/<job_id>/attempt-<n>/layout.json`), 로컬 추출 내용(`extract/...`), 추출 이미지 |
+| secrets 디렉터리 (`INDEXER_SECRETS_DIR`, 기본 `DATA_DIR/secrets`) | 설정 화면에서 입력한 인증 정보. 값마다 새 파일(권한 600)이며 연결에는 `file:<이름>` 참조만 저장한다. |
+| `DATA_DIR` | `auth.sqlite3`(사용한 iframe 코드 기록), `staging/` |
+| Qdrant (`INDEXER_QDRANT_URL`, 선택) | 임베딩 공간마다 컬렉션 하나(`rep_` + 임베딩 계약 해시 앞 40자). 점마다 게시본 소속(`publication_ids`)을 기록한다. |
 
-실제 생성 파일은 작업 단계와 문서 형식에 따라 달라진다. 원본은 임시 업로드에서 등록 디렉터리로 복사하고 해시를 기록한다. 설정과 모델 파일에는 비밀값이 포함될 수 있다.
+운영 Compose에서는 `INDEXER_STATE_DIR`의 `pipeline/`이 `DATA_DIR`(`/data`), `secrets/`가 `/secrets`, `postgres/`가 PostgreSQL 데이터다. 이전 PoC의 `server-settings.json`, `pipeline/*.json`, `ingestion/` 디렉터리와 SQLite BM25 파일은 사용하지 않는다.
 
-## 색인과 삭제
+## 마이그레이션
 
-검색 버전마다 `ingestion_<하이픈 없는 버전 UUID>` Qdrant 컬렉션, BM25 파일과 청크·manifest를 만든다. 완성된 색인만 활성 포인터로 게시한다. 문서 추가도 선택 프로필의 전체 검색 버전을 새로 생성하며, 같은 임베딩 계약과 텍스트의 벡터는 캐시에서 재사용한다. 실패하면 기존 활성 버전은 유지된다. 임베딩은 게시 기준 버전의 청크 스냅샷을 확보한 후 잠금 밖에서 수행한다. 게시 직전 활성 버전·임베딩 계약·삭제 상태가 달라졌는지 검사하며, 달라진 경우 기존 버전을 덮어쓰지 않는다. 검색과 원문 근거 조회는 문서 삭제와 동시 실행되지 않도록 보호한다.
+`store/migrations`의 `NNNN_name.sql` 파일을 번호 순서로 적용하고 `meta.schema_migrations`에 체크섬과 함께 기록한다. API, `ingest-worker`, `run-worker`가 시작할 때마다 실행하며 PostgreSQL advisory lock으로 직렬화한다. 이미 적용된 파일이 바뀌면 시작을 거부하므로 변경은 새 파일로 추가한다. 되돌리는 마이그레이션은 없다.
 
-문서 삭제는 검색 제외 표시 후 모든 버전의 해당 문서 벡터·BM25·청크와 서버 원본·작업 파일을 지운다. 실패하면 삭제를 다시 시도할 수 있다. 별도 백업, Qdrant 스냅샷, 외부 서비스 보관 결과는 별도로 관리해야 한다. 검색 버전에서 참조 중인 작업은 개별 삭제할 수 없다. 게시된 작업의 파싱 재개는 새 작업 ID에서 이뤄져 기존 버전이 참조하는 요소를 보존한다.
+## 색인과 검색
 
-## 실행과 보존
+게시할 때 키워드 색인은 PostgreSQL에, 벡터는 Qdrant의 임베딩 공간별 컬렉션에 쓴다. 검색은 게시본 소속으로 범위를 제한하므로 완료되지 않은 게시의 점은 보이지 않는다. 여러 워커의 소속 변경은 PostgreSQL advisory lock으로 직렬화한다. 새 임베딩 모델은 새 공간(컬렉션)을 만들며 기존 점을 바꾸지 않는다.
 
-개발용 Compose는 Qdrant만 활성화하며 기본 HTTP 바인딩은 `0.0.0.0:6333`이다. 정식 Compose는 FastAPI와 빌드된 웹을 실행하며 이미 실행 중인 Qdrant에 연결한다. 앱과 Qdrant의 데이터는 각각 기존 호스트 디렉터리와 Qdrant 볼륨에 보존한다. Docker 재생성만으로 스냅샷 백업이 만들어지는 것은 아니다. 파일 상태와 Qdrant를 함께 일관되게 백업해야 한다. [실행·백업 절차](../user-guide/01-setup-build.md)
+Qdrant 주소가 없으면 임베딩 모델을 호출하지 않고 키워드 검색만 사용한다. 기본 임베딩 모델이 없을 때도 같다. 있어야 할 컬렉션이 없으면 빈 결과가 아니라 오류로 처리한다.
 
+## 삭제
 
-서버 종료 시 실행 중인 작업이 즉시 끝나지 않아도 종료를 무기한 기다리지 않는다. 작업 스레드가 실제로 끝나기 전에는 데이터 잠금을 유지한다. 서버가 종료되면 다음 시작 시 처리 중이던 작업의 체크포인트를 확인하며, 원격 접수 여부를 확인할 수 없는 동기 파싱은 자동으로 다시 보내지 않는다. 원격 서버의 작업 중단 여부는 별도다.
+삭제 요청은 문서를 즉시 읽기에서 제외하고 처리 중인 작업을 취소한 뒤 `delete_document` 작업을 넣는다. `ingest-worker`가 준비 중인 게시를 중단하고 키워드·벡터 항목, 표현과 게시 소속, 객체(원본, 로컬 추출 내용, 원 응답)를 지운 뒤 `deleted`로 끝낸다. 보존 정책을 위해 세대 기록과 활성 게시 정보는 남긴다. 법적 보존(legal hold) 문서는 객체를 지우지 않고 `deleting`에 머문다. 백업, Qdrant 스냅샷과 외부 공급자에 남은 데이터는 별도로 관리한다.
 
+## 작업 실행과 중단
 
-## XLSX 조회 색인
+문서 작업은 PostgreSQL 대기열에서 임대(기본 10분)로 가져간다. 워커가 중단되면 임대가 만료된 뒤 다시 실행된다. 질문 실행은 `run-worker`가 가져가며 실행 프로세스가 멈춘 실행도 다시 가져간다. 다른 곳에서 살아 있는 임대를 가진 실행은 건드리지 않는다.
 
-각 직접 추출 작업의 `xlsx-access.sqlite3`는 원본 파싱 JSON에서 다시 만들 수 있다. 새 작업은 파싱 결과를 저장할 때 색인을 준비한다. 이전 작업은 해당 파싱 결과의 첫 조회 때 만들며, 파싱 결과가 교체되면 다시 만든다. 구조 검토는 요청한 행·열 범위나 한 셀만 읽는다. 집계는 행의 가용 여부와 선택된 열 값을 구분해 읽으며, 기존 ID·이름 후보의 페이지는 인덱싱된 키와 중복 수에서 가져온다. 워크북의 원본 파싱 결과와 게시 버전은 각자의 경로에 보존된다.
-
-성능 검증에는 생성한 업무형 XLSX(4시트, 시트당 데이터 4,000행 × 5열, 헤더 포함 80,020셀)를 사용했다. 같은 파일을 별도 프로세스에서 검토·집계 서비스 로직으로 각각 7회 실행했고, 최초 요청을 제외한 6회의 중앙값을 비교했다. HTTP와 외부 서비스 시간은 측정에 포함하지 않았다.
-
-| 작업 | 변경 전 중앙값 | 색인 준비 후 중앙값 | 변경 전 → 변경 후 프로세스 최대 RSS |
-| --- | ---: | ---: | ---: |
-| 30셀 격자 창 | 327.6ms | 0.3ms | 318 → 55MiB |
-| 4,000행 수치 열 합계 | 471.3ms | 17.9ms | 319 → 60MiB |
-| 기존 ID·이름 후보 100쌍 페이지 | 550.5ms | 8.0ms | 327 → 58MiB |
-
-이 샘플에서 기존 파싱 JSON의 첫 색인 생성은 약 1.7초와 프로세스 최대 RSS 약 207MiB를 사용했다. 생성된 조회 색인은 약 62MiB였다.
-
-
-## 표 공백과 XLSX 표시값 변경 적용
-
-게시된 버전과 저장된 원문 요소는 같은 버전으로 계속 조회할 수 있다. 기존 청크에 대한 **현재 모델로 검색 다시 준비**는 기존 검색 텍스트의 벡터와 검색 색인을 재생성한다. 새 셀 표현을 적용하려면 공통 HTML 표는 작업의 **읽은 내용으로 검색 준비**를 선택한다. 저장된 파싱 HTML에 줄바꿈과 들여쓰기가 남아 있으면 새 작업의 근거 원문에 반영된다. 저장된 HTML 자체에서 공백이 사라졌거나 이전 XLSX 파싱의 캐시·표시값을 갱신하려면 **문서 다시 읽기**를 사용한다. 표시용 텍스트가 달라지면 기존 내용과의 비교에서 검토가 필요할 수 있다. 새 작업이 게시될 때 이전 게시 버전도 계속 검색할 수 있다.
+백업은 PostgreSQL, 객체 디렉터리, secrets 디렉터리, Qdrant를 같은 시점으로 보존해야 한다. 어느 하나만으로는 검색을 복원할 수 없다.

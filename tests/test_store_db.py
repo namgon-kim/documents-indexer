@@ -27,6 +27,11 @@ def test_f02_bad_migration_names_are_rejected(tmp_path):
         load_migrations(tmp_path)
 
 
+def test_f02_a_directory_without_migrations_is_refused(tmp_path):
+    with pytest.raises(ValueError, match="no migration files"):
+        load_migrations(tmp_path)
+
+
 def test_f02_database_url_comes_from_the_environment_setting(monkeypatch):
     from indexer.config import Config
 

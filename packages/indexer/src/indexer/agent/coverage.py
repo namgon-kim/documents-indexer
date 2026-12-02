@@ -14,7 +14,7 @@
 """
 from collections.abc import Iterable
 
-from indexer.contract.agent import Check, CheckState, EvidenceRequirement, RelevantSource
+from indexer.contract.agent import Check, CheckState, RelevantSource
 from indexer.contract.capabilities import SearchChannel
 from indexer.contract.common import DocumentId
 from indexer.contract.enums import CheckType
@@ -146,5 +146,3 @@ def source_processing_of(source: RelevantSource | None, checks: list[Check], fac
                       unconfirmed)
 
 
-def requirement_checks(requirement: EvidenceRequirement, checks: dict) -> list[Check]:
-    return [checks[check_id] for check_id in requirement.check_ids]

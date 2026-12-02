@@ -19,7 +19,7 @@ from typing import Any
 
 from indexer.access import has_permission, permission_denied_error
 from indexer.agent.redaction import external, redact
-from indexer.agent.runtime import AgentDeps, LostRun, RunExecution, complete_after_finish
+from indexer.agent.runtime import AgentDeps, LostRun, RunExecution
 from indexer.contract.answer import Answer
 from indexer.contract.base import CONTRACT_VERSION
 from indexer.contract.common import (
@@ -51,7 +51,6 @@ from indexer.tools.common import Facts, RunScope, accessible
 
 LOG = logging.getLogger(__name__)
 HISTORY_CHARS = 4000
-EVENTS_PAGE = 1000
 
 
 class AgentError(Exception):
@@ -170,12 +169,6 @@ class AgentService:
             pass
         except Exception:
             LOG.exception("run %s stopped with an error", run.run_id)
-
-    def recover(self, run_id: RunId) -> None:
-        """8.6 종료 복구: missing final events and the conversation turn of a finished run (idempotent)."""
-        run = self.runs.get_run(run_id)
-        if run is not None and run.status in TERMINAL_RUN_STATUSES:
-            complete_after_finish(self.runs, self.deps.conversations, run)
 
     def wait(self, run_id: RunId, timeout_seconds: float, poll_seconds: float = 0.2) -> Run:
         deadline = time.monotonic() + timeout_seconds

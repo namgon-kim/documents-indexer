@@ -3,7 +3,6 @@ NPM ?= npm
 ENV_FILE ?= .env
 HOST ?= 127.0.0.1
 PORT ?= 8000
-OBJECTS_ROOT ?= data/objects
 
 .PHONY: setup build run dev-db ingest-worker run-worker web-dev check
 
@@ -23,15 +22,20 @@ run:
 dev-db:
 	docker compose -f docker-compose.dev.yml up -d --wait postgres
 
-# Workers on the same database and object store as the API (INDEXER_DATABASE_URL in ENV_FILE).
+# Workers on the same database, object store, credential files and security base instructions as the API: the
+# same INDEXER_* values of ENV_FILE (a blank object or secrets directory is DATA_DIR/objects or DATA_DIR/secrets,
+# as for the API).
+WORKER_ARGS = --objects-root "$${INDEXER_OBJECTS_DIR:-$${DATA_DIR:-data}/objects}" \
+	--secrets-dir "$${INDEXER_SECRETS_DIR:-$${DATA_DIR:-data}/secrets}" \
+	--base-instructions "$$INDEXER_BASE_INSTRUCTIONS_FILE"
+
 ingest-worker:
-	$(UV) run --locked --env-file "$(ENV_FILE)" sh -c 'ingest-worker --objects-root "$(OBJECTS_ROOT)" \
-		--base-instructions "$$INDEXER_BASE_INSTRUCTIONS" --quality-failure "$$INGEST_QUALITY_FAILURE" \
-		--max-missing-unit-ratio "$$INGEST_MAX_MISSING_UNIT_RATIO" --max-failed-region-ratio "$$INGEST_MAX_FAILED_REGION_RATIO"'
+	$(UV) run --locked --env-file "$(ENV_FILE)" sh -c 'ingest-worker $(WORKER_ARGS) \
+		--quality-failure "$$INGEST_QUALITY_FAILURE" --max-missing-unit-ratio "$$INGEST_MAX_MISSING_UNIT_RATIO" \
+		--max-failed-region-ratio "$$INGEST_MAX_FAILED_REGION_RATIO"'
 
 run-worker:
-	$(UV) run --locked --env-file "$(ENV_FILE)" sh -c 'run-worker --objects-root "$(OBJECTS_ROOT)" \
-		--base-instructions "$$INDEXER_BASE_INSTRUCTIONS"'
+	$(UV) run --locked --env-file "$(ENV_FILE)" sh -c 'run-worker $(WORKER_ARGS)'
 
 # Vite dev server proxying /v1 to the API on port 8000.
 web-dev:
@@ -39,4 +43,5 @@ web-dev:
 
 check:
 	$(UV) run --locked pytest -q
-	$(UV) run --locked ruff check apps/api packages tests scripts
+	$(UV) run --locked ruff check
+	$(NPM) test --prefix apps/web

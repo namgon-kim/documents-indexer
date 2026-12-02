@@ -61,6 +61,11 @@ class Config:
     def objects_root(self) -> Path:
         return self.objects_dir or self.data_dir / "objects"
 
+    @property
+    def secrets_root(self) -> Path:
+        """Credential files of the model registry; the workers must be given the same directory (`--secrets-dir`)."""
+        return self.secrets_dir or self.data_dir / "secrets"
+
     @classmethod
     def from_env(cls):
         return cls(

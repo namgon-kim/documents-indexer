@@ -9,7 +9,7 @@ import type {
   RunStatus, RunView, Session, StreamCursor,
 } from "./api";
 import { ElementView, ModelChoice, selectedModels } from "./Documents";
-import { createTargetOrder } from "./ordering";
+import { createGeneration, createTargetOrder } from "./ordering";
 
 interface Turn {
   question: string; runId?: string; status?: RunStatus; actions: string[]; answer?: Answer | null; error?: string;
@@ -199,14 +199,14 @@ export function Chat({ session, documents, collections, onError }: {
   const running = creating || restoring || turns.some(turn => turn.runId && turn.status && !FINISHED.has(turn.status));
   const abort = useRef<AbortController | undefined>(undefined);
   // One generation per session/restore: every async request that writes a turn captures it when it starts.
-  const generation = useRef(0);
+  const generation = useRef(createGeneration()).current;
   // Per run: requests that write its status or answer, in the order they started. A response is written only
   // when no request about the same run that started after it has written already.
   const ticket = useRef(createTargetOrder()).current;
   const begin: Begin = runId => {
-    const started = generation.current;
+    const started = generation.begin();
     const fresh = runId ? ticket(runId) : () => true;
-    return () => generation.current === started && fresh();
+    return () => started() && fresh();
   };
   const shownConversation = useRef<string | undefined>(undefined);  // the conversation whose turns are on screen
   const conversationNow = useRef(conversation);
@@ -294,8 +294,9 @@ export function Chat({ session, documents, collections, onError }: {
     const controller = new AbortController();
     abort.current?.abort();
     abort.current = controller;
-    const current = ++generation.current;  // earlier requests' responses are ignored from here on
-    const alive = () => generation.current === current && !controller.signal.aborted;
+    generation.next();  // earlier requests' responses are ignored from here on
+    const current = generation.begin();
+    const alive = () => current() && !controller.signal.aborted;
     const pending = loadPending(conversation);
     setRestoring(true);
     // Nothing shown before the server re-confirms it in this restore: only unfinished runs of this same

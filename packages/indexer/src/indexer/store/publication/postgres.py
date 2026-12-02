@@ -300,12 +300,6 @@ class PostgresPublicationStore:
         return ComponentCheck(bool(sealed and sealed["sealed"]), missing["n"], members["n"],
                               manifest.representation_count, unready_channels(manifest))
 
-    def verify_components(self, publication_id: PublicationId, fence: JobFence) -> ComponentCheck:
-        with self._db.transaction() as conn:
-            manifest = self._manifest(conn, publication_id)
-            verify_fence(self._db, conn, fence, self._clock())
-            return self._check(conn, manifest)
-
     def mark_ready(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest:
         with self._db.transaction() as conn:
             manifest = self._manifest(conn, publication_id)

@@ -35,7 +35,6 @@ from typing import Any
 
 from indexer.agent.binding import bind, evidence_statements, restates
 from indexer.agent.citation_text import (
-    CITATION,
     Unit,
     citation_numbers,
     has_malformed_citation,
@@ -163,5 +162,3 @@ def _dependencies(claim: Verified, ledger: Ledger, refs: list[EvidenceRef], deci
     claim.dependency_evidence = evidence
 
 
-def has_citation(text: str) -> bool:
-    return bool(CITATION.search(text))

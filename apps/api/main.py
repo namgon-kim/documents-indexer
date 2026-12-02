@@ -147,7 +147,7 @@ def build_ingestion(config: Config, resources: _Resources) -> tuple[Ingestion, s
         LOG.warning("INDEXER_DATABASE_URL is not set: memory stores (nothing persists, no worker sees uploads)")
         stores = memory_stores(config.objects_root)
         registry, kind = MemoryModelRegistryStore(stores.db), "memory"
-    gateway = build_gateway(registry, stores.documents, secrets_dir=config.secrets_dir, client=client)
+    gateway = build_gateway(registry, stores.documents, secrets_dir=config.secrets_root, client=client)
     return assemble(stores, IngestionSettings(), _base_instructions(config), gateway=gateway), kind
 
 

@@ -493,5 +493,3 @@ class ModelRegistryService:
                 result.append(model)
         return result
 
-    def provider_for(self, model: RegisteredModel) -> ModelProvider:
-        return self._provider(model.provider_id)

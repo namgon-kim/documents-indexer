@@ -1,27 +1,32 @@
 # 문서 마트 · DocumentIndexer
 
-PDF, HWP, HWPX, XLSX, PPTX를 등록하고 검색 및 문서 기반 대화에 사용하는 단일 테넌트 PoC입니다. Upstage Document Parse로 문서를 읽고, LangGraph가 처리 단계를 연결합니다. 문서 검색은 BM25·Dense·Hybrid를 선택하며 Qdrant에 벡터를 저장합니다.
+문서를 등록하고 보안 판별·승인을 거쳐 검색과 문서 기반 질문에 사용하는 서비스입니다. 한 이미지에서 API(웹 포함), `ingest-worker`(문서 처리), `run-worker`(질문 실행)를 실행하고 PostgreSQL에 상태를 저장합니다. Qdrant는 선택 사항이며 없으면 키워드 검색만 사용합니다. 파서·임베딩·LLM·재순위 모델은 환경 변수가 아니라 실행 후 설정 화면에서 등록합니다.
 
-## 시작하기
+## 개발 실행
 
-Python 3.12, `uv`, Node.js 22.12 이상과 npm이 필요합니다. 저장소에서 다음을 실행합니다.
-
-```sh
-make setup
-```
-
-생성된 `.env`에 파서와 임베딩 연결을 설정하고 `ALLOW_EXTERNAL_PROCESSING=1`로 변경합니다. 문서 대화에는 LLM 연결도 필요합니다. `QDRANT_URL`을 비우면 `DATA_DIR` 아래 로컬 Qdrant를 사용합니다.
+Python 3.12, `uv`, Node.js 22.12 이상과 npm, Docker Compose가 필요합니다.
 
 ```sh
-make build
-make run
+make setup      # 의존성 설치, .env 생성
+make dev-db     # 개발용 PostgreSQL (127.0.0.1:5432)
 ```
 
-[웹 화면](http://127.0.0.1:8000/)에서 문서를 등록합니다. [API 문서](http://127.0.0.1:8000/docs) · [상태 확인](http://127.0.0.1:8000/health)
+`.env`는 예제 값 그대로 개발 DB와 개발용 요청 문맥(`INDEXER_DEV_ACTOR`)을 사용합니다. 각각 다른 터미널에서 실행합니다.
 
-- [설정·실행·백업](docs/user-guide/01-setup-build.md)
-- [문서 관리·검색·대화 사용법](docs/user-guide/02-web-usage.md)
-- [iframe 연동·검색 평가](docs/user-guide/03-integration.md)
-- [설계 원칙](initial_design.md) · [외부 구성요소](external_tools.md) · [구현 문서](docs/implementation/README.md)
+```sh
+make build && make run   # API와 웹 (127.0.0.1:8000)
+make ingest-worker
+make run-worker
+```
 
-검사는 `make check`로 실행합니다. 실제 외부 서비스 사용에는 해당 연결과 데이터 전송 설정이 필요합니다.
+[웹 화면](http://127.0.0.1:8000/)의 **설정**에서 모델을 등록한 뒤 문서를 올립니다. [API 문서](http://127.0.0.1:8000/docs) · [상태 확인](http://127.0.0.1:8000/health) · 검사는 `make check`
+
+## 문서
+
+- [설정·실행·운영](docs/user-guide/01-setup-build.md): 개발 환경, 운영 배포, 앞단 프록시 요구 사항, 첫 모델 설정, 업그레이드와 백업
+- [웹 사용법](docs/user-guide/02-web-usage.md)
+- [iframe·API 연동](docs/user-guide/03-integration.md)
+- [저장 구조](docs/implementation/03-storage-operations.md) · [파서 설정](docs/implementation/05-processing-settings.md) · [외부 구성요소](external_tools.md)
+- [설계 원칙](initial_design.md) · [구현 문서](docs/implementation/README.md)
+
+운영 배포에는 사용자를 인증하고 요청 문맥을 넣는 앞단 프록시가 필요하며, 현재 저장소에는 포함되어 있지 않습니다.

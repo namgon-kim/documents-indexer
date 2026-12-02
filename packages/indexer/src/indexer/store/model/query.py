@@ -78,7 +78,6 @@ from indexer.store.model.coordinates import sheet_row_to_table, table_column, ta
 NUMERIC_TYPES = frozenset({ValueType.INTEGER, ValueType.DECIMAL, ValueType.PERCENT, ValueType.CURRENCY})
 TEMPORAL_TYPES = frozenset({ValueType.DATE, ValueType.DATETIME, ValueType.TIME})
 DEFAULT_LIMIT = 100
-EXECUTE = "model.dataset_execute"
 
 
 WHITESPACE = "".join(chr(code) for code in range(0x110000) if chr(code).isspace())

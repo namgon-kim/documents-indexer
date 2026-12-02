@@ -1,8 +1,6 @@
 """Rank fusion and ranked-search limits (contract 5.5; ported from the PoC `search_engine`)."""
 from collections.abc import Hashable, Sequence
 
-MAX_RETRIEVAL_TOP_N = 100
-MAX_RESULT_LIMIT = 20
 DEFAULT_RETRIEVAL_TOP_N = 25
 DEFAULT_RERANK_TOP_N = 5
 # A search scoped to one XLSX document keeps the wider PoC limits (`_ranking_for_document`).
