@@ -476,3 +476,169 @@ def test_a_new_connection_resets_the_confirmed_capabilities(world):  # R21-1
     moved = world.service.get_model("m1")
     assert set(moved.capabilities) == {"text_generation", "structured_output"}  # the new adapter's declaration
     assert moved.availability.checked_at is None  # to be validated on the new connection
+
+
+# --- API review round 4: races between real transactions (two connections on PostgreSQL) -----------------------
+
+
+def _race(first, second, hook_target, hook_names, pause=0.5, at=1):
+    """Run `first` and `second` in two threads (two connections on PostgreSQL). `first` pauses right after its
+    `at`-th call of one of `hook_names` on `hook_target`, while `second` starts. Returns their results or errors."""
+    import threading
+    import time
+    started, results = threading.Event(), {}
+    owner, calls = {}, []
+
+    def wrap(name):
+        original = getattr(hook_target, name)
+
+        def hooked(*args, **kwargs):
+            value = original(*args, **kwargs)
+            if threading.current_thread().name == "first" and not started.is_set():
+                calls.append(name)
+                if len(calls) < at:
+                    return value
+                started.set()
+                time.sleep(pause)  # `first` keeps whatever it holds now
+            return value
+        owner[name] = original
+        setattr(hook_target, name, hooked)
+
+    for name in hook_names:
+        if hasattr(hook_target, name):
+            wrap(name)
+
+    def run(name, action):
+        if name == "second":
+            started.wait(5)
+        try:
+            results[name] = action()
+        except Exception as error:  # noqa: BLE001 - the race outcome is what the test checks
+            results[name] = error
+    threads = [threading.Thread(target=run, args=("first", first), name="first"),
+               threading.Thread(target=run, args=("second", second), name="second")]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    for name, original in owner.items():
+        setattr(hook_target, name, original)
+    return results
+
+
+def test_a_validation_and_a_connection_change_do_not_deadlock(stores, world):  # R25
+    from indexer.model_registry.service import availability
+    service = _service_on(stores, world)
+    connection = service.put_provider(provider("ext"))
+    read = service.put_model(model("m1"))
+    results = _race(lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+                    lambda: stores.registry.record_validation(read, connection,
+                                                              availability("ready", world.clock.now())),
+                    stores.registry, ["put_provider"])
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+    assert results["second"] is None  # the late result of the old connection is discarded, not deadlocked
+    assert service.get_model("m1").availability.checked_at is None
+
+
+def test_a_model_written_during_a_connection_change_runs_with_its_hash(stores, world):  # R19-2
+    from indexer.model_registry.service import settings_hash
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"))
+    results = _race(lambda: service.put_model(model("m1")),
+                    lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+                    stores.registry, ["lock_provider", "get_provider"])
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+    stored, connection = service.get_model("m1"), service.provider("ext")
+    assert stored.settings_hash == settings_hash(connection, stored.provider_model_name, dict(stored.settings))
+
+
+def test_a_concurrent_edit_never_restores_a_replaced_credential(stores, world):  # R20-2
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"), credential=SECRET)
+    results = _race(lambda: service.put_provider(provider("ext", display_name="새 이름")),
+                    lambda: service.put_provider(provider("ext"), credential="the-replacing-secret"),
+                    stores.registry, ["lock_provider", "get_provider"])
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+    current = service.provider("ext")
+    assert service.credential(current).reveal() == "the-replacing-secret"  # never the discarded one
+
+
+def test_a_credential_change_resets_the_confirmed_capabilities(world):  # R21-2
+    from indexer.model_registry.service import availability
+    connection = world.service.put_provider(provider("ext"), credential=SECRET)
+    checked = world.service.put_model(model("m1"))
+    world.service.store.record_validation(checked, connection, availability("ready", world.clock.now()),
+                                          ["text_generation"])
+    world.service.put_provider(provider("ext"), credential="another-account-secret")
+    assert set(world.service.get_model("m1").capabilities) == {"text_generation", "structured_output"}
+
+
+def test_a_credential_set_by_the_operator_is_never_discarded(world):  # R26
+    world.secrets_dir.mkdir(parents=True, exist_ok=True)
+    (world.secrets_dir / "shared-key").write_text("operator-secret", encoding="utf-8")
+    world.service.put_provider(provider("a", credential_ref="file:shared-key"))
+    world.service.put_provider(provider("b", credential_ref="file:shared-key"))
+    world.service.put_provider(provider("a"), credential="a-own-secret")
+    assert (world.secrets_dir / "shared-key").exists()  # b still uses it
+    assert world.service.credential(world.service.provider("b")).reveal() == "operator-secret"
+
+
+def test_a_long_provider_id_can_store_a_credential(world):  # R27
+    long_id = "p" * 110
+    stored = world.service.put_provider(provider(long_id, base_url="https://long.example/v1"), credential=SECRET)
+    assert world.service.credential(stored).reveal() == SECRET
+
+
+def test_concurrent_model_writes_never_undo_each_other(stores, world):  # review: lost update
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"))
+    service.put_model(model("m1", settings={"context_tokens": 8192}))
+    # `first` pauses after the read it writes from (inside its transaction), `second` edits meanwhile.
+    results = _race(lambda: service.set_model_enabled("m1", False),
+                    lambda: service.put_model(model("m1", settings={"context_tokens": 4096})),
+                    stores.registry, ["get_model", "lock_model"], at=2)
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+    current = service.get_model("m1")
+    assert current.settings == {"context_tokens": 4096}  # the edit is not overwritten by the stale read
+
+
+def test_task_defaults_and_a_connection_change_do_not_deadlock(stores, world):  # review: lock order
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"))
+    service.put_model(model("m1"))
+    service.put_model(model("m2"))
+    service.set_model_enabled("m1", False)
+    service.set_model_enabled("m1", True)  # the m1 row now lies after m2: an unordered scan locks m2 first
+    results = _race(lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+                    lambda: service.put_task_defaults([(TaskType.ANSWER_GENERATION, "m2", ["m1"])], ADMIN),
+                    stores.registry, ["record_validation"])
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+
+
+def test_a_first_registration_that_meets_another_is_redone_on_its_row(world, monkeypatch):  # review: 3
+    first = world.service.put_provider(provider("ext"), credential=SECRET)
+    store = world.service.store
+    original, calls = store.lock_provider, []
+
+    def unseen_once(provider_id, *, exclusive):  # as if the other first registration had not committed yet
+        calls.append(provider_id)
+        return None if len(calls) == 1 else original(provider_id, exclusive=exclusive)
+    monkeypatch.setattr(store, "lock_provider", unseen_once)
+    second = world.service.put_provider(provider("ext"), credential="the-second-secret")
+    assert len(calls) == 2  # rolled back and done again on the locked row
+    assert world.service.credential(second).reveal() == "the-second-secret"
+    assert not (world.secrets_dir / first.credential_ref.removeprefix("file:")).exists()  # no leaked file
+
+
+def test_a_credential_file_that_cannot_be_removed_does_not_fail_the_change(world, monkeypatch):  # review: 4
+    import pathlib
+    first = world.service.put_provider(provider("ext"), credential=SECRET)
+    original = pathlib.Path.unlink
+
+    def refuse(path, *args, **kwargs):
+        if path.name == first.credential_ref.removeprefix("file:"):
+            raise PermissionError("read-only mount")
+        return original(path, *args, **kwargs)
+    monkeypatch.setattr(pathlib.Path, "unlink", refuse)
+    second = world.service.put_provider(provider("ext"), credential="the-second-secret")
+    assert second.connection_version == 2 and world.service.provider("ext") == second

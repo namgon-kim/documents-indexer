@@ -136,6 +136,15 @@ class ModelRegistryStore(Protocol):
     def transaction(self) -> AbstractContextManager:
         """The store's transaction: the writes inside it (a connection and its models' state) commit together."""
 
+    def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
+        """The current model, locked for update until the caller's transaction ends (after its provider's lock):
+        a model write reads what it writes from under this lock, so a concurrent write is never undone."""
+
+    def lock_provider(self, provider_id: ProviderId, *, exclusive: bool) -> ModelProvider | None:
+        """The current connection, locked until the caller's transaction ends: `exclusive` for a change of the
+        connection, shared for a model write that depends on it. Lock order of every registry write: the
+        provider, then its models."""
+
     def put_provider(self, provider: ModelProvider) -> ModelProvider:
         """`connection_version` and `updated_at` are assigned by the store."""
     def get_provider(self, provider_id: ProviderId, connection_version: int | None = None) -> ModelProvider | None:

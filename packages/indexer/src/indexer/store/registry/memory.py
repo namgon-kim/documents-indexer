@@ -41,6 +41,14 @@ class MemoryModelRegistryStore:
     def transaction(self):
         return self._db.transaction()
 
+    def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
+        with self._db.transaction():  # the memory database serializes whole transactions
+            return self._db.table(CURRENT_MODELS).get(model_id)
+
+    def lock_provider(self, provider_id: ProviderId, *, exclusive: bool) -> ModelProvider | None:
+        with self._db.transaction():  # the memory database serializes whole transactions
+            return self._db.table(CURRENT_PROVIDERS).get(provider_id)
+
     def put_provider(self, provider: ModelProvider) -> ModelProvider:
         with self._db.transaction():
             stored, new_version = next_provider(self._db.table(CURRENT_PROVIDERS).get(provider.provider_id), provider,
@@ -108,7 +116,8 @@ class MemoryModelRegistryStore:
     def put_task_defaults_all(self, items: list[tuple[TaskModelDefault, datetime | None]]
                               ) -> list[TaskModelDefault]:
         with self._db.transaction():  # the writes below join it: one fails, none is kept
-            return [self.put_task_defaults(default, expected) for default, expected in items]
+            return [self.put_task_defaults(default, expected)
+                    for default, expected in sorted(items, key=lambda item: item[0].task_type.value)]
 
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault:

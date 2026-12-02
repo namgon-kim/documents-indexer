@@ -127,7 +127,11 @@ function Sources({ turn, session, onAnswer, onError }: {
         if (!(reason instanceof ApiError && (reason.status === 404 || reason.code === "EVIDENCE_NOT_FOUND"))) throw reason;
       }
       if (!found) {
-        const view = await get<RunResult>(`/v1/runs/${runId}`, session);
+        let view: RunResult;
+        try { view = await get<RunResult>(`/v1/runs/${runId}`, session); } catch (reason) {
+          if (reason instanceof ApiError && reason.status === 404) onAnswer(null);  // the run is gone: no answer left to show
+          throw reason;
+        }
         onAnswer(view.answer);
         const renumbered = view.answer?.citations.find(item => item.citation_id === citation.citation_id);
         if (!renumbered) return setOpened(gone);
@@ -175,6 +179,12 @@ export function Chat({ session, documents, collections, onError }: {
   const [restoring, setRestoring] = useState(true);  // no question until the history (and a run still going) is back
   const [historyFailed, setHistoryFailed] = useState(false);
   const [historyLoad, setHistoryLoad] = useState(0);  // bumped to read the history again
+  // The restore whose result is on screen. Answers are drawn only for the current one, decided while rendering:
+  // a new session or conversation hides the earlier answers in the very render that brings it, not one frame
+  // later when the restore effect runs.
+  const [confirmed, setConfirmed] = useState<{ conversation: string | undefined; session: Session; load: number }>();
+  const answersConfirmed = !restoring && !!confirmed && confirmed.conversation === conversation
+    && confirmed.session === session && confirmed.load === historyLoad;
   const running = creating || restoring || turns.some(turn => turn.runId && turn.status && !FINISHED.has(turn.status));
   const abort = useRef<AbortController | undefined>(undefined);
   const thread = useRef<HTMLDivElement>(null);
@@ -227,7 +237,7 @@ export function Chat({ session, documents, collections, onError }: {
       } catch (reason) {
         if (signal.aborted) return;
         if (reason instanceof ApiError && reason.status === 404) {
-          update(runId, turn => ({ ...turn, status: "failed", reconnecting: false, error: "질문 실행을 찾을 수 없습니다." }));
+          update(runId, turn => ({ ...turn, status: "failed", reconnecting: false, answer: undefined, error: "질문 실행을 찾을 수 없습니다." }));
           forgetPending(target, runId);
           return;
         }
@@ -247,6 +257,10 @@ export function Chat({ session, documents, collections, onError }: {
     abort.current = controller;
     const pending = loadPending(conversation);
     setRestoring(true);
+    // Nothing shown before the server re-confirms it in this restore: only unfinished runs stay (for tracking),
+    // without any answer they showed.
+    setTurns(current => current.filter(turn => turn.runId && turn.status && !FINISHED.has(turn.status))
+      .map(turn => ({ ...turn, answer: undefined })));
     setHistoryFailed(false);
     void (async () => {
       let restored: Turn[] = [];
@@ -273,6 +287,7 @@ export function Chat({ session, documents, collections, onError }: {
         return [...restored, ...kept, ...queued];
       });
       setHistoryFailed(failed);
+      setConfirmed({ conversation, session, load: historyLoad });
       setRestoring(false);
       if (follow) void track(conversation, pending.runId, controller.signal);
     })();
@@ -313,7 +328,12 @@ export function Chat({ session, documents, collections, onError }: {
       const result = await post<RunResult>(`/v1/runs/${runId}/cancel`, session, {});
       if (FINISHED.has(result.run.status)) { settle(runId, result.run, result.answer); forgetPending(conversation, runId); }
       else update(runId, turn => ({ ...turn, status: result.run.status }));
-    } catch (reason) { onError(reason); }
+    } catch (reason) {
+      if (reason instanceof ApiError && reason.status === 404) {
+        update(runId, turn => ({ ...turn, status: "failed", reconnecting: false, answer: undefined, error: "질문 실행을 찾을 수 없습니다." }));
+        forgetPending(conversation, runId);
+      } else onError(reason);
+    }
   }
 
   const scopeSummary = [scope ? names.get(scope) ?? "문서 1개" : "", collection, ...tags.map(tag => `#${tag}`)].filter(Boolean).join(" · ") || "모든 문서";
@@ -342,7 +362,7 @@ export function Chat({ session, documents, collections, onError }: {
             {turn.runId && <button className="link-button" onClick={() => void cancel(turn.runId!)}>검색 중단</button>}</div>}
           {turn.status && !FINISHED.has(turn.status) && Object.keys(turn.coverage).length > 0 &&
             Object.entries(turn.coverage).map(([id, coverage]) => <p key={id} className="hint">확인 중인 범위: {coverageLine(coverage)}</p>)}
-          {turn.answer && <>
+          {turn.answer && answersConfirmed && <>
             <span className="pill">{ANSWER_STATUS_LABELS[turn.answer.answer_status]}</span>
             <div className="chat-bubble">{turn.answer.body || "표시할 답변이 없습니다."}</div>
             {turn.answer.clarifications.map(item => <p key={item.goal_id} className="hint">확인 필요: {item.question} {item.candidates.map(candidate => candidate.label).join(" · ")}</p>)}

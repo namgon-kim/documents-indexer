@@ -7,6 +7,7 @@ interface and the environment-variable / mounted-file implementation the plan na
 Reference forms: `env:NAME` (environment variable) and `file:NAME` (a file `NAME` under the mounted
 directory). Values never appear in `repr`, `str`, exception messages or logs; only references do.
 """
+import logging
 import os
 import re
 import secrets
@@ -15,6 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
+LOG = logging.getLogger("indexer.model_registry.secrets")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
 
@@ -137,10 +139,14 @@ class MountedFileSecretProvider:
         return reference
 
     def discard(self, credential_ref: str) -> None:
+        """Best effort: a file that cannot be removed is logged by its reference (never its value) and left;
+        the registration it belongs to is already decided and must not be reported as failed."""
         try:
             self._path(credential_ref).unlink(missing_ok=True)
         except SecretUnavailable:
             pass
+        except OSError as error:
+            LOG.warning("credential %s was not removed: %s", credential_ref, type(error).__name__)
 
 
 class SchemeSecretProvider:
