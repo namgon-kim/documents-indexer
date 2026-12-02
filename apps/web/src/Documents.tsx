@@ -76,20 +76,39 @@ interface SourceUnit {
   evidence_coverage: { generation: number | null; evidence_kind: string; may_contain: string; extracted: Completeness; validated: Completeness }[];
 }
 
+// A content request refused because the requester (no longer) has access, or the document is gone.
+function notAccessible(reason: unknown) {
+  return reason instanceof ApiError && (reason.status === 403 || reason.status === 404);
+}
+const NOT_ACCESSIBLE = "지금은 이 내용을 볼 수 없습니다. 문서가 없어졌거나 접근 권한·보안 승인 상태가 바뀌었습니다.";
+
 // The pre-inspection source units of a document (3.2) with what each was found to contain and how far it was extracted.
+// Mounted afresh (`key`) whenever the row's status view is refreshed, so only data read for the current state is shown.
 function SourceUnits({ id, session, onError }: { id: string; session: Session; onError: (reason: unknown) => void }) {
   const [units, setUnits] = useState<SourceUnit[]>();
   const [cursor, setCursor] = useState<string | null>(null);
   const [total, setTotal] = useState<number | null>(null);
+  const [failure, setFailure] = useState("");
+  const mounted = useRef(true);
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
   async function load(next?: string) {
-    const page = await get<Page<SourceUnit>>(`/v1/documents/${id}/source-units` + (next ? `?cursor=${encodeURIComponent(next)}` : ""), session);
-    setUnits(current => next ? [...(current ?? []), ...page.items] : page.items);
-    setCursor(page.continuation.has_more ? page.continuation.next_cursor : null);
-    setTotal(page.total_count);
+    try {
+      const page = await get<Page<SourceUnit>>(`/v1/documents/${id}/source-units` + (next ? `?cursor=${encodeURIComponent(next)}` : ""), session);
+      if (!mounted.current) return;
+      setUnits(current => next ? [...(current ?? []), ...page.items] : page.items);
+      setCursor(page.continuation.has_more ? page.continuation.next_cursor : null);
+      setTotal(page.total_count);
+    } catch (reason) {
+      if (!mounted.current) return;
+      // Never keep what was shown once the server refuses it; a transient error on "더 보기" keeps the read pages.
+      if (notAccessible(reason) || !next) { setUnits(undefined); setCursor(null); setFailure(notAccessible(reason) ? NOT_ACCESSIBLE : "원본 구조를 불러오지 못했습니다."); }
+      if (!notAccessible(reason)) onError(reason);
+    }
   }
-  useEffect(() => { void load().catch(onError); }, [id, session]);
+  useEffect(() => { void load(); }, [id, session]);
 
+  if (failure) return <p className="hint">{failure}</p>;
   if (!units) return <p className="hint">불러오는 중…</p>;
   if (!units.length) return <p className="hint">원본 단위 정보가 없습니다.</p>;
   return <div>
@@ -103,7 +122,7 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
         {item.evidence_kind}{item.may_contain === "unknown" ? " (포함 여부 모름)" : ""} · 추출 {completeness(item.extracted)} · 검증 {completeness(item.validated)}
         {item.generation ? ` · 세대 ${item.generation}` : ""}</p>)}
     </div></div>)}
-    {cursor && <button className="secondary" onClick={() => void load(cursor).catch(onError)}>더 보기</button>}
+    {cursor && <button className="secondary" onClick={() => void load(cursor)}>더 보기</button>}
   </div>;
 }
 
@@ -120,12 +139,18 @@ const QUALITY: Record<string, string> = { accepted: "검증됨", degraded: "품�
 export function ElementView({ reference, session }: { reference: ElementRef; session: Session }) {
   const [view, setView] = useState<ReadView>();
   const [failure, setFailure] = useState("");
+  const range = reference.range ? JSON.stringify(reference.range) : "";
   useEffect(() => {
+    // Only the response of the current reference is shown; a refused or failed read shows nothing of an earlier one.
+    let current = true;
+    setView(undefined); setFailure("");
     const query = new URLSearchParams({ generation: String(reference.generation) });
-    if (reference.range) query.set("range", JSON.stringify(reference.range));
+    if (range) query.set("range", range);
     void get<ReadView>(`/v1/documents/${reference.document_id}/elements/${encodeURIComponent(reference.element_id)}?${query}`, session)
-      .then(setView).catch(reason => setFailure(reason instanceof Error ? reason.message : "요소를 열 수 없습니다."));
-  }, [reference.document_id, reference.element_id, reference.generation, session]);
+      .then(value => { if (current) setView(value); })
+      .catch(reason => { if (current) { setView(undefined); setFailure(notAccessible(reason) ? NOT_ACCESSIBLE : reason instanceof Error ? reason.message : "요소를 열 수 없습니다."); } });
+    return () => { current = false; };
+  }, [reference.document_id, reference.element_id, reference.generation, range, session]);
   if (failure) return <p className="hint">{failure}</p>;
   if (!view) return <p className="hint">불러오는 중…</p>;
   const element = view.element;
@@ -140,6 +165,11 @@ export function ElementView({ reference, session }: { reference: ElementRef; ses
       {view.context_elements.map(item => <p key={item.element_id} className="hint">{item.element_type} · {item.text.slice(0, 160)}</p>)}</details> : null}
   </div>;
 }
+
+// Request order across the screen: a document's view is replaced only by the response of a request started after
+// the one whose response is shown (a slower, older response never reverts a newer status).
+let requests = 0;
+const nextRequest = () => ++requests;
 
 function badgeClass(view: DocumentStatusView) {
   if (view.phase === "failed" || view.approval_state === "rejected") return "badge failed";
@@ -225,10 +255,21 @@ function UploadCard({ session, requester, onUploaded, onError }: {
   </section>;
 }
 
-function DocumentRow({ item, session, approver, onChanged, onError }: {
-  item: DocumentListItem; session: Session; approver: boolean; onChanged: () => void; onError: (reason: unknown) => void;
+// What decides whether the document's content may be read now: shown content is read again (and cleared first)
+// whenever one of these changes, not on every progress event.
+const contentAccessKey = (view: DocumentStatusView) =>
+  [view.searchable, view.phase, view.approval_state ?? "", view.assessment_state ?? "", view.paused].join("|");
+
+function DocumentRow({ item, seq, session, approver, onChanged, onError }: {
+  item: DocumentListItem; seq: number; session: Session; approver: boolean; onChanged: () => void; onError: (reason: unknown) => void;
 }) {
   const [view, setView] = useState(item.status);
+  const applied = useRef(seq);  // request number of the view on screen
+  const apply = (request: number, value: DocumentStatusView) => {
+    if (request <= applied.current) return;
+    applied.current = request;
+    setView(value);
+  };
   const [tags, setTags] = useState((item.document?.tags ?? []).join(", "));
   const [accessTags, setAccessTags] = useState((item.document?.access_tags ?? []).join(", "));
   const [busy, setBusy] = useState(false);
@@ -239,27 +280,34 @@ function DocumentRow({ item, session, approver, onChanged, onError }: {
   const live = isLive(view);
   const reprocessing = !!view.reprocess && REPROCESS_ACTIVE.has(view.reprocess.state);
 
-  useEffect(() => setView(item.status), [item.status]);
+  const appliedDocument = useRef(seq);
+  useEffect(() => apply(seq, item.status), [item.status, seq]);
   useEffect(() => {
+    if (seq < appliedDocument.current) return;  // attributes read before the ones on screen
+    appliedDocument.current = seq;
     setTags((item.document?.tags ?? []).join(", "));
     setAccessTags((item.document?.access_tags ?? []).join(", "));
-  }, [item.document]);
+  }, [item.document, seq]);
 
   // Live progress (10.3) while the document or a reprocess of it is processing; the status view is re-read after
   // each event (`document.phase`, `document.control`, `document.reprocess`, ...).
   useEffect(() => {
     if (!live) return;
     const controller = new AbortController();
-    const refresh = () => get<DocumentStatusView>(`/v1/documents/${id}/processing`, session);
+    // Each read takes its request number when it starts; `apply` drops it if a later one is already shown.
+    const refresh = async () => {
+      const request = nextRequest();
+      const value = await get<DocumentStatusView>(`/v1/documents/${id}/processing`, session);
+      if (!controller.signal.aborted) apply(request, value);
+      return value;
+    };
     void (async () => {
       for (let attempt = 0; !controller.signal.aborted;) {
         try {
           await streamEvents(`/v1/documents/${id}/events`, session, lastEvent.current,
-            () => void refresh().then(value => { if (!controller.signal.aborted) setView(value); }).catch(() => undefined),
-            controller.signal);
+            () => void refresh().catch(() => undefined), controller.signal);
           const fresh = await refresh();
           if (controller.signal.aborted) return;
-          setView(fresh);
           attempt = 0;
           if (!isLive(fresh)) return;
         } catch (reason) {
@@ -279,8 +327,9 @@ function DocumentRow({ item, session, approver, onChanged, onError }: {
   }
 
   const control = (name: string) => act(async () => {
+    const request = nextRequest();
     const result = await post<DocumentStatusView | { accepted: boolean }>(`/v1/documents/${id}/${name}`, session, {});
-    if ("phase" in result) setView(result);
+    if ("phase" in result) apply(request, result);
   });
 
   return <article className="hit">
@@ -328,7 +377,7 @@ function DocumentRow({ item, session, approver, onChanged, onError }: {
       {item.document && live && <p className="hint">처리 중에는 접근 태그를 바꿀 수 없습니다.</p>}
       {item.document && <details onToggle={event => setStructure((event.target as HTMLDetailsElement).open)}>
         <summary>원본 구조</summary>
-        {structure && <SourceUnits id={id} session={session} onError={onError}/>}
+        {structure && <SourceUnits key={contentAccessKey(view)} id={id} session={session} onError={onError}/>}
       </details>}
     </div>
   </article>;
@@ -337,15 +386,21 @@ function DocumentRow({ item, session, approver, onChanged, onError }: {
 export function Documents({ session, requester, onError }: {
   session: Session; requester: RequesterView; onError: (reason: unknown) => void;
 }) {
-  const [items, setItems] = useState<DocumentListItem[]>([]);
+  // Each listed item keeps the number of the request that read it (see `nextRequest`).
+  const [items, setItems] = useState<{ item: DocumentListItem; seq: number }[]>([]);
   const [cursor, setCursor] = useState<string | null>(null);
+  const listLoad = useRef(0);  // the latest full reload; an older reload or a page appended to an older list is dropped
   const canUpload = requester.permissions.includes("document_upload");
   const approver = requester.permissions.includes("document_approval");
 
   async function load(next?: string) {
+    const list = next ? listLoad.current : ++listLoad.current;
+    const seq = nextRequest();
     const page = await get<Page<DocumentListItem>>("/v1/documents" + (next ? `?cursor=${encodeURIComponent(next)}` : ""), session);
-    setItems(current => next ? [...current, ...page.items] : page.items);
-    setCursor(page.continuation.next_cursor);
+    if (list !== listLoad.current) return;
+    const read = page.items.map(item => ({ item, seq }));
+    setItems(current => next ? [...current.filter(entry => !read.some(item => item.item.status.document_id === entry.item.status.document_id)), ...read] : read);
+    setCursor(page.continuation.has_more ? page.continuation.next_cursor : null);
   }
 
   useEffect(() => { void load().catch(onError); }, [session]);
@@ -358,7 +413,7 @@ export function Documents({ session, requester, onError }: {
         <h2 id="documents-title">문서 <span className="count-pill">{items.length}</span></h2></div>
         <button className="text-button" onClick={() => void load().catch(onError)}>새로 고침</button></div>
       {!items.length && <div className="empty-state"><strong>등록된 문서가 없습니다</strong><p>문서를 등록하면 처리 상태가 여기에 표시됩니다.</p></div>}
-      {items.map(item => <DocumentRow key={item.status.document_id} item={item} session={session} approver={approver}
+      {items.map(({ item, seq }) => <DocumentRow key={item.status.document_id} item={item} seq={seq} session={session} approver={approver}
         onChanged={() => void load().catch(onError)} onError={onError}/>)}
       {cursor && <button className="secondary" onClick={() => void load(cursor).catch(onError)}>더 보기</button>}
     </section>

@@ -136,6 +136,11 @@ class ModelRegistryStore(Protocol):
     def transaction(self) -> AbstractContextManager:
         """The store's transaction: the writes inside it (a connection and its models' state) commit together."""
 
+    def get_model_with_provider(self, model_id: ModelId) -> tuple[RegisteredModel | None, ModelProvider | None]:
+        """The current model and its provider's current connection as of one moment (one statement, one
+        snapshot): a connection change commits the provider and its models together, so the pair a call runs
+        with always belongs together (`settings_hash` and the connection it was computed on)."""
+
     def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
         """The current model, locked for update until the caller's transaction ends (after its provider's lock):
         a model write reads what it writes from under this lock, so a concurrent write is never undone."""

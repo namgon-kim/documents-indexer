@@ -259,3 +259,75 @@ def test_a_reprocess_cancelled_for_another_reason_is_not_rejected(api, world, tm
              assessment_ids=state.approval_basis_assessment_ids, expected_state_version=state.state_version,
              decision="rejected", reason="거부")
     assert world.ingestion.control.status(context(), document_id).reprocess.state == "cancelled"
+
+
+# --- Round 6: approval decisions under the document locks; one read of a model and its connection -----------------
+
+
+def _pending(api, world) -> str:
+    document_id = api.upload(docx_bytes("기밀 계약 조건"), name="기밀.docx").json()["document_id"]
+    world.run()
+    return document_id
+
+
+def test_a_decision_and_a_publish_do_not_deadlock(api, world):  # R28
+    import threading
+    import time
+
+    import pytest
+    db = world.stores.db
+    if not hasattr(db, "one"):
+        pytest.skip("the memory database runs one transaction at a time")
+    document_id = _pending(api, world)
+    state = world.stores.security.get_state(document_id)
+    locked, results = threading.Event(), {}
+
+    def publish_like():  # a publish commit: processing row first, then the security state (shared)
+        try:
+            with db.transaction() as conn:
+                world.stores.documents.get_processing_state(document_id, lock=True)
+                locked.set()
+                time.sleep(0.5)
+                db.one(conn, "SELECT 1 FROM {security}.states WHERE document_id = %s FOR SHARE", (document_id,))
+            results["publish"] = True
+        except Exception as error:  # noqa: BLE001 - the race outcome is what the test checks
+            results["publish"] = error
+
+    def decide():
+        locked.wait(5)
+        try:
+            results["decide"] = world.ingestion.security.decide(
+                context(ADMIN), document_id, state.approval_basis_assessment_ids, state.state_version,
+                "approved", "확인")
+        except Exception as error:  # noqa: BLE001
+            results["decide"] = error
+    threads = [threading.Thread(target=publish_like), threading.Thread(target=decide)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(20)
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+
+
+def test_a_decision_is_judged_again_on_the_locked_document(api, world, monkeypatch):  # R29
+    from indexer.contract.common import AccessScope
+    from indexer.security.service import SecurityServiceError
+    document_id = _pending(api, world)
+    world.stores.documents.set_access_tags(document_id, ["hr"], ADMIN)
+    approver = context(ADMIN).model_copy(update={"access_scope": AccessScope(
+        collection_ids=["c1"], scope_version="s1", access_tags=["hr"])})
+    state = world.stores.security.get_state(document_id)
+    documents_store = world.stores.documents
+    original = documents_store.lock_for_change
+
+    def moved_first(document_id_):  # the access tags change after the first check, before the decision locks
+        documents_store.set_access_tags(document_id_, ["finance"], ADMIN)
+        return original(document_id_)
+    monkeypatch.setattr(documents_store, "lock_for_change", moved_first)
+    try:
+        world.ingestion.security.decide(approver, document_id, state.approval_basis_assessment_ids,
+                                        state.state_version, "approved", "확인")
+        raise AssertionError("an approver outside the document's scope decided")
+    except SecurityServiceError as error:
+        assert error.error.code == "DOCUMENT_NOT_FOUND"
+    assert world.stores.security.get_state(document_id).approval_state == "pending"

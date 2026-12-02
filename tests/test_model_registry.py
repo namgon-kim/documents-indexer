@@ -677,3 +677,24 @@ def test_a_stored_credential_cannot_be_referred_to_by_another_provider(world):  
     assert caught.value.code == "INVALID_REQUEST"
     world.service.put_provider(provider("a"), credential="a-replaced-secret")  # discarding it hurts nobody
     assert world.service.store.get_provider("b") is None
+
+
+def test_a_call_runs_with_a_model_and_connection_of_one_moment(stores, world):  # R30
+    from indexer.contract.common import DataPolicy
+    from indexer.model_gateway.gateway import ModelCall, ModelGateway
+    from indexer.model_registry.service import settings_hash
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext"))
+    service.put_model(model("m1"))
+    gateway = ModelGateway(service, world.adapters, lambda ids: {})
+    call = ModelCall(task_type=TaskType.ANSWER_GENERATION,
+                     data_policy=DataPolicy(external_transfer="allowed", policy_version="p1"),
+                     request_selection={TaskType.ANSWER_GENERATION: ["m1"]})
+    # The decision pauses after its first registry read; a connection change commits meanwhile.
+    results = _race(lambda: gateway.decide(call),
+                    lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+                    stores.registry, ["get_model", "get_model_with_provider"])
+    decision = results["first"]
+    assert not isinstance(decision, Exception), results
+    assert decision.model.settings_hash == settings_hash(decision.provider, decision.model.provider_model_name,
+                                                         dict(decision.model.settings))  # one moment, not mixed

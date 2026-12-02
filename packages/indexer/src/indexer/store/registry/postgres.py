@@ -66,6 +66,16 @@ class PostgresModelRegistryStore:
     def transaction(self):
         return self._db.transaction()
 
+    def get_model_with_provider(self, model_id: ModelId) -> tuple[RegisteredModel | None, ModelProvider | None]:
+        with self._db.transaction() as conn:  # one statement: one snapshot for the model and its connection
+            row = self._db.one(conn, f"""SELECT to_jsonb(mm) AS model, to_jsonb(pp) AS provider
+                FROM ({_MODEL} WHERE m.model_id = %s AND v.model_version = m.current_version) mm
+                LEFT JOIN LATERAL ({_PROVIDER} WHERE p.provider_id = mm.provider_id
+                    AND v.connection_version = p.current_connection_version) pp ON true""", (model_id,))
+        if row is None:
+            return None, None
+        return _model(row["model"]), _provider(row["provider"])
+
     def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
         with self._db.transaction() as conn:
             return self._current_model(conn, model_id, "FOR UPDATE")

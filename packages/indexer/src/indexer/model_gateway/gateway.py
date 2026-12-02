@@ -88,7 +88,7 @@ class ModelGateway:
 
     def _view(self) -> RegistryView:
         store = self.registry.store
-        return RegistryView(get_model=store.get_model, get_provider=store.get_provider, spec=self.adapters.spec,
+        return RegistryView(get_model_with_provider=store.get_model_with_provider, spec=self.adapters.spec,
                             task_default=self.registry.task_default, breaker_open=self.breaker.is_open)
 
     def decide(self, call: ModelCall) -> Decision:

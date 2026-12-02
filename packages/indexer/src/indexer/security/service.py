@@ -566,6 +566,13 @@ class SecurityService:
         same transaction as the decision."""
         self._reviewable(context, document_id, deleted_is_stale=True)
         with self._transaction():
+            # The stores' lock order (document row, processing row, security state, jobs): the processing row a
+            # resumed document moves (`on_approved`) is locked before the security state, as the publication
+            # commit locks them, so a decision and a publish never wait for each other in a cycle.
+            self._documents.lock_for_change(document_id)
+            # Judged again on the locked document: an access change (access tags, collection) made after the
+            # first check is either seen here or waits for this decision.
+            self._reviewable(context, document_id, deleted_is_stale=True)
             state = self._security.record_decision(SecurityDecision(
                 decision_id=SecurityDecisionId(new_uuid7()), document_id=document_id,
                 assessment_ids=list(assessment_ids), expected_state_version=expected_state_version,

@@ -41,6 +41,11 @@ class MemoryModelRegistryStore:
     def transaction(self):
         return self._db.transaction()
 
+    def get_model_with_provider(self, model_id: ModelId) -> tuple[RegisteredModel | None, ModelProvider | None]:
+        with self._db.transaction():  # one transaction at a time: a consistent pair
+            model = self._db.table(CURRENT_MODELS).get(model_id)
+            return model, self._db.table(CURRENT_PROVIDERS).get(model.provider_id) if model else None
+
     def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
         with self._db.transaction():  # the memory database serializes whole transactions
             return self._db.table(CURRENT_MODELS).get(model_id)
