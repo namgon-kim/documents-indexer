@@ -306,7 +306,10 @@ def test_a_decision_and_a_publish_do_not_deadlock(api, world):  # R28
         thread.start()
     for thread in threads:
         thread.join(20)
-    assert not any(isinstance(value, Exception) for value in results.values()), results
+    assert not any(thread.is_alive() for thread in threads), "a transaction still waits"
+    assert set(results) == {"publish", "decide"}, results  # both ran to the end
+    assert results["publish"] is True and not isinstance(results["decide"], Exception), results
+    assert results["decide"].approval_state == "approved"
 
 
 def test_a_decision_is_judged_again_on_the_locked_document(api, world, monkeypatch):  # R29

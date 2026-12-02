@@ -523,6 +523,11 @@ def _race(first, second, hook_target, hook_names, pause=0.5, at=1):
         thread.join(20)
     for name, original in owner.items():
         setattr(hook_target, name, original)
+    # Both threads must have ended and recorded a result: a thread still waiting (a lock cycle the database did
+    # not break) or one that never ran is a failure, never an empty pass.
+    assert not any(thread.is_alive() for thread in threads), "a thread did not finish"
+    assert set(results) == {"first", "second"}, results
+    assert started.is_set(), "the first thread never reached the pause"
     return results
 
 
@@ -694,7 +699,8 @@ def test_a_call_runs_with_a_model_and_connection_of_one_moment(stores, world):  
     results = _race(lambda: gateway.decide(call),
                     lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
                     stores.registry, ["get_model", "get_model_with_provider"])
+    assert not any(isinstance(value, Exception) for value in results.values()), results
+    assert results["second"].connection_version == 2  # the connection change itself succeeded
     decision = results["first"]
-    assert not isinstance(decision, Exception), results
     assert decision.model.settings_hash == settings_hash(decision.provider, decision.model.provider_model_name,
                                                          dict(decision.model.settings))  # one moment, not mixed

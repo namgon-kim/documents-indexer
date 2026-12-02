@@ -9,6 +9,7 @@ import type {
   RunStatus, RunView, Session, StreamCursor,
 } from "./api";
 import { ElementView, ModelChoice, selectedModels } from "./Documents";
+import { createTargetOrder } from "./ordering";
 
 interface Turn {
   question: string; runId?: string; status?: RunStatus; actions: string[]; answer?: Answer | null; error?: string;
@@ -201,13 +202,7 @@ export function Chat({ session, documents, collections, onError }: {
   const generation = useRef(0);
   // Per run: requests that write its status or answer, in the order they started. A response is written only
   // when no request about the same run that started after it has written already.
-  const order = useRef(new Map<string, { issued: number; written: number }>());
-  function ticket(runId: string): () => boolean {
-    const entry = order.current.get(runId) ?? { issued: 0, written: 0 };
-    order.current.set(runId, entry);
-    const mine = ++entry.issued;
-    return () => { if (mine < entry.written) return false; entry.written = mine; return true; };
-  }
+  const ticket = useRef(createTargetOrder()).current;
   const begin: Begin = runId => {
     const started = generation.current;
     const fresh = runId ? ticket(runId) : () => true;
@@ -263,8 +258,8 @@ export function Chat({ session, documents, collections, onError }: {
           if (event.event === "run.action") update(alive, runId, turn => ({ ...turn, actions: [...turn.actions, String(data.summary ?? data.tool)].slice(-4) }));
           if (event.event === "run.coverage") update(alive, runId, turn => ({ ...turn,
             coverage: { ...turn.coverage, [String(data.requirement_id)]: data.coverage as RequirementCoverage } }));
-          if (event.event === "answer.completed")
-            update(both(alive, ticket(runId)), runId, turn => ({ ...turn, answer: data as unknown as Answer }));
+          // `answer.completed` only says the answer is ready: its body was made with the access of that moment and
+          // may arrive late. The answer shown is always the run view read after it (the current access judgment).
         }, signal);
       } catch { failed = true; }
       if (!alive()) return;

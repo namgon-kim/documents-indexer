@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import { ApiError, allPages, get, post, route } from "./api";
@@ -22,6 +22,9 @@ const INTRO = {
 function App() {
   const [session, setSession] = useState<Session>();
   const [requester, setRequester] = useState<RequesterView>();
+  const [contextFor, setContextFor] = useState<Session>();  // the session `requester` was read with
+  const latestSession = useRef<Session | undefined>(undefined);
+  latestSession.current = session;
   const [authStatus, setAuthStatus] = useState("확인 중");
   const [accessKey, setAccessKey] = useState("");
   const [error, setError] = useState("");
@@ -83,7 +86,12 @@ function App() {
   // The requester as the API received it (front proxy or development context) decides which menus are shown.
   useEffect(() => {
     if (!session) return;
-    void get<RequesterView>("/v1/context", session).then(setRequester).catch(showError);
+    // The context belongs to the session it was read with (`contextFor`): screens show data only for that pairing.
+    void get<RequesterView>("/v1/context", session).then(view => {
+      if (latestSession.current !== session) return;  // read for an earlier session
+      setRequester(view);
+      setContextFor(session);
+    }).catch(showError);
     // Every page of the list: the question scope may name any document, collection or tag the requester can see.
     if (page === "chat") void allPages<DocumentListItem>("/v1/documents", session).then(setDocuments).catch(showError);
   }, [session]);
@@ -129,7 +137,8 @@ function App() {
         <button className="primary">로그인</button>
       </form>}
     </section> : !requester ? <section className="card"><p className="hint">요청 문맥을 확인하는 중입니다. 앞단이 요청 문맥을 전달하지 않으면 문서 기능을 쓸 수 없습니다.</p></section> : <>
-      {page === "documents" && <Documents session={session} requester={requester} onError={showError}/>}
+      {page === "documents" && <Documents session={session} requester={requester} confirmed={contextFor === session}
+        onError={showError}/>}
       {page === "chat" && <Chat session={session} documents={documents} onError={showError}
         collections={requester.collection_ids ?? [...new Set(documents.flatMap(item => item.document ? [item.document.collection_id] : []))].sort()}/>}
       {page === "reviews" && (approver ? <SecurityReviews session={session} onError={showError}/>
