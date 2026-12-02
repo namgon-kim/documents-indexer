@@ -8,6 +8,7 @@
   document. The pause is a separate field (3.1, 3.14).
 - Source units (3.2) of the pre-inspection, written by the `inspect` job with its fence.
 - Change events (3.14 `DocumentChangeEvent`): appended, accepted and rejected requests alike.
+- Progress events (10.3 `document.*`): appended with the change they report (`store.document_events`).
 - Duplicate candidates: documents with the same source hash, read under the hash's serialization boundary
   (`lock_source_hash`) so a duplicate check and the registration that follows it do not race (plan F-03).
 Document content is not stored here.
@@ -44,6 +45,7 @@ from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Page
 from indexer.store.base import AccessPredicate, ensure_not_deleted
+from indexer.store.document_events import DocumentEvent
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
 
@@ -172,6 +174,14 @@ class DocumentStore(Protocol):
     def record_change(self, event: DocumentChangeEvent) -> None: ...
 
     def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]: ...
+
+    def append_event(self, document_id: DocumentId, event: str, data: dict[str, Any]) -> None:
+        """Append a progress event that no document row change carries (`document.reprocess`: the job progress
+        of a reprocess while the document's own state stays `basic_published`)."""
+
+    def list_events(self, document_id: DocumentId, after_event_id: int = 0) -> list[DocumentEvent]:
+        """Progress events after `after_event_id` in id order (contract 10.3; appended by the state changes,
+        `store.document_events`)."""
 
     def lock_source_hash(self, sha256: str) -> None:
         """Serialize duplicate check and registration of one source hash until the transaction ends."""

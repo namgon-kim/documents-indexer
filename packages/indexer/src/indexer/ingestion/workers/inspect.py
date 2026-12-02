@@ -137,4 +137,5 @@ def run(ctx: JobContext) -> None:
     stores.documents.put_source_units(ctx.document_id, units, ctx.fence)
     ctx.checkpoint()
     ctx.finish({"source_unit_count": len(units)}, phase=ProcessingPhase.ASSESSING_SECURITY,
-               expected={ProcessingPhase.INSPECTING}, next_jobs=[assess_after(ctx.document_id, ctx.record.job_id)])
+               expected={ProcessingPhase.INSPECTING}, next_jobs=[assess_after(ctx.document_id, ctx.record.job_id,
+                                                                          ctx.record.job.priority)])

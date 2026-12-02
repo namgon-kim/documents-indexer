@@ -38,6 +38,22 @@ class MemoryModelRegistryStore:
     def __init__(self, db: MemoryDatabase, *, clock: Clock = utc_now):
         self._db, self._clock = db, clock
 
+    def transaction(self):
+        return self._db.transaction()
+
+    def get_model_with_provider(self, model_id: ModelId) -> tuple[RegisteredModel | None, ModelProvider | None]:
+        with self._db.transaction():  # one transaction at a time: a consistent pair
+            model = self._db.table(CURRENT_MODELS).get(model_id)
+            return model, self._db.table(CURRENT_PROVIDERS).get(model.provider_id) if model else None
+
+    def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
+        with self._db.transaction():  # the memory database serializes whole transactions
+            return self._db.table(CURRENT_MODELS).get(model_id)
+
+    def lock_provider(self, provider_id: ProviderId, *, exclusive: bool) -> ModelProvider | None:
+        with self._db.transaction():  # the memory database serializes whole transactions
+            return self._db.table(CURRENT_PROVIDERS).get(provider_id)
+
     def put_provider(self, provider: ModelProvider) -> ModelProvider:
         with self._db.transaction():
             stored, new_version = next_provider(self._db.table(CURRENT_PROVIDERS).get(provider.provider_id), provider,
@@ -56,6 +72,10 @@ class MemoryModelRegistryStore:
             return version and version.model_copy(
                 update={name: getattr(current, name) for name in (*CURRENT_PROVIDER_FIELDS, "updated_at")})
 
+    def list_providers(self) -> list[ModelProvider]:
+        with self._db.transaction():
+            return [provider for _, provider in sorted(self._db.table(CURRENT_PROVIDERS).items())]
+
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         with self._db.transaction():
             if model.provider_id not in self._db.table(CURRENT_PROVIDERS):
@@ -67,8 +87,8 @@ class MemoryModelRegistryStore:
             return stored
 
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
-                          ) -> RegisteredModel | None:
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False,
+                          settings_hash: str | None = None) -> RegisteredModel | None:
         with self._db.transaction():
             current = self._db.table(CURRENT_MODELS).get(read.model_id)
             if not validation_applies(read, provider, current,
@@ -76,7 +96,7 @@ class MemoryModelRegistryStore:
                 return None
             if keeps_current(current, availability, connection_scoped):
                 return None
-            return self.put_model(validated(current, availability, capabilities))
+            return self.put_model(validated(current, availability, capabilities, settings_hash))
 
     def get_model(self, model_ref: ModelRef | ModelId) -> RegisteredModel | None:
         with self._db.transaction():
@@ -97,6 +117,12 @@ class MemoryModelRegistryStore:
     def get_task_defaults(self) -> list[TaskModelDefault]:
         with self._db.transaction():
             return [default for _, default in sorted(self._db.table(TASK_DEFAULTS).items())]
+
+    def put_task_defaults_all(self, items: list[tuple[TaskModelDefault, datetime | None]]
+                              ) -> list[TaskModelDefault]:
+        with self._db.transaction():  # the writes below join it: one fails, none is kept
+            return [self.put_task_defaults(default, expected)
+                    for default, expected in sorted(items, key=lambda item: item[0].task_type.value)]
 
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault:

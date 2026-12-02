@@ -9,12 +9,15 @@ enqueued twice. `extract` follows the assessment only when approval is `not_requ
 from collections.abc import Mapping
 from typing import Any
 
-from indexer.contract.common import DocumentId, Generation, JobId
-from indexer.contract.ingestion import ProcessingPhase
-from indexer.contract.jobs import JobKind
-from indexer.store.jobs.interface import NewJob
+from indexer.contract.access import ReprocessStatus
+from indexer.contract.common import DataPolicy, DocumentId, Generation, JobId
+from indexer.contract.ingestion import ApprovalState, ProcessingPhase
+from indexer.contract.jobs import JobKind, JobStatus
+from indexer.store.jobs.interface import JobRecord, NewJob
 
 # Contract 3.12 priority: waiting uploads > reprocessing > bulk rebuilds. Deletion runs first: it only removes.
+# A successor job (`*_after`) takes the priority of the job that enqueues it: a reprocess stays a reprocess
+# through its publish.
 PRIORITY_DELETE = 300
 PRIORITY_UPLOAD = 200
 PRIORITY_REPROCESS = 100
@@ -23,6 +26,7 @@ PRIORITY_REBUILD = 0
 # Phases a first-pass job may still fail the document from (3.1 `failed`: before the basic publication).
 FAILABLE_PHASES = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING,
                              ProcessingPhase.ASSESSING_SECURITY, ProcessingPhase.EXTRACTING})
+REJECTED = "approval_rejected"  # `cancel_reason` of jobs a security rejection ended
 ACTIVE_PHASES = frozenset(ProcessingPhase) - {ProcessingPhase.DELETING, ProcessingPhase.DELETED}
 
 
@@ -41,19 +45,63 @@ def retry_inspect(document_id: DocumentId, event_id: str) -> NewJob:
     return _job(JobKind.INSPECT, document_id, f"inspect:{document_id}:retry:{event_id}")
 
 
-def assess_after(document_id: DocumentId, inspect_job: JobId) -> NewJob:
-    return _job(JobKind.ASSESS_SECURITY, document_id, f"assess_security:{inspect_job}", parent=inspect_job)
+def assess_after(document_id: DocumentId, inspect_job: JobId, priority: int = PRIORITY_UPLOAD) -> NewJob:
+    return _job(JobKind.ASSESS_SECURITY, document_id, f"assess_security:{inspect_job}", parent=inspect_job,
+                priority=priority)
 
 
-def extract_after(document_id: DocumentId, assess_job: JobId) -> NewJob:
-    return _job(JobKind.EXTRACT, document_id, f"extract:{assess_job}", parent=assess_job)
+def extract_after(document_id: DocumentId, assess_job: JobId, priority: int = PRIORITY_UPLOAD) -> NewJob:
+    return _job(JobKind.EXTRACT, document_id, f"extract:{assess_job}", parent=assess_job, priority=priority)
+
+
+def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[str, Any],
+                      data_policy: DataPolicy, requested_by: dict[str, Any] | None = None) -> NewJob:
+    """A reprocess of the whole document from `extract` (3.12); the request fields are the merge key and the
+    requester's policy (`data_policy`) applies to the whole reprocess."""
+    return _job(JobKind.EXTRACT, document_id, f"extract:{document_id}:reprocess:{event_id}",
+                priority=PRIORITY_REPROCESS, payload={"reprocess": dict(request),
+                                                      "data_policy": data_policy.to_contract(),
+                                                      **({"requested_by": requested_by} if requested_by else {})})
 
 
 def publish_after(document_id: DocumentId, extract_job: JobId, generation: Generation,
-                  payload: Mapping[str, Any]) -> NewJob:
+                  payload: Mapping[str, Any], priority: int = PRIORITY_UPLOAD) -> NewJob:
     return _job(JobKind.PUBLISH, document_id, f"publish:{extract_job}", parent=extract_job, generation=generation,
-                payload=payload)
+                payload=payload, priority=priority)
 
 
 def delete_document(document_id: DocumentId) -> NewJob:
     return _job(JobKind.DELETE_DOCUMENT, document_id, f"delete_document:{document_id}", priority=PRIORITY_DELETE)
+
+
+def reprocess_status(jobs: list[JobRecord], approval: ApprovalState) -> ReprocessStatus | None:
+    """The latest reprocess of a document from its jobs (3.12): its `extract` job and the `publish` job that
+    follows it. `approval`: the document's approval state — a queued publish of a `pending` document waits for
+    the decision. A reprocess cancelled by a rejection is `rejected` by the reason recorded on its job
+    (`REJECTED`). None when never reprocessed."""
+    approval_waiting = approval == ApprovalState.PENDING
+    extracts = [record for record in jobs if record.job.job_kind == JobKind.EXTRACT
+                and record.payload.get("reprocess") is not None]
+    if not extracts:
+        return None
+    extract = extracts[-1]
+    publishes = [record for record in jobs if record.job.job_kind == JobKind.PUBLISH
+                 and record.job.parent_job_id == extract.job_id]
+    current = publishes[-1] if publishes else extract
+    status = current.job.status
+    if status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT):
+        state = "approval_required" if publishes and approval_waiting else "publishing" if publishes else "waiting"
+    elif status == JobStatus.LEASED:
+        state = "publishing" if publishes else "running"
+    elif status == JobStatus.SUCCEEDED:
+        if publishes:
+            state = "completed"
+        elif (extract.result or {}).get("held_for_review"):
+            state = "held_for_review"
+        else:
+            state = "publishing"  # the publish job is being enqueued with the extract's completion
+    else:
+        state = {JobStatus.PAUSED: "paused", JobStatus.FAILED: "failed", JobStatus.CANCELLED: "cancelled"}[status]
+        if status == JobStatus.CANCELLED and (current.result or {}).get("cancel_reason") == REJECTED:
+            state = "rejected"  # recorded when the job was cancelled by the rejection, never inferred later
+    return ReprocessStatus(state=state, job_id=current.job_id, updated_at=current.job.updated_at)

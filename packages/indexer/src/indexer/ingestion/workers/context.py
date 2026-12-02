@@ -19,11 +19,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from indexer.contract.common import DocumentId
+from indexer.contract.common import DataPolicy, DocumentId
+from indexer.contract.documents import Document
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobStatus
 from indexer.ingestion.failures import JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
+from indexer.model_gateway.policy import combined_policy
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobFence, JobRecord, NewJob
@@ -50,6 +52,22 @@ class JobContext:
         if record is None or record.deleted_at is not None:
             raise JobStopped(JobStatus.CANCELLED)
         return record
+
+    @property
+    def request_policy(self) -> DataPolicy | None:
+        """The requester's policy a reprocess carries (`payload.data_policy`, 3.12); None for the first pass."""
+        found = self.payload.get("data_policy")
+        return DataPolicy.model_validate(found) if found else None
+
+    def processing_document(self, record: DocumentRecord) -> Document:
+        """The document as the job's model calls see it: its own policy combined with the requester's policy a
+        reprocess carries (1.7: the more restrictive wins), so no extract, assessment or embedding call of a
+        reprocess goes out where its requester denied external transfer."""
+        requested = self.request_policy
+        if requested is None:
+            return record.document
+        return record.document.model_copy(update={
+            "data_policy": combined_policy(record.document.data_policy, requested)})
 
     def checkpoint(self, *, approval_gate: bool = True) -> DocumentRecord:
         stores = self.runtime.stores

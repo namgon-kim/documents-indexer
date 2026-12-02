@@ -1,111 +1,212 @@
+// Client of the DocumentIndexer API (contract 10). Types follow the contract responses; the request context
+// (10.1) is never built here: a trusted front proxy (or, in development, INDEXER_DEV_ACTOR) supplies it.
+
 export type Session = { csrf: string } | { token: string };
 
-export interface EmbeddingProfile {
-  profile_id: string;
-  name: string;
-  base_url: string;
-  document_model: string;
-  query_model: string;
-  dimensions: number;
-  max_input_bytes: number;
-  batch_size: number;
-  enabled: boolean;
-  default: boolean;
-  api_key_configured: boolean;
-  has_index: boolean;
+export type Phase = "uploaded" | "inspecting" | "assessing_security" | "extracting" | "held_for_review"
+  | "basic_published" | "refining" | "completed" | "failed" | "deleting" | "deleted";
+export type ApprovalState = "not_evaluated" | "not_required" | "pending" | "approved" | "rejected";
+export type AssessmentState = "pending" | "running" | "succeeded" | "failed";
+
+export interface RequesterView {
+  actor: { user_id: string; role: string };
+  permissions: string[];
+  collection_ids: string[] | null;
+  development: boolean;
 }
 
-export interface Settings {
-  extraction_mode: "parser" | "native_text" | "native_visual";
-  ocr_policy: "automatic" | "force";
-  dpi: number | null;
-  target_chars: number;
-  overlap_chars: number;
-}
+export type ReprocessState = "waiting" | "running" | "publishing" | "approval_required" | "held_for_review" | "paused"
+  | "completed" | "failed" | "cancelled" | "rejected";
+// The latest reprocess of a document, apart from the searchable state of its active generation.
+export interface ReprocessStatus { state: ReprocessState; job_id: string; updated_at: string }
 
-export interface Options {
-  current_parser?: {provider: string; name: string};
-  ingestion_enabled?: boolean;
-  pdf_max_pages?: number | null;
-  formats: string[];
-  parser_formats?: string[];
-  native_visual_supported?: boolean;
-  max_upload_bytes: number;
-  rerank_available?: boolean;
-  external_processing?: boolean;
-  search_methods?: ("hybrid" | "dense" | "bm25")[];
-  profiles: { profile_id: string; name: string }[];
-  defaults: Settings;
-  chunk_profile_defaults: Record<string, {target_chars: number; overlap_chars: number}>;
-  limits: { target_chars: [number, number]; overlap_chars: [number, number]; overlap_ratio: number };
-  force_ocr_formats: string[];
-  supports_dpi?: boolean;
-}
-
-type Status = "queued" | "processing" | "completed" | "partial" | "failed";
-
-export interface Coverage {
-  total_pages: number | null;
-  searchable_pages: number[];
-  missing_pages: number[];
-  unavailable_pages?: number[];
-  missing_elements?: { element_id: string; page: number; code: string }[];
-  unknown_scope: boolean;
-  incomplete: boolean;
-}
-
-export interface Job {
-  job_id: string;
+export interface DocumentStatusView {
   document_id: string;
-  status: Status;
-  stage: string | null;
-  attempts?: { activity: string; ocr?: string; source_pages?: number[] }[];
-  progress?: { unit: string; completed: number; total: number | null } | null;
-  coverage?: Coverage;
-  active_result?: Active | null;
-  effective_settings: Settings;
-  error?: { code: string; message: string };
+  file_name: string;
+  phase: Phase;
+  refinement_progress: number | null;
+  searchable: boolean;
+  paused: boolean;
+  failure: { reason: string; user_action: string } | null;
+  assessment_state?: AssessmentState | null;
+  approval_state?: ApprovalState | null;
+  warnings: string[];
+  updated_at: string;
+  reprocess?: ReprocessStatus | null;
+}
+
+export interface DocumentAttributes {
+  collection_id: string;
+  tags: string[];
+  access_tags: string[];
+  format: string;
+  size_bytes: number;
+  created_at: string;
+  title: string | null;
+}
+
+export interface DocumentListItem { status: DocumentStatusView; document?: DocumentAttributes }
+
+export interface Continuation { has_more: boolean; next_cursor: string | null }
+export interface Page<T> { items: T[]; continuation: Continuation; total_count: number | null }
+
+export interface Actor { actor_type: "user" | "system"; user_id?: string | null; role?: string | null }
+
+export interface SecurityFinding {
+  category: string;
+  reason: string;
+  source_locations: { source_unit_id: string; page_number?: number | null; sheet_name?: string | null; slide_number?: number | null }[];
+  confidence: number | null;
+}
+
+export interface SecurityAssessment {
+  assessment_id: string;
+  trigger: string;
+  execution_status: "succeeded" | "failed";
+  classification: "general" | "sensitive" | "undetermined" | null;
+  findings: SecurityFinding[];
+  criteria: { base_version: string; additional_instructions_version: string | null };
+  error?: { message: string } | null;
+  assessed_at: string;
+}
+
+export interface DocumentSecurityState {
+  classification: "general" | "sensitive" | "undetermined" | null;
+  assessment_state: AssessmentState;
+  latest_assessment_id: string | null;
+  approval_state: ApprovalState;
+  approval_basis_assessment_ids: string[];
+  state_version: number;
   updated_at: string;
 }
 
-export interface Active {
-  job_id: string;
-  status: "completed" | "partial";
-  coverage: Coverage;
-  collection_name: string;
+export interface SecurityDecision {
+  decision_id: string;
+  decision: "approved" | "rejected";
+  reason: string;
+  decided_by: Actor;
+  decided_at: string;
 }
 
-export interface DocumentItem {
+export interface SecurityReviewItem {
   document_id: string;
-  filename: string;
-  source_format: string;
-  source_version: number;
-  latest_job: Job;
-  active_result: Active | null;
+  title: string | null;
+  file_name: string;
+  owner: Actor | null;
+  security: DocumentSecurityState;
+  latest_assessment: SecurityAssessment | null;
 }
 
-export interface Hit {
-  unit_id: string;
-  document_id: string;
-  job_id: string;
-  filename: string;
-  search_text: string;
-  context_before?: string;
-  context_after?: string;
-  source_refs: { page?: number; kind: string; role?: "evidence" | "context"; table_rows?: [number, number]; status?: string; cells?: string[]; sheet?: string; cell?: string; start?: string; end?: string; slide?: number; section?: string | number; block?: number; paragraph?: number }[];
-  evidence_urls: string[];
-  context_urls?: string[];
-  table_segments?: {row: number; column: number; address?: string; label?: string; label_relations?: {text: string; row?: number; column?: number; address?: string; status: string}[]}[];
-  related_images?: VisualItem[];
-  source_url: string;
-  quality: string;
-  heading_path_origin?: string;
+export interface SecurityAssessmentSettings {
+  base_instructions_version: string;
+  additional_instructions: string | null;
+  additional_instructions_version: string | null;
+  updated_by: Actor | null;
+  updated_at: string | null;
 }
 
-export interface VisualItem {url: string; element_id: string; type?: string; origin?: string; status?: string; format?: string; analysis_status?: string; policy?: string | null; has_analysis?: boolean; is_preview?: boolean}
+export interface ModelProvider {
+  provider_id: string;
+  provider_kind: string;
+  display_name: string;
+  base_url: string;
+  credential_ref: string | null;
+  data_location: "external" | "local";
+  enabled: boolean;
+  connection_version: number;
+  updated_at: string;
+}
+
+export interface ModelAvailability { state: "ready" | "disabled" | "misconfigured"; checked_at: string | null; error?: { message: string } | null }
+
+export interface RegisteredModel {
+  model_id: string;
+  model_version: number;
+  provider_id: string;
+  model_type: string;
+  provider_model_name: string;
+  display_name: string;
+  settings: Record<string, string | number | boolean>;
+  capabilities: string[];
+  enabled: boolean;
+  availability: ModelAvailability;
+}
+
+export interface TaskModelDefault { task_type: string; model_id: string; fallback_model_ids: string[]; updated_at?: string }
+export interface Validation { ok: boolean; error: { message: string } | null }
+export interface ModelOption { model_id: string; display_name: string; model_type: string; capabilities: string[] }
+export interface ModelOptions { models: ModelOption[]; default_model_id: string | null }
+
+export type RunStatus = "queued" | "running" | "answering" | "completed" | "cancelled" | "failed";
+export interface RunView { run_id: string; status: RunStatus; stop_reason: string | null; started_at: string; finished_at: string | null }
+
+export interface SourceLocation {
+  document_id: string; source_unit_id: string; unit_kind: string; page_number?: number | null; printed_page_label?: string | null;
+  sheet_name?: string | null; a1_range?: string | null; slide_number?: number | null;
+}
+export interface ElementRange { kind: string; [field: string]: unknown }
+export interface ElementRef { document_id: string; generation: number; element_id: string; element_type: string; range?: ElementRange | null }
+// A checked range (contract 1.5): an element reference or a source range of a document.
+export type CheckedRange = ElementRef | { document_id: string; source_unit_ids?: string[] | null; region_ids?: string[] | null;
+  source_locations?: SourceLocation[] | null };
+export interface TypedValue { raw: string | null; value: string | number | boolean | null; value_type: string; unit?: string | null;
+  formula?: string | null; display_format?: string | null; normalized_text?: string | null }
+
+export interface EvidenceRef {
+  kind: "element" | "query_result" | "calculation" | "check_result";
+  document_ids: string[];
+  excerpt?: string | null;
+  element_ref?: ElementRef | null;
+  inputs?: EvidenceRef[] | null;
+  values?: TypedValue[] | null;
+  source_locations: SourceLocation[];
+  quality_status: string;
+}
+
+export interface Citation {
+  citation_id: string;
+  number: number;
+  evidence_ref: EvidenceRef;
+  display: { document_title: string | null; location_label: string };
+}
+
+export type CoverageGapReason = "unprocessed" | "deferred" | "failed" | "degraded_property" | "not_classified" | "not_published"
+  | "attachment_pending" | "index_pending" | "method_incomplete" | "method_failed" | "capability_missing" | "limit_exhausted"
+  | "ambiguous_scope" | "unknown";
+export interface Completeness { state: "complete" | "partial" | "unknown"; reasons: CoverageGapReason[]; unconfirmed_ranges?: CheckedRange[] | null }
+export interface RequirementCoverage { scope: Completeness; source_processing: Completeness; execution: Completeness }
+export interface CoverageReport {
+  requirement_id: string;
+  coverage: RequirementCoverage;
+  checked_ranges: CheckedRange[];
+  unconfirmed: { range: CheckedRange; reason: CoverageGapReason }[];
+  checks: { check_type: string; state: string; terms: string[] }[];
+  not_found_in_checked_range: boolean;
+}
+
+export interface Claim {
+  claim_id: string; text: string; goal_id: string; citation_numbers: number[]; support: string;
+  derived_from?: { run_id: string; tool_call_id: string } | null;
+}
+
+export interface Answer {
+  run_id: string;
+  answer_status: "answered" | "partial" | "not_found" | "ambiguous" | "conflicting" | "out_of_scope" | "indeterminate";
+  body: string;
+  citations: Citation[];
+  claims: Claim[];
+  steps?: { goal_id: string; claim_ids: string[] }[] | null;
+  goals: { goal_id: string; statement: string; verdict: string; missing: string[] }[];
+  coverage: CoverageReport[];
+  clarifications: { goal_id: string; question: string; candidates: { label: string }[] }[];
+  stop_reason: string;
+  completed_at?: string;
+}
+
+export interface RunResult { run: RunView; answer: Answer | null }
 
 export class ApiError extends Error {
-  constructor(message: string, public status: number, public code?: string, public documentId?: string) {
+  constructor(message: string, public status: number, public code?: string) {
     super(message);
   }
 }
@@ -115,85 +216,225 @@ export const appBase = new URL(".", document.baseURI).pathname;
 export function appUrl(path: string) {
   return path.startsWith("/") ? appBase + path.slice(1) : path;
 }
-// Page name relative to the app root: "", "chat", "search", "settings" or "embed".
+// Page name relative to the app root: "", "chat", "reviews", "settings" or "embed".
 export const route = (location.pathname.startsWith(appBase) ? location.pathname.slice(appBase.length)
   : location.pathname.replace(/^\/+/, "")).replace(/\/+$/, "");
 
-function headers(session?: Session) {
+function authHeaders(session?: Session): Record<string, string> {
   if (!session) return {};
-  return "token" in session
-    ? { Authorization: "Bearer " + session.token }
-    : { "X-CSRF-Token": session.csrf };
+  return "token" in session ? { Authorization: "Bearer " + session.token } : { "X-CSRF-Token": session.csrf };
 }
 
-export async function imageBlob(path: string, session: Session): Promise<Blob> {
-  if (!path.startsWith('/v1/ingest/')) throw new Error('이미지 주소를 확인할 수 없습니다.');
-  const response = await fetch(appUrl(path) + (path.includes('?') ? '&' : '?') + 'preview=true',
-    {credentials: 'token' in session ? 'omit' : 'same-origin', headers: headers(session) as HeadersInit});
-  if (!response.ok) throw new Error('이미지를 불러오지 못했습니다.');
-  return response.blob();
+async function failure(response: Response, fallback: string): Promise<ApiError> {
+  const payload = await response.json().catch(() => undefined);
+  return new ApiError(payload?.error?.message || fallback, response.status, payload?.error?.code);
 }
 
-export async function api<T>(path: string, session?: Session, body?: unknown, key?: string): Promise<T> {
+export async function request<T>(method: string, path: string, session?: Session, body?: unknown): Promise<T> {
   const response = await fetch(appUrl(path), {
-    method: body === undefined ? "GET" : "POST",
+    method,
     credentials: session && "token" in session ? "omit" : "same-origin",
-    headers: { ...headers(session), ...(body !== undefined ? { "Content-Type": "application/json" } : {}),
-      ...(key ? { "Idempotency-Key": key } : {}) } as HeadersInit,
+    headers: { ...authHeaders(session), ...(body !== undefined ? { "Content-Type": "application/json" } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const payload = await response.json();
-  if (!response.ok) {
-    throw new ApiError(payload.error?.message || "요청을 처리할 수 없습니다.", response.status);
-  }
-  return payload as T;
+  if (!response.ok) throw await failure(response, "요청을 처리할 수 없습니다.");
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
 }
 
-export async function remove(path: string, session: Session): Promise<void> {
-  const response = await fetch(appUrl(path), { method: "DELETE", credentials: "token" in session ? "omit" : "same-origin", headers: headers(session) as HeadersInit });
-  const payload = await response.json();
-  if (!response.ok) throw new ApiError(payload.error?.message || "삭제하지 못했습니다.", response.status);
+export const get = <T>(path: string, session?: Session) => request<T>("GET", path, session);
+export const post = <T>(path: string, session: Session | undefined, body: unknown = {}) => request<T>("POST", path, session, body);
+export const put = <T>(path: string, session: Session, body: unknown) => request<T>("PUT", path, session, body);
+export const remove = <T>(path: string, session: Session) => request<T>("DELETE", path, session);
+
+export interface UploadOptions {
+  collectionId: string;
+  tags: string[];
+  modelSelection: Record<string, string[]>;
+  denyExternalTransfer: boolean;
+  allowDuplicate?: boolean;
 }
 
-export async function put<T>(path: string, session: Session, body: unknown): Promise<T> {
-  const requestHeaders = new Headers();
-  for (const [key, value] of Object.entries(headers(session))) if (value) requestHeaders.set(key, value);
-  requestHeaders.set("Content-Type", "application/json");
-  const response = await fetch(appUrl(path), { method: "PUT", credentials: "token" in session ? "omit" : "same-origin",
-    headers: requestHeaders, body: JSON.stringify(body) });
-  const payload = await response.json();
-  if (!response.ok) throw new ApiError(payload.error?.message || "설정을 저장하지 못했습니다.", response.status);
-  return payload as T;
-}
-
-export function uploadIngestion(file: File, settings: Settings, profile: string, session: Session,
-                                embeddingProfile: string,
-                                progress: (value: number | null) => void, allowDuplicate = false): Promise<{document_id: string; job_id: string}> {
+export function upload(file: File, options: UploadOptions, session: Session,
+                       progress: (value: number | null) => void): Promise<{ document_id: string; processing: DocumentStatusView }> {
   return new Promise((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open("POST", appUrl("/v1/ingest"));
-    request.responseType = "json";
-    for (const [name, value] of Object.entries(headers(session))) if (value) request.setRequestHeader(name, value);
-    request.upload.onprogress = event => progress(event.lengthComputable ? event.loaded / event.total : null);
-    request.onload = () => request.status === 200 ? resolve(request.response)
-      : reject(new ApiError(request.response?.error?.message || "업로드가 완료되지 않았습니다.", request.status, request.response?.error?.code, request.response?.document_id));
-    request.onerror = () => reject(new ApiError("연결이 끊겼습니다. 문서 목록을 확인한 후 다시 시도해 주세요.", 0));
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", appUrl("/v1/ingest"));
+    xhr.responseType = "json";
+    for (const [name, value] of Object.entries(authHeaders(session))) xhr.setRequestHeader(name, value);
+    xhr.upload.onprogress = event => progress(event.lengthComputable ? event.loaded / event.total : null);
+    xhr.onload = () => xhr.status === 202 ? resolve(xhr.response)
+      : reject(new ApiError(xhr.response?.error?.message || "업로드가 완료되지 않았습니다.", xhr.status, xhr.response?.error?.code));
+    xhr.onerror = () => reject(new ApiError("연결이 끊겼습니다. 문서 목록을 확인한 뒤 다시 시도해 주세요.", 0));
     const form = new FormData();
-    form.set("file", file); form.set("settings", JSON.stringify(settings)); form.set("deferred", "true");
-    if (allowDuplicate) form.set("allow_duplicate", "true");
-    if (profile) form.set("profile", profile);
-    if (embeddingProfile) form.set("embedding_profile_id", embeddingProfile);
-    request.send(form);
+    form.set("file", file);
+    form.set("collection_id", options.collectionId);
+    if (options.tags.length) form.set("tags", JSON.stringify(options.tags));
+    if (Object.keys(options.modelSelection).length) form.set("model_selection", JSON.stringify(options.modelSelection));
+    if (options.denyExternalTransfer) form.set("document_policy", JSON.stringify({ external_transfer: "denied" }));
+    if (options.allowDuplicate) form.set("allow_duplicate", "true");
+    xhr.send(form);
   });
 }
 
 export async function download(path: string, session: Session, filename: string) {
-  const response = await fetch(appUrl(path), { headers: headers(session) as HeadersInit });
-  if (!response.ok) throw new ApiError("원본 파일을 내려받을 수 없습니다.", response.status);
+  const response = await fetch(appUrl(path), { headers: authHeaders(session), credentials: "same-origin" });
+  if (!response.ok) throw await failure(response, "원본 파일을 내려받을 수 없습니다.");
   const url = URL.createObjectURL(await response.blob());
   const link = document.createElement("a");
   link.href = url;
   link.download = filename;
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+export interface StreamEvent { id: number; event: string; data: unknown }
+// The caller's position in an event stream: advanced on every received event, so a reconnection after an
+// abnormal disconnect resumes after the last event actually handled.
+export interface StreamCursor { last: number }
+
+// Server-sent events over fetch (10.3): EventSource cannot send headers, so the stream is read directly and
+// `Last-Event-ID` is sent on reconnection. Events at or before `cursor.last` are dropped (no event is handled
+// twice); resolves when the server ends the stream.
+export async function streamEvents(path: string, session: Session, cursor: StreamCursor,
+                                   onEvent: (event: StreamEvent) => void, signal: AbortSignal): Promise<void> {
+  const response = await fetch(appUrl(path), {
+    headers: { ...authHeaders(session), ...(cursor.last ? { "Last-Event-ID": String(cursor.last) } : {}) },
+    credentials: "same-origin", signal,
+  });
+  if (!response.ok || !response.body) throw await failure(response, "진행 상황을 받을 수 없습니다.");
+  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) return;
+    buffer += value;
+    let end: number;
+    while ((end = buffer.indexOf("\n\n")) >= 0) {
+      const block = buffer.slice(0, end);
+      buffer = buffer.slice(end + 2);
+      const fields: Record<string, string> = {};
+      for (const line of block.split("\n")) {
+        if (!line || line.startsWith(":")) continue;
+        const colon = line.indexOf(": ");
+        if (colon > 0) fields[line.slice(0, colon)] = line.slice(colon + 2);
+      }
+      const id = Number(fields.id);
+      if (fields.event && Number.isFinite(id) && id > cursor.last) {
+        cursor.last = id;
+        onEvent({ id, event: fields.event, data: JSON.parse(fields.data || "null") });
+      }
+    }
+  }
+}
+
+// Every page of a paged list (`continuation.next_cursor`), in the order the server returns them.
+export async function allPages<T, R = Page<T>>(path: string, session: Session, pick: (value: R) => Page<T> = value => value as unknown as Page<T>) {
+  const items: T[] = [];
+  let cursor: string | null = null;
+  do {
+    const separator = path.includes("?") ? "&" : "?";
+    const page: Page<T> = pick(await get<R>(path + (cursor ? `${separator}cursor=${encodeURIComponent(cursor)}` : ""), session));
+    items.push(...page.items);
+    cursor = page.continuation.has_more ? page.continuation.next_cursor : null;
+  } while (cursor);
+  return items;
+}
+
+// Waits before the next reconnection: 1, 2, 4 … up to 30 seconds.
+export function backoff(attempt: number, signal?: AbortSignal) {
+  return new Promise<void>(resolve => {
+    const timer = setTimeout(resolve, Math.min(30000, 1000 * 2 ** Math.min(attempt, 5)));
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
+}
+
+// --- labels --------------------------------------------------------------------------------------------------
+
+export const PHASE_LABELS: Record<Phase, string> = {
+  uploaded: "업로드됨", inspecting: "검사 중", assessing_security: "보안 판별", extracting: "추출 중",
+  held_for_review: "품질 검토 대기", basic_published: "검색 가능", refining: "정밀 처리 중", completed: "완료",
+  failed: "실패", deleting: "삭제 중", deleted: "삭제됨",
+};
+
+export const APPROVAL_LABELS: Record<ApprovalState, string> = {
+  not_evaluated: "판별 전", not_required: "승인 불필요", pending: "승인 대기", approved: "승인됨", rejected: "거부됨",
+};
+
+export const WARNING_LABELS: Record<string, string> = {
+  parser_unavailable_text_and_tables_only:
+    "사용할 수 있는 문서 파서가 없어 텍스트 층의 글자와 표만 추출했습니다. 이미지·스캔 쪽은 처리되지 않았습니다(재처리로 다시 시도할 수 있습니다).",
+};
+
+export const USER_ACTION_LABELS: Record<string, string> = {
+  reupload_decrypted: "암호를 해제한 파일을 다시 올려 주세요.", convert_format: "지원 형식으로 변환해 다시 올려 주세요.",
+  wait_for_retry: "자동 재시도를 기다려 주세요.", review_and_publish: "품질 검토가 필요합니다.",
+  wait_for_security_approval: "보안 승인을 기다려 주세요.", resume: "재개할 수 있습니다.",
+  contact_operator: "운영자에게 문의해 주세요.", none: "",
+};
+
+export const ANSWER_STATUS_LABELS: Record<Answer["answer_status"], string> = {
+  answered: "답변", partial: "일부 답변", not_found: "찾지 못함", ambiguous: "확인 필요", conflicting: "근거 충돌",
+  out_of_scope: "범위 밖", indeterminate: "확인 불가",
+};
+
+export const RUN_STATUS_LABELS: Record<RunStatus, string> = {
+  queued: "대기 중", running: "확인 중", answering: "답변 작성 중", completed: "완료", cancelled: "중단됨", failed: "실패",
+};
+
+export const REPROCESS_LABELS: Record<ReprocessState, string> = {
+  waiting: "재처리 대기", running: "재처리 중", publishing: "재처리 반영 중", approval_required: "재처리 보안 승인 대기",
+  held_for_review: "재처리 품질 검토 대기", paused: "재처리 일시 중단", completed: "재처리 완료", failed: "재처리 실패",
+  cancelled: "재처리 취소됨", rejected: "재처리 보안 승인 거부",
+};
+// Reprocess states that are still moving (the event stream stays open); held_for_review waits for a person.
+export const REPROCESS_ACTIVE = new Set<ReprocessState>(["waiting", "running", "publishing", "approval_required", "paused"]);
+
+export const STOP_REASON_LABELS: Record<string, string> = {
+  goals_resolved: "확인할 목표를 모두 판단함", no_executable_action: "더 실행할 확인 방법이 없음", no_progress: "더 진전이 없어 멈춤",
+  cycle_detected: "같은 확인이 반복되어 멈춤", limit_exhausted: "실행 한도에 도달함", cancelled: "사용자가 중단함",
+  internal_error: "내부 오류",
+};
+
+export const COVERAGE_GAP_LABELS: Record<CoverageGapReason, string> = {
+  unprocessed: "처리되지 않은 부분", deferred: "처리가 미뤄진 부분", failed: "처리에 실패한 부분", degraded_property: "품질이 낮은 속성",
+  not_classified: "분류되지 않은 부분", not_published: "아직 검색에 반영되지 않음", attachment_pending: "첨부 처리 대기",
+  index_pending: "색인 반영 대기", method_incomplete: "확인 방법이 끝나지 않음", method_failed: "확인 방법이 실패함",
+  capability_missing: "필요한 처리 능력이 없음", limit_exhausted: "실행 한도에 도달함", ambiguous_scope: "범위가 모호함",
+  unknown: "알 수 없음",
+};
+
+export const COMPLETENESS_LABELS: Record<Completeness["state"], string> = { complete: "완전", partial: "일부", unknown: "알 수 없음" };
+
+export const CHECK_TYPE_LABELS: Record<string, string> = {
+  scope_resolution: "범위 확인", target_identification: "대상 식별", ranked_search: "검색", exact_match_scan: "정확 일치 확인",
+  entity_occurrence_scan: "개체 출현 확인", structured_query: "구조 질의", range_scan: "범위 훑기", content_read: "내용 읽기",
+  relation_lookup: "관계 조회", calculation: "계산", candidate_judgment: "후보 판단",
+};
+
+export function locationLabel(location: SourceLocation) {
+  if (location.page_number) return `${location.printed_page_label ?? location.page_number}쪽`;
+  if (location.sheet_name) return `${location.sheet_name} 시트${location.a1_range ? ` ${location.a1_range}` : ""}`;
+  if (location.slide_number) return `슬라이드 ${location.slide_number}`;
+  return location.unit_kind === "whole_file" ? "파일 전체" : "원본 단위";
+}
+
+export const UPLOAD_TASKS = ["layout_analysis", "ocr", "table_recognition", "chart_recognition", "diagram_recognition",
+  "formula_recognition", "form_recognition", "image_description", "embedding"] as const;
+export const QUESTION_TASKS = ["answer_generation", "agent_reasoning", "query_rewrite", "embedding", "reranking"] as const;
+// Task types that take several models in one request (1.10 ModelSelection): only embedding.
+export const MULTI_MODEL_TASKS = new Set<string>(["embedding"]);
+export const ALL_TASKS = ["agent_reasoning", "answer_generation", "query_rewrite", "security_assessment", "layout_analysis", "ocr",
+  "table_recognition", "chart_recognition", "diagram_recognition", "formula_recognition", "image_description", "form_recognition",
+  "semantic_relation_extraction", "table_structure_inference", "embedding", "reranking"] as const;
+export const TASK_LABELS: Record<string, string> = {
+  layout_analysis: "문서 파서", ocr: "OCR", embedding: "임베딩", answer_generation: "답변 모델", agent_reasoning: "추론 모델",
+  query_rewrite: "질의 재작성", reranking: "재순위", security_assessment: "보안 판별", table_recognition: "표 인식",
+  chart_recognition: "차트 인식", diagram_recognition: "도식 인식", formula_recognition: "수식 인식",
+  image_description: "이미지 설명", form_recognition: "서식 인식", semantic_relation_extraction: "의미 관계 추출",
+  table_structure_inference: "표 구조 추론",
+};
+
+export function formatBytes(value: number) {
+  return value < 1024 ? `${value} B` : value < 1048576 ? `${(value / 1024).toFixed(1)} KB` : `${(value / 1048576).toFixed(1)} MB`;
 }

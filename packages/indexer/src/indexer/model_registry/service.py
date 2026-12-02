@@ -7,6 +7,7 @@
 - Credentials are accepted write-only (`credential`); they are never returned, logged or put into errors.
 """
 import hashlib
+import re
 from collections.abc import Callable
 from datetime import datetime
 from typing import Protocol
@@ -87,9 +88,33 @@ def meets_task(model: RegisteredModel, task_type: TaskType) -> bool:
     return model.model_type in types and capabilities <= set(model.capabilities)
 
 
+_RECONCILE_ATTEMPTS = 5
+
+
+class _RegisteredMeanwhile(Exception):
+    """A first registration found the provider created by another one in the meantime (`put_provider`)."""
+
+
+CREDENTIAL_SUFFIX = 17  # `-` and 16 hex digits `SecretWriter.store` appends to make each reference unique
+_MAX_NAME = 128  # `NAME`
+
+
 def credential_name(provider_id: str) -> str:
+    """The base name of a provider's stored credentials, short enough for the unique suffix (`NAME` limit)."""
     name = f"provider-{provider_id}"
-    return name if NAME.fullmatch(name) else "provider-" + hashlib.sha256(provider_id.encode()).hexdigest()[:32]
+    if NAME.fullmatch(name) and len(name) + CREDENTIAL_SUFFIX <= _MAX_NAME:
+        return name
+    return "provider-" + hashlib.sha256(provider_id.encode()).hexdigest()[:32]
+
+
+_SYSTEM_CREDENTIAL = re.compile(r"file:provider-[A-Za-z0-9_.-]+-[0-9a-f]{16}")
+
+
+def system_credential(provider_id: str, credential_ref: str | None) -> bool:
+    """A credential this registry stored for the provider (`file:<credential_name>-<16 hex>`), the only kind it
+    may discard; a reference an operator set (a mounted or shared secret) is never removed by it."""
+    return bool(credential_ref) and re.fullmatch(
+        rf"file:{re.escape(credential_name(provider_id))}-[0-9a-f]{{16}}", credential_ref) is not None
 
 
 def _converted(error: StoreError) -> ModelError:
@@ -107,24 +132,76 @@ class ModelRegistryService:
 
     def put_provider(self, provider: ModelProvider, credential: str | None = None) -> ModelProvider:
         """Create or change a connection. `credential` is write-only; omitted keeps the current one (10.2).
-        `connection_version` and `updated_at` in the input are ignored (the store assigns them)."""
+        `connection_version` and `updated_at` in the input are ignored (the store assigns them).
+
+        A new credential is stored under its own new reference (`SecretWriter.store`), so the connection
+        version that refers to it is the only one that uses it; the reference is confirmed with that version in
+        the store, and only then the replaced credential is discarded — when this registry stored it for this
+        provider (`system_credential`); such a reference can never be set on another provider, so no other
+        provider loses it — and a call pinned to an older connection version fails `MODEL_UNAVAILABLE` rather
+        than running with another credential. The connection and
+        the state of its models (availability, settings hash, capabilities) are written in one transaction
+        (`_refresh_provider_models`): a failure leaves neither, and the new credential is discarded again."""
         if self.catalog.spec(provider.provider_kind) is None:
             raise model_error("INVALID_REQUEST", "provider_kind has no registered adapter")
-        current = self.store.get_provider(provider.provider_id)
-        reference = provider.credential_ref if current is None else current.credential_ref
+        written = None
         if credential is not None:
             if self.secret_writer is None:
                 raise model_error("INVALID_REQUEST", "credentials cannot be stored in this deployment")
-            reference = self.secret_writer.store(credential_name(provider.provider_id), credential)
-        stored = self.store.put_provider(provider.model_copy(update={"credential_ref": reference}))
-        self._refresh_provider_models(stored)
+            written = self.secret_writer.store(credential_name(provider.provider_id), credential)
+        try:
+            for attempt in range(2):
+                try:
+                    stored, replaced = self._change_provider(provider, written, last=attempt == 1)
+                    break
+                except _RegisteredMeanwhile:
+                    continue  # rolled back: the row another first registration created is locked and read now
+        except BaseException:
+            if written is not None:
+                self.secret_writer.discard(written)
+            raise
+        if replaced and replaced != written and system_credential(provider.provider_id, replaced):
+            self.secret_writer.discard(replaced)  # replaced and stored for this provider only: nobody may use it
         return stored
 
+    def _change_provider(self, provider: ModelProvider, written: str | None, *, last: bool
+                         ) -> tuple[ModelProvider, str | None]:
+        """One transaction of `put_provider`: the stored connection and the credential it replaced."""
+        with self.store.transaction():
+            # The current connection is read under its lock: a concurrent change (a replaced credential, another
+            # field) is never undone by values read before it.
+            current = self.store.lock_provider(provider.provider_id, exclusive=True)
+            kept = provider.credential_ref if current is None else current.credential_ref
+            if current is None and kept and _SYSTEM_CREDENTIAL.fullmatch(kept):
+                # A credential this registry stored belongs to the one provider it was stored for: nobody else
+                # may refer to it, so discarding it after a replacement can never take it from another provider.
+                raise model_error("INVALID_REQUEST", "credential_ref names a credential stored for another provider")
+            stored = self.store.put_provider(provider.model_copy(update={"credential_ref": written or kept}))
+            if current is None and stored.connection_version != 1 and not last:
+                # A concurrent first registration of the same id created the row (nothing was locked yet): this
+                # change was made on values read without it. Roll back and do it again on the locked row.
+                raise _RegisteredMeanwhile()
+            # A new connection (address, kind, credential, data location: a new `connection_version`) is not the
+            # one that was validated.
+            reconnected = current is None or stored.connection_version != current.connection_version
+            self._refresh_provider_models(stored, reconnected=reconnected)
+            replaced = current.credential_ref if current is not None and written is not None else None
+        return stored, replaced
+
     def set_provider_enabled(self, provider_id: ProviderId, enabled: bool) -> ModelProvider:
-        current = self._provider(provider_id)
-        stored = self.store.put_provider(current.model_copy(update={"enabled": enabled}))
-        self._refresh_provider_models(stored)
+        with self.store.transaction():
+            current = self.store.lock_provider(provider_id, exclusive=True)
+            if current is None:
+                raise model_error("PROVIDER_NOT_FOUND", "provider is not registered")
+            stored = self.store.put_provider(current.model_copy(update={"enabled": enabled}))
+            self._refresh_provider_models(stored)
         return stored
+
+    def providers(self) -> list[ModelProvider]:
+        return self.store.list_providers()
+
+    def provider(self, provider_id: ProviderId) -> ModelProvider:
+        return self._provider(provider_id)
 
     def _provider(self, provider_id: ProviderId) -> ModelProvider:
         provider = self.store.get_provider(provider_id)
@@ -135,14 +212,48 @@ class ModelRegistryService:
     def _provider_models(self, provider_id: ProviderId) -> list[RegisteredModel]:
         return [model for model in self.store.list_models() if model.provider_id == provider_id]
 
-    def _refresh_provider_models(self, provider: ModelProvider) -> None:
-        """Availability after a connection change. Only `availability` is written, compare-and-swap on the
-        model and connection read here (`record_validation`), so a model changed meanwhile is never re-saved
-        from this stale read (R12-1); a model's own settings failure is kept unless it is now disabled."""
-        for model in self._provider_models(provider.provider_id):
-            refreshed = self._availability_after_change(model, model, provider)
-            if refreshed != model.availability:
-                self.store.record_validation(model, provider, refreshed, connection_scoped=True)
+    def _refresh_provider_models(self, provider: ModelProvider, *, reconnected: bool = False) -> None:
+        """The models' state after a connection change, inside the caller's transaction (`put_provider`).
+        Only the validation fields are written, compare-and-swap on the model read (`record_validation`); a
+        model changed meanwhile is read again and reconciled until its stored hash is the one it runs with
+        now, or the whole change fails and is rolled back (no connection without its models' state).
+
+        `reconnected`: every earlier validation result of the provider's models is void, a stored failure
+        included — they take the state the connection's structure gives (`ready` and not yet checked, or
+        disabled/misconfigured by the current values), and their capabilities are the adapter's declaration again
+        until a validation narrows them — what was confirmed on an earlier connection (another kind, address or
+        credential, which may be another account) is not assumed of this one. The model is stored as it runs on
+        the new connection: its `settings_hash` becomes a new model version when it changed (earlier versions
+        keep theirs)."""
+        spec = self.catalog.spec(provider.provider_kind)
+        for read in self._provider_models(provider.provider_id):
+            for _ in range(_RECONCILE_ATTEMPTS):
+                model = self.store.get_model(read.model_id)
+                if model is None:
+                    break
+                hashed = settings_hash(provider, model.provider_model_name, dict(model.settings))
+                running = model.model_copy(update={"settings_hash": hashed})
+                if reconnected:  # results of the old connection are no input of the new state (structure is)
+                    running = running.model_copy(update={"availability": availability("ready")})
+                refreshed = self._availability_after_change(None if reconnected else model, running, provider)
+                capabilities = None
+                if reconnected and spec is not None and model.model_type in spec.model_types:
+                    capabilities = [ModelCapability(item) for item in sorted(spec.capabilities[model.model_type])]
+                if capabilities is not None and set(capabilities) == set(model.capabilities):
+                    capabilities = None  # already the declaration: no new model version for the same set
+                if refreshed == model.availability and hashed == model.settings_hash and capabilities is None:
+                    break
+                stored = self.store.record_validation(model, provider, refreshed, capabilities,
+                                                      connection_scoped=not reconnected, settings_hash=hashed)
+                if stored is not None:
+                    break
+                latest = self.store.get_model(model.model_id)
+                if latest is None or (latest.model_version, latest.enabled) == (model.model_version, model.enabled):
+                    break  # deleted, or kept on purpose (a model's own failure on an unchanged connection)
+                # changed meanwhile (a validation or an edit): read it again and reconcile
+            else:
+                raise model_error("MODEL_IN_USE", "a model of the connection kept changing; try again",
+                                  model_id=read.model_id, reason="reconcile_conflict")
 
     def delete_provider(self, provider_id: ProviderId) -> None:
         self._provider(provider_id)
@@ -168,15 +279,30 @@ class ModelRegistryService:
         effective = effective_availability(model, provider, self.catalog.spec(provider.provider_kind))
         if effective.state != "ready":
             return availability(effective.state)
+        # A validation result holds for the conditions it checked: the same hash (kind, address, model name,
+        # settings), model type and provider. A connection change voids it as well (`_refresh_provider_models`,
+        # in the same transaction as the new connection version).
         if current is not None and current.availability.state != "disabled" and \
-                current.settings_hash == model.settings_hash:
+                current.settings_hash == model.settings_hash and current.model_type == model.model_type and \
+                current.provider_id == model.provider_id:
             return current.availability
         return availability("ready")
 
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         """Create or change a model. `model_version`, `settings_hash` and `availability` in the input are
-        recomputed. Empty `capabilities` means the adapter's declaration for the model type."""
-        provider = self._provider(model.provider_id)
+        recomputed. Empty `capabilities` means the adapter's declaration for a new model or new execution
+        conditions; with unchanged conditions the validated capabilities are kept (at most narrowed).
+
+        The provider is read under a shared lock held until the model is stored (lock order: provider, then
+        model), so the hash is computed on the connection version the model is stored with: a connection change
+        waits for this write or this write waits for it, and then `_refresh_provider_models` sees the model."""
+        with self.store.transaction():
+            provider = self.store.lock_provider(model.provider_id, exclusive=False)
+            if provider is None:
+                raise model_error("PROVIDER_NOT_FOUND", "provider is not registered")
+            return self._put_model(model, provider)
+
+    def _put_model(self, model: RegisteredModel, provider: ModelProvider) -> RegisteredModel:
         spec = self._spec(provider)
         if model.model_type not in spec.model_types:
             raise model_error("MODEL_TYPE_MISMATCH", "the provider's adapter does not serve this model type")
@@ -184,13 +310,21 @@ class ModelRegistryService:
         if problem:
             raise model_error("INVALID_REQUEST", problem[0], keys=",".join(problem[1]))
         declared = spec.capabilities[model.model_type]
-        capabilities = list(model.capabilities) or sorted(declared)
-        if not set(capabilities) <= declared:
+        requested = list(model.capabilities)
+        if not set(requested) <= declared:
             raise model_error("INVALID_REQUEST", "capabilities exceed the adapter's declaration")
+        hashed = settings_hash(provider, model.provider_model_name, dict(model.settings))
+        current = self.store.lock_model(model.model_id)  # read under the lock it is written under
+        if current is not None and current.settings_hash == hashed and current.model_type == model.model_type \
+                and current.provider_id == model.provider_id:
+            # Same execution conditions: the capabilities a validation confirmed stay; a change of the name or
+            # of the enabled flag never restores one it removed (it may only narrow them).
+            kept = set(current.capabilities)
+            capabilities = [item for item in requested if item in kept] if requested else sorted(kept)
+        else:
+            capabilities = requested or sorted(declared)  # new conditions: checked again by the next validation
         candidate = model.model_copy(update={
-            "capabilities": [ModelCapability(item) for item in capabilities],
-            "settings_hash": settings_hash(provider, model.provider_model_name, dict(model.settings))})
-        current = self.store.get_model(model.model_id)
+            "capabilities": [ModelCapability(item) for item in capabilities], "settings_hash": hashed})
         candidate = candidate.model_copy(
             update={"availability": self._availability_after_change(current, candidate, provider)})
         try:
@@ -199,11 +333,17 @@ class ModelRegistryService:
             raise _converted(error) from None
 
     def set_model_enabled(self, model_id: ModelId, enabled: bool) -> RegisteredModel:
-        current = self._model(model_id)
-        changed = current.model_copy(update={"enabled": enabled})
-        provider = self._provider(current.provider_id)
-        return self.store.put_model(changed.model_copy(
-            update={"availability": self._availability_after_change(current, changed, provider)}))
+        read = self._model(model_id)
+        with self.store.transaction():  # provider (shared), then the model: the registry's lock order
+            provider = self.store.lock_provider(read.provider_id, exclusive=False)
+            current = self.store.lock_model(model_id)  # read under the lock it is written under
+            if current is None:
+                raise model_error("MODEL_NOT_FOUND", "model is not registered")
+            if provider is None or current.provider_id != read.provider_id:
+                raise model_error("MODEL_IN_USE", "the model changed meanwhile; try again", model_id=model_id)
+            changed = current.model_copy(update={"enabled": enabled})
+            return self.store.put_model(changed.model_copy(
+                update={"availability": self._availability_after_change(current, changed, provider)}))
 
     def _model(self, model_id: ModelId) -> RegisteredModel:
         model = self.store.get_model(model_id)
@@ -312,6 +452,31 @@ class ModelRegistryService:
                                    updated_by=actor, updated_at=self.clock())
         try:
             return self.store.put_task_defaults(default, expected_updated_at)
+        except StoreError as error:
+            raise _converted(error) from None
+
+    def put_task_defaults(self, items: list[tuple[TaskType, ModelId, list[ModelId]]], actor: Actor
+                          ) -> list[TaskModelDefault]:
+        """Several task defaults at once: every item is checked first (`put_task_default`'s rules), then all are
+        written in one transaction (compare-and-set on each stored `updated_at`); a failure keeps none."""
+        if len({task_type for task_type, _, _ in items}) != len(items):
+            raise model_error("INVALID_REQUEST", "a task type appears twice")
+        current = {item.task_type: item for item in self.store.get_task_defaults()}
+        defaults = []
+        for task_type, model_id, fallback_model_ids in items:
+            ids = [model_id, *fallback_model_ids]
+            if len(set(ids)) != len(ids):
+                raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
+            for item in ids:
+                if not meets_task(self._model(item), task_type):
+                    raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
+                                      model_id=item, task_type=task_type.value)
+            found = current.get(task_type)
+            defaults.append((TaskModelDefault(task_type=task_type, model_id=model_id,
+                                              fallback_model_ids=fallback_model_ids, updated_by=actor,
+                                              updated_at=self.clock()), found.updated_at if found else None))
+        try:
+            return self.store.put_task_defaults_all(defaults)
         except StoreError as error:
             raise _converted(error) from None
 

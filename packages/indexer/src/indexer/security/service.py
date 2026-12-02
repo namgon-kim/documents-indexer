@@ -210,12 +210,14 @@ class SecurityService:
                  lease_ttl: timedelta = timedelta(minutes=5), wait: Callable[[float], None] = time.sleep,
                  poll_seconds: float = 0.5, max_polls: int = 60, cas_attempts: int = 5,
                  on_approved: Callable[[DocumentId, DocumentSecurityState], None] | None = None,
+                 on_rejected: Callable[[DocumentId, DocumentSecurityState], None] | None = None,
                  transaction: Callable[[], AbstractContextManager] = nullcontext):
         """`transaction` is the stores' transaction (`Database.transaction`): an approval and its `on_approved`
         resume signal are written in it together, so a crash between them leaves neither (I-02 재개 신호)."""
         self._security, self._documents, self._base, self._assessor = security, documents, base_instructions, assessor
         self._clock, self._ttl, self._wait, self._poll, self._max_polls = clock, lease_ttl, wait, poll_seconds, max_polls
         self._cas_attempts, self._on_approved, self._transaction = cas_attempts, on_approved, transaction
+        self._on_rejected = on_rejected
 
     # --- state and settings ------------------------------------------------------------------------------
 
@@ -241,6 +243,19 @@ class SecurityService:
         return self._security.put_settings(SecurityAssessmentSettings(
             base_instructions_version=self._base.version, additional_instructions=additional_instructions,
             additional_instructions_version=None, updated_by=updated_by, updated_at=self._clock()))
+
+    def changed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[AssessmentItem]:
+        """3.13 재처리: the items whose range and evidence kind were assessed before but not with this content
+        hash — content a reprocess changed in what was already assessed. Decided per item on the assessment
+        records (range, kind, hash), never by the completeness of a whole page or sheet; content in a range
+        never assessed (an image not read yet) is not among them and stays for the pre-provision check."""
+        targets = {(source_range_key(target.source_range), str(target.evidence_kind))
+                   for assessment in self._security.list_assessments(document_id)
+                   for target in assessment.target.items}
+        return [item for item in items
+                if (source_range_key(item.source_range), str(item.evidence_kind)) in targets
+                and not self._security.is_assessed(document_id, item.source_range, item.evidence_kind,
+                                                   item.content_hash)]
 
     def refresh_coverage(self, document_id: DocumentId, unit_ids: Sequence[str], items: Sequence[AssessmentItem],
                          unreadable_unit_ids: Iterable[str], fence: JobFence) -> DocumentSecurityState:
@@ -551,13 +566,42 @@ class SecurityService:
         same transaction as the decision."""
         self._reviewable(context, document_id, deleted_is_stale=True)
         with self._transaction():
+            # The stores' lock order (document row, processing row, security state, jobs): the processing row a
+            # resumed document moves (`on_approved`) is locked before the security state, as the publication
+            # commit locks them, so a decision and a publish never wait for each other in a cycle.
+            self._documents.lock_for_change(document_id)
+            # Judged again on the locked document: an access change (access tags, collection) made after the
+            # first check is either seen here or waits for this decision.
+            self._reviewable(context, document_id, deleted_is_stale=True)
             state = self._security.record_decision(SecurityDecision(
                 decision_id=SecurityDecisionId(new_uuid7()), document_id=document_id,
                 assessment_ids=list(assessment_ids), expected_state_version=expected_state_version,
                 decision=decision, reason=reason, decided_by=context.actor, decided_at=self._clock()))
             if decision == "approved" and self._on_approved is not None:
                 self._on_approved(document_id, state)
+            if decision == "rejected" and self._on_rejected is not None:
+                self._on_rejected(document_id, state)  # work held for this decision ends (e.g. a reprocess)
         return state
+
+    def review_snapshot(self, context: RequestContext, document_id: DocumentId
+                        ) -> tuple[DocumentSecurityState, list[SecurityAssessment], list[SecurityDecision]]:
+        """The approval review view of one moment (4.9 관리 경로): the state and the history read so that they
+        belong together. Every assessment or decision record changes `state_version` in the same transaction,
+        so the history is read between two reads of the state and taken only when the version did not move
+        and every approval basis id is in it; otherwise it is read again. A decision made from this view is
+        then made on exactly the assessments it shows (`SECURITY_DECISION_STALE` catches a later change)."""
+        self._reviewable(context, document_id, deleted_is_stale=False)
+        for _ in range(self._cas_attempts):
+            before = self._security.get_state(document_id)
+            assessments = self._security.list_assessments(document_id)
+            decisions = self._security.list_decisions(document_id)
+            after = self._security.get_state(document_id)
+            if before is None or after is None:
+                raise SecurityServiceError(not_found_error())
+            shown = {item.assessment_id for item in assessments}
+            if before.state_version == after.state_version and set(after.approval_basis_assessment_ids) <= shown:
+                return after, assessments, decisions
+        raise SecurityServiceError(make_error("DEPENDENCY_UNAVAILABLE", "보안 상태가 변경 중입니다. 다시 시도해 주세요."))
 
     def review_history(self, context: RequestContext, document_id: DocumentId
                        ) -> tuple[list[SecurityAssessment], list[SecurityDecision]]:

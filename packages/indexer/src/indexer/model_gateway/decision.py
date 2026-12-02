@@ -77,10 +77,10 @@ class Decision:
 
 @dataclass(frozen=True)
 class RegistryView:
-    """Reads the decision needs: current model, provider (optionally a connection version), adapter spec,
+    """Reads the decision needs: a current model with its current provider read together (`get_model_with_
+    provider`, one consistent read: never a model of one moment with the connection of another), adapter spec,
     task defaults and the breaker state."""
-    get_model: Callable[[ModelId], RegisteredModel | None]
-    get_provider: Callable[[str], ModelProvider | None]
+    get_model_with_provider: Callable[[ModelId], tuple[RegisteredModel | None, ModelProvider | None]]
     spec: Callable[[str], AdapterSpec | None]
     task_default: Callable[[TaskType], TaskModelDefault | None]
     breaker_open: Callable[[str], bool]
@@ -119,8 +119,7 @@ def _candidates(task_type: TaskType, request_selection: ModelSelection | None,
 
 def _explicit(task_type: TaskType, model_id: ModelId, selected_by: SelectedBy, phase: Phase,
               policy: DataPolicy, view: RegistryView) -> Decision:
-    model = view.get_model(model_id)
-    provider = view.get_provider(model.provider_id) if model else None
+    model, provider = view.get_model_with_provider(model_id)
     spec = view.spec(provider.provider_kind) if provider else None
     failed = check(task_type, model, provider, spec, policy, view.breaker_open)
     if failed:
@@ -147,8 +146,7 @@ def decide_all(task_type: TaskType, *, policy: DataPolicy, view: RegistryView, p
                           task_type=task_type.value, rule=4, causes="NO_TASK_DEFAULT")
     failures = []
     for model_id, selected_by in candidates:
-        model = view.get_model(model_id)
-        provider = view.get_provider(model.provider_id) if model else None
+        model, provider = view.get_model_with_provider(model_id)
         spec = view.spec(provider.provider_kind) if provider else None
         failed = check(task_type, model, provider, spec, policy, view.breaker_open)
         if failed is None:

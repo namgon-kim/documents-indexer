@@ -210,7 +210,8 @@ def test_1_10_throttling_backs_off_then_failures_open_the_breaker(world, caplog)
 
 
 def test_1_10_missing_credential_is_unavailable_without_value(world):
-    (world.secrets_dir / "provider-ext").unlink()
+    reference = world.service.provider("ext").credential_ref
+    (world.secrets_dir / reference.removeprefix("file:")).unlink()
     with pytest.raises(ModelError) as caught:
         world.gateway().invoke(call(), lambda llm: llm.complete({}, timeout=5))
     assert caught.value.code == "MODEL_UNAVAILABLE"

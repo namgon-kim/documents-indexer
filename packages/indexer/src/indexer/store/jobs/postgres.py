@@ -176,6 +176,13 @@ class PostgresJobStore:
             self._store(conn, fence.job_id, JobStatus.LEASED, renew(_lease(row), fence.fencing_token, ttl,
                                                                      self._clock()))
 
+    def update_waiting_payload(self, job_id: JobId, payload: Mapping[str, Any]) -> JobRecord | None:
+        with self._db.transaction() as conn:
+            row = self._db.one(conn, "UPDATE {jobs}.jobs SET payload = %s, updated_at = %s WHERE job_id = %s"
+                                     " AND status IN ('queued', 'retry_wait') RETURNING *",
+                               (Jsonb(dict(payload)), self._clock(), job_id))
+            return self._record(row) if row else None
+
     def save_progress(self, fence: JobFence, progress: Mapping[str, Any]) -> JobRecord:
         with self._db.transaction() as conn:
             self._held(conn, fence)
@@ -225,6 +232,16 @@ class PostgresJobStore:
                 WHERE job_id IN (SELECT job_id FROM tree) AND status = ANY(%s) AND NOT (job_kind = ANY(%s))""",
                                 (document_id, self._clock(), [status.value for status in UNFINISHED],
                                  [str(kind) for kind in keep]))
+
+    def cancel_jobs(self, job_ids: Collection[JobId], result: Mapping[str, Any] | None = None) -> int:
+        with self._db.transaction() as conn:
+            return self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'cancelled',
+                fencing_token = fencing_token + CASE WHEN status = 'leased' THEN 1 ELSE 0 END,
+                lease_owner = NULL, lease_expires_at = NULL, updated_at = %s,
+                result = COALESCE(%s::jsonb, result)
+                WHERE job_id = ANY(%s) AND status = ANY(%s)""",
+                                (self._clock(), jsonb(dict(result)) if result is not None else None, list(job_ids),
+                                 [status.value for status in UNFINISHED]))
 
     def reclaim_expired(self) -> int:
         with self._db.transaction() as conn:

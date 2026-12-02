@@ -13,6 +13,14 @@ DocumentPolicies = Callable[[Sequence[DocumentId]], Mapping[DocumentId, DataPoli
 UNKNOWN_DOCUMENT_VERSION = "unknown-document"
 
 
+def combined_policy(*policies: DataPolicy) -> DataPolicy:
+    """One policy of several (1.7: the more restrictive wins); one policy is returned as it is."""
+    if len(policies) == 1:
+        return policies[0]
+    return DataPolicy(external_transfer=combine_policies(*policies), policy_version=canonical_hash(
+        [[policy.external_transfer, policy.policy_version] for policy in policies]))
+
+
 def combine_input_policy(request_policy: DataPolicy, source_document_ids: Iterable[DocumentId],
                          document_policies: DocumentPolicies) -> DataPolicy:
     ids = sorted(set(source_document_ids))

@@ -21,4 +21,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-cal
 COPY --from=pipeline-build /app/.venv /app/.venv
 COPY apps/api/ apps/api/
 COPY --from=web-build /build/web/dist/ apps/web/dist/
+# Default entrypoint: the API. docker-compose.prod.yml runs the same image as `ingest-worker` and `run-worker`
+# (/app/.venv/bin/ingest-worker, /app/.venv/bin/run-worker).
 CMD ["/app/.venv/bin/uvicorn", "apps.api.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8000", "--proxy-headers", "--forwarded-allow-ips", "*"]

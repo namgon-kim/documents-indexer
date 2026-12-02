@@ -500,3 +500,31 @@ def test_exact_transition_does_not_accept_the_target_phase_as_done(world):
     with pytest.raises(StoreError) as error:
         documents.transition(document_id, "inspecting", expected={"uploaded"}, exact=True)
     assert error.value.code == "PHASE_MISMATCH"
+
+
+# --- progress events: the event lock is the last lock of a transaction ------------------------------------
+
+
+@pytest.mark.postgres
+def test_approval_waiting_for_the_processing_row_holds_no_event_lock(request):
+    w = postgres_world(request)
+    document_id = w.upload(docx_bytes("기밀 계약 조건")).document_id
+    w.run()
+    assert w.phase(document_id) == "assessing_security"
+    db = w.stores.db
+    with psycopg.connect(request.getfixturevalue("pg_dsn")) as worker:  # a worker transition holding the row
+        worker.execute(db.sql("SELECT 1 FROM {documents}.processing WHERE document_id = %s FOR UPDATE"),
+                       (document_id,))
+        thread = threading.Thread(target=lambda: approve(w, document_id))
+        thread.start()
+        thread.join(0.5)
+        assert thread.is_alive()  # the approval's resume waits for the processing row
+        # ... without holding the document's event lock, which the worker's own event takes next (no cycle)
+        free = worker.execute("SELECT pg_try_advisory_xact_lock(hashtextextended(%s, 0))",
+                              (f"document-events:{document_id}",)).fetchone()[0]
+        assert free
+        worker.rollback()
+    thread.join(10)
+    assert w.phase(document_id) == "extracting"
+    events = [event.event for event in w.stores.documents.list_events(document_id)]
+    assert events[-2:] == ["document.security", "document.phase"]  # in the order of the changes

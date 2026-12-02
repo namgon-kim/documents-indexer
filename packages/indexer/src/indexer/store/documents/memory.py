@@ -15,6 +15,7 @@ from indexer.contract.ingestion import (
 from indexer.contract.jobs import DocumentChangeEvent
 from indexer.contract.regions import SourceUnit
 from indexer.contract.values import Continuation, Page
+from indexer.store import document_events
 from indexer.store.base import (
     AccessPredicate,
     Clock,
@@ -174,6 +175,8 @@ class MemoryDocumentStore:
             if state is None:
                 return row.state
             self._db.table(PROCESSING)[document_id] = _Processing(state, row.version + 1)
+            document_events.append_memory(self._db, document_id, "document.phase",
+                                          document_events.phase_data(row.state, state), self._clock())
             return state
 
     def lock_for_change(self, document_id: DocumentId) -> None:
@@ -204,10 +207,22 @@ class MemoryDocumentStore:
             existing = next((item for item in events if item.event_id == event.event_id), None)
             if not same_or_conflict(existing, event, "change event"):
                 self._db.table(CHANGES)[event.document_id] = (*events, event)
+                processing = self._db.table(PROCESSING).get(event.document_id)
+                paused = processing is not None and processing.state.pause is not None
+                document_events.append_memory(self._db, event.document_id, "document.control",
+                                              document_events.control_data(event.action, event.accepted, paused),
+                                              self._clock())
 
     def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]:
         with self._db.transaction():
             return list(self._db.table(CHANGES).get(document_id, ()))
+
+    def append_event(self, document_id: DocumentId, event: str, data: dict[str, Any]) -> None:
+        with self._db.transaction():
+            document_events.append_memory(self._db, document_id, event, data, self._clock())
+
+    def list_events(self, document_id: DocumentId, after_event_id: int = 0) -> list[document_events.DocumentEvent]:
+        return document_events.list_memory(self._db, document_id, after_event_id)
 
     def lock_source_hash(self, sha256: str) -> None:
         """The memory database serializes every transaction already."""

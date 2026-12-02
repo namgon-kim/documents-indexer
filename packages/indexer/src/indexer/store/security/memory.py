@@ -12,6 +12,7 @@ from indexer.contract.ingestion import (
 )
 from indexer.contract.placeholders import EvidenceKind
 from indexer.contract.values import Page, SourceRange
+from indexer.store import document_events
 from indexer.store.base import AccessPredicate, Clock, MemoryDatabase, utc_now
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
@@ -72,6 +73,8 @@ class MemorySecurityStore:
             new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),
                                      self._clock())
             self._db.table(STATES)[document_id] = new_state
+            document_events.append_memory(self._db, document_id, "document.security",
+                                          document_events.security_data(state, new_state), self._clock())
             return new_state
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState:
@@ -83,6 +86,8 @@ class MemorySecurityStore:
                 return state
             self._db.table(DECISIONS)[decision.decision_id] = decision
             self._db.table(STATES)[decision.document_id] = new_state
+            document_events.append_memory(self._db, decision.document_id, "document.security",
+                                          document_events.security_data(state, new_state), self._clock())
             return new_state
 
     def widen_coverage(self, document_id: DocumentId, unconfirmed: Sequence[SourceRange], fence: JobFence

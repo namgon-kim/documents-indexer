@@ -97,6 +97,14 @@ class MemoryJobStore:
             self._rows()[row.job_id] = row
             return self._record(row)
 
+    def update_waiting_payload(self, job_id: JobId, payload: Mapping[str, Any]) -> JobRecord | None:
+        with self._db.transaction():
+            row = self._rows().get(job_id)
+            if row is None or row.status not in (JobStatus.QUEUED, JobStatus.RETRY_WAIT):
+                return None
+            new = NewJob(**{**row.new.__dict__, "payload": copy.deepcopy(dict(payload))})
+            return self._record(self._save(row, new=new))
+
     def get(self, job_id: JobId) -> JobRecord | None:
         with self._db.transaction():
             row = self._rows().get(job_id)
@@ -230,6 +238,18 @@ class MemoryJobStore:
                 if row.status == JobStatus.LEASED:  # the running worker's token stops working now
                     lease = replace(lease, owner=None, expires_at=None, fencing_token=lease.fencing_token + 1)
                 self._save(row, status=JobStatus.CANCELLED, lease=lease)
+            return len(rows)
+
+    def cancel_jobs(self, job_ids: Collection[JobId], result: Mapping[str, Any] | None = None) -> int:
+        with self._db.transaction():
+            rows = [row for job_id in job_ids if (row := self._rows().get(job_id)) is not None
+                    and row.status in UNFINISHED]
+            for row in rows:
+                lease = row.lease
+                if row.status == JobStatus.LEASED:
+                    lease = replace(lease, owner=None, expires_at=None, fencing_token=lease.fencing_token + 1)
+                self._save(row, status=JobStatus.CANCELLED, lease=lease,
+                           result=dict(result) if result is not None else row.result)
             return len(rows)
 
     def reclaim_expired(self) -> int:

@@ -474,3 +474,135 @@
 - R21-1 수집: 머리글에만 `%`가 있는 열(`목표율(%)`의 10)은 비율 0.1의 `percent`(단위 출처 `column_header`); 셀 자체가 백분율 형식인 값은 기존대로 한 번만 비율. 같은 규칙을 질의 조건 값(`compile_plan`의 필터: 단위 `%`인 30 → 0.3)과 계산 피연산자·제시 값(`calculate._number`)에도 적용.
 - R21-2 계산: 결과 단위가 `%`이면 `percent` 타입을 유지한다(50 % × 2 = 100 %, 50 % ÷ 2 = 25 %, 백분율 합계·증감률). `%` 결과의 다른 배율 환산(`target_unit` 배율 ≠ 1)은 구조 질의와 같이 `UNIT_MISMATCH`.
 - 검증: ruff 통과, PostgreSQL 17 포함 1364 통과·1 건너뜀.
+
+## feat/api-web
+
+계약 10장(10.1 문맥, 10.2 엔드포인트, 10.3 이벤트, 10.5 오류)과 4.9·1.10·3.13의 API·웹 연결, 배포 구성(그룹 4 X-02–X-07, X-11, X-12 API 일부, X-14). 기준(사용자): 새로 구축, 기존 PoC API·데이터 호환 없음(10.4·X-01·X-08–X-10·X-15·X-16·기능 플래그 전환은 하지 않음), 새 역할·권한 없음.
+
+### HTTP 공통 경계 (X-02)
+- 오류 등록표 `apps/api/errors.py` `ERROR_REGISTRY`: 공통·저장소·수집·모델·도구 코드표와 API·파서 코드를 한 곳에서 합치고(같은 코드의 범주가 다르면 시작 시 실패) 상태는 10.5 범주표로 정한다. 유지한 예외: `AUTH_REQUIRED` 401(구현 결정 그대로), `DUPLICATE_DOCUMENT` 409, `INGESTION_FAILED` 502, 크기 상한 413. `LENGTH_REQUIRED`는 계획 표대로 411 → 422. 코드베이스에서 오류 생성자에 쓰인 모든 코드가 등록표에 있는지 구문 트리로 검사한다(`test_api_contract_boundary`).
+- 저장소 오류: 내부 신호(`STATE_VERSION_MISMATCH`, `PHASE_MISMATCH`, `STALE_WORKER` 등)와 `internal` 범주는 `INTERNAL_ERROR` 500, 그 밖의 계약 코드(`SECURITY_DECISION_STALE`, `CURSOR_INVALID`, 태그 검증 `INVALID_REQUEST` 등)는 그대로 돌려준다.
+- `X-Contract-Version`: 모든 응답에 `0.5.0`, 요청 헤더의 major가 다르면 `UNSUPPORTED_CONTRACT_VERSION` 422, 헤더가 없으면 확인하지 않는다.
+- **신뢰 경계(D-01 확인 필요, 개발용 구현):** 운영은 신뢰된 앞단이 10.1 위치에 문맥을 넣고 API는 그 앞단 뒤에서만 받는다(운영 compose는 API를 기본 loopback에 바인드). 개발용으로 `INDEXER_DEV_ACTOR`(한 줄 JSON `RequestContext`)를 두었다. `INDEXER_DEV_AUTH=1`이 아니면 앱 시작을 거부하고, loopback 요청(`Auth.local`) 중 문맥이 전혀 없는 요청에만 주입한다. 문맥을 보낸 요청은 항상 자기 문맥을 쓰므로 브라우저가 역할을 고르지 않는다. 본문 모델의 `context`는 이 주입 때문에 선택 필드가 되었고, 없으면 요청 문맥 의존성이 `INVALID_REQUEST`를 낸다.
+- `GET /v1/context`(계약 밖 추가, 의도): 받은 요청 문맥의 `actor`·권한(1.7 `permissions_for`)·`access_scope.collection_ids`·개발 주입 여부. 웹이 메뉴(보안 승인은 `document_approval`)와 업로드 컬렉션 선택지를 정하는 데만 쓰며 각 엔드포인트는 따로 판정한다.
+
+### 엔드포인트 (10.2)
+- 문서: `GET /v1/documents`(4.9 문서 목록 — 진행 상태 확인이 허용된 문서의 `DocumentStatusView`, `can_access`이거나 소유자면 컬렉션·태그·형식·크기 속성 추가; 계약 표에 없는 목록 경로를 4.9 목록 규칙으로 추가), `GET .../events`(10.3 SSE), `GET .../source-units`(`Page<SourceUnit>`, 사전 검사 원본 단위), `GET .../regions`·`.../regions/{id}/image`(내용 접근 확인 후 `CAPABILITY_UNAVAILABLE` 422 — 영역 저장소가 없어 빈 페이지로 "영역 없음"을 주장하지 않음), `GET .../elements/{element_id}`(`generation?`, `range?`=JSON `ElementRange`; 일반 경로는 `can_access` + `ensure_assessed(direct_read)`, 기본 세대는 활성 세대; `document_approval`의 승인 검토 경로는 판별 확인 없이 활성 또는 최신 세대; 요소 없음·제공 불가는 `EVIDENCE_NOT_FOUND`), `POST .../reprocess`(202), `PUT .../tags`, `PUT .../access-tags`.
+- 보안 승인: `GET /v1/security-reviews`(`approval_state` 기본 `pending`은 `SecurityStore.list_pending`, 그 밖은 문서 목록 + 같은 판정; 항목에 `file_name`을 더함 — 제목이 없는 문서가 대부분이라 의도한 추가), `GET .../security`(`SecurityService.review_history`), `POST .../security/decisions`(`SecurityService.decide`, 응답 `DocumentStatusView`; 기대 상태 버전·근거 불일치·대기 아님·삭제는 `SECURITY_DECISION_STALE`). `document_approval` 없으면 `PERMISSION_DENIED` 403, 범위 밖 문서는 미존재와 같은 404.
+- 설정(`require_settings` = 삽입 토큰 거부): `GET`·`PUT /v1/security-assessment-settings`(저장할 때마다 추가 지침 버전 증가, 빈 지침은 `null`; 저장 이력이 없으면 기본 지침 버전과 `updated_by`·`updated_at = null`을 돌려준다 — 계약은 필수 필드지만 저장한 적이 없음을 그대로 표현; 기본 지침 파일 없이 뜬 API는 `PUT`을 `DEPENDENCY_UNAVAILABLE` 503으로 거부해 `not-loaded` 버전으로 저장하지 않음), `GET /v1/model-providers`(목록, 저장소에 `list_providers` 추가)·`GET`·`PUT`·`DELETE /v1/model-providers/{id}`·`POST .../validate`, `GET /v1/models`(`model_type`·`task_type` 필터)·`GET`·`PUT`·`DELETE /v1/models/{id}`·`POST .../validate`, `GET`·`PUT /v1/task-model-defaults`(나열한 작업 유형만 바꾸고 저장된 `updated_at`으로 CAS). 쓰기는 요청 문맥을 받는다(`updated_by`). 검증 응답은 `{provider|model, validation: {ok, error, capabilities}}`.
+- `credential`은 쓰기 전용: `build_gateway`가 `--secrets-dir`/`INDEXER_SECRETS_DIR`이 있으면 같은 디렉터리를 쓰기 공급자로 넘기고, 등록에는 `credential_ref`만 남는다. 생략하면 유지. 응답·로그에 값이 없음을 테스트로 확인.
+- `GET /v1/model-options?task_type=`: `document_upload` 또는 `document_search` 권한, 1.10 선택 표의 작업 유형만(그 밖 `INVALID_REQUEST`), 사용 가능한 모델과 기본 모델(선택지에 있을 때만).
+- 기존 업로드·제어·실행 엔드포인트는 그대로(라우터 분리: `apps/api/routes/documents.py`·`security.py`·`models.py`, 공용 `deps.py`).
+
+### 문서 이벤트 (10.3, X-11 구현 결정)
+- `store/document_events.py` + 마이그레이션 `0009_document_events.sql`(`{documents}.events`): 상태 변경과 같은 트랜잭션에서 저장소가 이벤트를 추가한다. `document.phase`(`transition`에서 단계·정밀 처리 진행률이 바뀔 때), `document.control`(`record_change`의 제어·재처리 요청, `accepted`·`paused`), `document.security`(`record_assessment`·`record_decision`에서 승인·판별 상태가 바뀔 때, 분류·판별 상세·원문 없음). 문서 안 `id` 단조 증가(PostgreSQL은 생산자마다 잠그는 행이 달라 문서별 advisory lock으로 직렬화). `document.region`은 영역 저장소가 없어 만들지 않는다.
+- SSE: 연결 전 진행 상태 확인(404), `Last-Event-ID` 이후만, 묶음마다 현재 값으로 받는 사람 필터(진행 상태 확인이 더는 허용되지 않으면 종료, `document.security`는 소유자·`document_approval`만). 문서가 처리 중이 아니면 남은 이벤트를 보내고 닫고, 아니면 `INDEXER_RUN_WAIT_SECONDS` 안에서 기다리며 15초마다 SSE 주석을 보낸다(클라이언트가 이어 받음). 깨우기 신호(LISTEN/NOTIFY)는 쓰지 않고 0.5초 조회.
+
+### 재처리·태그 (3.12, 4.9)
+- `IngestionControl.reprocess`: 지원 범위는 문서 전체를 `extract`부터(기본 단계) 새 세대로 다시 만들고 `publish`가 게시하는 것뿐이다(활성 세대는 그동안 계속 검색). 같은 대상·사유·경로·모델·단계의 대기 요청은 합친다(`{accepted, job_ids, merged_into}`). 영역 지정·경로 지정·다른 `from_step`·재처리 전용 모델 선택은 `CAPABILITY_UNAVAILABLE`(영역 저장소와 단계별 재실행이 없음, 아무것도 등록하지 않음). 승인 대기·거부는 `SECURITY_APPROVAL_REQUIRED`, 첫 처리 중이거나 미완료 작업이 있으면 `CONTROL_NOT_ALLOWED`. 재처리 결과가 품질 게이트를 통과하지 못하면 게시하지 않고 문서를 검토 대기로 되돌리지 않는다(작업 결과에 기록).
+- `set_tags`(재임베딩 없음, 보안·접근 상태 불변), `set_access_tags`(처리 중이면 `CONTROL_NOT_ALLOWED`, 색인에 접근 속성이 없으므로 다음 요청부터 반영; 하위 문서 색인이 없어 전파 대상 없음). 제어·재처리·태그 요청은 모두 `DocumentChangeEvent`(거부 포함; 존재하는 문서에만).
+- `tools/read.py`의 `element_view`를 `read` 도구와 요소 열람 엔드포인트가 함께 쓴다.
+
+### 웹 (`apps/web/src`)
+- `api.ts` 재작성: 계약 응답 타입(문서 상태·목록, 보안 판별·결정·설정, 모델 등록, 실행·답변·인용), JSON 호출, 업로드(컬렉션·태그·모델 선택·외부 전송 금지·중복 재등록), 원본 다운로드, `fetch` 기반 SSE 리더(`Last-Event-ID` 이어 받기 — `EventSource`는 헤더를 못 보냄), 상태·경고·작업 유형 라벨.
+- 화면: 문서 관리(`Documents.tsx`: 업로드 카드, 문서 목록과 문서 이벤트로 실시간 갱신, `parser_unavailable_text_and_tables_only` 등 경고 배너, 실패 원인과 `UserAction`, 소유자·승인권자에게만 보이는 승인 상태, 일시 중단·재개·다시 시도·재처리·삭제(승인 대기·거부는 삭제만), 원본, 태그 편집), 문서 대화(`Chat.tsx`: `wait=false` 실행 + 실행 이벤트 진행 표시, 검색 중단, 질문 모델 선택, 문서 범위, 인용 열기, 확인 필요·미확인 범위 표시, 대화 이력은 `GET /v1/conversations/{id}`에서 — 브라우저에는 대화 ID만), 보안 승인(`SecurityReviews.tsx`: `document_approval`일 때만 메뉴, 상태별 목록, 판별 결과·보안 요소·지침 버전, 원본 열기, 사유 입력 승인·거부, `SECURITY_DECISION_STALE`이면 최신 상태 다시 표시), 설정(`Settings.tsx`: 공급자 연결(인증 정보 쓰기 전용 입력, 설정 여부만 표시), 등록 모델, 작업 유형별 기본·대체 모델, 보안 판별 추가 지침과 버전).
+- 디자인: 기존 토큰(`#3B8649` 강조는 주 동작·초점·활성 상태에만) 유지, 새 클래스는 `.list-row` 정도.
+- **삭제한 화면:** `XlsxJoin`, `XlsxStructure`, `VisualAssets`, `TableRelations`, `EmbeddingModels`, `ParserModels`, `ServerSettings`, `IngestionDocuments`, `ProcessProgress`, `DocumentChat`(새 화면으로 대체)과 그 전용 스타일(진행 그림 `pp-*`, 이미지 검토 `image-*`, XLSX 격자 `xlsx-*`). 검색 페이지(`/search`)도 없앴다(구조 12장에 별도 화면 없음, `/v1/retrieve` 삭제됨).
+
+### 배포 (X-14)
+- `docker-compose.dev.yml`: PostgreSQL 17(헬스체크), Qdrant는 `qdrant` 프로필(선택). API·작업자는 호스트에서 `make dev-db`·`run`·`ingest-worker`·`run-worker`·`web-dev`.
+- `docker-compose.prod.yml`: `postgres`, `pipeline`(API, 서비스 이름·상태 디렉터리 유지), `ingest-worker`, `run-worker`(같은 이미지, compose `command`). 공유: `INDEXER_DATABASE_URL`, `/data/objects`, `/secrets`(설정 화면에서 넣은 인증 정보), 읽기 전용 기본 판별 지침 파일(`INDEXER_BASE_INSTRUCTIONS`), 선택 `INDEXER_QDRANT_URL`. 품질 게이트 값은 필수 변수(제품 기본값 없음). API 기본 바인드 `127.0.0.1`, `INDEXER_DEV_AUTH=0`·`INDEXER_DEV_ACTOR` 비움. `docker compose config -q` 통과(두 파일).
+- `.env.example`·`.env.production.example`: 새 키만(PoC 파서·임베딩·LLM 변수 제거, 비밀값 없음). `Dockerfile` 기본 명령은 API(작업자 명령은 주석으로 안내).
+
+### 테스트
+- 새 모듈(메모리·PostgreSQL): `test_api_documents` 9(목록의 진행 상태 경로·속성 노출, SSE 순서·`Last-Event-ID` 이어 받기·접근 불가 404, 제어 이벤트, 원본 단위·요소 열람(범위 `char_span`)·접근 불가와 미존재의 동일 응답·`EVIDENCE_NOT_FOUND`, 승인 대기 문서는 승인 검토 경로만, 영역 미지원, 재처리 수락·병합·거부·새 세대 게시·변경 이력, 승인 대기·처리 중 재처리 거부, 태그·처리 중 접근 태그 거부), `test_api_security` 4(검토 목록·상세는 승인권자만, User 403, stale 결정·사유 없음·User 결정 거부, 승인 후 재개·게시와 다른 User 비공개, 앞단 범위 밖 404, 지침 저장 버전·비우기·삽입 토큰 403), `test_api_models` 3(인증 정보 쓰기 전용 — 응답·로그에 없음·생략 시 유지, 모델·기본 모델·`MODEL_TYPE_MISMATCH`·옵션·`MODEL_IN_USE`, 설정 접근 확인 403/401). `test_api_contract_boundary` 7(등록표 누락 코드 없음, 범주별 상태, 계약 버전 헤더, `/v1/context`, `LENGTH_REQUIRED` 422, 개발 문맥 주입(loopback·문맥 없음만, 보낸 문맥 우선)과 개발 외 거부).
+- 검증: ruff 통과, `import apps.api.main` 통과, 계약 대조 124개·차이 2(기존 `Document.owner`, `DocumentStatusView: extra warnings`), DB 없이 940 통과·241 건너뜀, PostgreSQL 17 포함 1180 통과·1 건너뜀, `npm run build`(tsc + Vite) 통과. 메모리 저장소 + 개발 문맥으로 API를 띄워 `/v1/context`·업로드·문서 목록·설정·검토·모델 옵션·실행 생성과 웹 경로(`/`, `/chat`, `/reviews`, `/settings`)를 확인했다(등록 모델이 없어 실행은 `internal_error`로 끝나는 것이 정상).
+
+### 남은 일
+- D-01: 실제 앞단의 문맥 구성·검증과 우회 차단 시험(운영 전). 웹은 앞단이 문맥을 넣는다고 가정하며 개발에서만 `INDEXER_DEV_ACTOR`로 동작한다.
+- 영역 저장소가 없어 `regions`·영역 이미지·`document.region` 이벤트·영역 단위 재처리가 `CAPABILITY_UNAVAILABLE`/미생성. 재처리의 `from_step`(판별·모델 구성·표현·임베딩)·경로 지정·재처리 전용 모델 선택도 같다.
+- 계약 10.2 중 이번에 열지 않은 것: `overrides`, `review-items`·`resolve`(품질 검토 대기열), `revision-candidates`·`revision`, `persist`(임시 문서 영구 전환) — 해당 저장소·기능이 아직 없다.
+- 문서 SSE는 0.5초 조회(LISTEN/NOTIFY 깨우기 없음), 실행 SSE는 기존 방식 그대로. 문서 목록은 문서마다 사실을 따로 읽는다(N회 조회).
+- 상위 → 하위 문서 색인이 없어 접근 태그 전파·포함 원본 판정이 비어 있다.
+- 모델 설정 화면은 어댑터가 허용한 설정 키를 입력 칸으로 보여 주지 않고 JSON으로 받는다(어댑터 선언을 돌려주는 엔드포인트 없음).
+- 기존 구조 문서(`docs/implementation/01-architecture-pipeline.md`·`02-contracts-api-web.md`)와 사용자 안내(`docs/user-guide`)의 PoC 화면·설정 설명 갱신.
+
+### 리뷰 반영: API·웹 1차(R01–R18, 화면 누락)
+- 각 항목을 코드로 재현해 확인한 뒤 고쳤다(새 백엔드 테스트 11개는 수정 전 코드에서 실패). R06은 공급자 수정만 타당(모델 수정은 이미 쓰기 가능한 필드만 보냄).
+- 재처리(3.12·3.13): 요청자의 `data_policy`를 작업에 싣고(병합 시 더 제한적인 정책으로 결합, 대기 작업 `update_waiting_payload`), 추출·판별·임베딩이 문서 정책과 결합한 정책을 쓴다(`JobContext.processing_document`) — R01. 재처리는 원본을 현재 판독기로 다시 읽고 작업 시도별 키 + 펜스 진행 기록으로만 재사용(R13). 이전에 판별한 범위에서 내용 해시가 바뀐 항목만 `trigger = reprocess`로 판별한 뒤 게시하고, 승인이 필요하면 게시 작업이 결정을 기다린다(R02, `SecurityService.unassessed`). 후속 작업은 상위 작업의 우선순위를 이어받는다(R17). 재처리 상태를 검색 가능 상태와 분리해 `DocumentStatusView.reprocess`(구현 필드, 계약 대조 허용 차이 추가)와 `document.reprocess` 이벤트로 제공(R10).
+- 요소 열람 API: 도구와 같은 판별 항목(`element_check_items`, 데이터셋 표는 머리글 셀) + 응답 직전 접근 재확인(R03). `element_view`는 문자 범위(텍스트)·셀/행 범위(그리드 표)만 적용하고 나머지는 `CAPABILITY_UNAVAILABLE`(R09). 원본 단위 조회는 원본에서 온 라벨(시트명 등)만 제공 전 판별, 실패 시 `label = null`(R18).
+- 승인 상세는 상태 버전 전후 확인으로 상태·이력을 한 시점으로 읽는다(`review_snapshot`, R11). 기본 모델 일괄 저장은 전부 검증 후 한 트랜잭션(R14). 같은 실행 조건의 모델 수정은 검증된 능력을 유지(좁히기만 허용, R15). 공급자 연결·인증 정보 변경 시 모델 검증 결과를 무효화(R16).
+- 웹: 최종 실행 조회를 그대로 반영(R04), 실행 생성·추적 분리와 같은 `run_id` 재연결·복구(R05), 공급자 쓰기 필드만 전송(R06), 승인 목록·대화 이력·문서 선택 페이지 처리(R07), SSE 커서를 이벤트마다 갱신·중복 제거(R08), 재처리 상태 표시(R10), 승인 근거 전부 로드 후 결정 버튼 활성(R11), 인용 `citation_id` 대조 후 재조회(R12), 모델 수정 시 능력 유지(R15). 화면 누락: 업로드 다중 임베딩·질문 임베딩·재순위 모델 선택, 컬렉션·태그 질문 범위, 답변 확인 범위·미확인 사유(`run.coverage`, 답변 coverage), 멈춘 이유·계산 단계, 접근 태그 변경, 원본 구조·요소 구조 보기, 전체 작업 유형 기본 모델.
+- 남은 점: 문서의 요소 목록 API가 없어 요소 구조는 인용에서만 연다. 재처리 모델 선택은 백엔드가 아직 `CAPABILITY_UNAVAILABLE`. 웹은 빌드만 확인했고 브라우저 실행 확인은 하지 않았다.
+- 검증: ruff 통과, `npm run build` 통과, PostgreSQL 17 포함 1422 통과·1 건너뜀.
+
+### 리뷰 반영: API·웹 2차(R01-1, R02-1, R04-1, R05-1, R10-1, R16-1, R18-1, R19–R22) + CI
+- CI 실패: 새 테스트 파일의 fixture import가 ruff F811에 걸렸다(지난번 ruff를 `apps`·`packages`에만 돌림). 모듈 별칭으로 fixture를 가져오고 저장소 전체 `ruff check`로 확인.
+- 모두 재현해 타당성 확인 후 수정(새 백엔드 테스트 8개는 이전 코드에서 실패).
+- R01-1 병합 대상이 확인과 갱신 사이에 임대되면 새 작업을 등록하지 않고 `CONTROL_NOT_ALLOWED`(실행 중 재처리 거부 규칙 유지). R02-1 변경 판정은 페이지·시트 완전성이 아니라 판별 기록의 범위·종류·해시 단위(`SecurityService.changed`). R10-1 승인 거부 시 그 결정의 트랜잭션에서 재처리의 미완료 작업을 취소하고 상태 `rejected`(이벤트 포함, `on_rejected`, `JobStore.cancel_jobs`). R18-1 원본 단위 조회도 라벨 판별 후 접근 재확인.
+- 모델 등록: R16-1 연결이 바뀌면 이전 검증 실패를 새 상태의 입력으로 쓰지 않음(구조적 설정만 반영). R19 새 연결에서 실제로 쓰는 `settings_hash`를 새 모델 버전으로 기록(이전 버전 불변, `ModelUsage.settings_hash` 일치). R20 인증 정보 교체는 참조가 같아도 새 `connection_version`(`put_provider(reconnect=True)`)이라 이전 인증 정보의 늦은 검증 결과는 버려진다.
+- 웹: R04-1 현재 답변에 없는 인용 발췌는 표시하지 않음(비동기 조회 완료 시에도 확인). R05-1 대화 복구 중 질문 차단 + 복구 결과를 `run_id` 기준 병합. R10-1 `rejected` 표시, 검색 가능 여부는 서버 `searchable`로만 안내. R21 실행 조건(유형·공급자·모델 이름·설정)이 같을 때만 기존 능력 전송. R22 문서 이벤트 404면 추적 종료 후 목록 재조회.
+- 검증: 저장소 전체 ruff 통과, `npm run build` 통과, PostgreSQL 17 포함 1433 통과·1 건너뜀. 웹은 브라우저 실행 확인 안 함.
+
+### 리뷰 반영: API·웹 3차(R05-2, R16-2, R19-1, R20-1, R21-1, R23, R24)
+- 모두 재현해 타당성 확인 후 수정(새 테스트 6개는 이전 코드에서 실패).
+- R19-1 공급자 변경과 소속 모델의 가용성·설정 해시·능력 갱신을 한 저장소 트랜잭션으로(`ModelRegistryStore.transaction`); 동시 변경으로 비교 갱신이 실패하면 다시 읽어 맞추고, 끝내 못 맞추면 전체를 되돌린다.
+- R20-1 인증 정보는 저장할 때마다 고유 참조(`SecretWriter.store`)로 쓰고, 연결 버전과 함께 확정된 뒤에야 이전 인증 정보를 폐기(`discard`); 저장 실패 시 새 인증 정보를 폐기. 이전 연결 버전으로 고정된 호출은 `MODEL_UNAVAILABLE`로 실패하고 다른 인증 정보로 실행되지 않는다. 강제 버전 증가 플래그는 필요 없어져 삭제.
+- R21-1 연결의 종류·주소가 바뀌면(해시 변경) 모델 능력을 새 어댑터의 선언으로 되돌린다(이후 검증이 좁힘). R16-2 검증 결과는 해시·모델 유형·공급자가 같을 때만 유지(연결 변경은 같은 트랜잭션의 갱신이 무효화).
+- R24 승인 거부로 취소한 재처리 작업에 `cancel_reason`을 기록(`JobStore.cancel_jobs(result)`)하고, `rejected`는 그 기록으로만 판정(현재 승인 상태로 추론하지 않음).
+- 웹: R05-2 대화 복구 시 서버 기록에 아직 없는 진행 중 실행만 답변 없이 유지하고, 완료된 답변은 서버 기록·실행 조회에서만 표시; 기록 조회 실패는 안내와 다시 불러오기. R23 모델 설정 JSON은 객체만 허용.
+- 검증: 저장소 전체 ruff 통과, `npm run build` 통과, PostgreSQL 17 포함 1440 통과·1 건너뜀. 웹은 브라우저 실행 확인 안 함.
+
+### 리뷰 반영: API·웹 4차(R05-3, R19-2, R20-2, R21-2, R25–R27) + 자체 검토
+- 지적 7건을 재현 테스트로 확인 후 수정. 경합 지적은 독립된 두 DB 연결(스레드)로 PostgreSQL에서 재현(R25 수정 전 실제 데드락).
+- 모델 등록 잠금 순서 통일: 공급자 → 모델. `lock_provider`(변경은 배타, 모델 쓰기는 공유)와 `lock_model`을 트랜잭션 안에서 잡고, 쓰는 값은 그 잠금 아래에서 읽는다. `record_validation`도 공급자 → 모델(R25). 모델 등록·수정·사용 설정이 공급자 공유 잠금 안에서 해시를 계산·저장(R19-2). 공급자 수정은 잠금 이후 현재 인증 정보 참조를 읽는다(R20-2). 연결이 바뀌면(인증 정보 포함) 능력을 어댑터 선언으로 초기화(R21-2).
+- 인증 정보: 이 등록 기능이 해당 공급자용으로 만든 참조이고 다른 공급자가 쓰지 않을 때만 폐기(R26, `system_credential`); 고유 접미사까지 고려한 이름 길이(R27); 파일 삭제 실패는 기록만 하고 확정된 변경을 실패로 만들지 않음.
+- 자체 검토(독립 검토 포함)에서 추가로 찾은 것: 모델 쓰기가 잠금 없이 읽은 값으로 동시 수정을 덮어쓰는 문제(PostgreSQL 재현, `lock_model`로 수정), 같은 공급자 ID 동시 최초 등록 시 인증 정보 누수(롤백 후 잠긴 행으로 재실행), 기본 모델 저장의 모델 잠금을 `model_id` 순서·작업 유형 순서로 고정(실행 계획에 따른 잠금 순서 의존 제거; 이 경우 데드락은 재현되지 않았으나 순서를 명시), 능력 비교를 집합으로(순서만 다른 새 모델 버전 방지).
+- 웹: R05-3 복구 시작 시 확인 전 답변 제거, 실행 조회 404면 답변 제거(취소·인용 경로 포함); 답변 표시를 현재 대화·세션·복구에 대해 확인된 경우로 렌더 단계에서 제한(세션 변경 직후 한 프레임 노출 방지).
+- 검증: 저장소 전체 ruff, `npm run build`, PostgreSQL 17 포함 1455 통과·1 건너뜀. 웹은 브라우저 실행 확인 안 함.
+
+### 리뷰 반영: API·웹 5차(R19-3, R05-4, R26-1) + 자체 검토
+- R19-3 PostgreSQL에서 재현(잠금 대기 중 상대가 새 현재 버전을 커밋하면 JOIN 재평가로 존재하는 모델·공급자가 `NOT_FOUND`). 잠금 조회를 "기준 행만 잠금 → 잠금 후 현재 버전 JOIN 조회"로 바꿨다(`_current_provider`/`_current_model` 한 곳, 레지스트리의 모든 잠금 경로가 이를 거침). 다른 저장소의 잠금 조회는 단일 테이블이거나 대기 없는 `SKIP LOCKED`라 해당 없음. 반대 방향(모델 잠금 보유 중 버전 변경, 공급자 잠금 보유 중 연결 변경) 경합 테스트 추가.
+- R26-1 이 등록 기능이 저장한 인증 정보 참조(`file:provider-…-<16 hex>`)는 다른 공급자가 직접 지정할 수 없다(`INVALID_REQUEST`). 그래서 교체 후 폐기가 다른 공급자에게 영향을 줄 수 없고, 참조 확인과 삭제 사이의 경합이 없다(공유 여부 확인은 필요 없어 삭제).
+- R05-4 웹: 세션·복구 세대 식별자를 모든 비동기 답변·상태 갱신(추적, 실행 조회, 취소, 질문 생성, 인용 열람, 복구)에 적용해 이전 세대에서 시작한 응답은 무시.
+- 자체 검토에서 추가로 찾은 것: 복구 시작 시 진행 중 실행을 대화 구분 없이 남겨, 다른 대화로 바꾸면 이전 대화의 실행이 새 화면에 남고 추적되지 않음 → 같은 대화를 다시 불러올 때만 유지.
+- 덮어쓰기 관련 설명 정정: 앞선 보고의 "덮어쓰기"는 Git·파일 실패가 아니라 모델 동시 쓰기의 갱신 유실이며, 회귀 테스트가 `450173f` 코드에서는 멈춤 지점이 달라 경합을 만들지 못했다는 뜻이었다.
+- 검증: 저장소 전체 ruff, `npm run build`, PostgreSQL 17 포함 1460 통과·1 건너뜀. 웹은 브라우저 실행 확인 안 함.
+
+### 리뷰 반영: API·웹 6차(R05-5) + 자체 검토
+- R05-5 같은 세션 안에서도 같은 실행(run_id)의 상태·답변을 쓰는 요청은 시작 순서로 정렬한다: 실행마다 요청 순번을 두고, 나중에 시작한 요청이 이미 쓴 뒤에는 먼저 시작한 요청의 응답을 쓰지 않는다(`Chat.tsx` `ticket`/`begin(runId)`: 실행 조회, 상태·답변 이벤트, 취소, 인용 열람의 답변 갱신). 세대(세션·복구) 검사는 그대로 함께 적용.
+- 자체 검토에서 찾은 것: 추적 루프의 실행 조회 응답이 더 최신 쓰기에 밀려 버려질 때 루프가 끝나 실행이 진행 중으로 남을 수 있었다 → 버려진 경우 실행 조회를 다시 한다.
+- 검증: `npm run build` 통과(웹만 변경). 브라우저 실행 확인 안 함.
+
+### 리뷰 반영: API·웹 7차(R28–R32)
+- R28 PostgreSQL 두 연결로 재현(승인: 보안 상태 → 처리 상태, 게시: 처리 상태 → 보안 상태 → 데드락). 승인 결정이 트랜잭션 처음에 문서·처리 행을 잠근다(`lock_for_change`) — 저장소 공통 순서(문서 → 처리 → 보안 상태 → 작업). 보안 상태를 먼저 잠그고 처리 상태를 잠그는 다른 경로는 없었다.
+- R29 재현(첫 검사 뒤 접근 태그 변경 시 범위 밖 승인권자의 승인이 확정됨). 승인 권한·접근 범위를 잠긴 문서로 다시 판정한 뒤 같은 트랜잭션에서 결정을 저장. 접근 태그 변경도 같은 문서 잠금을 잡으므로 둘은 직렬화된다.
+- R30 게이트웨이 결정 경로로 재현(모델과 공급자를 따로 읽어 다른 시점의 해시·연결이 섞임). 모델과 현재 연결을 한 문장(한 스냅숏)으로 읽는 `get_model_with_provider`로 결정의 두 경로를 바꿨다. 공급자 변경은 소속 모델과 한 트랜잭션이라 이 쌍은 항상 맞는다. 버전 고정 호출(`pinned`)은 불변 버전을 읽어 해당 없음.
+- 웹: R31 원본 구조·요소 화면은 접근 여부를 가르는 값(검색 가능·단계·승인·판별·일시정지)이 바뀌거나 재조회가 거부되면 지우고 다시 읽는다(진행 이벤트마다가 아니라). R32 문서 상태·목록 쓰기는 요청 순번으로 최신 요청의 응답만 반영.
+- 검증: 저장소 전체 ruff, `npm run build`, PostgreSQL 17 포함 1465 통과·2 건너뜀(하나는 메모리 DB에서 의미 없는 경합 테스트). 웹은 브라우저 실행 확인 안 함.
+
+### 리뷰 반영: API·웹 8차(R05-6, R31-1, R32-1, 테스트 검증) + 재검토
+- R05-6 실행 이벤트 `answer.completed`는 답변 본문을 쓰지 않고 완료 신호로만 쓴다. 표시하는 답변은 항상 그 뒤의 실행 조회(현재 접근 판정)로 확정(서버 이벤트 스트림은 실행이 끝나면 닫히고 곧바로 실행 조회).
+- R32-1 문서 상태 반영 여부를 돌려주고(`apply` → bool), 버려진(오래된) 응답으로는 진행 추적 종료를 판단하지 않는다.
+- R31-1 원본 구조는 접근 관련 값이 바뀔 때와 목록을 새로 고칠 때마다 다시 확인한다. 세션 처리는 재검토에서 고쳤다(아래).
+- 순서 규칙을 `apps/web/src/ordering.ts`로 모으고(`createCounter`·`createLatest`·`createTargetOrder`·`createGeneration`), 응답 순서가 뒤바뀌는 경우를 재현하는 웹 테스트(`ordering.test.ts`, `npm test`, Node 테스트 러너)를 추가해 CI에서 실행.
+- 경합 테스트 보강: `_race`와 승인·게시 데드락 테스트가 두 스레드의 종료, 두 결과의 기록, 양쪽 성공(공급자 변경 성공 포함)까지 확인. CI에 PostgreSQL 서비스를 추가해 PostgreSQL 전용 테스트(잠금 순서·경합 포함)가 CI에서도 실행된다(이전에는 항상 건너뜀).
+- 재검토(독립 검토 포함)에서 찾아 고친 것: 세션 객체로 행을 다시 만들던 방식은 (1) 세션이 바뀐 렌더 한 번 동안 이전 사용자의 목록을 그릴 수 있었고 (2) 임베드 토큰 갱신마다 목록을 비우고 입력 중인 태그를 잃었다. 이제 목록 항목에 읽은 요청자(사용자·역할·범위)를 붙이고, 현재 요청자의 것만 렌더 단계에서 그리며, 세션의 요청 문맥이 확인되기 전에는 행을 숨긴다(같은 사용자의 토큰 갱신은 행 상태 유지, 다른 사용자는 이전 항목을 그리지 않음; 다른 사용자의 목록 커서는 버림). 남은 경미한 점: 목록 새로 고침으로 접근 값이 바뀌면 열린 원본 구조를 두 번 읽는다(앞 응답은 버려짐).
+- 남은 점: 대화 화면은 세션 객체가 바뀌면(토큰 갱신 포함) 답변을 숨기고 대화를 다시 불러온다(안전하지만 갱신 때마다 잠깐 다시 불러옴). 웹 테스트는 순서 규칙 자체를 검사하며, 화면 컴포넌트의 연결은 검사하지 않는다.
+- 검증: 저장소 전체 ruff, `npm run build`·`npm test`, PostgreSQL 17 포함 1465 통과·2 건너뜀. 웹은 브라우저 실행 확인 안 함.
+
+### 리뷰 반영: API·웹 9차(R33, 화면 테스트)
+- R33 세션·요청 문맥 검증을 화면마다 두지 않고 App 한 곳에서 공통으로 처리(`AccessGate`): 요청자가 현재 세션으로 확인되기 전에는 권한에 의존하는 모든 화면(문서 관리·대화·보안 승인·설정)을 숨기고(마운트는 유지해 같은 사용자의 토큰 갱신은 화면 상태를 지킴), 요청자(사용자·역할·범위·권한)가 바뀌면 같은 렌더에서 화면 전체를 새로 마운트한다. App이 보관하는 대화 검색 범위 선택지(문서 목록)는 읽은 세션과 함께 보관해 그 세션에서만 보인다(`forSession`). 메뉴·개발용 안내는 확인된 요청자만 따른다. 문서 관리의 개별 처리(8차)는 이 공통 장치로 대체해 삭제.
+- 보안 승인 상세는 세션마다 다시 읽고, 목록·상세 모두 가장 나중에 시작한 조회만 반영(이전 세션·문서의 느린 응답 무시).
+- 재검토에서 고친 것: 승인 화면의 권한 판정을 확인된 요청자 기준으로만 하면 토큰 갱신 중 화면이 "권한 없음"으로 바뀌어 상태를 잃음 → 게이트 안 화면은 마운트된 요청자 기준(숨김 상태), 메뉴만 확인된 요청자 기준.
+- 웹 테스트: 테스트를 esbuild(Vite에 포함)로 묶어 Node 테스트 러너로 실행(`npm test`, `scripts/test.mjs`)해 실제 TSX 컴포넌트를 React 렌더러로 검사(게이트의 숨김·표시, 요청자 식별, 세션별 보관 데이터) + 순서 규칙 테스트. 새 패키지는 설치하지 않았다. 브라우저 DOM에서의 상호작용(세션 전환 중 상태 변화) 테스트는 DOM 테스트 도구가 없어 아직 없다.
+- 검증: 저장소 전체 ruff, `npm run build`·`npm test`(7). 파이썬 코드는 변경 없음.
+
+## Stacked branches summary
+
+검토 순서대로 쌓인 브랜치(각각 앞 브랜치 위):
+
+- `feat/ingestion-core` — 문서 모델 계층(계약 타입·유형 묶음·변환기·모델 저장소), 작업 큐·업로드 등록·`ingest-worker`·수집 제어·보안 판별 게이트·기본 게시, PoC 수집 경로 삭제와 최소 수집 API.
+- `feat/search-index` — 검색 표현·게시 목록·읽기 스냅샷, PostgreSQL 어휘 색인과 임베딩 공간별 Qdrant 채널, 접근 사전 필터, XLSX 데이터셋 적재·SQL 질의, PoC 검색 모듈 삭제.
+- `feat/agent-tools` — 도구 6개와 공통 실행기, LangGraph 고정 노드 위 Agent 런타임(목표·장부·선택·답변·재노출), 실행·대화·인용 API와 `run-worker`.
+- `feat/api-web` — 10장 나머지 API(문서 목록·이벤트·원본 단위·요소·재처리·태그, 보안 승인·판별 설정, 모델 설정·옵션, 오류 등록표·계약 버전·개발용 문맥 주입), 새 웹 화면(문서·대화·보안 승인·설정)과 PoC 화면 삭제, PostgreSQL·작업자 compose.

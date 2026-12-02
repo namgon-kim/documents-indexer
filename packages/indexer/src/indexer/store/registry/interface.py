@@ -13,6 +13,7 @@
   enforces the references it holds (task defaults, models of a provider) and `model_registry` checks the rest
   before calling.
 """
+from contextlib import AbstractContextManager
 from datetime import datetime, timedelta
 from typing import Protocol
 
@@ -42,7 +43,9 @@ def _values(model, fields: tuple[str, ...]) -> dict:
 
 def next_provider(current: ModelProvider | None, provider: ModelProvider, now: datetime
                   ) -> tuple[ModelProvider, bool]:
-    """The provider to store and whether a new connection version row is needed."""
+    """The provider to store and whether a new connection version row is needed. A replaced credential has a
+    new reference (`SecretWriter.store`), so it is a new connection version: a validation of the old
+    credential that finishes later no longer matches (`validation_applies`)."""
     if current is None:
         return provider.model_copy(update={"connection_version": 1, "updated_at": now}), True
     new_version = _values(current, CONNECTION_FIELDS) != _values(provider, CONNECTION_FIELDS)
@@ -88,11 +91,15 @@ def keeps_current(current: RegisteredModel, availability: ModelAvailability, con
 
 
 def validated(current: RegisteredModel, availability: ModelAvailability,
-              capabilities: list[ModelCapability] | None) -> RegisteredModel:
-    """The current model with only the validation fields replaced."""
+              capabilities: list[ModelCapability] | None, settings_hash: str | None = None) -> RegisteredModel:
+    """The current model with only the validation fields replaced. `settings_hash`: the hash of the model as it
+    runs on its provider's current connection (a connection change); a different one makes a new model version,
+    so earlier versions keep the hash they ran with."""
     update: dict = {"availability": availability}
     if capabilities is not None:
         update["capabilities"] = capabilities
+    if settings_hash is not None:
+        update["settings_hash"] = settings_hash
     return current.model_copy(update=update)
 
 
@@ -126,15 +133,35 @@ def next_updated_at(current: TaskModelDefault | None, now: datetime) -> datetime
 
 
 class ModelRegistryStore(Protocol):
+    def transaction(self) -> AbstractContextManager:
+        """The store's transaction: the writes inside it (a connection and its models' state) commit together."""
+
+    def get_model_with_provider(self, model_id: ModelId) -> tuple[RegisteredModel | None, ModelProvider | None]:
+        """The current model and its provider's current connection as of one moment (one statement, one
+        snapshot): a connection change commits the provider and its models together, so the pair a call runs
+        with always belongs together (`settings_hash` and the connection it was computed on)."""
+
+    def lock_model(self, model_id: ModelId) -> RegisteredModel | None:
+        """The current model, locked for update until the caller's transaction ends (after its provider's lock):
+        a model write reads what it writes from under this lock, so a concurrent write is never undone."""
+
+    def lock_provider(self, provider_id: ProviderId, *, exclusive: bool) -> ModelProvider | None:
+        """The current connection, locked until the caller's transaction ends: `exclusive` for a change of the
+        connection, shared for a model write that depends on it. Lock order of every registry write: the
+        provider, then its models."""
+
     def put_provider(self, provider: ModelProvider) -> ModelProvider:
         """`connection_version` and `updated_at` are assigned by the store."""
     def get_provider(self, provider_id: ProviderId, connection_version: int | None = None) -> ModelProvider | None:
         """A past connection version carries the provider's current `display_name` and `enabled`."""
+    def list_providers(self) -> list[ModelProvider]:
+        """Current connections in `provider_id` order (settings screen)."""
+
     def put_model(self, model: RegisteredModel) -> RegisteredModel:
         """`model_version` is assigned by the store. `PROVIDER_NOT_FOUND` for an unknown provider."""
     def record_validation(self, read: RegisteredModel, provider: ModelProvider, availability: ModelAvailability,
-                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False
-                          ) -> RegisteredModel | None:
+                          capabilities: list[ModelCapability] | None = None, *, connection_scoped: bool = False,
+                          settings_hash: str | None = None) -> RegisteredModel | None:
         """Store a validation result (availability, and confirmed capabilities when given) on the current model
         only, compare-and-swap on what the validation read (`validation_applies`). Returns None, writing
         nothing, when the model was deleted, disabled or changed or its connection changed meanwhile. Also the
@@ -151,3 +178,6 @@ class ModelRegistryStore(Protocol):
         """`PROVIDER_NOT_FOUND` when absent, `MODEL_IN_USE` while any model version refers to it."""
     def put_task_defaults(self, default: TaskModelDefault, expected_updated_at: datetime | None
                           ) -> TaskModelDefault: ...
+    def put_task_defaults_all(self, items: list[tuple[TaskModelDefault, datetime | None]]
+                              ) -> list[TaskModelDefault]:
+        """Several task defaults (`put_task_defaults` each) in one transaction: all are written or none."""

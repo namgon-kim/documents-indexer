@@ -16,6 +16,9 @@ group 1 I-09 minimal gate, plan P-02 model build).
 - `assessment_coverage` is set from the extracted content: units whose content was not assessed with the same
   range, kind and hash (text the layout parser read differently, images) stay unconfirmed (3.13; not a reason to
   hold the basic publication).
+- A reprocess (3.12) runs its model calls under the requester's policy combined with the document's
+  (`JobContext.processing_document`), and assesses the content it changed in assessed ranges before the new
+  generation is published (`_assess_changes`, 3.13 재처리).
 - Quality gate: a failed gate either holds the document for review (`held_for_review`, no publication) or
   publishes with `quality_warnings`, as the operator's policy says.
 """
@@ -23,7 +26,7 @@ import json
 from io import BytesIO
 from typing import Any
 
-from indexer.contract.common import AttemptId
+from indexer.contract.common import Actor, AttemptId
 from indexer.contract.documents import DocumentFormat
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
@@ -43,7 +46,7 @@ from indexer.ingestion.routes.layout import (
 from indexer.ingestion.routes.local import pdf_image_pages
 from indexer.ingestion.runtime import document_prefix
 from indexer.ingestion.scheduler.pipeline import publish_after
-from indexer.ingestion.workers.assess import load_local_content, refresh_coverage
+from indexer.ingestion.workers.assess import content_items, load_local_content, refresh_coverage
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.store.base import new_uuid7
@@ -76,7 +79,7 @@ def _layout_output(ctx: JobContext, record: DocumentRecord, page_count: int) -> 
         return "NO_GATEWAY"
     with ctx.source_file(record) as path:
         try:
-            raw = parse_layout(ctx.runtime.gateway, record.document, path, page_count,
+            raw = parse_layout(ctx.runtime.gateway, ctx.processing_document(record), path, page_count,
                                timeout_seconds=ctx.runtime.settings.parser_timeout_seconds)
         except Exception as error:  # gateway errors carry the contract `Error` (model_gateway, 1.8)
             code = error_code(error)
@@ -115,6 +118,31 @@ def _without_parser(ctx: JobContext, record: DocumentRecord, pages: list[int]) -
                              "_deferred": "image"})
     elements.sort(key=lambda element: element["page"])  # stable: text-layer order within a page
     return content.provider, elements
+
+
+def _assess_changes(ctx: JobContext, record: DocumentRecord, output: ParserOutput) -> None:
+    """3.13 재처리: the content a reprocess changed in ranges that were assessed is assessed (`trigger =
+    reprocess`, the requester's policy) before the new generation can be published — only the items whose range
+    and evidence kind were assessed before and whose content hash is not (`SecurityService.changed`, per item,
+    not per page or sheet); no whole re-assessment. A result that needs approval makes the `publish` job wait for the decision (3.12):
+    the new generation is published only once the approval condition holds."""
+    stores, security = ctx.runtime.stores, ctx.runtime.security
+    units = stores.documents.list_source_units(ctx.document_id)
+    items, _ = content_items(ctx.document_id, units, output)
+    changed = security.changed(ctx.document_id, items)
+    if not changed:
+        return
+    requested = ctx.payload.get("requested_by")
+    retry = ctx.runtime.settings.retry
+    last_attempt = retry.next_available_at(ctx.record.job.attempt_count, ctx.runtime.clock()) is None
+    outcome = security.assess(ctx.document_id, changed, trigger="reprocess",
+                              requested_by=Actor.model_validate(requested) if requested else record.document.owner,
+                              request_policy=ctx.request_policy, defer_transient=not last_attempt)
+    if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
+        ctx.document()
+        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
+    if "incomplete" in outcome.statuses:  # another caller still runs the same unit
+        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
 
 
 def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput, str | None]:
@@ -190,11 +218,20 @@ def run(ctx: JobContext) -> None:
     if no_parser:
         result["parser_unavailable"] = no_parser
     ctx.checkpoint()
+    if ctx.payload.get("reprocess") is not None:
+        _assess_changes(ctx, record, output)  # before the coverage: what it assesses is no longer unconfirmed
     coverage = refresh_coverage(ctx, output)  # content read after the upload assessment stays unconfirmed
     result["assessment_coverage"] = coverage.state
+    if report.held and ctx.payload.get("reprocess") is not None:
+        # A reprocess does not take a published document back to review: the new generation is not published
+        # and the active one stays (the job result records why).
+        ctx.finish(result | {"held_for_review": True})
+        return
     if report.held:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
         return
+    reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy") if key in ctx.payload}
     ctx.finish(result, next_jobs=[publish_after(ctx.document_id, ctx.record.job_id, generation, {
-        "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets)})])
+        "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
+        **reprocess}, priority=ctx.record.job.priority)])  # a reprocess's publish embeds under the same policy and reports its progress
