@@ -26,6 +26,7 @@ PRIORITY_REBUILD = 0
 # Phases a first-pass job may still fail the document from (3.1 `failed`: before the basic publication).
 FAILABLE_PHASES = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING,
                              ProcessingPhase.ASSESSING_SECURITY, ProcessingPhase.EXTRACTING})
+REJECTED = "approval_rejected"  # `cancel_reason` of jobs a security rejection ended
 ACTIVE_PHASES = frozenset(ProcessingPhase) - {ProcessingPhase.DELETING, ProcessingPhase.DELETED}
 
 
@@ -76,7 +77,8 @@ def delete_document(document_id: DocumentId) -> NewJob:
 def reprocess_status(jobs: list[JobRecord], approval: ApprovalState) -> ReprocessStatus | None:
     """The latest reprocess of a document from its jobs (3.12): its `extract` job and the `publish` job that
     follows it. `approval`: the document's approval state — a queued publish of a `pending` document waits for
-    the decision, and a reprocess cancelled by a rejection is `rejected`. None when never reprocessed."""
+    the decision. A reprocess cancelled by a rejection is `rejected` by the reason recorded on its job
+    (`REJECTED`). None when never reprocessed."""
     approval_waiting = approval == ApprovalState.PENDING
     extracts = [record for record in jobs if record.job.job_kind == JobKind.EXTRACT
                 and record.payload.get("reprocess") is not None]
@@ -100,6 +102,6 @@ def reprocess_status(jobs: list[JobRecord], approval: ApprovalState) -> Reproces
             state = "publishing"  # the publish job is being enqueued with the extract's completion
     else:
         state = {JobStatus.PAUSED: "paused", JobStatus.FAILED: "failed", JobStatus.CANCELLED: "cancelled"}[status]
-        if status == JobStatus.CANCELLED and approval == ApprovalState.REJECTED:
-            state = "rejected"
+        if status == JobStatus.CANCELLED and (current.result or {}).get("cancel_reason") == REJECTED:
+            state = "rejected"  # recorded when the job was cancelled by the rejection, never inferred later
     return ReprocessStatus(state=state, job_id=current.job_id, updated_at=current.job.updated_at)

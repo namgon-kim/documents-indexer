@@ -93,7 +93,12 @@ function Models({ session, providers, models, reload, onError }: {
   async function save(event: FormEvent) {
     event.preventDefault();
     let settings: Record<string, unknown>;
-    try { settings = JSON.parse(form.settings || "{}"); } catch { return setMessage("모델 설정은 JSON 객체로 입력해 주세요."); }
+    try {
+      const parsed: unknown = JSON.parse(form.settings || "{}");
+      // Only a plain object: null, an array, a string or a number is an input error like invalid JSON.
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) throw new TypeError("not an object");
+      settings = parsed as Record<string, unknown>;
+    } catch { return setMessage("모델 설정은 JSON 객체로 입력해 주세요."); }
     // The current capabilities are kept only under the same execution conditions; otherwise they are left out and
     // the registry takes the new adapter's declaration (an LLM's list does not fit an embedding model).
     const basis = form.basis;

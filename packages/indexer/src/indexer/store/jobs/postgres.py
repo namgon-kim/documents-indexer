@@ -233,13 +233,15 @@ class PostgresJobStore:
                                 (document_id, self._clock(), [status.value for status in UNFINISHED],
                                  [str(kind) for kind in keep]))
 
-    def cancel_jobs(self, job_ids: Collection[JobId]) -> int:
+    def cancel_jobs(self, job_ids: Collection[JobId], result: Mapping[str, Any] | None = None) -> int:
         with self._db.transaction() as conn:
             return self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'cancelled',
                 fencing_token = fencing_token + CASE WHEN status = 'leased' THEN 1 ELSE 0 END,
-                lease_owner = NULL, lease_expires_at = NULL, updated_at = %s
+                lease_owner = NULL, lease_expires_at = NULL, updated_at = %s,
+                result = COALESCE(%s::jsonb, result)
                 WHERE job_id = ANY(%s) AND status = ANY(%s)""",
-                                (self._clock(), list(job_ids), [status.value for status in UNFINISHED]))
+                                (self._clock(), jsonb(dict(result)) if result is not None else None, list(job_ids),
+                                 [status.value for status in UNFINISHED]))
 
     def reclaim_expired(self) -> int:
         with self._db.transaction() as conn:

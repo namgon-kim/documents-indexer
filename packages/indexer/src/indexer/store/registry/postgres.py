@@ -53,7 +53,10 @@ class PostgresModelRegistryStore:
         return _model(self._db.one(conn, f"{_MODEL} WHERE m.model_id = %s AND v.model_version = m.current_version {lock}",
                                    (model_id,)))
 
-    def put_provider(self, provider: ModelProvider, *, reconnect: bool = False) -> ModelProvider:
+    def transaction(self):
+        return self._db.transaction()
+
+    def put_provider(self, provider: ModelProvider) -> ModelProvider:
         with self._db.transaction() as conn:
             current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
             if current is None:
@@ -67,7 +70,7 @@ class PostgresModelRegistryStore:
                     return stored
                 # A concurrent first registration won; apply this one as a change of the row it created.
                 current = self._current_provider(conn, provider.provider_id, "FOR UPDATE OF p")
-            stored, new_version = next_provider(current, provider, self._clock(), reconnect)
+            stored, new_version = next_provider(current, provider, self._clock())
             if stored is current:
                 return current
             self._db.run(conn, """UPDATE {registry}.providers SET current_connection_version = %s,

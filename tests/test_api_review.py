@@ -240,3 +240,22 @@ def test_source_units_check_access_again_after_the_label_check(api, world, monke
     monkeypatch.setattr(security, "ensure_assessed", deleted_meanwhile)
     response = api.get(f"/v1/documents/{document_id}/source-units")
     assert response.status_code == 404
+
+
+def test_a_reprocess_cancelled_for_another_reason_is_not_rejected(api, world, tmp_path, monkeypatch):  # R24
+    from indexer.ingestion.routes import local
+    from indexer.ingestion.workers import assess
+    document_id = published(api, world)
+    changed = tmp_path / "changed.docx"
+    changed.write_bytes(docx_bytes("기밀 계약 조건"))
+    monkeypatch.setattr(assess, "read_local", lambda path, fmt: local.read_local(changed, fmt))
+    world.ingestion.control.reprocess(context(), document_id, reason="operator")
+    world.run()
+    held = [item.job_id for item in world.stores.jobs.list_for_document(document_id)
+            if item.payload.get("reprocess") is not None and item.status.value == "queued"]
+    world.stores.jobs.cancel_jobs(held)  # ended for another reason before any decision
+    state = world.stores.security.get_state(document_id)
+    api.send("POST", f"/v1/documents/{document_id}/security/decisions", ADMIN,
+             assessment_ids=state.approval_basis_assessment_ids, expected_state_version=state.state_version,
+             decision="rejected", reason="거부")
+    assert world.ingestion.control.status(context(), document_id).reprocess.state == "cancelled"

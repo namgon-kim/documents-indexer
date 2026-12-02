@@ -38,10 +38,13 @@ class MemoryModelRegistryStore:
     def __init__(self, db: MemoryDatabase, *, clock: Clock = utc_now):
         self._db, self._clock = db, clock
 
-    def put_provider(self, provider: ModelProvider, *, reconnect: bool = False) -> ModelProvider:
+    def transaction(self):
+        return self._db.transaction()
+
+    def put_provider(self, provider: ModelProvider) -> ModelProvider:
         with self._db.transaction():
             stored, new_version = next_provider(self._db.table(CURRENT_PROVIDERS).get(provider.provider_id), provider,
-                                                self._clock(), reconnect)
+                                                self._clock())
             if new_version:
                 self._db.table(PROVIDERS)[(stored.provider_id, stored.connection_version)] = stored
             self._db.table(CURRENT_PROVIDERS)[stored.provider_id] = stored

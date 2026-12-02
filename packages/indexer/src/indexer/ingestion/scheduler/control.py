@@ -50,6 +50,7 @@ from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import (
     ACTIVE_PHASES,
+    REJECTED,
     delete_document,
     extract_after,
     reprocess_extract,
@@ -296,12 +297,13 @@ class IngestionControl:
     def on_rejected(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
         """Runs inside the rejection's transaction: a reprocess held for this decision (its `publish` waiting
         for approval, 3.12) will never run, so its unfinished jobs end `cancelled` and its state reads
-        `rejected` (`reprocess_status`); the active generation is left as it is."""
+        `rejected` (`reprocess_status`, read from the reason recorded on the jobs, not from the approval state
+        that may change later); the active generation is left as it is."""
         stores = self.runtime.stores
         held = [job.job_id for job in stores.jobs.list_for_document(document_id)
                 if job.payload.get("reprocess") is not None and job.status in _WAITING]
         if held:
-            stores.jobs.cancel_jobs(held)
+            stores.jobs.cancel_jobs(held, {"cancel_reason": REJECTED})  # why they ended, kept on the jobs
             stores.documents.append_event(document_id, "document.reprocess", {"state": "rejected", "job_id": held[-1]})
 
     def on_approved(self, document_id: DocumentId, state: DocumentSecurityState) -> None:

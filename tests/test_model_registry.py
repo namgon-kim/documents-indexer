@@ -33,8 +33,12 @@ def test_1_10_secret_values_never_print(tmp_path):
         pickle.dumps(secret)
     files = MountedFileSecretProvider(tmp_path)
     reference = files.store("provider-x", SECRET)
-    assert reference == "file:provider-x" and files.resolve(reference) == Secret(SECRET)
-    assert (tmp_path / "provider-x").stat().st_mode & 0o777 == 0o600
+    assert reference.startswith("file:provider-x-") and files.resolve(reference) == Secret(SECRET)
+    assert (tmp_path / reference.removeprefix("file:")).stat().st_mode & 0o777 == 0o600
+    assert files.store("provider-x", SECRET) != reference  # every stored value gets its own reference
+    files.discard(reference)
+    with pytest.raises(SecretUnavailable):
+        files.resolve(reference)
     with pytest.raises(SecretUnavailable) as caught:
         files.resolve("file:missing")
     assert "file:missing" in str(caught.value)
@@ -50,11 +54,11 @@ def test_1_10_secret_values_never_print(tmp_path):
 def test_1_10_credential_is_write_only_and_kept_when_omitted(world, caplog):
     caplog.set_level(logging.DEBUG)
     stored = world.service.put_provider(provider("ext"), credential=SECRET)
-    assert stored.credential_ref == "file:provider-ext" and stored.connection_version == 1
+    assert stored.credential_ref.startswith("file:provider-ext-") and stored.connection_version == 1
     for text in (repr(stored), stored.model_dump_json(), json.dumps(stored.to_contract(), default=str), caplog.text):
         assert SECRET not in text
     kept = world.service.put_provider(provider("ext", display_name="Renamed"))
-    assert kept.credential_ref == "file:provider-ext" and kept.connection_version == 1
+    assert kept.credential_ref == stored.credential_ref and kept.connection_version == 1
     moved = world.service.put_provider(provider("ext", base_url="https://other.example/v1"))
     assert moved.connection_version == 2
     with pytest.raises(ModelError) as caught:
@@ -118,7 +122,7 @@ def test_1_10_validation_sets_availability_without_exposing_credentials(world, c
     assert not outcome.ok and outcome.error.code == "PROVIDER_VALIDATION_FAILED"
     failed = world.service.get_model("m1")
     assert failed.availability.state == "misconfigured" and failed.availability.error.code == "PROVIDER_VALIDATION_FAILED"
-    (world.secrets_dir / "provider-ext").unlink()
+    (world.secrets_dir / world.service.provider("ext").credential_ref.removeprefix("file:")).unlink()
     outcome = world.service.validate_provider("ext")
     assert not outcome.ok and outcome.error.code == "PROVIDER_VALIDATION_FAILED"
     for text in (outcome.error.model_dump_json(), failed.model_dump_json(), caplog.text):
@@ -363,9 +367,10 @@ def test_a_connection_or_credential_change_voids_earlier_validations(world, chan
     assert world.service.get_model("m1").availability.checked_at is not None
     if change == "address":
         world.service.put_provider(provider("ext", base_url="https://other.example/v1"))
-    else:  # the same file reference, but a new connection version all the same (R20)
+    else:  # a replaced credential is a new reference and a new connection version (R20, R20-1)
+        before = world.service.provider("ext").credential_ref
         stored = world.service.put_provider(provider("ext"), credential="another-secret-value")
-        assert stored.credential_ref == "file:provider-ext" and stored.connection_version == 2
+        assert stored.credential_ref != before and stored.connection_version == 2
     refreshed = world.service.get_model("m1").availability
     assert refreshed.state == "ready" and refreshed.checked_at is None  # not the validated connection any more
 
@@ -398,3 +403,76 @@ def test_a_late_validation_of_a_replaced_credential_is_discarded(world):  # R20
     world.service.put_provider(provider("ext"), credential="a-replaced-secret-value")
     late = world.service.store.record_validation(read, old_connection, availability("ready", world.clock.now()))
     assert late is None and world.service.get_model("m1").availability.checked_at is None
+
+
+# --- API review round 3 ------------------------------------------------------------------------------------------
+
+
+def test_a_validation_holds_only_for_the_type_and_provider_it_checked(world):  # R16-2
+    from indexer.model_registry.service import availability
+    connection = world.service.put_provider(provider("ext"))
+    world.service.put_provider(provider("twin", base_url=connection.base_url))  # same kind and address: same hash
+    checked = world.service.put_model(model("m1"))
+    world.service.store.record_validation(checked, connection, availability("ready", world.clock.now()))
+    moved = world.service.put_model(model("m1", provider_id="twin"))
+    assert moved.settings_hash == checked.settings_hash  # the hash alone cannot tell the providers apart
+    assert moved.availability.checked_at is None  # not the provider the validation checked
+
+
+def test_a_connection_and_its_models_change_together(world, monkeypatch):  # R19-1
+    world.service.put_provider(provider("ext"), credential=SECRET)
+    world.service.put_model(model("m1"))
+    before = world.service.provider("ext")
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("stopped between the connection and its models")
+    monkeypatch.setattr(world.service.store, "record_validation", broken)
+    with pytest.raises(RuntimeError):
+        world.service.put_provider(provider("ext", base_url="https://other.example/v1"), credential="new-secret-v")
+    assert world.service.provider("ext") == before  # nothing of the change stays
+    assert sorted(path.name for path in world.secrets_dir.iterdir() if not path.name.startswith(".")) == [
+        before.credential_ref.removeprefix("file:")]  # the new credential was discarded again
+
+
+def test_a_model_changed_during_a_connection_change_is_reconciled(world, monkeypatch):  # R19-1
+    world.service.put_provider(provider("ext"))
+    world.service.put_model(model("m1"))
+    store, calls = world.service.store, []
+    original = store.record_validation
+
+    def concurrent_edit(read, *args, **kwargs):
+        calls.append(read.model_version)
+        if len(calls) == 1:  # another writer changes the model first: this compare-and-swap fails
+            store.put_model(read.model_copy(update={"display_name": "다른 이름", "model_version": None}))
+        return original(read, *args, **kwargs)
+    monkeypatch.setattr(store, "record_validation", concurrent_edit)
+    moved = world.service.put_provider(provider("ext", base_url="https://other.example/v1"))
+    current = world.service.get_model("m1")
+    assert len(calls) == 2 and current.display_name == "다른 이름"
+    from indexer.model_registry.service import settings_hash
+    assert current.settings_hash == settings_hash(moved, current.provider_model_name, dict(current.settings))
+
+
+def test_a_replaced_credential_is_not_used_by_older_connection_versions(world):  # R20-1
+    from indexer.model_registry.secrets import SecretUnavailable
+    first = world.service.put_provider(provider("ext"), credential=SECRET)
+    second = world.service.put_provider(provider("ext"), credential="a-new-secret-value")
+    assert second.credential_ref != first.credential_ref and second.connection_version == 2
+    old = world.service.store.get_provider("ext", 1)
+    assert old.credential_ref == first.credential_ref
+    with pytest.raises(SecretUnavailable):  # a call pinned to v1 fails, never runs with the new credential
+        world.service.credential(old)
+    assert world.service.credential(second).reveal() == "a-new-secret-value"
+
+
+def test_a_new_connection_resets_the_confirmed_capabilities(world):  # R21-1
+    from indexer.model_registry.service import availability
+    connection = world.service.put_provider(provider("ext"))
+    checked = world.service.put_model(model("m1"))
+    world.service.store.record_validation(checked, connection, availability("ready", world.clock.now()),
+                                          ["text_generation"])
+    assert world.service.get_model("m1").capabilities == ["text_generation"]
+    world.service.put_provider(provider("ext", base_url="https://other.example/v1"))
+    moved = world.service.get_model("m1")
+    assert set(moved.capabilities) == {"text_generation", "structured_output"}  # the new adapter's declaration
+    assert moved.availability.checked_at is None  # to be validated on the new connection

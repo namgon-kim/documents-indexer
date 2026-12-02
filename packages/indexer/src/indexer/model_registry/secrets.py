@@ -9,6 +9,7 @@ directory). Values never appear in `repr`, `str`, exception messages or logs; on
 """
 import os
 import re
+import secrets
 import tempfile
 from collections.abc import Mapping
 from pathlib import Path
@@ -58,7 +59,13 @@ class SecretProvider(Protocol):
 
 class SecretWriter(Protocol):
     def store(self, name: str, value: str) -> str:
-        """Store `value` under `name` and return its `credential_ref`. Storing the same value again is a no-op."""
+        """Store `value` under a new reference made from `name` and return that `credential_ref`. Every stored
+        value gets its own reference (a replaced credential never overwrites the one an earlier connection
+        version refers to)."""
+
+    def discard(self, credential_ref: str) -> None:
+        """Remove a stored credential (a replaced one once its replacement is confirmed, or a new one whose
+        registration failed). A connection version that still refers to it then fails `SecretUnavailable`."""
 
 
 def _split(credential_ref: str) -> tuple[str, str]:
@@ -116,13 +123,8 @@ class MountedFileSecretProvider:
     def store(self, name: str, value: str) -> str:
         if not value:
             raise ValueError("secret value is empty")
-        reference = self.reference(name)
+        reference = self.reference(f"{name}-{secrets.token_hex(8)}")  # one reference per stored value
         path = self._path(reference)
-        try:
-            if path.read_text(encoding="utf-8").rstrip("\r\n") == value:
-                return reference
-        except OSError:
-            pass
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd, temporary = tempfile.mkstemp(prefix=".secret-", dir=self.root)
         try:
@@ -133,6 +135,12 @@ class MountedFileSecretProvider:
         finally:
             Path(temporary).unlink(missing_ok=True)
         return reference
+
+    def discard(self, credential_ref: str) -> None:
+        try:
+            self._path(credential_ref).unlink(missing_ok=True)
+        except SecretUnavailable:
+            pass
 
 
 class SchemeSecretProvider:

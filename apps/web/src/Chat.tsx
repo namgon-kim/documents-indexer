@@ -173,6 +173,8 @@ export function Chat({ session, documents, collections, onError }: {
   const [selection, setSelection] = useState<Record<string, string[]>>({});
   const [creating, setCreating] = useState(false);
   const [restoring, setRestoring] = useState(true);  // no question until the history (and a run still going) is back
+  const [historyFailed, setHistoryFailed] = useState(false);
+  const [historyLoad, setHistoryLoad] = useState(0);  // bumped to read the history again
   const running = creating || restoring || turns.some(turn => turn.runId && turn.status && !FINISHED.has(turn.status));
   const abort = useRef<AbortController | undefined>(undefined);
   const thread = useRef<HTMLDivElement>(null);
@@ -245,33 +247,37 @@ export function Chat({ session, documents, collections, onError }: {
     abort.current = controller;
     const pending = loadPending(conversation);
     setRestoring(true);
+    setHistoryFailed(false);
     void (async () => {
       let restored: Turn[] = [];
+      let failed = false;
       try {
         const items = await allPages<HistoryItem, { turns: { items: HistoryItem[]; continuation: { has_more: boolean; next_cursor: string | null }; total_count: number | null } }>(
           `/v1/conversations/${conversation}`, session, value => value.turns);
         restored = items.map(item => ({ question: item.turn.question, runId: item.turn.run_id, status: "completed" as RunStatus,
           actions: [], coverage: {}, answer: item.answer, stopReason: item.answer?.stop_reason }));
       } catch (reason) {
-        if (!(reason instanceof ApiError && reason.status === 404)) onError(reason);  // 404: nothing asked yet
+        failed = !(reason instanceof ApiError && reason.status === 404);  // 404: nothing asked in it yet
       }
       if (controller.signal.aborted) return;
       const follow = pending && !restored.some(turn => turn.runId === pending.runId);
       if (pending && !follow) forgetPending(conversation, pending.runId);
-      // Merged by run id with the turns already on screen: a turn the history does not hold yet (a run still
-      // going, a question that failed to start) is kept rather than overwritten.
+      // Finished answers come only from the server's current history (or a run view): of the turns on screen only
+      // runs still going that the history does not hold yet are kept, without any answer they showed.
       setTurns(current => {
         const known = new Set(restored.map(turn => turn.runId));
-        const kept = current.filter(turn => !turn.runId || !known.has(turn.runId));
+        const kept = current.filter(turn => turn.runId && !known.has(turn.runId) && turn.status && !FINISHED.has(turn.status))
+          .map(turn => ({ ...turn, answer: undefined }));
         const queued: Turn[] = follow && !kept.some(turn => turn.runId === pending.runId)
           ? [{ question: pending.question, runId: pending.runId, status: "queued", actions: [], coverage: {} }] : [];
         return [...restored, ...kept, ...queued];
       });
+      setHistoryFailed(failed);
       setRestoring(false);
       if (follow) void track(conversation, pending.runId, controller.signal);
     })();
     return () => controller.abort();
-  }, [conversation, session]);
+  }, [conversation, session, historyLoad]);
 
   useEffect(() => { thread.current?.scrollTo({ top: thread.current.scrollHeight }); }, [turns]);
 
@@ -323,7 +329,9 @@ export function Chat({ session, documents, collections, onError }: {
     </div>
     <div className="chat-thread" ref={thread}>
       {restoring && <p className="hint" role="status">대화 기록을 불러오는 중입니다.</p>}
-      {!turns.length && !restoring && <div className="chat-empty"><strong>무엇을 확인할까요?</strong><p>답변은 근거를 확인한 내용만 담고, 확인하지 못한 범위를 함께 알려 줍니다.</p></div>}
+      {historyFailed && <div className="settings-notice" role="alert"><p>대화 기록을 불러오지 못했습니다. 이전 답변은 다시 불러온 뒤에 표시됩니다.</p>
+        <button type="button" className="secondary" onClick={() => setHistoryLoad(value => value + 1)}>다시 불러오기</button></div>}
+      {!turns.length && !restoring && !historyFailed && <div className="chat-empty"><strong>무엇을 확인할까요?</strong><p>답변은 근거를 확인한 내용만 담고, 확인하지 못한 범위를 함께 알려 줍니다.</p></div>}
       {turns.map((turn, index) => <div key={turn.runId ?? index}>
         <div className="chat-row user"><div className="chat-stack"><div className="chat-bubble">{turn.question}</div></div></div>
         <div className="chat-row assistant"><div className="chat-stack">

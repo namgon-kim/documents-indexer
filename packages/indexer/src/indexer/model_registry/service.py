@@ -87,6 +87,9 @@ def meets_task(model: RegisteredModel, task_type: TaskType) -> bool:
     return model.model_type in types and capabilities <= set(model.capabilities)
 
 
+_RECONCILE_ATTEMPTS = 5
+
+
 def credential_name(provider_id: str) -> str:
     name = f"provider-{provider_id}"
     return name if NAME.fullmatch(name) else "provider-" + hashlib.sha256(provider_id.encode()).hexdigest()[:32]
@@ -107,29 +110,44 @@ class ModelRegistryService:
 
     def put_provider(self, provider: ModelProvider, credential: str | None = None) -> ModelProvider:
         """Create or change a connection. `credential` is write-only; omitted keeps the current one (10.2).
-        `connection_version` and `updated_at` in the input are ignored (the store assigns them)."""
+        `connection_version` and `updated_at` in the input are ignored (the store assigns them).
+
+        A new credential is stored under its own new reference (`SecretWriter.store`), so the connection
+        version that refers to it is the only one that uses it; the reference is confirmed with that version in
+        the store, and only then the replaced credential is discarded — a call pinned to an older connection
+        version then fails `MODEL_UNAVAILABLE` rather than running with another credential. The connection and
+        the state of its models (availability, settings hash, capabilities) are written in one transaction
+        (`_refresh_provider_models`): a failure leaves neither, and the new credential is discarded again."""
         if self.catalog.spec(provider.provider_kind) is None:
             raise model_error("INVALID_REQUEST", "provider_kind has no registered adapter")
         current = self.store.get_provider(provider.provider_id)
         reference = provider.credential_ref if current is None else current.credential_ref
+        written = None
         if credential is not None:
             if self.secret_writer is None:
                 raise model_error("INVALID_REQUEST", "credentials cannot be stored in this deployment")
-            reference = self.secret_writer.store(credential_name(provider.provider_id), credential)
-        # A replaced credential is a new connection even when its reference stays the same: the store gives it
-        # a new `connection_version`, so a validation of the old credential that finishes later is discarded.
-        stored = self.store.put_provider(provider.model_copy(update={"credential_ref": reference}),
-                                         reconnect=credential is not None and current is not None)
-        # A new connection (address, kind, credential reference or credential, data location) is not the one
-        # that was validated.
-        reconnected = current is None or stored.connection_version != current.connection_version
-        self._refresh_provider_models(stored, reconnected=reconnected)
+            reference = written = self.secret_writer.store(credential_name(provider.provider_id), credential)
+        try:
+            with self.store.transaction():
+                stored = self.store.put_provider(provider.model_copy(update={"credential_ref": reference}))
+                # A new connection (address, kind, credential, data location: a new `connection_version`) is
+                # not the one that was validated.
+                reconnected = current is None or stored.connection_version != current.connection_version
+                self._refresh_provider_models(stored, reconnected=reconnected)
+        except BaseException:
+            if written is not None:
+                self.secret_writer.discard(written)
+            raise
+        if written is not None and current is not None and current.credential_ref \
+                and current.credential_ref != written:
+            self.secret_writer.discard(current.credential_ref)  # replaced: no version may use it any more
         return stored
 
     def set_provider_enabled(self, provider_id: ProviderId, enabled: bool) -> ModelProvider:
         current = self._provider(provider_id)
-        stored = self.store.put_provider(current.model_copy(update={"enabled": enabled}))
-        self._refresh_provider_models(stored)
+        with self.store.transaction():
+            stored = self.store.put_provider(current.model_copy(update={"enabled": enabled}))
+            self._refresh_provider_models(stored)
         return stored
 
     def providers(self) -> list[ModelProvider]:
@@ -148,25 +166,44 @@ class ModelRegistryService:
         return [model for model in self.store.list_models() if model.provider_id == provider_id]
 
     def _refresh_provider_models(self, provider: ModelProvider, *, reconnected: bool = False) -> None:
-        """Availability after a connection change. Only `availability` is written, compare-and-swap on the
-        model and connection read here (`record_validation`), so a model changed meanwhile is never re-saved
-        from this stale read (R12-1); a model's own settings failure is kept unless it is now disabled.
-        `reconnected`: the connection or its credential changed, so every earlier validation result (and its
-        `checked_at`) of the provider's models is void, a stored validation failure included — they take the
-        state the connection's structure gives (`ready` and not yet checked, or disabled/misconfigured by the
-        current values). The model is compared and stored as it runs on the new connection (its `settings_hash`
-        covers the connection address): a new model version when the hash changed, earlier versions unchanged."""
-        for model in self._provider_models(provider.provider_id):
-            hashed = settings_hash(provider, model.provider_model_name, dict(model.settings))
-            running = model.model_copy(update={"settings_hash": hashed})
-            if reconnected:  # results of the old connection are no input of the new state (structure is)
-                running = running.model_copy(update={"availability": availability("ready")})
-            refreshed = self._availability_after_change(None if reconnected else model, running, provider)
-            if refreshed != model.availability or hashed != model.settings_hash:
-                # On a new connection even a model's own settings failure was found on the old one: void too.
-                # The hash it now runs with becomes a new model version (`ModelUsage.settings_hash`).
-                self.store.record_validation(model, provider, refreshed, connection_scoped=not reconnected,
-                                             settings_hash=hashed)
+        """The models' state after a connection change, inside the caller's transaction (`put_provider`).
+        Only the validation fields are written, compare-and-swap on the model read (`record_validation`); a
+        model changed meanwhile is read again and reconciled until its stored hash is the one it runs with
+        now, or the whole change fails and is rolled back (no connection without its models' state).
+
+        `reconnected`: every earlier validation result of the provider's models is void, a stored failure
+        included — they take the state the connection's structure gives (`ready` and not yet checked, or
+        disabled/misconfigured by the current values). The model is stored as it runs on the new connection: its
+        `settings_hash` (connection kind and address) becomes a new model version when it changed (earlier
+        versions keep theirs), and then its capabilities are the new adapter's declaration again until a
+        validation narrows them — what an earlier connection confirmed is not assumed of this one."""
+        spec = self.catalog.spec(provider.provider_kind)
+        for read in self._provider_models(provider.provider_id):
+            for _ in range(_RECONCILE_ATTEMPTS):
+                model = self.store.get_model(read.model_id)
+                if model is None:
+                    break
+                hashed = settings_hash(provider, model.provider_model_name, dict(model.settings))
+                running = model.model_copy(update={"settings_hash": hashed})
+                if reconnected:  # results of the old connection are no input of the new state (structure is)
+                    running = running.model_copy(update={"availability": availability("ready")})
+                refreshed = self._availability_after_change(None if reconnected else model, running, provider)
+                capabilities = None
+                if hashed != model.settings_hash and spec is not None and model.model_type in spec.model_types:
+                    capabilities = [ModelCapability(item) for item in sorted(spec.capabilities[model.model_type])]
+                if refreshed == model.availability and hashed == model.settings_hash:
+                    break
+                stored = self.store.record_validation(model, provider, refreshed, capabilities,
+                                                      connection_scoped=not reconnected, settings_hash=hashed)
+                if stored is not None:
+                    break
+                latest = self.store.get_model(model.model_id)
+                if latest is None or (latest.model_version, latest.enabled) == (model.model_version, model.enabled):
+                    break  # deleted, or kept on purpose (a model's own failure on an unchanged connection)
+                # changed meanwhile (a validation or an edit): read it again and reconcile
+            else:
+                raise model_error("MODEL_IN_USE", "a model of the connection kept changing; try again",
+                                  model_id=read.model_id, reason="reconcile_conflict")
 
     def delete_provider(self, provider_id: ProviderId) -> None:
         self._provider(provider_id)
@@ -192,8 +229,12 @@ class ModelRegistryService:
         effective = effective_availability(model, provider, self.catalog.spec(provider.provider_kind))
         if effective.state != "ready":
             return availability(effective.state)
+        # A validation result holds for the conditions it checked: the same hash (kind, address, model name,
+        # settings), model type and provider. A connection change voids it as well (`_refresh_provider_models`,
+        # in the same transaction as the new connection version).
         if current is not None and current.availability.state != "disabled" and \
-                current.settings_hash == model.settings_hash:
+                current.settings_hash == model.settings_hash and current.model_type == model.model_type and \
+                current.provider_id == model.provider_id:
             return current.availability
         return availability("ready")
 
