@@ -33,7 +33,15 @@ from indexer.contract.base import canonical_hash
 from indexer.contract.common import DatasetId, DocumentId, Generation
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Dataset, DatasetColumn, DatasetRow, Element, TableExtension, TableFragment
-from indexer.contract.values import Origin, Provenance, RowRange, TypedValue, UnitSource, ValueType
+from indexer.contract.values import (
+    Origin,
+    Provenance,
+    RowRange,
+    TypedValue,
+    UnitSource,
+    ValueType,
+    as_percent,
+)
 
 BATCH_ROWS = 500
 _UNIT = re.compile(r"[(\[]\s*([^()\[\]]{1,8}?)\s*[)\]]\s*$")
@@ -97,9 +105,11 @@ def typed(cell: Mapping[str, Any] | None, unit: tuple[str, Decimal] | None) -> T
         value_type = ValueType.INTEGER if kind == "integer" else ValueType.DECIMAL
         if unit is None:
             return TypedValue(raw=raw, value=number, value_type=value_type, unit_state="unconfirmed", **extra)
-        return TypedValue(raw=raw, value=number, value_type=value_type, unit=unit[0], scale=unit[1],
-                          unit_state="confirmed", unit_source=UnitSource(scope="column_header", provenance=_SOURCE),
-                          **extra)
+        # A `%` header makes the number a percent ratio (`as_percent`, 1.6); a percent-formatted cell was
+        # handled above and is never converted again.
+        return as_percent(TypedValue(raw=raw, value=number, value_type=value_type, unit=unit[0], scale=unit[1],
+                                     unit_state="confirmed",
+                                     unit_source=UnitSource(scope="column_header", provenance=_SOURCE), **extra))
     return TypedValue(raw=raw, value=str(value), value_type=ValueType.TEXT, normalized_text=str(value).strip(),
                       **extra)
 

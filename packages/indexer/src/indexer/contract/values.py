@@ -258,6 +258,21 @@ class TypedValue(ContractModel):
         return f"{number:f} {unit_text}".strip() if unit_text else f"{number:f}"
 
 
+def as_percent(value: TypedValue) -> TypedValue:
+    """1.6: a number whose unit is `%` is a percent ratio — `10` under a `%` header is 0.1 of type `percent`,
+    shown and compared as 10 %. A value that is already `percent` (a cell with a percent format, `10%` text) is
+    kept as it is, so nothing is converted twice. Every place that types a number with the unit `%` (collection,
+    query conditions, calculation operands) goes through this one rule."""
+    if value.unit != "%" or value.value_type not in (ValueType.INTEGER, ValueType.DECIMAL) or value.value is None \
+            or isinstance(value.value, bool):
+        return value
+    try:
+        ratio = Decimal(str(value.value)) * (value.scale or 1) / 100
+    except ArithmeticError:
+        return value
+    return value.model_copy(update={"value": ratio.normalize(), "value_type": ValueType.PERCENT, "scale": None})
+
+
 # 1.2 evidence references (after the types they embed)
 
 

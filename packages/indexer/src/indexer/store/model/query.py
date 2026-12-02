@@ -69,6 +69,7 @@ from indexer.contract.values import (
     RowRange,
     TypedValue,
     ValueType,
+    as_percent,
 )
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import store_error
@@ -153,7 +154,8 @@ def compile_plan(plan: QueryPlan, dataset: Dataset, snapshot_id: str) -> Compile
     return Compiled(
         plan=plan, dataset=dataset, column=resolve(dataset, plan.column) if plan.column else None,
         group=resolve(dataset, plan.group_by) if plan.group_by else None,
-        filters=tuple(Filter(resolve(dataset, rule.column), rule.operator, rule.value, rule.blanks == "include")
+        filters=tuple(Filter(resolve(dataset, rule.column), rule.operator,
+                             as_percent(rule.value) if rule.value is not None else None, rule.blanks == "include")
                       for rule in plan.filters or ()),
         include_hidden=plan.include_hidden_rows is not False,
         sort=tuple((resolve(dataset, key.column), key.direction == "desc") for key in plan.sort or ()),

@@ -32,7 +32,15 @@ from indexer.contract.tools import (
     QueryResultSource,
     ToolOutcome,
 )
-from indexer.contract.values import EvidenceRef, Origin, Provenance, QualityStatus, TypedValue, ValueType
+from indexer.contract.values import (
+    EvidenceRef,
+    Origin,
+    Provenance,
+    QualityStatus,
+    TypedValue,
+    ValueType,
+    as_percent,
+)
 from indexer.store.model.query import is_blank, key_of
 from indexer.tools.common import (
     NUMBER_TOKEN,
@@ -63,6 +71,7 @@ class Number:
 
 
 def _number(value: TypedValue) -> Number:
+    value = as_percent(value)  # a number given with the unit % is a percent ratio (1.6)
     if value.value_type not in NUMERIC or is_blank(value) or isinstance(value.value, bool):
         raise fail("OPERAND_SOURCE_INVALID", "an operand is not a number")
     try:
@@ -265,12 +274,15 @@ def run_calculate(scope: RunScope, tool_call_id: str, request: CalculateInput) -
     else:
         unit, state = _unit(numbers, operation, warnings)
     amount = _compute(operation, [number.amount for number in numbers])
-    percent = operation == "percent_change" or (operation not in ("ratio", "multiply", "divide")
-                                                and all(number.percent for number in numbers))
+    # The result keeps the percent meaning whenever its unit is % (50 % × 2 = 100 %, 50 % ÷ 2 = 25 %, a sum of
+    # percentages, a percent change); amounts of % are ratios like every percent value (1.6).
+    percent = unit == "%"
     scale = None
     if request.target_unit is not None:
         if unit != request.target_unit.unit or state != "confirmed":
             raise fail("UNIT_MISMATCH", "only the same confirmed unit converts to another scale")
+        if percent and request.target_unit.scale != 1:
+            raise fail("UNIT_MISMATCH", "a percent result has no other scale")  # the structured query rule
         amount, scale = amount / request.target_unit.scale, request.target_unit.scale
     if request.rounding is not None:
         quantum = Decimal(1).scaleb(-request.rounding.digits)

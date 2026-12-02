@@ -307,14 +307,16 @@ def test_blank_values_keep_row_order_when_sorted(texts):
 
 
 def _percent_xlsx() -> bytes:
+    """달성률: percent-formatted cells. 목표율(%): the unit only in the header (10 → 10 %), and one cell with its
+    own percent format (0.2 → 20 %, never converted again)."""
     book = Workbook()
     sheet = book.active
     sheet.title = "비율"
-    for row in [["부서", "달성률"], ["영업", 0.1], ["영업", 0.2], ["개발", 0.3]]:
+    for row in [["부서", "달성률", "목표율(%)"], ["영업", 0.1, 10], ["영업", 0.2, 0.2], ["개발", 0.3, 30]]:
         sheet.append(row)
-    for cell in ("B2", "B3", "B4"):
+    for cell in ("B2", "B3", "B4", "C3"):
         sheet[cell].number_format = "0%"
-    sheet.add_table(Table(displayName="Rates", ref="A1:B4"))
+    sheet.add_table(Table(displayName="Rates", ref="A1:C4"))
     buffer = io.BytesIO()
     book.save(buffer)
     return buffer.getvalue()
@@ -335,3 +337,7 @@ def test_a_percent_aggregate_keeps_its_percent_type(world):
                                                                                          "개발": "30 %"}
     fails(loaded, "UNIT_MISMATCH", operation="sum", column=col("달성률"),
           target_unit={"unit": "%", "scale": "1000"})
+    header = run(loaded, operation="average", column=col("목표율(%)"))  # R21-1: a % header gives ratios
+    assert header.value.value_type == "percent" and header.value.amount_text() == "20 %"
+    matched = run(loaded, operation="count", filters=where("목표율(%)", "eq", number(30, unit="%")))
+    assert matched.value.value == 1  # a condition of 30 % compares with the ratio 0.3

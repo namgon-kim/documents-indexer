@@ -631,3 +631,23 @@ def test_a_calculation_over_an_unconfirmed_query_result_is_unconfirmed(world):  
                                        "operands": [{"source": {"evidence_id": "E1"}}]},
                          tool_result=lambda call_id: warned if call_id == total.result.tool_call_id else None).result
     assert result.outcome == ToolOutcome.OK and result.output["warnings"] == ["formula_not_calculated"]
+
+
+def test_a_percent_result_stays_a_percent(world):  # R21-2
+    document_id = publish(world, "달성률 50%.")
+    runner = Runner(world, question="50%와 2 의 곱과 몫은?")
+    _evidence(runner, "E1", document_id, TypedValue(raw="50%", value=Decimal("0.5"), value_type="percent", unit="%",
+                                                    unit_state="confirmed"))
+    base, two = {"source": {"evidence_id": "E1"}}, {"source": {"question_literal": "2"}}
+    for operation, shown in (("multiply", "100 %"), ("divide", "25 %")):
+        result = runner.call("calculate", {"operation": operation, "operands": [base, two]}).result
+        assert result.outcome == ToolOutcome.OK, (operation, result.error)
+        value = TypedValue.model_validate(result.output["result"])
+        assert value.value_type == "percent" and value.amount_text() == shown, operation
+    given = runner.call("calculate", {"operation": "sum", "operands": [  # 50 with the unit % is the ratio 0.5
+        {"source": {"evidence_id": "E1"}, "value": {"raw": "50", "value": "50", "value_type": "decimal",
+                                                    "unit": "%", "unit_state": "confirmed"}}]}).result
+    assert given.outcome == ToolOutcome.OK
+    scaled = runner.call("calculate", {"operation": "convert_unit", "operands": [base],
+                                       "target_unit": {"unit": "%", "scale": "1000"}}).result
+    assert scaled.outcome == ToolOutcome.ERROR and scaled.error.code == "UNIT_MISMATCH"
