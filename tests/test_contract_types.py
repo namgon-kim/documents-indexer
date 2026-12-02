@@ -36,7 +36,7 @@ CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-
 # Decided ahead of the contract text: every document has its uploader as owner (the text still says `Y?`), and
 # the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text).
 ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra warnings",
-                        "SearchResponse: extra rerank_error"]
+                        "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra rerank_error"]
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": 0.9}

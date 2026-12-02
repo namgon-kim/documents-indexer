@@ -1,11 +1,15 @@
 """HTTP API over the ingestion services (contract 10.1, 10.2, 10.5).
 
 Endpoints of this stage: upload registration, progress status, ingestion control (3.14), deletion and the
-individual source file (4.9). Every endpoint takes the request context (`apps.api.request_context`) and calls the
-same services `ingest-worker` and other entrypoints use (`indexer.ingestion.assembly.Ingestion`). The API runs no
-ingestion jobs: `ingest-worker` (`indexer.ingestion.cli`) leases them from the same database.
+individual source file (4.9), and question runs (10.2: runs, their events, conversations, one citation). Every
+endpoint takes the request context (`apps.api.request_context`) and calls the same services `ingest-worker`,
+`run-worker` and other entrypoints use (`indexer.ingestion.assembly.Ingestion`, `indexer.agent.service`). The API
+runs no ingestion jobs (`ingest-worker` leases them) and, unless `inline_runs` (development, memory stores), no
+question runs (`run-worker` leases them; `wait = true` waits for the result).
 """
+import asyncio
 import hashlib
+import json
 import logging
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
@@ -13,13 +17,15 @@ from urllib.parse import quote
 from uuid import UUID, uuid4
 
 import httpx
-from fastapi import Depends, FastAPI, File, Form, Request, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, Request, Response, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from indexer.agent.assembly import assemble_agent
+from indexer.agent.service import AgentError, AgentService
 from indexer.auth_store import AuthStore
 from indexer.config import Config
-from indexer.contract.common import DocumentId
+from indexer.contract.common import ConversationId, DocumentId, RunId
 from indexer.contract.errors import Error, ErrorCategory, http_status, make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.contracts import IndexerError
@@ -54,6 +60,24 @@ class DocumentPolicy(BaseModel):
 
 
 _DOCUMENT_POLICY = TypeAdapter(DocumentPolicy)
+
+
+class RunBody(BaseModel):
+    """10.2 `POST /v1/runs`."""
+    model_config = ConfigDict(extra="forbid")
+    context: dict[str, Any]
+    question: str = Field(min_length=1, max_length=2000)
+    conversation_id: str | None = Field(default=None, min_length=1, max_length=256)
+    requested_scope: dict[str, Any] | None = None
+    answer_options: dict[str, Any] | None = None
+    model_options: dict[str, Any] | None = None
+    wait: bool = False
+
+
+class ContextBody(BaseModel):
+    """`{ context }` of 10.2 cancel."""
+    model_config = ConfigDict(extra="forbid")
+    context: dict[str, Any]
 
 
 class ControlBody(BaseModel):
@@ -159,13 +183,21 @@ def _content_disposition(file_name: str) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(file_name, safe='')}"
 
 
-def create_app(config: Config | None = None, *, ingestion: Ingestion | None = None) -> FastAPI:
+def create_app(config: Config | None = None, *, ingestion: Ingestion | None = None, agent: AgentService | None = None,
+               inline_runs: bool | None = None) -> FastAPI:
     config = config or Config.from_env()
     auth = Auth(config, AuthStore(config.data_dir))
     resources = _Resources()
     store_kind = "provided"
     if ingestion is None:
         ingestion, store_kind = build_ingestion(config, resources)
+    if agent is None:
+        runtime = ingestion.runtime
+        agent = assemble_agent(runtime.stores, ingestion.search, runtime.security, runtime.gateway,
+                               clock=runtime.clock)
+    if inline_runs is None:
+        inline_runs = config.inline_runs or store_kind == "memory"
+    runner = f"api-{uuid4()}"
     upload_limit = ingestion.runtime.settings.max_upload_bytes
 
     @asynccontextmanager
@@ -177,10 +209,15 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
 
     app = FastAPI(title="DocumentIndexer", version="0.2.0", lifespan=lifespan)
     app.state.ingestion = ingestion
+    app.state.agent = agent
 
     @app.exception_handler(IndexerError)
     async def handle_indexer(request: Request, error: IndexerError):
         return indexer_error_response(request, error)
+
+    @app.exception_handler(AgentError)
+    async def handle_agent(request: Request, error: AgentError):
+        return contract_response(request, error.error)
 
     @app.exception_handler(IngestionError)
     async def handle_ingestion(request: Request, error: IngestionError):
@@ -321,6 +358,66 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         return StreamingResponse(iterate_in_threadpool(chunks()), media_type=provided.file.media_type, headers={
             "Content-Disposition": _content_disposition(provided.file.file_name),
             "Content-Length": str(provided.file.size_bytes), "Cache-Control": "private, no-store"})
+
+    # --- question runs (10.2) ---
+
+    def finished_view(context, run_id: str, wait: bool) -> dict:
+        if wait and inline_runs:
+            agent.execute(RunId(run_id), runner)
+        elif wait:
+            agent.wait(RunId(run_id), config.run_wait_seconds)
+        return agent.view(context, RunId(run_id))
+
+    @app.post("/v1/runs", dependencies=signed_in)
+    async def create_run(context: RequestContextDep, body: RunBody, background: BackgroundTasks):
+        run = await run_in_threadpool(
+            agent.create_run, context, body.question, conversation_id=body.conversation_id,
+            requested_scope=body.requested_scope, answer_options=body.answer_options,
+            model_options=body.model_options)
+        if not body.wait:
+            if inline_runs:
+                background.add_task(agent.execute, run.run_id, runner)
+            return JSONResponse(status_code=202, content={"run_id": run.run_id})
+        return await run_in_threadpool(finished_view, context, run.run_id, True)
+
+    @app.get("/v1/runs/{run_id}", dependencies=signed_in)
+    def get_run(context: RequestContextDep, run_id: str):
+        return agent.view(context, RunId(run_id))
+
+    @app.post("/v1/runs/{run_id}/cancel", dependencies=signed_in)
+    def cancel_run(context: RequestContextDep, run_id: str, body: ContextBody):
+        return agent.cancel(context, RunId(run_id), runner)
+
+    @app.get("/v1/runs/{run_id}/events", dependencies=signed_in)
+    async def run_events(context: RequestContextDep, run_id: str,
+                         last_event_id: Annotated[str | None, Header(alias="Last-Event-ID")] = None):
+        after = int(last_event_id) if last_event_id and last_event_id.isdigit() else 0
+        first = await run_in_threadpool(agent.events, context, RunId(run_id), after)  # 404 before streaming
+
+        async def stream():
+            position, batch = after, first
+            for _ in range(int(config.run_wait_seconds * 2) + 1):
+                for event_id, name, data in batch:
+                    position = event_id
+                    yield f"id: {event_id}\nevent: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                run = await run_in_threadpool(agent.runs.get_run, RunId(run_id))
+                if run is None or run.status.value in ("completed", "cancelled", "failed"):
+                    rest = await run_in_threadpool(agent.events, context, RunId(run_id), position)
+                    for event_id, name, data in rest:
+                        yield f"id: {event_id}\nevent: {name}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    return
+                await asyncio.sleep(0.5)
+                batch = await run_in_threadpool(agent.events, context, RunId(run_id), position)
+
+        return StreamingResponse(stream(), media_type="text/event-stream", headers={"Cache-Control": "no-store"})
+
+    @app.get("/v1/conversations/{conversation_id}", dependencies=signed_in)
+    def get_conversation(context: RequestContextDep, conversation_id: str, cursor: str | None = None):
+        return agent.conversation(context, ConversationId(conversation_id), cursor)
+
+    @app.get("/v1/citations/{run_id}/{number}", dependencies=signed_in)
+    def open_citation(context: RequestContextDep, run_id: str, number: int):
+        return agent.open_citation(context, RunId(run_id), number)
 
     # --- web app ---
 

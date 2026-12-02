@@ -1,0 +1,273 @@
+"""`query` (6.5) over `DatasetStore.execute`.
+
+Pre-provision check of the inputs (4.9, 6.9, plan A-01 구조 질의의 입력 경계): the item checked before provision
+is exactly the cells the plan read, `QueryResult.checked_ranges` (filter columns over every row in range, operation
+columns over the matched rows), as one table-value item of the dataset's source unit, besides the target element
+(its text carries the column names the view shows). Unrelated columns are not the query's input and are not
+checked; a result is never released on the strength of its own value alone. The result's evidence names the cells
+it depends on (`source_ranges`) and `PerformedScope.completed_ranges` records the ranges actually read (6.1).
+"""
+from collections.abc import Callable
+
+from pydantic import ValidationError
+
+from indexer.contract.enums import CheckType, ElementType
+from indexer.contract.model import Dataset, Element
+from indexer.contract.query import QueryPlan, QueryResult
+from indexer.contract.source_units import EvidenceKind
+from indexer.contract.tools import ToolOutcome
+from indexer.contract.values import ElementRange, ElementRef, SourceRange
+from indexer.element_types import default_registry
+from indexer.search.service import assessment_item
+from indexer.security import AssessmentItem, assessment_value, make_item
+from indexer.store.errors import StoreError
+from indexer.store.model.coordinates import table_column, table_origin, table_row
+from indexer.store.model.interface import DatasetStore, ModelStore
+from indexer.store.model.query import dataset_of
+from indexer.tools.common import (
+    EXCERPT_CHARS,
+    Item,
+    RunScope,
+    ToolFailure,
+    ToolRun,
+    derived_evidence,
+    fail,
+    make_evidence,
+    performed,
+    unsupported,
+)
+
+VIEW_ROWS = 20
+# Warnings after which a successful execution is still not a confirmed complete result (6.5, 7.3, 7.6).
+UNCONFIRMING_WARNINGS = frozenset({"ambiguous_total_rows", "formula_not_calculated", "degraded_cells_used",
+                                   "duplicated_join_values", "mixed_units"})
+# Warnings after which a query or calculation result is not a confirmed value at all (a value of an unconfirmed
+# unit included): it may be shown as a reference, never confirmed (6.5, 6.8, 9.4).
+UNCONFIRMED_RESULT_WARNINGS = UNCONFIRMING_WARNINGS | {"unconfirmed_unit"}
+
+
+def parse_plan(data: dict) -> QueryPlan:
+    try:
+        return QueryPlan.model_validate(data)
+    except ValidationError as error:
+        raise fail("TOOL_INPUT_INVALID", "the query input does not satisfy QueryPlan (6.5)") from error
+
+
+def direct_refs(plan: QueryPlan) -> list[ElementRef]:
+    return [plan.target, *([plan.join.target] if plan.join is not None else [])]
+
+
+_REGISTRY = default_registry()
+Cells = dict[tuple[int, int], str]  # table (row, column) → stored raw value
+
+
+def covers(element_range: ElementRange | None, row: int, col: int) -> bool:
+    """A table cell lies in a 2.5.2 range (`None`: the whole element); only cell and row ranges name cells."""
+    if element_range is None:
+        return True
+    if element_range.kind == "cell_range":
+        cells = element_range.cell_range
+        return cells.start_row <= row <= cells.end_row and cells.start_col <= col <= cells.end_col
+    if element_range.kind == "row_range":
+        return element_range.row_range.start_row <= row <= element_range.row_range.end_row
+    return False
+
+
+def dataset_cells(element: Element, dataset: Dataset, datasets: DatasetStore,
+                  ranges: list[ElementRef] | None = None, check_deadline: Callable[[], None] = lambda: None
+                  ) -> Cells:
+    """The stored source cells of a dataset table in table coordinates (`coordinates`, the search rule of
+    `dataset_occurrences`): the header cells the element keeps and every row value, limited to `ranges` (`None`:
+    all of them). Generated texts (column summaries) are not cells."""
+    def wanted(row: int, col: int) -> bool:
+        return ranges is None or any(covers(ref.range, row, col) for ref in ranges)
+
+    location = element.source_locations[0]
+    origin = table_origin(location.a1_range or dataset.source_location.a1_range)
+    found: Cells = header_cells(element, ranges)
+    columns = {column.ordinal: column for column in dataset.columns}
+    start = 0
+    while True:
+        check_deadline()
+        rows = datasets.list_rows(dataset.dataset_id, start, 1000)
+        for row in rows:
+            at = table_row(row, origin)
+            for ordinal, value in sorted(row.values.items()):
+                col = table_column(columns[ordinal], origin) if ordinal in columns else ordinal
+                if wanted(at, col):
+                    found[(at, col)] = (value.raw if value.raw is not None
+                                        else "" if value.value is None else str(value.value))
+        if len(rows) < 1000:
+            break
+        start += len(rows)
+    return found
+
+
+def header_cells(element: Element, ranges: list[ElementRef] | None = None) -> Cells:
+    """The header cells a dataset table element keeps (contract 2.5: its `cells` hold the header), limited to
+    `ranges` (`None`: all)."""
+    extension = _REGISTRY[ElementType.TABLE].extension(element) if element.element_type == ElementType.TABLE else None
+    found: Cells = {}
+    for cell in (extension.cells if extension else ()):
+        if cell.is_header and any(ranges is None or any(covers(ref.range, row, col) for ref in ranges)
+                                  for row in range(cell.row, cell.row + cell.row_span)
+                                  for col in range(cell.col, cell.col + cell.col_span)):
+            found[(cell.row, cell.col)] = cell.value.raw or ""
+    return found
+
+
+def element_check_items(element: Element, datasets: DatasetStore) -> list[AssessmentItem]:
+    """The check items of a whole element as provided by a ranked hit or a read view: its `assessment_item` and,
+    for a dataset table, its header cells — the column summary that is its text and the column names a view shows
+    derive from them (a dataset table is never checked by its generated summary alone). Rows are not provided
+    there, so they are not this check's input."""
+    items = [assessment_item(element)]
+    data = element.extension.data if element.extension and element.element_type == ElementType.TABLE else {}
+    if data.get("representation") == "dataset" and data.get("dataset_id"):
+        record = datasets.get_dataset(data["dataset_id"])
+        if record is None:
+            raise unsupported("the dataset is not available")
+        items.append(cells_item(element, record.dataset, header_cells(element)))
+    return items
+
+
+def cells_item(element: Element, dataset: Dataset, cells: Cells) -> AssessmentItem:
+    """The pre-provision check item of dataset cells (one table-value item of the dataset's source unit)."""
+    location = dataset.source_location
+    source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
+                               source_locations=[location])
+    values = [(f"{row},{col}", value) for (row, col), value in sorted(cells.items())]
+    return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=values))
+
+
+def cells_text(cells: Cells) -> str:
+    rows: dict[int, list[str]] = {}
+    for (row, _), value in sorted(cells.items()):
+        rows.setdefault(row, []).append(value)
+    return "\n".join(" | ".join(values) for values in rows.values())
+
+
+def _summary(result: QueryResult, plan: QueryPlan) -> str:
+    """The evidence excerpt of a result: its value or range as the amount it means (`TypedValue.amount_text`:
+    `value × scale` in the result's unit), the same amount the result's values are compared by."""
+    unit, scale = result.unit.unit, result.unit.scale
+    if result.value is not None:
+        return f"{plan.operation} = {result.value.amount_text(unit, scale)} (matched {result.matched_count})"
+    if result.range is not None:
+        return (f"range {result.range.min.amount_text(unit, scale)} – {result.range.max.amount_text(unit, scale)}"
+                f" (matched {result.matched_count})")
+    return f"{plan.operation}: matched {result.matched_count}"
+
+
+def _view(result: QueryResult, plan: QueryPlan, dataset: Dataset) -> dict:
+    names = {column.ordinal: column.name for column in dataset.columns}
+    content: dict = {"operation": plan.operation, "matched_count": result.matched_count,
+                     "unit": result.unit.to_contract(), "filters": [rule.to_contract() for rule in plan.filters or ()],
+                     "excluded_counts": dict(result.excluded_counts), "missing_count": result.missing_count,
+                     "warnings": [str(warning) for warning in result.warnings]}
+    if result.value is not None:
+        content["value"] = result.value.to_contract()
+    if result.range is not None:
+        content["range"] = result.range.to_contract()
+    if result.groups is not None:
+        content["groups"] = [group.to_contract() for group in result.groups[:VIEW_ROWS]]
+    if result.buckets is not None:
+        content["buckets"] = [bucket.to_contract() for bucket in result.buckets[:VIEW_ROWS]]
+    if result.rows is not None:
+        content["rows"] = [{"source_row": row.source_row, **{names.get(ordinal, str(ordinal)): value.raw
+                                                              for ordinal, value in row.values.items()}}
+                           for row in result.rows[:VIEW_ROWS] if hasattr(row, "values")]
+    return content
+
+
+def run_query(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_call_id: str,
+              plan: QueryPlan) -> ToolRun:
+    target = plan.target
+    element = models.get_element(target.document_id, target.generation, target.element_id)
+    if element is None:
+        raise fail("EVIDENCE_NOT_FOUND", "근거를 찾을 수 없습니다.")
+    try:
+        dataset_id = dataset_of(element, plan)
+        result = datasets.execute(scope.snapshot_id, plan)
+    except StoreError as error:
+        raise ToolFailure(error.error, unsupported=error.code == "CAPABILITY_UNAVAILABLE") from error
+    record = datasets.get_dataset(dataset_id)
+    dataset = record.dataset
+    has_more = result.continuation.has_more
+    exhaustive = not has_more and not plan.offset and not result.omitted_count
+    whole = [target.model_copy(update={"range": None})]
+    conditions = [plan.model_dump_json(exclude_unset=True, exclude={"cursor", "offset", "limit"})]
+    done = performed(CheckType.STRUCTURED_QUERY, conditions=conditions, target=whole,
+                     completed=list(result.checked_ranges), continuation=result.continuation, exhaustive=exhaustive)
+    item = query_item(element, dataset, datasets, scope, tool_call_id, plan, result)
+    returned = (result.value is not None or result.range is not None or bool(result.groups)
+                or bool(result.buckets) or bool(result.rows))
+    if not returned and not has_more:
+        return ToolRun(ToolOutcome.EMPTY, done, result.to_contract(), [item])
+    return ToolRun(ToolOutcome.OK, done, result.to_contract(), [item])
+
+
+def query_item(element: Element, dataset: Dataset, datasets: DatasetStore, scope: RunScope, tool_call_id: str,
+               plan: QueryPlan, result: QueryResult) -> Item:
+    """The result item: checked are the target element and the cells the plan read (`checked_ranges`); the
+    evidence's inputs are the cells the result depends on (`source_ranges`), shown only as far as they were
+    checked."""
+    checked = dataset_cells(element, dataset, datasets, list(result.checked_ranges), scope.check_deadline)
+    inputs = []
+    for source in result.source_ranges:
+        shown = {key: value for key, value in checked.items() if covers(source.range, *key)}
+        inputs.append(make_evidence(
+            kind="element", document_ids=[element.document_id], element_ref=source, snapshot_id=scope.snapshot_id,
+            source_locations=[dataset.source_location], excerpt=cells_text(shown)[:EXCERPT_CHARS], values=[],
+            provenance=element.provenance, quality_status=element.quality_status))
+    values = [value for value in (result.value, *(group.value for group in result.groups or ()),
+                                  *(bucket.value for bucket in result.buckets or ())) if value is not None]
+    if result.range is not None:
+        values += [result.range.min, result.range.max]
+    evidence = derived_evidence(
+        "query_result", run_id=scope.run_id, tool_call_id=tool_call_id, snapshot_id=scope.snapshot_id,
+        inputs=inputs, excerpt=_summary(result, plan), values=values[:50], provenance=element.provenance,
+        quality_status=element.quality_status, source_locations=[dataset.source_location],
+        query_plan_hash=result.plan_hash, document_ids=[element.document_id])
+    return Item(evidence=evidence, content=_view(result, plan, dataset), assess=check_items(element, dataset, checked),
+                confidence=element.provenance.confidence)
+
+
+def check_items(element: Element, dataset: Dataset, checked: Cells) -> list[AssessmentItem]:
+    """The pre-provision check items of a query result: the target element and the cells the plan read."""
+    return [assessment_item(element)] + ([cells_item(element, dataset, checked)] if checked else [])
+
+
+def _stored_target(models: ModelStore, datasets: DatasetStore, plan: QueryPlan) -> tuple[Element, Dataset] | None:
+    target = plan.target
+    element = models.get_element(target.document_id, target.generation, target.element_id)
+    if element is None:
+        return None
+    try:
+        record = datasets.get_dataset(dataset_of(element, plan))
+    except StoreError:
+        return None
+    return (element, record.dataset) if record is not None else None
+
+
+def query_check_items(models: ModelStore, datasets: DatasetStore, plan: QueryPlan, output: dict
+                      ) -> list[AssessmentItem] | None:
+    """The check items of a saved query result, rebuilt from its immutable output exactly as the first run built
+    them (`checked_ranges` cells read through the store; nothing is executed again). `None` when the target element
+    or its dataset no longer exists: the result can then not be checked (and is not provided)."""
+    found = _stored_target(models, datasets, plan)
+    if found is None:
+        return None
+    element, dataset = found
+    result = QueryResult.model_validate(output)
+    return check_items(element, dataset, dataset_cells(element, dataset, datasets, list(result.checked_ranges)))
+
+
+def stored_item(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_call_id: str, plan: QueryPlan,
+                output: dict) -> Item | None:
+    """The item of a saved query result (resume: nothing is executed again); `None` when it cannot be rebuilt."""
+    found = _stored_target(models, datasets, plan)
+    if found is None:
+        return None
+    element, dataset = found
+    return query_item(element, dataset, datasets, scope, tool_call_id, plan, QueryResult.model_validate(output))

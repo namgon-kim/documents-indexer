@@ -11,6 +11,8 @@ from typing import Literal, TypeVar
 
 import httpx
 
+from indexer.deadline import remaining
+
 T = TypeVar("T")
 
 
@@ -120,6 +122,10 @@ class ProviderLimiter:
                     if attempt == self.attempts or not is_throttled(error):
                         raise
                     delay = retry_after_seconds(error)
+                    wait = min(self.max_delay, delay if delay is not None else self.base_delay * 2 ** (attempt - 1))
+                    left = remaining()
+                    if left is not None and wait >= left:  # no retry fits in the tool call's remaining time
+                        raise
             # Sleep outside the semaphore so waiting calls do not hold the provider's slots.
-            self.sleep(min(self.max_delay, delay if delay is not None else self.base_delay * 2 ** (attempt - 1)))
+            self.sleep(wait)
         raise AssertionError("unreachable")

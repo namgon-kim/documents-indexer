@@ -32,7 +32,15 @@ from typing import Any, Protocol
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import Actor, ConversationId, RunId, ToolCallId
 from indexer.contract.ingestion import Lease
-from indexer.contract.runs import TERMINAL_RUN_STATUSES, ConversationState, Run, RunStatus, StopReason
+from indexer.contract.model_refs import ModelUsage
+from indexer.contract.runs import (
+    TERMINAL_RUN_STATUSES,
+    ConversationState,
+    ExecutionUsage,
+    Run,
+    RunStatus,
+    StopReason,
+)
 from indexer.store.base import same_or_conflict
 from indexer.store.errors import store_error
 
@@ -224,6 +232,10 @@ class RunStore(Protocol):
         """Non-terminal transitions of 8.1 (`queued → running ⇄ answering`); terminal ones use `finish_run`."""
     def save_ledger(self, run_id: RunId, ledger: dict, expected_state_version: int, fencing_token: int) -> None: ...
     def get_ledger(self, run_id: RunId) -> dict | None: ...
+    def record_usage(self, run_id: RunId, usage: ExecutionUsage, model_usages: list[ModelUsage],
+                     fencing_token: int) -> Run:
+        """Execution usage (8.2) and the model calls made outside actions (8.1 `model_usages`) of the running
+        run, under its lease."""
     def save_tool_result(self, run_id: RunId, result: dict, fencing_token: int) -> None: ...
     def get_tool_result(self, run_id: RunId, tool_call_id: ToolCallId) -> dict | None: ...
     def request_cancel(self, run_id: RunId, actor: Actor) -> Run: ...

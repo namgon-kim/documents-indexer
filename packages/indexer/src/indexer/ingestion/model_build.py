@@ -340,6 +340,11 @@ def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, 
             continue
         holders = [region for region in regions if kind in region.evidence_kinds
                    and region.status != RegionStatus.EXCLUDED]
+        if not holders and str(kind) in output.absent_kinds:  # the file has no part that could hold it
+            done = Completeness(state="complete", reasons=[])
+            result.append(EvidenceCoverage(**base, may_contain="no", extracted=done, validated=done,
+                                           unverified_properties=[]))
+            continue
         if not holders:
             detected = kind in DETECTED_KINDS.get(route, set())
             extracted = (Completeness(state="complete", reasons=[]) if detected else

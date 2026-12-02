@@ -124,7 +124,8 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     specs = specs_of(units)
     if document.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS:
         content = load_local_content(ctx, record)
-        return ParserOutput(ctx.document_id, document.format, content.provider, content.elements, units=specs), None
+        return ParserOutput(ctx.document_id, document.format, content.provider, content.elements, units=specs,
+                            absent_kinds=frozenset(content.notes.get("absent_kinds", ()))), None
     pages = sorted(unit.ordinal for unit in units if unit.unit_kind == SourceUnitKind.PAGE)
     raw = _layout_output(ctx, record, len(pages))
     if isinstance(raw, str):

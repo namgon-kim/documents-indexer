@@ -75,6 +75,9 @@ class ParserOutput:
     failed_pages: frozenset[int] = frozenset()
     unavailable_pages: frozenset[int] = frozenset()
     units: Sequence[UnitSpec] | None = None
+    # Evidence kinds the source file structurally cannot hold (`routes.local.absent_kinds`): their coverage is
+    # `may_contain = no` instead of undecided.
+    absent_kinds: frozenset[str] = frozenset()
 
     @classmethod
     def from_result(cls, document_id: DocumentId, document_format: DocumentFormat, result: Any, *,

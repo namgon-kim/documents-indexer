@@ -10,6 +10,7 @@
 Elements have the shape of the parsing adapters' `ParseResult.elements`, the input of `parser_output`.
 """
 import re
+import zipfile
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -59,7 +60,56 @@ def _native(path: Path, document_format: DocumentFormat) -> LocalContent:
                        category=ErrorCategory.LIMIT_EXCEEDED if limited else ErrorCategory.INVALID_REQUEST),
             UserAction.CONVERT_FORMAT) from error
     notes = {key: result.raw[key] for key in ("warnings", "limitations") if key in result.raw}
+    notes["absent_kinds"] = absent_kinds(path, document_format)
     return LocalContent(result.provider, list(result.elements), True, notes)
+
+
+# Evidence kinds a source cannot hold when its file has none of the parts that carry them (contract 3.5: `no` only
+# when the possibility is excluded — here by the file's own structure, never because nothing was detected).
+_NON_TEXT_KINDS = ["attachment_content", "chart_value", "diagram_connection", "form_value", "image_content",
+                   "image_text"]
+_OOXML = {DocumentFormat.DOCX: "word/", DocumentFormat.XLSX: "xl/", DocumentFormat.PPTX: "ppt/"}
+_DOCX_FORMS = ("<w:sdt", "<w:ffData", "<w14:checkbox")
+_DOCX_DRAWINGS = ("<w:drawing", "<w:pict", "<w:object", "<v:")
+
+
+def absent_kinds(path: Path, document_format: DocumentFormat) -> list[str]:
+    """The evidence kinds the file structurally cannot contain (sorted values of `EvidenceKind`).
+
+    - plain text and Markdown: no images, charts, diagrams, form fields or embedded files;
+    - OOXML packages: images and their text need a media or embedded part, charts a chart part, embedded files an
+      embedding part, diagrams a diagram or drawing part (or drawing markup in the Word body), form values a form
+      control (Word content controls or legacy fields, Excel/PowerPoint controls). A kind whose parts exist stays
+      undecided (`unknown`), and every other format is not judged here."""
+    if document_format in PLAIN_TEXT_FORMATS:
+        return list(_NON_TEXT_KINDS)
+    root = _OOXML.get(document_format)
+    if root is None:
+        return []
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = archive.namelist()
+            body = "".join(archive.read(name).decode("utf-8", "ignore") for name in names
+                           if document_format == DocumentFormat.DOCX and name.startswith("word/")
+                           and name.endswith(".xml"))
+    except (zipfile.BadZipFile, OSError):
+        return []
+    has = {part: any(f"/{part}/" in f"/{name}" for name in names)
+           for part in ("media", "embeddings", "charts", "diagrams", "drawings", "ctrlProps", "activeX")}
+    absent = []
+    if not has["embeddings"]:
+        absent.append("attachment_content")
+    if not has["charts"]:
+        absent.append("chart_value")
+    drawn = has["diagrams"] or has["drawings"] or any(mark in body for mark in _DOCX_DRAWINGS)
+    if not drawn and document_format != DocumentFormat.PPTX:  # slides draw shapes as a rule
+        absent.append("diagram_connection")
+    forms = has["ctrlProps"] or has["activeX"] or any(mark in body for mark in _DOCX_FORMS)
+    if not forms:
+        absent.append("form_value")
+    if not has["media"] and not has["embeddings"]:
+        absent += ["image_content", "image_text"]
+    return sorted(absent)
 
 
 def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
@@ -78,7 +128,8 @@ def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
         else:
             elements.append({"category": "paragraph", "content": {"text": block, "html": ""},
                              "_origin": "native_extraction"})
-    return LocalContent(f"plain_{document_format.value}", elements, True)
+    return LocalContent(f"plain_{document_format.value}", elements, True,
+                        {"absent_kinds": absent_kinds(path, document_format)})
 
 
 def _pdf_text_layer(path: Path) -> LocalContent:
