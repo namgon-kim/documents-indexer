@@ -234,6 +234,29 @@ class TypedValue(ContractModel):
                 return data
         return data
 
+    def amount(self, unit: str | None = None, scale: Decimal | None = None) -> tuple[Decimal, str | None] | None:
+        """The actual amount the value means (1.6): `value × scale` in its unit, a `percent` ratio as % (0.125 is
+        12.5 %). `unit`/`scale`: those of the result the value belongs to, used when the value carries none.
+        None: not a number."""
+        if self.value_type in (ValueType.TEXT, ValueType.BOOLEAN, ValueType.EMPTY) or self.value is None \
+                or isinstance(self.value, bool):
+            return None
+        try:
+            number = Decimal(str(self.value).replace(",", ""))
+        except ArithmeticError:
+            return None
+        if self.value_type == ValueType.PERCENT:
+            return (number * 100).normalize(), "%"
+        return (number * (self.scale or scale or 1)).normalize(), self.unit or unit
+
+    def amount_text(self, unit: str | None = None, scale: Decimal | None = None) -> str:
+        """The amount as text (`100000 원`), the same amount code compares (`amount`); a non-number as written."""
+        found = self.amount(unit, scale)
+        if found is None:
+            return str(self.raw if self.raw is not None else "" if self.value is None else self.value)
+        number, unit_text = found
+        return f"{number:f} {unit_text}".strip() if unit_text else f"{number:f}"
+
 
 # 1.2 evidence references (after the types they embed)
 

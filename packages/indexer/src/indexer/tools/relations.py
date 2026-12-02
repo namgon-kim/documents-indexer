@@ -7,7 +7,8 @@ layer answers on its own. Nothing pretends to a complete entity scan.
 
 Relations are returned only when every endpoint document passes `can_access` (4.9 관계·개체); a relation that
 fails is left out with no trace of its endpoint. Semantic relations come with `usable_as_evidence = false` and
-never become evidence (6.7).
+never become evidence (6.7). A relation rests on both endpoints: its documents and its pre-provision check
+cover both (`relation_items`), and a relation that does not pass is left out of the stored output too.
 """
 from indexer.contract.base import canonical_hash
 from indexer.contract.enums import CheckType, RelationLayer, RelationType
@@ -16,7 +17,7 @@ from indexer.contract.tools import GetRelationsInput, LookupEntityInput, ToolOut
 from indexer.contract.values import Continuation
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
-from indexer.store.model.interface import ModelStore
+from indexer.store.model.interface import DatasetStore, ModelStore
 from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
     Facts,
@@ -24,11 +25,13 @@ from indexer.tools.common import (
     RunScope,
     ToolRun,
     accessible,
+    element_evidence,
     fail,
     make_evidence,
     performed,
     unsupported,
 )
+from indexer.tools.query import element_check_items
 
 RELATIONS = "tool.get_relations"
 PAGE = 50
@@ -55,8 +58,8 @@ def _matches(endpoint: RelationEndpoint, start: RelationEndpoint) -> bool:
     return start.document_id is not None and endpoint.document_id == start.document_id
 
 
-def run_get_relations(models: ModelStore, publication: PublicationStore, facts: Facts, scope: RunScope,
-                      request: GetRelationsInput) -> ToolRun:
+def run_get_relations(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, facts: Facts,
+                      scope: RunScope, request: GetRelationsInput) -> ToolRun:
     start = request.from_
     layers = set(request.layers or (RelationLayer.STRUCTURAL, RelationLayer.ENTITY))
     if start.entity_id is not None or not layers & STORED_LAYERS:
@@ -96,26 +99,46 @@ def run_get_relations(models: ModelStore, publication: PublicationStore, facts: 
     done = performed(CheckType.RELATION_LOOKUP, conditions=[request.model_dump_json(by_alias=True,
                                                                                     exclude={"cursor"})],
                      target=target, completed=target, continuation=continuation, exhaustive=not has_more)
-    items = relation_items(scope, page)
-    output = {"items": [relation.to_contract() for relation, _ in page], "continuation": continuation.to_contract(),
-              "total_count": None}
+    items = relation_items(models, datasets, scope, page)
+    kept = {item.content["relation_id"] for item in items}
+    output = {"items": [relation.to_contract() for relation, _ in page if relation.relation_id in kept],
+              "continuation": continuation.to_contract(), "total_count": None}
     if not found:
         return ToolRun(ToolOutcome.EMPTY, done, output, [])
     return ToolRun(ToolOutcome.OK, done, output, items)
 
 
-def relation_items(scope: RunScope, page: list[tuple[Relation, str]]) -> list[Item]:
+def relation_items(models: ModelStore, datasets: DatasetStore, scope: RunScope,
+                   page: list[tuple[Relation, str]]) -> list[Item]:
+    """One item per relation. A relation rests on both of its endpoints: the item depends on the documents of
+    both and of the relation, and its pre-provision check covers both endpoint elements (`element_check_items`:
+    a dataset table by its cells) — the same in the first run, on resume and when it is re-exposed. Its evidence
+    is the other endpoint with the starting endpoint as its input (`inputs`), so a later check of the evidence
+    (9.5 re-exposure) covers both. A relation whose endpoint element is gone is not provided."""
     items = []
     for relation, direction in page:
-        other = relation.target if direction == "outgoing" else relation.source
-        content = {"relation_type": relation.relation_type.value, "direction": direction,
-                   "endpoint": other.to_contract()}
+        start, other = (relation.source, relation.target) if direction == "outgoing" \
+            else (relation.target, relation.source)
+        elements = {}
+        for endpoint in (start, other):
+            ref = endpoint.element_ref
+            if ref is not None:
+                elements[id(endpoint)] = models.get_element(ref.document_id, ref.generation, ref.element_id)
+        if any(element is None for element in elements.values()):
+            continue
+        assess = [item for element in elements.values() for item in element_check_items(element, datasets)]
+        documents = sorted(_endpoint_documents(relation.source, relation)
+                           | _endpoint_documents(relation.target, relation) | {relation.document_id})
+        content = {"relation_id": relation.relation_id, "relation_type": relation.relation_type.value,
+                   "direction": direction, "endpoint": other.to_contract()}
         evidence = None
         if relation.usable_as_evidence and other.element_ref is not None and relation.evidence_locations:
+            inputs = [element_evidence(elements[id(start)], scope.snapshot_id)] if id(start) in elements else []
             evidence = make_evidence(
-                kind="element", document_ids=[other.element_ref.document_id], element_ref=other.element_ref,
+                kind="element", document_ids=documents, element_ref=other.element_ref,
                 snapshot_id=scope.snapshot_id, source_locations=relation.evidence_locations,
                 excerpt=f"{relation.relation_type.value}: {other.element_ref.element_id}",
-                provenance=relation.provenance, quality_status="accepted")
-        items.append(Item(evidence=evidence, content=content, confidence=relation.provenance.confidence))
+                provenance=relation.provenance, quality_status="accepted", **({"inputs": inputs} if inputs else {}))
+        items.append(Item(evidence=evidence, content=content, assess=assess, documents=documents,
+                          confidence=relation.provenance.confidence))
     return items

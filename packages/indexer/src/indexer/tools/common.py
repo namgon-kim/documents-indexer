@@ -64,6 +64,15 @@ class Item:
     generated: bool = False
     confidence: float | None = None
     context_only: bool = False  # surrounding context of a read: shown to the model, not evidence of its own
+    documents: list[str] = field(default_factory=list)  # further documents it rests on (a relation's endpoints)
+
+    def document_ids(self) -> list[str]:
+        """Every document the item rests on: its evidence's, its own and those of its check items."""
+        found = list(self.evidence.document_ids) if self.evidence is not None else []
+        for document in [*self.documents, *(assess.document_id for assess in self.assess)]:
+            if document not in found:
+                found.append(document)
+        return found
 
 
 @dataclass

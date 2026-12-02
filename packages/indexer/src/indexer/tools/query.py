@@ -145,11 +145,14 @@ def cells_text(cells: Cells) -> str:
 
 
 def _summary(result: QueryResult, plan: QueryPlan) -> str:
-    unit = result.unit.unit or ""
+    """The evidence excerpt of a result: its value or range as the amount it means (`TypedValue.amount_text`:
+    `value × scale` in the result's unit), the same amount the result's values are compared by."""
+    unit, scale = result.unit.unit, result.unit.scale
     if result.value is not None:
-        return f"{plan.operation} = {result.value.value} {unit}".strip() + f" (matched {result.matched_count})"
+        return f"{plan.operation} = {result.value.amount_text(unit, scale)} (matched {result.matched_count})"
     if result.range is not None:
-        return f"range {result.range.min.value} – {result.range.max.value} (matched {result.matched_count})"
+        return (f"range {result.range.min.amount_text(unit, scale)} – {result.range.max.amount_text(unit, scale)}"
+                f" (matched {result.matched_count})")
     return f"{plan.operation}: matched {result.matched_count}"
 
 

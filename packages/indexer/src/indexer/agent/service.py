@@ -47,7 +47,7 @@ from indexer.contract.values import EvidenceRef
 from indexer.search.service import SearchError, assessment_item
 from indexer.store.errors import STORE_CODES, StoreError
 from indexer.tools import query as query_tool
-from indexer.tools.common import Facts, accessible
+from indexer.tools.common import Facts, RunScope, accessible
 
 LOG = logging.getLogger(__name__)
 HISTORY_CHARS = 4000
@@ -218,14 +218,34 @@ class AgentService:
           read — rebuilt from the run's immutable plan and saved output (`query_check_items`), never the target
           element's summary alone; a result whose table or dataset is gone fails;
         - an element: it still exists and passes (a range of it is checked as the whole element, a superset);
-        - a `calculate` result: every input it was computed from passes (9.4: never independent of its inputs)."""
+        - a `calculate` result: every input it was computed from passes (9.4: never independent of its inputs);
+        - a verified empty result (`check_result`): the saved calls that performed its check are rebuilt and
+          checked again for the new context — the content they concluded about included — and still complete every
+          checked range (`ToolExecutor.still_empty`, the resume path); no search runs again."""
         def alive(ref: EvidenceRef) -> bool:
             if ref.kind == "query_result":
                 return self._query_provisionable(context, ref)
+            if ref.kind == "check_result":
+                return self._empty_provisionable(context, ref)
             if ref.element_ref is not None and not self._element_provisionable(context, ref.element_ref):
                 return False
             return all(alive(inner) for inner in ref.inputs or ())
         return alive
+
+    def _empty_provisionable(self, context: RequestContext, ref: EvidenceRef) -> bool:
+        ledger = self.runs.get_ledger(ref.run_id) or {}
+        actions = {item.get("tool_call_id"): item for item in ledger.get("actions", []) if item.get("tool_call_id")}
+        calls = []
+        for call_id in ref.check_result.tool_call_ids:
+            stored = self.runs.get_tool_result(ref.run_id, call_id) if call_id in actions else None
+            if stored is None:
+                return False
+            calls.append((actions[call_id]["tool"], actions[call_id]["input"], stored))
+        scope = RunScope(run_id=ref.run_id, snapshot_id=ref.snapshot_id, request_context=context, question="")
+        try:
+            return self.deps.executor.still_empty(calls, list(ref.check_result.checked_ranges), scope)
+        except (StoreError, ValueError):
+            return False
 
     def _query_provisionable(self, context: RequestContext, ref: EvidenceRef) -> bool:
         ledger = self.runs.get_ledger(ref.run_id) or {}

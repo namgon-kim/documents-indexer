@@ -1,6 +1,7 @@
 """Tool review R01, R02, R08–R11, R13, R14 (contract 4.9 pre-provision check, 6.1, 6.3–6.5, 6.8, 6.9; plan A-01,
 A-08): the check covers exactly what a tool provides, query ranges, partial channels, exact scan ranges, the query
 unit rules in a scan, question constants, rehydrated results and the call deadline. Memory and PostgreSQL."""
+import json
 from dataclasses import replace
 from decimal import Decimal
 
@@ -511,3 +512,106 @@ def test_a_read_view_of_a_dataset_table_checks_the_cells_it_returns(world):
     stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
     again = world.agent.deps.executor.rehydrate("read", data, stored, runner.scope())
     assert [item.assess for item in again.items] == [item.assess for item in executed.items]
+
+
+# --- Round 4: derived summaries state amounts; relations rest on both endpoints ---------------------------------
+
+
+def test_a_query_summary_states_the_amount_its_value_means():  # R04-1
+    from types import SimpleNamespace
+
+    from indexer.tools.query import _summary
+    unit = SimpleNamespace(unit="원", scale=Decimal(1000))
+    value = TypedValue(raw="100", value=Decimal(100), value_type="decimal")
+    result = SimpleNamespace(unit=unit, value=value, range=None, matched_count=3)
+    assert _summary(result, SimpleNamespace(operation="sum")) == "sum = 100000 원 (matched 3)"
+    ranged = SimpleNamespace(unit=unit, value=None, matched_count=3,
+                             range=SimpleNamespace(min=value, max=TypedValue(raw="0.5", value=Decimal("0.5"),
+                                                                             value_type="decimal")))
+    assert _summary(ranged, SimpleNamespace(operation="min")) == "range 100000 원 – 500 원 (matched 3)"
+
+
+def test_a_calculation_expression_states_the_amounts_it_used(world):  # R04-1
+    document_id = publish(world, "예산 1.5천원.")
+    runner = Runner(world)
+    _evidence(runner, "E1", document_id, TypedValue(raw="1.5", value=Decimal("1.5"), value_type="decimal", unit="원",
+                                                    scale=Decimal(1000), unit_state="confirmed"))
+    result = runner.call("calculate", {"operation": "sum", "operands": [{"source": {"evidence_id": "E1"}}],
+                                       "target_unit": {"unit": "원", "scale": "1000"}}).result
+    assert result.output["result"]["value"] == "1.5" and result.output["result"]["scale"] == "1000"
+    assert result.output["expression"] == "sum(1500 원) = 1500 원"
+    assert result.output["evidence"]["excerpt"] == "sum(1500 원) = 1500 원"
+
+
+def _paragraphs(world, document_id):
+    return world.stores.models.list_elements(document_id, 1, element_type="text").items[-2:]
+
+
+def _relating(world, monkeypatch, document_id, source, target):
+    """The stored structural layer holds one usable relation `source → target` (no test file builds one)."""
+    from indexer.contract.model import Relation
+    relation = Relation.model_validate({
+        "relation_id": "rel-1", "document_id": document_id, "generation": 1, "relation_type": "describes",
+        "layer": "structural", "source": {"element_ref": element_ref(source).to_contract()},
+        "target": {"element_ref": element_ref(target).to_contract()},
+        "provenance": {"origin": "source", "confidence": None},
+        "evidence_locations": [location.to_contract() for location in target.source_locations],
+        "usable_as_evidence": True})
+    models = world.agent.deps.executor.models
+    original = models.list_relations
+    monkeypatch.setattr(models, "list_relations", lambda document, generation: [relation] if document == document_id
+                        else original(document, generation))
+
+
+def test_a_relation_rests_on_both_endpoints(world, monkeypatch):  # R16
+    document_id = publish(world, "첫째 문단의 설명이다.", "교육혁신 둘째 문단이다.")
+    source, target = _paragraphs(world, document_id)
+    _relating(world, monkeypatch, document_id, source, target)
+    runner = Runner(world)
+    executed = runner.call("get_relations", {"from": {"element_ref": element_ref(source).to_contract()},
+                                             "direction": "outgoing"})
+    [item] = executed.items
+    assert _covered(source.text, item) and _covered(target.text, item)  # both endpoints are checked
+    assert item.evidence.document_ids == [document_id]
+    assert [inner.element_ref.element_id for inner in item.evidence.inputs] == [source.element_id]
+
+
+def _withholding(world, monkeypatch, marker):
+    """The pre-provision check withholds exactly the items holding `marker` (a per-item outcome, as a shared
+    assessment can give; the fake assessor would withhold the whole document)."""
+    security = world.agent.deps.executor.security
+    original = security.ensure_assessed
+
+    def check(document_id, items, *args, **kwargs):
+        found = original(document_id, items, *args, **kwargs)
+        return replace(found, statuses=tuple("withheld" if marker in str(item.content) else status
+                                             for item, status in zip(items, found.statuses, strict=True)))
+    monkeypatch.setattr(security, "ensure_assessed", check)
+
+
+def test_a_withheld_relation_leaves_no_trace_in_the_saved_output(world, monkeypatch):  # R15, R16
+    document_id = publish(world, "첫째 문단의 설명이다.", "교육혁신 둘째 문단이다.")
+    source, target = _paragraphs(world, document_id)
+    _relating(world, monkeypatch, document_id, target, source)
+    _withholding(world, monkeypatch, "교육혁신")  # the starting endpoint does not pass
+    runner = Runner(world)
+    executed = runner.call("get_relations", {"from": {"element_ref": element_ref(source).to_contract()},
+                                             "direction": "incoming"})
+    assert executed.items == [] and executed.result.outcome == ToolOutcome.PARTIAL
+    assert "rel-1" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T1"))
+
+
+def test_a_read_view_keeps_no_content_that_did_not_pass(world, monkeypatch):  # R15
+    document_id = publish(world, "첫째 문단의 설명이다.", "교육혁신 둘째 문단이다.")
+    first, second = _paragraphs(world, document_id)
+    _withholding(world, monkeypatch, "교육혁신")
+    runner = Runner(world)
+    kept = runner.call("read", {"mode": "view", "element_ref": element_ref(first).to_contract(),
+                                "context": {"before": 1, "after": 1}}).result
+    assert kept.outcome == ToolOutcome.PARTIAL and kept.output["element"]["element_id"] == first.element_id
+    assert "교육혁신" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T1"), ensure_ascii=False)
+    gone = runner.call("read", {"mode": "view", "element_ref": element_ref(second).to_contract(),
+                                "context": {"before": 1, "after": 1}}).result
+    assert gone.outcome != ToolOutcome.OK
+    assert "교육혁신" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T2"), ensure_ascii=False)
+

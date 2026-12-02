@@ -83,7 +83,8 @@ def _results(ledger: Ledger, required: list, supports: list[EvidenceId]) -> list
     """The supporting evidence that can satisfy the requirement: a requirement with a required calculation is
     answered only by a `calculate` result, one with a required structured query only by a `query` result (or a
     calculation over it) linked to it (`supports` is judged for this requirement); the table a search found for
-    the plan cannot stand in for the result (7.3, 7.4)."""
+    the plan cannot stand in for the result (7.3, 7.4). The result must come from a completed check: a result
+    with an unconfirming warning (its check is `exhausted`) supports the requirement only partly."""
     methods = {check.check_type for check in required}
     if CheckType.CALCULATION in methods:
         kinds = {"calculation"}
@@ -91,7 +92,11 @@ def _results(ledger: Ledger, required: list, supports: list[EvidenceId]) -> list
         kinds = {"query_result", "calculation"}
     else:
         return supports
-    return [evidence_id for evidence_id in supports if ledger.evidence[evidence_id].evidence_ref.kind in kinds]
+    confirmed = {call_id for check in ledger.checks.values() if check.state in DONE
+                 and check.check_type in (CheckType.STRUCTURED_QUERY, CheckType.CALCULATION)
+                 for call_id in check.tool_call_ids}
+    return [evidence_id for evidence_id in supports if ledger.evidence[evidence_id].evidence_ref.kind in kinds
+            and ledger.evidence[evidence_id].tool_call_id in confirmed]
 
 
 def ambiguous(goal: Goal) -> bool:

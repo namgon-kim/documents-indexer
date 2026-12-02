@@ -5,7 +5,8 @@ temporary references; the code validates and gives ids:
 - enumerations; a top-level goal is always required; a `user_explicit` condition must be written in the
   question (or come from the requested scope, which the code adds itself) — otherwise it stays `inferred`;
 - exact names and identifiers are kept only when they appear in the question (code-comparable conditions);
-- `depends_on`/`parent` reference known goals without cycles and within `max_logical_depth`;
+- `depends_on`/`parent` reference known goals without cycles and within `max_logical_depth` (`logical_depths`:
+  nesting and dependency chains);
 - `inputs` link a prerequisite's output to `terms`, `element_ref` or `operands` only.
 The required checks come from the registration table (`check_registry`), not from the model.
 
@@ -112,10 +113,21 @@ def _strings(value: Any, limit: int = 10, length: int = 500) -> list[str]:
     return [item.strip()[:length] for item in value if isinstance(item, str) and item.strip()][:limit]
 
 
-def _depths(goals: dict[str, dict]) -> dict[str, int]:
-    """Logical depth of each goal (the longest `depends_on` chain); cycles in dependencies or parents fail."""
+def logical_depths(goals: dict[str, dict]) -> dict[str, int]:
+    """Logical depth of each goal (`max_logical_depth`): its nesting level (1 for a top-level goal, one more per
+    parent above it), or one more than the deepest goal it `depends_on`, whichever is larger. Used for the initial
+    plan and for every goal a plan adjustment adds. Cycles in dependencies or parents fail."""
     depths: dict[str, int] = {}
     visiting: set[str] = set()
+
+    def level(ref: str) -> int:
+        seen, current = set(), ref
+        while current is not None:
+            if current in seen:
+                raise AnalysisInvalid("goal parents form a cycle")
+            seen.add(current)
+            current = goals[current]["parent"]
+        return len(seen)
 
     def depth(ref: str) -> int:
         if ref in depths:
@@ -123,19 +135,13 @@ def _depths(goals: dict[str, dict]) -> dict[str, int]:
         if ref in visiting:
             raise AnalysisInvalid("goal dependencies form a cycle")
         visiting.add(ref)
-        value = 1 + max((depth(other) for other in goals[ref]["depends_on"]), default=0)
+        value = max(level(ref), 1 + max((depth(other) for other in goals[ref]["depends_on"]), default=0))
         visiting.discard(ref)
         depths[ref] = value
         return value
 
     for ref in goals:
         depth(ref)
-        seen, current = set(), ref
-        while current is not None:
-            if current in seen:
-                raise AnalysisInvalid("goal parents form a cycle")
-            seen.add(current)
-            current = goals[current]["parent"]
     return depths
 
 
@@ -162,7 +168,7 @@ def validate(data: dict[str, Any], question: str, allowed_texts: list[str], max_
         if not isinstance(depends, list) or any(ref not in goals or ref == raw["ref"] for ref in depends):
             raise AnalysisInvalid("depends_on must name other goals")
         raw["parent"], raw["depends_on"] = parent, list(dict.fromkeys(depends))
-    depths = _depths(goals)
+    depths = logical_depths(goals)
     if max(depths.values()) > max_depth:
         raise AnalysisInvalid("the plan is deeper than max_logical_depth")
     planned = []

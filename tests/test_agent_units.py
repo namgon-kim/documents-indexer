@@ -64,9 +64,9 @@ def ledger_with(goal_type=GoalType.LOOKUP, strictness="standard", checks=(CheckT
 
 def complete(ledger, requirement_id, coverage=None):
     for check in ledger.checks_of(requirement_id):
-        if check.state != CheckState.COMPLETED:
+        if check.state != CheckState.COMPLETED:  # the checks performed call T1 (results come from it)
             ledger.update_check(check.check_id, state=CheckState.RUNNING)
-            ledger.update_check(check.check_id, state=CheckState.COMPLETED)
+            ledger.update_check(check.check_id, state=CheckState.COMPLETED, tool_call_ids=["T1"])
     axis = coverage or COMPLETE
     return ledger.update_requirement(requirement_id, coverage=RequirementCoverage(
         scope=axis, source_processing=axis, execution=axis))

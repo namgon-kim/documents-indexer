@@ -271,7 +271,10 @@ def run_calculate(scope: RunScope, tool_call_id: str, request: CalculateInput) -
                         **({"unit": unit} if unit else {}), **({"scale": scale} if scale is not None else {}),
                         unit_state=state)
     sources = [ref for _, ref in resolved if ref is not None]
-    expression = f"{operation}(" + ", ".join(str(number.amount) for number in numbers) + f") = {amount}"
+    # The operands and the result as the amounts they mean (`TypedValue.amount_text`: `value × scale`, a percent
+    # ratio as %), the same amounts the result is compared by.
+    expression = (f"{operation}(" + ", ".join(value.amount_text() for value, _ in resolved)
+                  + f") = {result.amount_text()}")
     quality = (QualityStatus.DEGRADED if any(ref.quality_status in (QualityStatus.DEGRADED,
                                                                       QualityStatus.UNPROCESSED) for ref in sources)
                else QualityStatus.ACCEPTED)

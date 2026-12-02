@@ -15,7 +15,8 @@ fact stays outside `body_spans` — only formatting does. Each claim is verified
   `unsupported`; only `context` → `unverifiable`;
 - cited `supports` and `refutes` of one requirement → `conflicting`;
 - a derived value whose unit is unconfirmed → `unverifiable`;
-- what passes: a claim a cited excerpt writes out is `supported` by code (`binding.restates`); any other wording,
+- what passes: a claim restating whole sentences of a cited element is `supported` by code (`binding.restates`);
+  any other wording,
   and a target or negation the binding cannot settle, is a question of meaning — `unverifiable` with
   `needs_judgment`, left to the model's entailment judgment (`agent.answer.entailment_input`, one call per
   answer pass for the claims that carry a required goal) or kept `unverifiable`. Word overlap decides nothing.

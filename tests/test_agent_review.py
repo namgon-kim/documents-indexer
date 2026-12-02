@@ -139,7 +139,8 @@ def test_r04_claim_numbers_are_bound_to_their_unit_target_and_polarity():
     ledger, mapping = judged("A팀 인원은 100명이다.")
     assert supports(ledger, mapping, "A팀 예산은 100만원이다.[1]") == [NO]
     ledger, mapping = judged("매출은 100억원, 영업이익은 20억원이다.")
-    assert supports(ledger, mapping, "영업이익은 100억원이다.[1]\n영업이익은 20억원이다.[1]") == [NO, CODE]
+    # a clause of a sentence is not a whole fact unit: its meaning goes to the model (R04-2)
+    assert supports(ledger, mapping, "영업이익은 100억원이다.[1]\n영업이익은 20억원이다.[1]") == [NO, MODEL]
     ledger, mapping = judged("매출은 100억원이다.")
     assert supports(ledger, mapping, "영업이익은 100억원이다.[1]") == [MODEL]
     ledger, mapping = judged("가 사업은 승인되지 않았다.")
@@ -730,3 +731,174 @@ def test_re_exposure_of_a_dataset_table_citation_checks_its_cells_not_its_summar
     security.ensure_assessed = withhold_cells
     assert world.agent.view(context(), run.run_id)["answer"] is None  # the cells, not the summary, decide
     assert any(item.evidence_kind == EvidenceKind.TABLE_VALUE for item in seen)
+
+
+# --- Round 4 ------------------------------------------------------------------------------------------------------
+
+
+def test_r04_1_a_derived_summary_is_not_a_number_source_of_its_own():
+    from decimal import Decimal
+
+    from indexer.contract.values import TypedValue
+    from indexer.tools.common import derived_evidence
+    ledger = Ledger.empty("r1", "s1")
+    goal_ = ledger.add_goal(parent=None, goal_type=GoalType.AGGREGATION, required=True, statement="합계",
+                            conditions=[], depends_on=[], change="registered")
+    requirement = ledger.add_requirement(goal_.goal_id, "합계", "standard")
+    value = TypedValue(raw="100", value=Decimal(100), value_type="decimal", unit="원", scale=Decimal(1000),
+                       unit_state="confirmed")
+    ref = derived_evidence("query_result", run_id="r1", tool_call_id="T1", snapshot_id="s1", inputs=[],
+                           excerpt="sum = 100 원 (matched 3)", values=[value],
+                           provenance={"origin": "source", "confidence": None}, quality_status="accepted",
+                           query_plan_hash="h", document_ids=["d1"])
+    item, _ = ledger.add_evidence(ref, "T1")
+    ledger.assess(item.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "code")
+    mapping = {1: item.evidence_id}
+    # The excerpt's display number (an old summary without the scale) never binds: only the amount does.
+    assert supports(ledger, mapping, "합계는 100원이다.[1]\n합계는 100,000원이다.[1]") == [NO, MODEL]
+    content = {"operation": "sum", "matched_count": 3, "value": value.to_contract(),
+               "unit": {"unit": "원", "scale": "1000", "unit_state": "confirmed"}}
+    outcomes = [item.support for item in verify_text("합계는 100원이다.[1]\n합계는 100,000원이다.[1]", mapping, ledger,
+                                                      set(ledger.evidence), lambda evidence_id: content).verified]
+    assert outcomes[0] == ClaimSupport.UNSUPPORTED and outcomes[1] != ClaimSupport.UNSUPPORTED
+
+
+def test_r04_2_only_whole_source_sentences_are_confirmed_by_code():
+    for evidence, part in [("사업이 승인됐다면 후속 절차를 진행한다.", "사업이 승인됐다."),
+                           ("계약이 체결됐다는 주장이 제기됐다.", "계약이 체결됐다."),
+                           ("그는 \"계약이 체결됐다.\"라고 말했다.", "계약이 체결됐다.")]:
+        ledger, mapping = judged(evidence)
+        assert supports(ledger, mapping, f"{part}[1]\n{evidence}[1]") == [MODEL, CODE], evidence
+    ledger, mapping = judged("첫 문장이다. " + "가" * 1300 + " 사업이 승인됐다")  # cut off: no complete end
+    assert supports(ledger, mapping, "첫 문장이다.[1]") == [CODE]
+
+
+def test_r17_a_plan_adjustment_stays_within_the_logical_depth(world, monkeypatch):
+    from indexer.agent.runtime import RunExecution
+    from indexer.contract.agent import PlanChanges
+    publish(world, BUDGET)
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
+    apply = RunExecution._apply_assist
+    proposed = []
+
+    def nesting(self, response, plan):  # every assist response proposes a goal under the deepest goal, 6 times
+        apply(self, response, plan)
+        for _ in range(6):
+            deepest = max(self.ledger.goals, key=lambda goal_id: int(goal_id[1:]))
+            proposed.append(deepest)
+            changes = PlanChanges(reason="더 좁힌다", affected_goal_ids=[deepest], requirements=[], checks=[],
+                                  goals=[{"parent": deepest, "goal_type": "lookup", "statement": "하위 목표",
+                                          "search_terms": ["예산"]}])
+            apply(self, response.model_copy(update={"judgments": [], "proposed_actions": [],
+                                                    "proposed_requirements": [], "proposed_terms": [],
+                                                    "plan_changes": changes}), plan)
+
+    monkeypatch.setattr(RunExecution, "_apply_assist", nesting)
+    run = ask(world, "교육혁신 사업 예산은?")
+    goals = {item["goal_id"]: item for item in ledger(world, run.run_id)["goals"]}
+
+    def level(goal_id):
+        parent = goals[goal_id]["parent_goal_id"]
+        return 1 + (level(parent) if parent else 0)
+    limit = world.agent.deps.settings.limits.max_logical_depth
+    assert proposed and max(level(goal_id) for goal_id in goals) == limit  # deeper proposals were refused
+
+
+def test_r18_a_calculation_with_a_warning_does_not_satisfy_its_requirement():
+    from indexer.agent.judgment import requirement_status
+    from indexer.contract.agent import CheckState, RequirementCoverage, RequirementStatus
+    ledger = Ledger.empty("r1", "s1")
+    goal_ = ledger.add_goal(parent=None, goal_type=GoalType.COMPARISON, required=True, statement="증감",
+                            conditions=[], depends_on=[], change="registered")
+    requirement = ledger.add_requirement(goal_.goal_id, "증감", "standard")
+    check = ledger.add_check(requirement.requirement_id, CheckType.CALCULATION, CheckParameters(conditions=["sum"]))
+    result = make_evidence(kind="calculation", document_ids=["d1"], run_id="r1", tool_call_id="T1", snapshot_id="s1",
+                           source_locations=[], excerpt="sum(1, 2) = 3", values=[],
+                           provenance={"origin": "source", "confidence": None}, quality_status="accepted")
+    derived, _ = ledger.add_evidence(result, "T1")
+    ledger.assess(derived.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "model")
+    axis = {"state": "complete", "reasons": []}
+    requirement = ledger.update_requirement(requirement.requirement_id, coverage=RequirementCoverage.model_validate(
+        {"scope": axis, "source_processing": axis, "execution": axis}))
+    ledger.update_check(check.check_id, state=CheckState.RUNNING)
+    ledger.update_check(check.check_id, state=CheckState.EXHAUSTED, tool_call_ids=["T1"])  # unconfirming warning
+    assert requirement_status(ledger, requirement, {derived.evidence_id}) == RequirementStatus.PARTIAL
+    ledger.update_check(check.check_id, state=CheckState.PENDING)
+    ledger.update_check(check.check_id, state=CheckState.RUNNING)
+    ledger.update_check(check.check_id, state=CheckState.COMPLETED, tool_call_ids=["T1"])
+    assert requirement_status(ledger, requirement, {derived.evidence_id}) == RequirementStatus.SATISFIED
+
+
+def test_r18_a_calculation_warning_leaves_its_check_exhausted(world):
+    publish(world, "가 사업 예산은 100이다.", "나 사업 예산은 7이다.")
+    world.llm.analysis = {"goals": [
+        goal("가 사업 예산", ref="g1", terms="가 사업 예산"), goal("나 사업 예산", ref="g2", terms="나 사업 예산"),
+        goal("두 사업 예산 합계", "comparison", ref="g3", terms="사업 예산", calculation="sum", depends_on=["g1", "g2"])]}
+    world.llm.stance = lambda requirement, text: "supports" if requirement[:1] in text or "합계" in requirement \
+        else "irrelevant"
+
+    def calculate(user):
+        open_ = [item for item in user["open_checks"] if item["check_type"] == "calculation"]
+        known = list(dict.fromkeys(item["evidence_id"] for item in user["candidates"] + user["known_evidence"]
+                                   if "evidence_id" in item and "사업 예산은" in item.get("text", "")))
+        if not open_ or len(known) < 2:
+            return []
+        return [{"check_id": open_[0]["check_id"], "tool": "calculate", "input": {"operation": "sum", "operands": [
+            {"source": {"evidence_id": evidence_id}} for evidence_id in known[:2]]}}]
+    world.llm.proposals = calculate
+    run = ask(world, "가 사업과 나 사업 예산 합계는?")
+    data = ledger(world, run.run_id)
+    actions = [item for item in data["actions"] if item["tool"] == "calculate"]
+    assert actions
+    results = [world.agent.runs.get_tool_result(run.run_id, item["tool_call_id"]) for item in actions]
+    assert all("unconfirmed_unit" in result["output"]["warnings"] for result in results if result.get("output"))
+    assert checks(data)["calculation"] == ["exhausted"]  # run, but not a confirmed result
+    assert next(item for item in data["requirements"] if item["goal_id"] == "G3")["status"] != "satisfied"
+
+
+def _withhold_all(world, state):
+    """Every pre-provision check withholds once `state["on"]` (the scanned content is found sensitive)."""
+    for security in {id(item): item for item in (world.agent.security, world.agent.deps.executor.security)}.values():
+        original = security.ensure_assessed
+
+        def check(document_id, items, *args, _original=original, **kwargs):
+            found = _original(document_id, items, *args, **kwargs)
+            return dataclasses.replace(found, statuses=tuple("withheld" for _ in items)) if state["on"] else found
+        security.ensure_assessed = check
+
+
+def _absence(world):
+    publish(world, "보안 점검 결과 이상 없음.")
+    world.llm.analysis = {"goals": [goal("QQ-777 사업이 없음", "absence_proof",
+                                         exact_terms=[{"target": "identifier", "value": "QQ-777"}])]}
+    world.llm.stance = lambda requirement, text: "irrelevant"
+    answering(world, lambda user: "\n".join(f"해당 사업은 문서에 없다.[{item['n']}]" for item in user["evidence"]
+                                             if item["kind"] == "check_result"))
+
+
+def test_r20_1_re_exposure_checks_the_content_a_verified_empty_result_concluded_about(world):
+    _absence(world)
+    state = {"on": False}
+    _withhold_all(world, state)
+    run = ask(world, "QQ-777 사업은 없는가?")
+    view = world.agent.view(context(), run.run_id)
+    assert view["answer"]["citations"][0]["evidence_ref"]["kind"] == "check_result"
+    state["on"] = True  # the content the scan concluded about can no longer be provided
+    assert world.agent.view(context(), run.run_id)["answer"] is None
+
+
+def test_r20_1_the_run_checks_a_verified_empty_result_again_before_answering(world):
+    _absence(world)
+    state = {"on": False}
+    _withhold_all(world, state)
+    executor = world.agent.deps.executor
+    execute = executor.execute
+
+    def withhold_after_scan(call, scope, token, **kwargs):
+        executed = execute(call, scope, token, **kwargs)
+        state["on"] = True
+        return executed
+    executor.execute = withhold_after_scan
+    run = ask(world, "QQ-777 사업은 없는가?")
+    answer = stored_answer(world, run.run_id)
+    assert not any(citation["evidence_ref"]["kind"] == "check_result" for citation in answer.get("citations") or ())

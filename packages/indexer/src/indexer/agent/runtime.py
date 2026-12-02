@@ -46,7 +46,13 @@ from indexer.agent.coverage import (
     source_processing_of,
 )
 from indexer.agent.goal_analysis import SYSTEM as ANALYSIS_SYSTEM
-from indexer.agent.goal_analysis import AnalysisInvalid, analysis_payload, physical_pdf_pages, validate
+from indexer.agent.goal_analysis import (
+    AnalysisInvalid,
+    analysis_payload,
+    logical_depths,
+    physical_pdf_pages,
+    validate,
+)
 from indexer.agent.judgment import ambiguous, goal_outputs, goal_verdict, requirement_status, stances
 from indexer.agent.ledger import Ledger
 from indexer.agent.limits import Budget
@@ -98,6 +104,8 @@ SEARCHING = frozenset({CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION,
                        CheckType.RANGE_SCAN, CheckType.CONTENT_READ, CheckType.RELATION_LOOKUP})
 STRUCTURED = frozenset({CheckType.STRUCTURED_QUERY, CheckType.CALCULATION})
 DERIVED_KINDS = frozenset({"query_result", "calculation"})
+# Warnings after which a query or calculation result is not confirmed (a value of an unconfirmed unit included).
+RESULT_UNCONFIRMING = UNCONFIRMING_WARNINGS | {"unconfirmed_unit"}
 UNSETTLED_CHECK = frozenset({CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CONTINUATION})
 DONE = frozenset({CheckState.COMPLETED, CheckState.SUBSTITUTED})
 
@@ -437,8 +445,9 @@ class RunExecution:
     def _reprovide(self) -> None:
         """8.5 (2) right before answer assembly: every saved tool result is rebuilt and passes the common
         pre-provision check (4.9) again with current values (`ToolExecutor.rehydrate`, the same check items as its
-        first provision — for a query the cells it read). Evidence no call provides any more is withheld for the
-        rest of the run; what depends on it is then invalidated by the judgment (7.6)."""
+        first provision — for a query the cells it read; for a verified empty result the content its calls
+        checked). Evidence no call provides any more is withheld for the rest of the run; what depends on it is
+        then invalidated by the judgment (7.6)."""
         self.call_evidence.clear()
         self.result_content.clear()
         provided = {evidence_id for action in self.ledger.actions.values()
@@ -446,6 +455,21 @@ class RunExecution:
                     for evidence_id in self._evidence_of_call(action.tool_call_id)}
         self.withheld |= {evidence_id for evidence_id, item in self.ledger.evidence.items()
                           if item.tool_call_id and evidence_id not in provided}
+        # A verified empty result rests on the content its calls checked: it is rebuilt from those saved calls and
+        # checked the same way (`ToolExecutor.still_empty`).
+        self.withheld |= {evidence_id for evidence_id, item in self.ledger.evidence.items()
+                          if item.evidence_ref.check_result is not None
+                          and not self._empty_holds(item.evidence_ref.check_result)}
+
+    def _empty_holds(self, result) -> bool:
+        calls = []
+        for call_id in result.tool_call_ids:
+            action = next((item for item in self.ledger.actions.values() if item.tool_call_id == call_id), None)
+            stored = self.deps.runs.get_tool_result(self.run.run_id, call_id) if action else None
+            if stored is None:
+                return False
+            calls.append((action.tool, action.input, stored))
+        return self.deps.executor.still_empty(calls, list(result.checked_ranges), self._scope())
 
     def _invalidate(self) -> None:
         """7.6: results over excluded documents and results built on invalid evidence are re-done."""
@@ -906,6 +930,8 @@ class RunExecution:
                     continue
                 if goal_type.value == "out_of_scope" or not isinstance(proposal.get("statement"), str):
                     continue
+                if not self._within_depth(parent.goal_id):
+                    continue  # the added goal would make the plan deeper than max_logical_depth (7.2)
                 child = self.ledger.add_goal(parent=parent.goal_id, goal_type=goal_type,
                                              required=proposal.get("required") is True,
                                              statement=proposal["statement"][:1000], conditions=[], depends_on=[],
@@ -919,6 +945,17 @@ class RunExecution:
                     self.ledger.add_check(requirement.requirement_id, check_type, parameters)
                 self.ledger.record_change(parent.goal_id, "plan adjusted", changes.reason[:500],
                                           [parent.goal_id, child.goal_id])
+
+    def _within_depth(self, parent: GoalId) -> bool:
+        """A goal added under `parent` keeps the plan within `max_logical_depth`, by the rule of the initial plan
+        (`goal_analysis.logical_depths`)."""
+        goals = {goal_id: {"parent": goal.parent_goal_id, "depends_on": list(goal.depends_on)}
+                 for goal_id, goal in self.ledger.goals.items()}
+        goals["__added__"] = {"parent": parent, "depends_on": []}
+        try:
+            return max(logical_depths(goals).values()) <= self.run.limits.max_logical_depth
+        except AnalysisInvalid:
+            return False
 
     # --- execute ----------------------------------------------------------------------------------------
 
@@ -1129,10 +1166,13 @@ class RunExecution:
             state = CheckState.AWAITING_CONTINUATION
             tool_input["cursor"] = performed.continuation.next_cursor
             tool_input.pop("offset", None)
-        elif check.check_type in EXHAUSTIVE_CHECK_TYPES:
+        elif check.check_type in EXHAUSTIVE_CHECK_TYPES or check.check_type == CheckType.CALCULATION:
+            # A structured result with an unconfirming warning (a query's or a calculation's) is not a confirmed
+            # complete result (6.5, 6.8, 7.3): the check is exhausted, so its result cannot satisfy a requirement.
             warnings = set((result.output or {}).get("warnings") or ())
-            state = (CheckState.COMPLETED if performed.exhaustive and not performed.unprocessed_ranges
-                     and not warnings & UNCONFIRMING_WARNINGS else CheckState.EXHAUSTED)
+            whole = check.check_type == CheckType.CALCULATION or (performed.exhaustive
+                                                                  and not performed.unprocessed_ranges)
+            state = CheckState.COMPLETED if whole and not warnings & RESULT_UNCONFIRMING else CheckState.EXHAUSTED
         else:
             state = CheckState.COMPLETED
         if check.state != CheckState.RUNNING:

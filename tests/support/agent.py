@@ -37,6 +37,10 @@ def first_sentence(text: str) -> str:
 
 
 def cite_each(user: dict) -> str:
+    """Cites the first sentence of each evidence; the entailment call (payload `claims`) finds every claim
+    entailed."""
+    if "claims" in user:
+        return "\n".join(f"{claim['id']}: entailed" for claim in user["claims"])
     return "\n".join(f"{first_sentence(item['text'])}[{item['n']}]" for item in user["evidence"])
 
 

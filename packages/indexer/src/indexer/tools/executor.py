@@ -180,8 +180,8 @@ class ToolExecutor:
         its range is unprocessed — a result that was empty is told apart from one whose items were lost. The stored
         result itself is never changed."""
         result = ToolResult.model_validate(stored)
-        if result.outcome not in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) or result.output is None:
-            return Executed(result, [])
+        if result.outcome not in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) or not result.output:
+            return Executed(result, [])  # nothing was returned (an output emptied by provision included)
         name = ToolName(tool)
         parsed = parse_input(name, data)
         try:
@@ -201,6 +201,21 @@ class ToolExecutor:
         usable = result.model_copy(update={"outcome": run.outcome, "performed": performed, "output": output,
                                            "error": run.error})
         return Executed(ToolResult.model_validate(usable.to_contract()), items)
+
+    def still_empty(self, calls: list[tuple[str, dict[str, Any], dict[str, Any]]], ranges: list[CheckedRange],
+                    scope: RunScope) -> bool:
+        """A verified empty result (`check_result`, 7.4) still holds with current values: the saved calls that
+        performed its check (tool, input, saved result) are rebuilt and pass the pre-provision check again
+        (`rehydrate`: the checked input of an exact scan is the content it concluded about), and together they
+        still complete every checked range without returning anything. No search runs again."""
+        completed: list[CheckedRange] = []
+        for tool, data, stored in calls:
+            executed = self.rehydrate(tool, data, stored, scope)
+            if executed.result.outcome not in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) \
+                    or executed.items:
+                return False
+            completed += executed.result.performed.completed_ranges
+        return bool(calls) and all(item in completed for item in ranges)
 
     def _stored_inputs(self, tool: ToolName, data: Any, result: ToolResult, scope: RunScope
                        ) -> tuple[list[Input], list[CheckedRange]]:
@@ -243,7 +258,7 @@ class ToolExecutor:
                 relation = read_relation(record)
                 outgoing = relation.source.to_contract() == start.to_contract()
                 page.append((relation, "outgoing" if outgoing else "incoming"))
-            return relation_items(scope, page)
+            return relation_items(self.models, self.datasets, scope, page)
         if tool == ToolName.CALCULATE:
             calculated = CalculateOutput.model_validate(output)
             return [Item(evidence=calculated.evidence, content={"result": calculated.result.to_contract(),
@@ -320,7 +335,8 @@ class ToolExecutor:
         if tool == ToolName.LOOKUP_ENTITY:
             return run_lookup_entity(data)
         if tool == ToolName.GET_RELATIONS:
-            return run_get_relations(self.models, self.publication, Facts(self.documents), scope, data)
+            return run_get_relations(self.models, self.datasets, self.publication, Facts(self.documents), scope,
+                                     data)
         return run_calculate(scope, call.tool_call_id, data)
 
     # --- steps 9-11 -----------------------------------------------------------------------------------------
@@ -334,8 +350,7 @@ class ToolExecutor:
         facts, context = Facts(self.documents), scope.request_context
         dropped, unchecked, candidates = False, [], []
         for item in items:
-            documents = item.evidence.document_ids if item.evidence is not None else []
-            if not accessible(context, facts, documents):
+            if not accessible(context, facts, item.document_ids()):
                 dropped = True
                 continue
             candidates.append(item)
@@ -356,7 +371,7 @@ class ToolExecutor:
             if status == "withheld":
                 dropped = True
             elif status == "incomplete":
-                unchecked += [SourceRange(document_id=doc) for doc in item.evidence.document_ids]
+                unchecked += [SourceRange(document_id=doc) for doc in item.document_ids()]
             else:
                 kept.append(item)
         for offset, entry in enumerate(checked_inputs, len(candidates)):
@@ -490,6 +505,18 @@ def _filtered_output(tool: ToolName, output: dict[str, Any], items: list[Item]) 
         return {**output, "items": [match for match in output["items"]
                                     if (match["element_ref"]["document_id"], match["element_ref"]["element_id"])
                                     in refs], "total_count": None}
-    if tool == ToolName.GET_RELATIONS:
-        return output
+    if tool == ToolName.READ and "element" in output:
+        # a view: nothing of it when its element did not pass; otherwise only the context elements that passed
+        shown = output["element"]
+        main = {(item.evidence.element_ref.document_id, item.evidence.element_ref.element_id) for item in items
+                if not item.context_only and item.evidence is not None and item.evidence.element_ref is not None}
+        if (shown["document_id"], shown["element_id"]) not in main:
+            return {}
+        context = [element for element in output.get("context_elements") or ()
+                   if (element["document_id"], element["element_id"]) in refs]
+        return {**output, "context_elements": context or None}
+    if tool == ToolName.GET_RELATIONS and "items" in output:
+        kept = {item.content.get("relation_id") for item in items}
+        return {**output, "items": [relation for relation in output["items"] if relation["relation_id"] in kept],
+                "total_count": None}
     return {} if not items else output

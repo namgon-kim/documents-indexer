@@ -9,8 +9,9 @@ The cited evidence is read into statements, each a set of target words bound to 
   writes them, otherwise a statement without targets;
 - `query`/`calculate` results: the immutable tool result the executor rebuilds (`Item.content`, the same content
   as the `ModelView`), never only the bare `EvidenceRef.values`: one statement per group (its key), bucket (its
-  label) and row (its text cells and column names), and one for the whole-result value or range, plus the
-  excerpt. Filter values and the operation are shared targets of the result.
+  label) and row (its text cells and column names), and one for the whole-result value or range. The excerpt
+  is a summary generated from that result and is never read as a number source of its own. Filter values and
+  the operation are shared targets of the result.
 
 A quantity is a number with its unit after the scale word (`100만원` = 1,000,000 원); a unit is compared only
 when both sides state one. A typed value gives exactly one comparison quantity, its actual amount (1.6: `value ×
@@ -28,8 +29,9 @@ of a 천원 table is 100,000 원, never 100 원). For every quantity of a claim 
 - the claim's negation differs from every statement it rests on → `unverifiable` (a claim without
   quantities rests on the statements sharing a word with it).
 
-Shared words decide nothing: a claim that passes these checks is confirmed by code only when a cited excerpt
-writes it out (`restates`); any other wording is a question of meaning for the model's entailment judgment
+Shared words decide nothing: a claim that passes these checks is confirmed by code only when it restates
+complete sentences of a cited element's text (`restates`; a part of a sentence — a condition, a reported claim —
+is not one); any other wording is a question of meaning for the model's entailment judgment
 (`agent.answer`, plan A-08), or stays `unverifiable`.
 """
 import re
@@ -41,7 +43,9 @@ from typing import Any
 
 from indexer.agent.citation_text import strip_citations
 from indexer.contract.answer import ClaimSupport
-from indexer.contract.values import EvidenceRef, TypedValue, ValueType
+from indexer.contract.values import EvidenceRef, TypedValue
+from indexer.search.service import EXCERPT_CHARS as SEARCH_EXCERPT
+from indexer.tools.common import EXCERPT_CHARS as TOOL_EXCERPT
 
 _SCALES = {"천만": Decimal(10) ** 7, "백만": Decimal(10) ** 6, "천": Decimal(10) ** 3, "만": Decimal(10) ** 4,
            "억": Decimal(10) ** 8, "조": Decimal(10) ** 12}
@@ -126,15 +130,9 @@ def quantities(text: str) -> list[tuple[Quantity, int]]:
 
 
 def _typed(value: TypedValue, unit: str | None = None, scale: Decimal | None = None) -> list[Quantity]:
-    """The one comparison quantity of a typed value (1.6): `value × scale` in its unit, a percent ratio as %."""
-    if value.value_type in (ValueType.TEXT, ValueType.BOOLEAN, ValueType.EMPTY) or value.value is None:
-        return []
-    number = _decimal(str(value.value))
-    if number is None:
-        return []
-    if value.value_type == ValueType.PERCENT:
-        return [Quantity((number * 100).normalize(), "%")]
-    return [Quantity((number * (value.scale or scale or 1)).normalize(), value.unit or unit)]
+    """The one comparison quantity of a typed value: its actual amount (`TypedValue.amount`, 1.6)."""
+    found = value.amount(unit, scale)
+    return [Quantity(*found)] if found is not None else []
 
 
 def _clause(text: str) -> Statement:
@@ -194,6 +192,8 @@ def result_statements(content: dict[str, Any]) -> list[Statement]:
     whole = [*typed(content.get("value")), *typed(content.get("result"))]
     for key in ("min", "max"):
         whole += typed((content.get("range") or {}).get(key))
+    if isinstance(content.get("matched_count"), int):  # the result's own row count, stated with no unit
+        whole.append(Quantity(Decimal(content["matched_count"]), None))
     if whole:
         found.append(Statement(targets=shared_words, words=shared_words, quantities=whole, needs_target=False))
     for group in content.get("groups") or ():
@@ -215,17 +215,17 @@ def result_statements(content: dict[str, Any]) -> list[Statement]:
 
 
 def evidence_statements(ref: EvidenceRef, content: dict[str, Any] | None) -> list[Statement]:
-    found = text_statements(ref.excerpt or "", () if content else ref.values or ())
-    if ref.kind in ("query_result", "calculation"):
-        for statement in found:
-            statement.needs_target = False  # the excerpt states the whole result of the confirmed plan
-        if content:
-            found += result_statements(content)
-        elif ref.values:
-            found.append(Statement(targets=frozenset(), words=frozenset(),
-                                   quantities=[item for value in ref.values for item in _typed(value)],
-                                   needs_target=False))
-    return found
+    """Element evidence is read from its excerpt (the source text) and typed values. A derived result is read
+    only from its immutable result (`content`, else its typed values): its excerpt is a summary generated from
+    that result, never a number source of its own. A `check_result` states no values."""
+    if ref.kind == "element":
+        return text_statements(ref.excerpt or "", ref.values or ())
+    if ref.kind not in ("query_result", "calculation"):
+        return []
+    if content:
+        return result_statements(content)
+    typed = [item for value in ref.values or () for item in _typed(value)]
+    return [Statement(targets=frozenset(), words=frozenset(), quantities=typed, needs_target=False)] if typed else []
 
 
 @dataclass
@@ -274,14 +274,38 @@ def bind(text: str, statements: list[Statement]) -> Binding:
 
 
 def restates(text: str, refs: list[EvidenceRef]) -> bool:
-    """The claim is written out in a cited excerpt (case, width and spacing aside): code confirms its meaning
-    without a judgment. Anything else that passed the value checks is a meaning question for the model."""
-    claim = _plain(_LIST_MARKER.sub("", strip_citations(text)))
-    return bool(claim) and any(claim in _plain(ref.excerpt or "") for ref in refs)
+    """Code confirms the claim's meaning without a judgment only when it restates complete source fact units:
+    every sentence of the claim is a whole sentence of a cited element's own text (case, width and spacing
+    aside). A part of a sentence — the condition of `...됐다면 ...한다`, the reported content of `...됐다는 주장이
+    제기됐다` — is not a fact unit; neither is a cut-off end of an excerpt, the text of a cited range (it may
+    start inside a sentence) or a generated summary of a derived result. Anything else that passed the value
+    checks is a meaning question for the model."""
+    claim = _sentences(_LIST_MARKER.sub("", strip_citations(text)), whole=True)
+    if not claim:
+        return False
+    units = {unit for ref in refs if ref.kind == "element" and ref.element_ref is not None
+             and ref.element_ref.range is None for unit in _sentences(ref.excerpt or "")}
+    return all(sentence in units for sentence in claim)
 
 
 def _plain(text: str) -> str:
     return re.sub(r"\s+", "", _fold(text)).rstrip(".。!?")
+
+
+_SENTENCE = re.compile(r"(?<=[.!?。])\s+")
+_CUT = min(SEARCH_EXCERPT, TOOL_EXCERPT)  # element excerpts are the element text cut at one of these lengths
+_ENDED = re.compile(r"[.!?。]$")
+
+
+def _sentences(text: str, whole: bool = False) -> list[str]:
+    """The complete sentences of a text, plain. In source text a sentence ends at a sentence mark (a line break
+    may wrap a sentence, so it ends none); the last piece without one counts only when the text is whole — the
+    claim's own text, or an excerpt shorter than any excerpt cut (`_CUT`: it is the element's whole text, such as
+    a cell or a heading); otherwise it may be cut off."""
+    pieces = _SENTENCE.split(text.strip())
+    if pieces and not (whole or len(text) < _CUT or _ENDED.search(pieces[-1])):
+        pieces = pieces[:-1]
+    return [plain for plain in (_plain(piece) for piece in pieces) if plain]
 
 
 def _elsewhere(holder: Statement, quantity: Quantity, stated: list[Quantity], mentioned: set[str],
