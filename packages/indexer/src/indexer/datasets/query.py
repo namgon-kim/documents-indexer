@@ -10,7 +10,7 @@ unverified (`empty_result_unverified`).
 import json
 from collections.abc import Sequence
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, time
 from decimal import Decimal
 from typing import Any
@@ -75,6 +75,7 @@ class QueryService:
         checked = check_sql(sql, by_view)
         require_order(checked)
         plan = lineage_module.plan(sql, by_view)
+        tables = [_needed(table, checked.tables) for table in tables]
         with ExitStack() as stack:
             sources = self._sources(stack, tables)
             output = self._run(sources, tables, plan.sql)
@@ -259,6 +260,19 @@ class QueryService:
 
 
 # --- helpers ----------------------------------------------------------------------------------------------------
+
+
+def _needed(table: TableViews, read: frozenset[str]) -> TableViews:
+    """The views and layers of a table the SQL reads: the records layer for `t`/`t__all`, the cells layer for
+    `t__cells` (a large table's cells layer is many times its records)."""
+    cells = f"{table.alias}__cells" in read
+    records = bool({table.alias, f"{table.alias}__all"} & read)
+    views = tuple(view for view in table.views if (view[0] == f"{table.alias}__cells" and cells)
+                  or (view[0] != f"{table.alias}__cells" and records))
+    dataset = table.dataset.model_copy(update={"files": [file for file in table.dataset.files
+                                                         if (file.layer == "cells" and cells)
+                                                         or (file.layer == "records" and records)]})
+    return replace(table, views=views, dataset=dataset)
 
 
 def _no_input_rows(plan, frame: pa.Table) -> bool:

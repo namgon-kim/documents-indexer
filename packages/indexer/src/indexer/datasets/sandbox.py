@@ -1,7 +1,7 @@
 """The query process side of dataset queries (design §7.1).
 
-`run_job` loads the Parquet files a request names into an in-memory DuckDB (pyarrow reads them; SQL never sees
-a path), creates the trusted views over them, locks the session (no file system, no extensions, configuration
+`run_job` loads the Parquet files a request names into an in-memory DuckDB (pyarrow reads them and they are
+registered as Arrow tables; SQL never sees a path), creates the trusted views over them, locks the session (no file system, no extensions, configuration
 locked, one thread) and runs the SQL, which it validates again against the view names. A timer interrupts the
 query at its deadline and a watchdog interrupts it when the process grows past its memory budget; the parent
 (`pool.QueryPool`) also kills a process that does not answer in time.
@@ -70,6 +70,7 @@ _SETTINGS = {
     "autoinstall_known_extensions": False,
     "autoload_known_extensions": False,
     "allow_community_extensions": False,
+    "python_enable_replacements": False,  # SQL never reads Python variables by name
     "threads": 1,
 }
 
@@ -118,11 +119,8 @@ def _connect(job: QueryJob) -> duckdb.DuckDBPyConnection:
             raise ValueError(f"invalid relation name {name!r}")
     con = duckdb.connect(":memory:", config={**_SETTINGS, "memory_limit": job.limits.memory_limit})
     for source in job.sources:
-        table = pq.read_table(source.path)
-        con.register("__arrow", table)
-        con.execute(f'CREATE TABLE "{source.name}" AS SELECT * FROM __arrow')
-        con.unregister("__arrow")
-        del table
+        # the Arrow table is registered as it is read (no copy); its name is internal, SQL reads views only
+        con.register(source.name, pq.read_table(source.path))
     for name, select in job.views:
         con.execute(f'CREATE VIEW "{name}" AS {select}')
     con.execute("SET lock_configuration = true")
