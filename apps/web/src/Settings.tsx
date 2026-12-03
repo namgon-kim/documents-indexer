@@ -20,6 +20,7 @@ export function Settings({ session, onError }: { session: Session; onError: (rea
   const [held, setHeld] = useState<{ session: Session; data: Configuration }>();
   const [loading, setLoading] = useState(true);
   const [failure, setFailure] = useState(false);
+  const [stale, setStale] = useState(false);
   const [busy, setBusy] = useState(false);
   const pending = useRef(false);
   const reads = useRef(0);
@@ -27,24 +28,27 @@ export function Settings({ session, onError }: { session: Session; onError: (rea
   latestSession.current = session;
   const data = held?.session === session ? held.data : undefined;
 
-  async function reload(): Promise<boolean> {
+  /** "skipped": an earlier read, another session or an unmounted screen; neither a success nor a failure. */
+  async function reload(): Promise<"ok" | "failed" | "skipped"> {
     const id = ++reads.current;
     setLoading(true); setFailure(false);
     try {
       const result = await get<Configuration>("/v1/model-configuration", session);
-      if (!mounted.current || id !== reads.current || latestSession.current !== session) return false;
+      if (!mounted.current || id !== reads.current || latestSession.current !== session) return "skipped";
       setHeld({ session, data: result });
+      setStale(false);
       setRefresh(value => value + 1);
-      return true;
+      return "ok";
     } catch (reason) {
-      if (id === reads.current && latestSession.current === session) { setFailure(true); onError(reason); }
-      return false;
+      if (id !== reads.current || latestSession.current !== session) return "skipped";
+      setFailure(true); onError(reason);
+      return "failed";
     } finally {
       if (id === reads.current && latestSession.current === session) setLoading(false);
     }
   }
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
-  useEffect(() => { setEditor(undefined); setSavedModel(undefined); void reload(); return () => { reads.current++; }; }, [session]);
+  useEffect(() => { setEditor(undefined); setSavedModel(undefined); setStale(false); void reload(); return () => { reads.current++; }; }, [session]);
 
   async function perform(action: () => Promise<void>): Promise<boolean> {
     if (!mounted.current || pending.current || loading || failure || !data) return false;
@@ -52,8 +56,10 @@ export function Settings({ session, onError }: { session: Session; onError: (rea
     try {
       await action();
       if (!mounted.current || latestSession.current !== session) return false;
-      // The mutation succeeded even if refreshing its state fails. Disable further writes until reload succeeds.
-      await reload();
+      // The change is saved even if the full read that follows fails: say so (the screen shows what the save
+      // returned, R03) and keep further writes disabled until a read succeeds.
+      // Every write applies its own response to the screen (`patch`), so the banner's claim holds for all of them.
+      if (await reload() === "failed") setStale(true);
       return true;
     } catch (reason) {
       if (mounted.current && latestSession.current === session) { onError(reason); await reload(); }
@@ -84,7 +90,9 @@ export function Settings({ session, onError }: { session: Session; onError: (rea
       <div><h1>설정</h1><p>모델을 등록하고 문서 처리, 검색 및 답변, 보안 판별 기능에 연결합니다.</p></div>
       <button type="button" className="secondary compact" disabled={busy || loading} onClick={() => void reload()}>새로 고침</button>
     </header>
-    {failure && <div className="settings-alert" role="alert"><strong>설정을 불러오지 못했습니다.</strong> 새로 고침으로 최신 설정을 다시 불러온 뒤 편집할 수 있습니다.</div>}
+    {failure && <div className="settings-alert" role="alert">{stale ?
+      <><strong>변경은 저장했지만 최신 설정을 다시 불러오지 못했습니다.</strong> 화면에는 저장 응답을 반영했으나 다른 항목은 최신이 아닐 수 있습니다. 새로 고침으로 다시 불러온 뒤 편집할 수 있습니다.</> :
+      <><strong>설정을 불러오지 못했습니다.</strong> 새로 고침으로 최신 설정을 다시 불러온 뒤 편집할 수 있습니다.</>}</div>}
     {!data ? <section className="settings-page"><p className="hint">{failure ? "새로 고침을 눌러 다시 시도하세요." : "설정을 불러오는 중입니다."}</p></section> :
       <div className="settings-layout">
         <nav className="settings-navigation" aria-label="설정 메뉴">
@@ -102,8 +110,8 @@ export function Settings({ session, onError }: { session: Session; onError: (rea
         <div className="settings-content">
           {saved && <p className="settings-ok" role="status">{saved.display_name} 모델을 저장했습니다.
             {page !== "models" && <button type="button" className="text-button" onClick={() => navigate("models", undefined, saved.model_id)}>모델 목록에서 보기</button>}</p>}
-          {props && (page === "services" ? <ModelServices key={navigation} {...props} initialService={service}/> :
-            page === "models" ? <ModelList key={navigation} {...props} initialService={service} initialModel={model}/> :
+          {props && (page === "services" ? <ModelServices key={navigation} {...props} initialService={service} saved={savedModel}/> :
+            page === "models" ? <ModelList key={navigation} {...props} initialService={service} initialModel={model} saved={savedModel}/> :
               <FunctionSettings key={navigation} {...props} page={page} onError={onError} refresh={refresh}/>)}
         </div>
         {props && editor && <ModelEditor {...props} request={editor} saving={busy} onClose={() => setEditor(undefined)}

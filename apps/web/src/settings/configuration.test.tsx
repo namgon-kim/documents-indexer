@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  activeUses, categories, serviceGroups, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
+  activeUses, apiNameOf, categories, serviceGroups, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
   moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
@@ -124,7 +124,7 @@ test("services are grouped by the model categories their API type serves", () =>
 
 test("only an API that can be reached without data counts as verified; checks live on models", () => {
   const checked = { state: "ready" as const, checked_at: "2026-12-02T00:00:00Z" };
-  assert.equal(statusLabel(fixture, { ...modelA, availability: checked }), "검증됨");
+  assert.equal(statusLabel(fixture, { ...modelA, availability: checked }), "연결 확인됨");
   assert.equal(statusLabel(fixture, { ...modelA, provider_id: "Upstage-doc", model_type: "document_parser", availability: checked }), "설정 확인됨");
   assert.equal(statusLabel(fixture, modelA), "미검증");
 });
@@ -182,7 +182,30 @@ test("one dialog per category, the same from the model list and from a service",
   const editPair = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, models: [pair] }} request={{ model: pair }}/>);
   assert.match(editPair, /<details class="advanced" open/);
   assert.match(editPair, /value="q"/);
-  const { suggestedId } = await import("./ModelEditor");
+  const { suggestedId, modelBody } = await import("./ModelEditor");
+  // R01: an embedding model whose stored name differs from its document encoder keeps that name (and so its
+  // settings hash) when only the display name changes. R04: a stored setting the dialog does not show is kept.
+  const solar = { ...modelA, provider_model_name: "solar-embedding",
+    settings: { document_model: "solar-embedding-passage", query_model: "solar-embedding-query", dimension_count: 4096 } };
+  const visible = embedding.settings.filter(field => field.key !== "batch_size");
+  assert.deepEqual(modelBody({ spec: embedding, fields: visible, embedding: true, original: solar, apiName: "solar-embedding-passage",
+    values: { document_model: "solar-embedding-passage", query_model: "solar-embedding-query", dimension_count: "4096" } }),
+  { provider_model_name: "solar-embedding", settings: solar.settings });
+  // The list shows the name a model is called with, not a stale stored name.
+  assert.equal(apiNameOf(solar), "solar-embedding-passage");
+  assert.equal(apiNameOf(modelB), modelB.provider_model_name);
+  const paddleModel = { ...modelA, model_type: "document_parser", provider_model_name: "vl", settings: { mode: "standard", sync_timeout: 60 } };
+  assert.deepEqual(modelBody({ spec: parser, fields: [], embedding: false, original: paddleModel, apiName: "vl", values: {} }),
+    { provider_model_name: "vl", settings: { mode: "standard", sync_timeout: 60 } });
+  // A new embedding model stores one name for both encoders.
+  assert.deepEqual(modelBody({ spec: embedding, fields: embedding.settings, embedding: true, apiName: "e5",
+    values: { document_model: "e5", dimension_count: "8" } }),
+  { provider_model_name: "e5", settings: { document_model: "e5", query_model: "e5", dimension_count: 8 } });
+  // R02: a saved model left out by the filters is shown on its own, with the filters kept.
+  const hiddenList = renderToStaticMarkup(<ModelList {...props} initialService="OpenAI-other" saved="e1"/>);
+  assert.match(hiddenList, /방금 저장한 <strong>Existing Embedding A<\/strong>/);
+  assert.match(hiddenList, /<option value="OpenAI-other" selected="">/);
+  assert.doesNotMatch(renderToStaticMarkup(<ModelList {...props} saved="e1"/>), /방금 저장한/);
   const { suggestedConnectionId } = await import("./ModelManagement");
   assert.equal(suggestedConnectionId("AI Hub OpenAI", "https://aihub.example.net/v1", []), "ai-hub-openai");
   assert.equal(suggestedConnectionId("사내 AI 허브", "https://aihub.example.net/v1", []), "aihub-example-net");

@@ -122,6 +122,12 @@ class MemoryModelRegistryStore:
         with self._db.transaction():
             return [default for _, default in sorted(self._db.table(TASK_DEFAULTS).items())]
 
+    def read_configuration(self) -> tuple[list[ModelProvider], list[RegisteredModel], list[TaskModelDefault]]:
+        with self._db.transaction():  # the memory database serializes whole transactions: one snapshot
+            return ([provider for _, provider in sorted(self._db.table(CURRENT_PROVIDERS).items())],
+                    [model for _, model in sorted(self._db.table(CURRENT_MODELS).items())],
+                    [default for _, default in sorted(self._db.table(TASK_DEFAULTS).items())])
+
     def put_task_defaults_all(self, items: list[tuple[TaskModelDefault, datetime | None]]
                               ) -> list[TaskModelDefault]:
         with self._db.transaction():  # the writes below join it: one fails, none is kept

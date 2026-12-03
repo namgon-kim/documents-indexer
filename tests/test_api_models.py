@@ -96,6 +96,24 @@ def test_model_settings_need_the_settings_access_check(api):
     error_of(api.client.get("/v1/models", headers=api.headers()), 401, "AUTH_REQUIRED")
 
 
+def test_configuration_is_one_snapshot_equal_to_the_separate_reads(api, world):
+    """R06: the settings screen's connections, models and defaults come from one read of the store; read back
+    through JSON (PostgreSQL) they equal what the separate list endpoints return."""
+    api.send("PUT", "/v1/model-providers/ext", ADMIN, provider=PROVIDER, credential=SECRET)
+    model = {"provider_id": "ext", "model_type": "llm", "provider_model_name": "gpt", "display_name": "GPT"}
+    assert api.send("PUT", "/v1/models/gpt", ADMIN, model=model).status_code == 200
+    assert api.send("PUT", "/v1/task-model-defaults", ADMIN, defaults=[
+        {"task_type": "answer_generation", "model_id": "gpt", "fallback_model_ids": []}]).status_code == 200
+    config = api.client.get("/v1/model-configuration", headers=api.headers()).json()
+    assert config["providers"] == api.client.get("/v1/model-providers", headers=api.headers()).json()["providers"]
+    assert config["models"] == api.client.get("/v1/models", headers=api.headers()).json()["models"]
+    assert config["defaults"] == api.client.get("/v1/task-model-defaults", headers=api.headers()).json()
+    db = world.stores.db
+    store = MemoryModelRegistryStore(db) if hasattr(db, "tables") else PostgresModelRegistryStore(db)
+    providers, models, defaults = store.read_configuration()
+    assert (providers, models, defaults) == (store.list_providers(), store.list_models(), store.get_task_defaults())
+
+
 def test_configuration_catalog_matches_adapters_and_wired_tasks(api):
     response = api.client.get("/v1/model-configuration", headers=api.headers())
     assert response.status_code == 200, response.text

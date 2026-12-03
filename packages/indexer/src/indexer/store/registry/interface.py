@@ -173,6 +173,9 @@ class ModelRegistryStore(Protocol):
     def list_models(self, model_type: ModelType | None = None, task_type: TaskType | None = None
                     ) -> list[RegisteredModel]: ...
     def get_task_defaults(self) -> list[TaskModelDefault]: ...
+    def read_configuration(self) -> tuple[list[ModelProvider], list[RegisteredModel], list[TaskModelDefault]]:
+        """The current connections, models and task defaults read at one point in time (one snapshot), so a
+        concurrent change never shows half applied."""
     def clear_task_default(self, task_type: TaskType, expected_updated_at: datetime) -> None:
         """Remove only the task default revision the caller read."""
     def delete_model(self, model_id: ModelId) -> None:

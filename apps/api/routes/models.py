@@ -98,16 +98,16 @@ ACTIVE_TASKS = frozenset({
 })
 
 
-def _configuration_models(service: ModelRegistryService) -> list[RegisteredModel]:
-    """Read each model with its connection, once for all task types."""
+def _configuration(service: ModelRegistryService) -> tuple[list, list[RegisteredModel], list]:
+    """Connections, models (availability as their connection makes it) and task defaults of one snapshot."""
+    providers, models, defaults = service.store.read_configuration()
+    by_id = {item.provider_id: item for item in providers}
     result = []
-    for model in service.store.list_models():
-        current, provider = service.store.get_model_with_provider(model.model_id)
-        if current is None:
-            continue
+    for model in models:
+        provider = by_id.get(model.provider_id)
         spec = service.catalog.spec(provider.provider_kind) if provider else None
-        result.append(current.model_copy(update={"availability": effective_availability(current, provider, spec)}))
-    return result
+        result.append(model.model_copy(update={"availability": effective_availability(model, provider, spec)}))
+    return providers, result, defaults
 
 
 @router.get("/v1/model-configuration", dependencies=settings_only)
@@ -131,7 +131,8 @@ def model_configuration(s: ServicesDep):
                 } for key, setting in spec.settings.get(model_type, {}).items()],
             } for model_type in sorted(spec.model_types)],
         })
-    models = [model.to_contract() for model in _configuration_models(service)]
+    providers, configured, defaults = _configuration(service)
+    models = [model.to_contract() for model in configured]
     return {
         "adapters": adapters,
         "tasks": [{
@@ -140,9 +141,9 @@ def model_configuration(s: ServicesDep):
             "capabilities": sorted(item.value for item in caps),
             "fallback_supported": task != TaskType.EMBEDDING,
         } for task, (types, caps) in TASK_MODEL_REQUIREMENTS.items()],
-        "providers": [item.to_contract() for item in service.providers()],
+        "providers": [item.to_contract() for item in providers],
         "models": models,
-        "defaults": [item.to_contract() for item in service.store.get_task_defaults()],
+        "defaults": [item.to_contract() for item in defaults],
     }
 
 
@@ -268,8 +269,8 @@ def model_options_catalog(context: RequestContextDep, s: ServicesDep, purpose: L
     tasks = sorted((UPLOAD_TASKS if purpose == "upload" else QUESTION_TASKS) & ACTIVE_TASKS)
     if s.models is None:
         return {task.value: {"models": [], "default_model_id": None} for task in tasks}
-    models = _configuration_models(s.models)
-    defaults = {item.task_type: item for item in s.models.store.get_task_defaults()}
+    _, models, stored = _configuration(s.models)
+    defaults = {item.task_type: item for item in stored}
     result = {}
     for task in tasks:
         types, caps = TASK_MODEL_REQUIREMENTS[task]

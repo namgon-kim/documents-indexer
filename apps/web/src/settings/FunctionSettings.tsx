@@ -1,11 +1,11 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
 import { get, put, remove } from "../api";
-import type { SecurityAssessmentSettings, Session } from "../api";
+import type { SecurityAssessmentSettings, Session, TaskModelDefault } from "../api";
 import { CAPABILITY_LABELS, TASKS, categories, compatible, moveFallback, serviceName, servicesFor, statusLabel } from "./configuration";
 import type { Page, ScreenProps, TaskSpec } from "./configuration";
 
-function TaskModelSelector({ task, data, session, busy, perform, navigate, openModel }: ScreenProps & { task: TaskSpec }) {
+function TaskModelSelector({ task, data, session, busy, perform, patch, navigate, openModel }: ScreenProps & { task: TaskSpec }) {
   const meta = TASKS[task.task_type];
   const stored = data.defaults.find(item => item.task_type === task.task_type);
   const [draft, setDraft] = useState<{ model: string; fallbacks: string[]; revision: string | null }>();
@@ -31,10 +31,13 @@ function TaskModelSelector({ task, data, session, busy, perform, navigate, openM
       if (!model) {
         if (revision) await remove("/v1/task-model-defaults/" + encodeURIComponent(task.task_type) +
           "?expected_updated_at=" + encodeURIComponent(revision), session);
+        patch(current => ({ ...current, defaults: current.defaults.filter(item => item.task_type !== task.task_type) }));
       } else {
         const item = { task_type: task.task_type, model_id: model, fallback_model_ids: task.fallback_supported ? fallbacks : [],
           expected_updated_at: revision };
-        await put("/v1/task-model-defaults", session, { defaults: [item] });
+        const defaults = await put<TaskModelDefault[]>("/v1/task-model-defaults", session, { defaults: [item] });
+        // Shown at once; kept even if the full read that follows fails (R03).
+        if (Array.isArray(defaults)) patch(current => ({ ...current, defaults }));
       }
     })) setDraft(undefined);
   }
@@ -116,9 +119,11 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
     event.preventDefault();
     if (!draft || !settings || busy || conflict) return;
     const saved = await perform(async () => {
-      await put<SecurityAssessmentSettings>("/v1/security-assessment-settings", session, {
+      const value = await put<SecurityAssessmentSettings>("/v1/security-assessment-settings", session, {
         additional_instructions: draft.text.trim() || null, expected_updated_at: draft.revision,
       });
+      // Shown at once; a successful full read afterwards reads the instructions again (R03).
+      if (value) setHeld({ session, refresh, attempt, value });
     });
     if (saved) { setDraft(undefined); setNotice("판별 지침을 저장했습니다."); }
   }

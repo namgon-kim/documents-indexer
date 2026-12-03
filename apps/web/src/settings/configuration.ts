@@ -89,7 +89,7 @@ export const checksConnection = (data: Configuration, model: Pick<RegisteredMode
 };
 export const statusLabel = (data: Configuration, model: RegisteredModel) => model.availability.state === "disabled" ? "비활성" :
   model.availability.state === "misconfigured" ? "설정 오류" : !model.availability.checked_at ? "미검증" :
-    checksConnection(data, model) ? "검증됨" : "설정 확인됨";
+    checksConnection(data, model) ? "연결 확인됨" : "설정 확인됨";
 export function parseSettings(spec: TypeSpec, values: Record<string, string>): Record<string, SettingValue> {
   const result: Record<string, SettingValue> = {};
   for (const field of spec.settings) {
@@ -201,6 +201,10 @@ export function filterModels(models: RegisteredModel[], filters: { providerId: s
   return models.filter(model => (!filters.providerId || model.provider_id === filters.providerId) &&
     (!filters.state || model.availability.state === filters.state));
 }
+/** The name a model is called with: an embedding model's document encoder, otherwise its API model name. */
+export const apiNameOf = (model: RegisteredModel) =>
+  model.model_type === "embedding" && typeof model.settings.document_model === "string" ? model.settings.document_model :
+    model.provider_model_name;
 /** The configuration with one model inserted or replaced, kept in place until the next full read. */
 export function withModel(data: Configuration, model: RegisteredModel): Configuration {
   const exists = data.models.some(item => item.model_id === model.model_id);

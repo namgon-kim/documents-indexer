@@ -196,6 +196,18 @@ class PostgresModelRegistryStore:
             rows = self._db.all(conn, f"{_MODEL} WHERE v.model_version = m.current_version ORDER BY m.model_id")
             return [model for model in map(_model, rows) if matches(model, model_type, task_type)]
 
+    def read_configuration(self) -> tuple[list[ModelProvider], list[RegisteredModel], list[TaskModelDefault]]:
+        with self._db.transaction() as conn:  # one statement: one snapshot for the three lists
+            row = self._db.one(conn, f"""SELECT
+                (SELECT coalesce(jsonb_agg(to_jsonb(pp) ORDER BY pp.provider_id), '[]'::jsonb)
+                    FROM ({_PROVIDER} WHERE v.connection_version = p.current_connection_version) pp) AS providers,
+                (SELECT coalesce(jsonb_agg(to_jsonb(mm) ORDER BY mm.model_id), '[]'::jsonb)
+                    FROM ({_MODEL} WHERE v.model_version = m.current_version) mm) AS models,
+                (SELECT coalesce(jsonb_agg(to_jsonb(d) ORDER BY d.task_type), '[]'::jsonb)
+                    FROM {{registry}}.task_defaults d) AS defaults""")
+        return ([_provider(item) for item in row["providers"]], [_model(item) for item in row["models"]],
+                [TaskModelDefault.model_validate(item) for item in row["defaults"]])
+
     def get_task_defaults(self) -> list[TaskModelDefault]:
         with self._db.transaction() as conn:
             rows = self._db.all(conn, "SELECT * FROM {registry}.task_defaults ORDER BY task_type")

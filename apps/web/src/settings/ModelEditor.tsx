@@ -7,7 +7,7 @@ import {
   ADAPTER_LABELS, CATEGORY_DESCRIPTIONS, FIELD_HINTS, FIELD_LABELS, ID_PATTERN,
   categories, categoryOf, endpoint, fieldsFor, idValid, modelEditEndpoint, parseSettings, servicesFor, withModel,
 } from "./configuration";
-import type { FieldSpec, ModelEditorRequest, ScreenProps } from "./configuration";
+import type { FieldSpec, ModelEditorRequest, ScreenProps, TypeSpec } from "./configuration";
 
 /** Declared settings the runtime does not read: kept as stored, never asked for. */
 const UNUSED_FIELDS = new Set(["context_tokens"]);
@@ -15,6 +15,26 @@ const NAME_EXAMPLES: Record<string, string> = {
   llm: "예: gpt-4o-mini", embedding: "예: text-embedding-3-large", "document_parser:upstage": "예: document-parse", "document_parser:paddle_vl": "예: PaddleOCR-VL",
   reranker: "예: rerank-v3.5",
 };
+/**
+ * The stored model of a save. An existing model keeps what the dialog does not show or change: its
+ * `provider_model_name` when the dialog edits encoders rather than that name (embedding models, R01), and every
+ * stored setting the dialog does not show (context_tokens, PaddleOCR-VL's mode, R04), so a save that changes only
+ * the display name or the enabled flag leaves the settings hash as it was.
+ */
+export function modelBody(input: {
+  spec: TypeSpec; fields: FieldSpec[]; values: Record<string, string>; apiName: string; embedding: boolean;
+  original?: RegisteredModel;
+}): { provider_model_name: string; settings: RegisteredModel["settings"] } {
+  const values = { ...input.values };
+  if (input.embedding && !values.query_model) values.query_model = values.document_model ?? "";
+  const settings = parseSettings({ ...input.spec, settings: input.fields }, values);
+  const shown = new Set(input.fields.map(field => field.key));
+  for (const [key, value] of Object.entries(input.original?.settings ?? {})) if (!shown.has(key)) settings[key] = value;
+  // The dialog's API model name of an embedding model is its document encoder; the stored name is not edited.
+  const keep = input.original && input.embedding;
+  return { provider_model_name: keep ? input.original!.provider_model_name : input.apiName.trim(), settings };
+}
+
 /** A model ID made from the API model name (the characters an ID allows). */
 export const suggestedId = (name: string) => name.trim().replace(/[^A-Za-z0-9._:-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 128);
 
@@ -85,12 +105,9 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
     if (!idValid(modelId)) return setNotice("고급 설정의 모델 ID는 영문, 숫자, . _ : - 만 쓸 수 있습니다.");
     if (editing === null && data.models.some(item => item.model_id === modelId))
       return setNotice("같은 모델 ID(" + modelId + ")가 이미 있습니다. 고급 설정에서 모델 ID를 바꾸세요.");
-    const values = { ...form.values };
-    if (embedding && !values.query_model) values.query_model = values.document_model ?? "";
-    let settings: RegisteredModel["settings"];
-    try { settings = parseSettings({ ...type, settings: fields }, values); } catch (error) { return setNotice((error as Error).message); }
-    for (const key of UNUSED_FIELDS) if (original && key in original.settings) settings[key] = original.settings[key];
-    const name = apiName;
+    let body: ReturnType<typeof modelBody>;
+    try { body = modelBody({ spec: type, fields, values: form.values, apiName, embedding, original }); }
+    catch (error) { return setNotice((error as Error).message); }
     if (old && !askChange(data, [old.model_id], "모델 설정을 변경합니다.")) return;
     if (await perform(async () => {
       let saved: RegisteredModel;
@@ -98,7 +115,7 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
         saved = await put<RegisteredModel>(editing === null ? endpoint("/v1/models", modelId, true) :
           modelEditEndpoint(modelId, revision!.version, revision!.enabled), session, { model: {
           provider_id: form.provider_id, model_type: modelType, display_name: form.display_name.trim() || apiName.trim(),
-          provider_model_name: name.trim(), settings, enabled: form.enabled,
+          ...body, enabled: form.enabled,
         } });
       } catch (error) {
         setNotice(error instanceof Error ? error.message : "모델 저장에 실패했습니다.");
