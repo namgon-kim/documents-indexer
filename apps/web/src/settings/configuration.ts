@@ -79,8 +79,17 @@ export const usage = (data: Configuration, ids: string[]) => data.defaults.flatM
 });
 export const compatible = (model: RegisteredModel, task: TaskSpec) =>
   task.model_types.includes(model.model_type) && task.capabilities.every(cap => model.capabilities.includes(cap));
-export const statusLabel = (model: RegisteredModel) => model.availability.state === "disabled" ? "비활성" :
-  model.availability.state === "misconfigured" ? "설정 오류" : model.availability.checked_at ? "검증됨" : "미검증";
+/**
+ * Only an OpenAI-compatible API can be reached without sending a document or a query (`GET /models`); the other API
+ * types are checked by their settings alone, so their check is not shown as a verified connection.
+ */
+export const checksConnection = (data: Configuration, model: Pick<RegisteredModel, "provider_id">) => {
+  const kind = data.providers.find(item => item.provider_id === model.provider_id)?.provider_kind;
+  return data.adapters.find(item => item.provider_kind === kind)?.validation_kind === "connection";
+};
+export const statusLabel = (data: Configuration, model: RegisteredModel) => model.availability.state === "disabled" ? "비활성" :
+  model.availability.state === "misconfigured" ? "설정 오류" : !model.availability.checked_at ? "미검증" :
+    checksConnection(data, model) ? "검증됨" : "설정 확인됨";
 export function parseSettings(spec: TypeSpec, values: Record<string, string>): Record<string, SettingValue> {
   const result: Record<string, SettingValue> = {};
   for (const field of spec.settings) {
@@ -196,5 +205,6 @@ export function withModel(data: Configuration, model: RegisteredModel): Configur
   return { ...data, models: exists ? data.models.map(item => item.model_id === model.model_id ? model : item) : [...data.models, model] };
 }
 export type StatusTone = "completed" | "partial" | "failed" | "";
-export const statusTone = (model: RegisteredModel): StatusTone => model.availability.state === "misconfigured" ? "failed" :
-  model.availability.state === "disabled" ? "" : model.availability.checked_at ? "completed" : "partial";
+export const statusTone = (data: Configuration, model: RegisteredModel): StatusTone =>
+  model.availability.state === "misconfigured" ? "failed" : model.availability.state === "disabled" ? "" :
+    !model.availability.checked_at ? "partial" : checksConnection(data, model) ? "completed" : "";

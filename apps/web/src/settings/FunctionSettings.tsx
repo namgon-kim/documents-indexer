@@ -18,7 +18,7 @@ function TaskModelSelector({ task, data, session, busy, perform, navigate, openM
   const ready = (id: string) => candidates.some(item => item.model_id === id && item.availability.state === "ready");
   const optionName = (id: string) => {
     const item = data.models.find(value => value.model_id === id);
-    return item ? item.display_name + " · " + serviceName(data, item.provider_id) + " · " + statusLabel(item) : id + " (등록 정보 없음)";
+    return item ? item.display_name + " · " + serviceName(data, item.provider_id) + " · " + statusLabel(data, item) : id + " (등록 정보 없음)";
   };
   function edit(next: string, ordered: string[]) {
     setDraft({ model: next, fallbacks: ordered, revision });

@@ -24,8 +24,8 @@ export function askChange(data: ScreenProps["data"], ids: string[], action: stri
   return window.confirm(action + (names ? " 영향받는 기능: " + names + "." : "") + " 계속할까요?");
 }
 
-function StatusBadge({ model }: { model: RegisteredModel }) {
-  return <span className={"badge " + statusTone(model)}>{statusLabel(model)}</span>;
+function StatusBadge({ data, model }: { data: Configuration; model: RegisteredModel }) {
+  return <span className={"badge " + statusTone(data, model)}>{statusLabel(data, model)}</span>;
 }
 const location = (item: ModelProvider) => item.data_location === "local" ? "내부 처리" : "외부 처리";
 const address = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
@@ -48,7 +48,6 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
   const [form, setForm] = useState(emptyService);
   const [notice, setNotice] = useState("");
   const [opened, setOpened] = useState<string | undefined>(initialService ?? (data.providers.length === 1 ? data.providers[0].provider_id : undefined));
-  const [checked, setChecked] = useState<Record<string, { revision: string; message: string; ok: boolean }>>({});
   const old = data.providers.find(item => item.provider_id === editing);
   const adapter = data.adapters.find(item => item.provider_kind === form.provider_kind);
   const groups = serviceGroups(data);
@@ -77,26 +76,15 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
       await put(editing === null ? endpoint("/v1/model-providers", id, true) : serviceEditEndpoint(id, revision!), session,
         { provider: serviceFields(form), ...(form.credential ? { credential: form.credential } : {}) });
     })) {
-      setEditing(undefined); setForm(emptyService); setChecked({}); setOpened(id);
+      setEditing(undefined); setForm(emptyService); setOpened(id);
     }
-  }
-  async function validate(item: ModelProvider) {
-    const spec = data.adapters.find(value => value.provider_kind === item.provider_kind);
-    await perform(async () => {
-      const result = await post<{ provider: ModelProvider; validation: Validation }>(endpoint("/v1/model-providers", item.provider_id) + "/validate", session);
-      const message = result.validation.ok ? (spec?.validation_kind === "connection" ?
-        "API 모델 목록 조회 성공 (개별 모델 호출은 확인하지 않음)" : "설정 형식 확인 (실제 연결과 호출은 확인하지 않음)") :
-        result.validation.error?.message ?? "확인 실패";
-      if (result.provider.updated_at === item.updated_at) setChecked(current => ({ ...current,
-        [item.provider_id]: { revision: item.updated_at, message, ok: result.validation.ok } }));
-    });
   }
   async function toggle(item: ModelProvider) {
     if (!askChange(data, modelsOf(data, item).map(model => model.model_id),
       item.enabled ? "모델 서비스를 비활성화합니다." : "모델 서비스를 활성화합니다.")) return;
-    if (await perform(async () => {
+    await perform(async () => {
       await put(endpoint("/v1/model-providers", item.provider_id) + "/enabled", session, { enabled: !item.enabled });
-    })) setChecked({});
+    });
   }
   const form_ = editing !== undefined && <form className="settings-panel settings-form" data-dirty="true" onSubmit={save}>
       <header className="settings-panel-head"><h3>{editing === null ? "새 모델 서비스" : (old?.display_name ?? editing) + " 연결 수정"}</h3></header>
@@ -132,7 +120,6 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
   function row(item: ModelProvider, showKind: boolean) {
         const models = modelsOf(data, item);
         const expanded = opened === item.provider_id;
-        const check = checked[item.provider_id]?.revision === item.updated_at ? checked[item.provider_id] : undefined;
         return <article className="resource" key={item.provider_id} data-open={expanded} data-highlight={initialService === item.provider_id}>
           <button type="button" className="resource-head" aria-expanded={expanded} onClick={() => setOpened(expanded ? undefined : item.provider_id)}>
             <span className="resource-title"><strong>{item.display_name}</strong>
@@ -152,7 +139,6 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
               <div><dt>서비스 식별자</dt><dd className="mono">{item.provider_id}</dd></div>
               <div><dt>연결 버전</dt><dd>{item.connection_version} · {when(item.updated_at)}</dd></div>
             </dl>
-            {check && <p className={check.ok ? "settings-ok" : "settings-alert"} role="status">연결 확인: {check.message}</p>}
             <div className="service-models">
               {categoriesOf(data, item).map(category => {
                 const inCategory = models.filter(model => categoryOf(data, model) === category.key);
@@ -162,14 +148,13 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
                       onClick={() => openModel({ category: category.key, providerId: item.provider_id })}>+ 추가</button></header>
                   {inCategory.length ? <ul>{inCategory.map(model => <li key={model.model_id}>
                     <button type="button" className="text-button" onClick={() => navigate("models", undefined, model.model_id)}>{model.display_name}</button>
-                    <span className="mono hint">{model.provider_model_name}</span><StatusBadge model={model}/></li>)}</ul> :
+                    <span className="mono hint">{model.provider_model_name}</span><StatusBadge data={data} model={model}/></li>)}</ul> :
                     <p className="hint">등록된 모델이 없습니다.</p>}
                 </section>;
               })}
             </div>
             <Uses data={data} ids={models.map(model => model.model_id)} navigate={navigate}/>
             <div className="resource-actions">
-              <button className="secondary" disabled={busy} onClick={() => void validate(item)}>연결 확인</button>
               <button className="secondary" disabled={busy || editing !== undefined} onClick={() => open(item)}>연결 수정</button>
               <button className="secondary" disabled={busy} onClick={() => void toggle(item)}>{item.enabled ? "비활성화" : "활성화"}</button>
               <button className="secondary danger" disabled={busy || models.length > 0} title={models.length ? "등록 모델이 있는 서비스는 삭제할 수 없습니다." : ""}
@@ -224,8 +209,9 @@ export function ModelList({ data, session, busy, perform, navigate, openModel, i
       setChecks(current => ({ ...current, [item.model_id]: {
         version: response.model.model_version, enabled: response.model.enabled, checkedAt: response.model.availability.checked_at,
         message: response.validation.ok ?
-        (spec?.validation_kind === "connection" ? "설정과 API 모델 목록 확인 (개별 모델 호출은 확인하지 않음)" :
-          "설정 형식 확인 (실제 연결과 호출은 확인하지 않음)") : response.validation.error?.message ?? "검증 실패" } }));
+        (spec?.validation_kind === "connection" ? "설정과 API 접속 확인 (API 모델 목록 조회 성공)" :
+          "설정 형식 확인. 이 API 유형은 문서나 질의를 보내지 않고는 접속을 시험할 수 없어 첫 호출 때 확인됩니다.") :
+          response.validation.error?.message ?? "검증 실패" } }));
     });
   }
   async function toggle(item: RegisteredModel) {
@@ -241,7 +227,7 @@ export function ModelList({ data, session, busy, perform, navigate, openModel, i
       <button type="button" className="model-row-head" aria-expanded={expanded} onClick={() => setOpened(expanded ? undefined : item.model_id)}>
         <span className="resource-title"><strong>{item.display_name}</strong><small className="mono">{item.model_id}</small></span>
         <span className="model-row-meta">{serviceName(data, item.provider_id)}<small className="mono">{item.provider_model_name}</small></span>
-        <StatusBadge model={item}/>
+        <StatusBadge data={data} model={item}/>
         <svg className="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
       </button>
       {expanded && <div className="resource-body">
@@ -249,7 +235,7 @@ export function ModelList({ data, session, busy, perform, navigate, openModel, i
           <div><dt>모델 서비스</dt><dd><button type="button" className="text-button" onClick={() => navigate("services", item.provider_id)}>{serviceName(data, item.provider_id)}</button></dd></div>
           <div><dt>지정 가능한 기능</dt><dd>{activeUses(data, item).join(", ") || "없음"}</dd></div>
           <div><dt>지원 기능</dt><dd>{item.capabilities.map(cap => CAPABILITY_LABELS[cap] ?? cap).join(", ") || "없음"}</dd></div>
-          <div><dt>모델 버전</dt><dd>{item.model_version}{item.availability.checked_at ? " · 검증 " + when(item.availability.checked_at) : ""}</dd></div>
+          <div><dt>모델 버전</dt><dd>{item.model_version}{item.availability.checked_at ? " · 마지막 검증 " + when(item.availability.checked_at) : ""}</dd></div>
           {Object.entries(item.settings).map(([key, value]) => <div key={key}><dt>{FIELD_LABELS[key] ?? key}</dt><dd className="mono">{String(value)}</dd></div>)}
           <div><dt>설정 해시</dt><dd className="mono">{item.settings_hash}</dd></div>
         </dl>

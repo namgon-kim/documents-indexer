@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  activeUses, categories, serviceGroups, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
+  activeUses, categories, serviceGroups, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
   moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
@@ -122,6 +122,13 @@ test("services are grouped by the model categories their API type serves", () =>
   ]);
 });
 
+test("only an API that can be reached without data counts as verified; checks live on models", () => {
+  const checked = { state: "ready" as const, checked_at: "2026-12-02T00:00:00Z" };
+  assert.equal(statusLabel(fixture, { ...modelA, availability: checked }), "검증됨");
+  assert.equal(statusLabel(fixture, { ...modelA, provider_id: "Upstage-doc", model_type: "document_parser", availability: checked }), "설정 확인됨");
+  assert.equal(statusLabel(fixture, modelA), "미검증");
+});
+
 test("a saved model is added to the shown list at once, and filters are only the ones set", () => {
   const added = { ...modelA, model_id: "e2", display_name: "New Embedding C" };
   const shown = withModel(fixture, added);
@@ -180,5 +187,6 @@ test("one dialog per category, the same from the model list and from a service",
   const rerank = services.indexOf("재순위 모델<");
   assert.ok(rerank > services.indexOf("문서 분석 모델<") && services.indexOf("Cohere-rank") > rerank);
   assert.match(services, /등록 모델 없음/);
+  assert.doesNotMatch(services, /연결 확인/);
   assert.match(services, /외부 처리/);
 });
