@@ -280,6 +280,15 @@
 - `ingestion/datasets.py`: 확정된 XLSX 표 영역(Excel 표 또는 사용자 확인, 머리글 있음) → `Dataset`(열 = 영역 열, 이름 = 머리글, 머리글 끝의 `(원)`·`[천원]` 등 알려진 단위만 `unit`·`scale`·`unit_source = column_header`, 아니면 숫자는 `unconfirmed`), 행 = 머리글 띠 다음(선언된 합계 행 `total`, 선언 없는 수는 `uncertain_total`, 숨김 행 표시). `extract`가 세대 임대 토큰으로 500행 묶음(`rows:<첫>-<끝>`) 적재 → `ready`, 표 요소는 `representation = dataset`(격자 셀 없음, 텍스트 = 열 구성 요약)로 바뀌고 능력 정보 재계산. 원본 추출(`native_documents`)의 영역 셀 조각에 타입 값·수식 상태와 영역 숨김 행을 추가했다.
 - `DatasetStore.execute(snapshot_id, plan)`: `store/model/query.py`(계획 검사·열 해석 `QUERY_AMBIGUOUS`·결과 구성, 메모리 평가기 = 기준 의미), `store/model/query_sql.py`(PostgreSQL: 필터·집계·그룹·분포·날짜 범위·정렬·페이지를 매개변수 SQL로, 서수는 데이터셋 열 정수만). 의미: 확정 합계 제외, 숨김 행 선택, `uncertain_total` 경고, 빈 값은 `blanks`로, 숫자는 `value × scale` 1회, 단위 미확정 숫자 집계는 `QUERY_AMBIGUOUS`, 단위 혼합 `UNIT_MISMATCH`, 빈 집합은 값 없음(`count`만 0), 계산값 없는 수식은 누락 + 경고, `target_unit` 같은 단위 배율 환산, 커서(계획 해시·스냅샷에 묶임, offset 상한 없음). 스냅샷이 대상 세대를 보이지 않으면 `DOCUMENT_NOT_FOUND`, 만료 `SNAPSHOT_EXPIRED`.
 
+- 대용량 시트(구조 방안 T4·4.3): 직접 추출 한도(`office_inspection.SheetLimits`)를 넘는 시트는 `NativeExtractor`에 넘기지 않는다.
+  - 경로 선택: `routes.local`이 시트를 스트리밍으로 재서(XML 32MB 초과는 크기로 판단) 넘는 시트를 고른다. 나머지 시트는 그 시트를 뺀 패키지 사본(`xlsx_stream.write_without_sheets`)으로 직접 추출한다.
+  - 균일 데이터 시트 판정: `parsing/xlsx_stream.py`가 첫 행을 모든 열에 글자가 있는 한 줄 머리글로 보고, 병합 셀과 머리글 밖 열의 값이 없는지 행 단위로 확인한다. 1차 통과에서 열별 `typed` 값 통계(`datasets.ColumnProfile`), 행 수, 표본 20행을 모은다. 영역은 `origin = uniform`(`uniform_verified`, 확정)이다.
+  - 적재: `extract`가 원본을 다시 스트리밍으로 읽어 500행 묶음으로 적재한다(`stream_rows`). 빈 행은 건너뛰고 시트 행 번호는 유지한다. 지역 내용 JSON에는 머리글·표본·통계만 남는다.
+  - 균일하지 않은 대용량 시트: `extraction_limit_exceeded`로 실패하고 사유를 남긴다. 분할 처리는 미구현이다.
+  - 보안 판별: 업로드 판별은 머리글과 표본 행만 읽고, 그 시트는 미확인 범위(`assessment_coverage = partial`, `notes.partial_sheets`)로 남긴다.
+  - 남은 일: 질의 도구의 제공 전 판별이 `checked_ranges`의 셀 전체를 한 항목으로 판별하므로, 대용량 데이터셋 집계의 판별 방식은 정하지 않았다.
+  - 실측(시트 1개, 111,858행 × 31열, 시트 XML 161MB): 판별 23초, 행 변환 30초, 최대 메모리 134MiB. PostgreSQL 적재까지 끝까지 134초.
+
 ### 삭제·이동한 기존 모듈
 - 삭제: `bm25_index`(→ `search/lexical_rules.py`·`lexical_index.py`), `search_engine`(→ `search/fusion.py`), `dense_index`(`EmbeddingClient` → `model_gateway/adapters/clients.py`, `DenseIndex` → `search/vector_index.py`), `reranker`(→ `adapters/clients.CohereReranker`, 재순위 어댑터는 `(후보 순번, 점수)`를 돌려줌), `diagnostics`(호출자 없음), `embedding_adaptation`·`representation`·`table_evidence`(기존 청크 사전 전용, 새 표현이 대체). `embedding_input`은 말단 규칙 모듈로 유지(`render_embedding` 삭제, `EMBEDDING_INPUT_RULE` 추가).
 - 테스트: `test_search_engine`·`test_search_limits` 삭제(새 `test_representation`·`test_search`가 대체), `test_new_adapters`의 Dense 색인 사례 삭제·이동 클래스로 갱신, `test_split_and_parser_regressions`의 `split_cell_source` 사례 삭제. 의존 허용 목록에 `search`(contract·element_types·embedding_input·store·access·security·model_gateway), `ingestion → search·xlsx_structure`, `element_types → embedding_input` 추가, `model_gateway`에서 삭제 모듈 제거.

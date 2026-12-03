@@ -67,11 +67,14 @@ def verification(region):
         return 'user_verified'
     if origin == 'llm':
         return 'llm_validated'
+    if origin == 'uniform' and region.get('status') == 'verified':
+        # A whole sheet checked row by row as one header row and uniform data rows (`parsing.xlsx_stream`).
+        return 'uniform_verified'
     return 'inferred'
 
 
 def confirmed(region):
-    return verification(region) in {'explicit', 'user_verified'}
+    return verification(region) in {'explicit', 'user_verified', 'uniform_verified'}
 
 
 def value_kind(cell):
