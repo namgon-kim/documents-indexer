@@ -25,6 +25,19 @@ const PENDING_KEY = "indexer.pending-run.";
 const FINISHED = new Set<RunStatus>(["completed", "cancelled", "failed"]);
 const QUESTION_LABELS: Record<string, string> = { embedding: "질의 임베딩" };
 
+const QUEUED_NOTICE_MS = 15_000;
+
+/** A run that nothing has started yet: only a question worker starts it, so after a while say what to check. */
+function QueuedTooLong() {
+  const [late, setLate] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => setLate(true), QUEUED_NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, []);
+  return late ? <p className="hint" role="status">아직 질문 처리를 시작하지 않았습니다. 질문 처리 작업자(run-worker)가 실행 중인지
+    운영자에게 확인해 주세요. 작업자가 시작되면 이 질문부터 처리합니다.</p> : null;
+}
+
 function conversationId() {
   try {
     const saved = sessionStorage.getItem(CONVERSATION_KEY);
@@ -413,6 +426,7 @@ export function Chat({ session, documents, collections, onError }: {
             {turn.reconnecting ? "연결이 끊겨 다시 연결하는 중" : RUN_STATUS_LABELS[turn.status]}
             {turn.actions.length ? ` · ${turn.actions[turn.actions.length - 1]}` : ""}
             {turn.runId && <button className="link-button" onClick={() => void cancel(turn.runId!)}>검색 중단</button>}</div>}
+          {turn.status === "queued" && !turn.reconnecting && <QueuedTooLong key={turn.runId} />}
           {turn.status && !FINISHED.has(turn.status) && Object.keys(turn.coverage).length > 0 &&
             Object.entries(turn.coverage).map(([id, coverage]) => <p key={id} className="hint">확인 중인 범위: {coverageLine(coverage)}</p>)}
           {turn.answer && answersConfirmed && <>

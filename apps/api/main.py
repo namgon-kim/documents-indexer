@@ -166,10 +166,20 @@ def _content_disposition(file_name: str) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(file_name, safe='')}"
 
 
+def _show_info_logs() -> None:
+    """The application's INFO logs on stderr, as the workers have them. uvicorn configures only its own loggers,
+    so without a root handler only warnings reached the terminal (Python's last-resort handler). A host that
+    configured logging itself keeps its configuration."""
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(level=logging.INFO)
+
+
 def create_app(config: Config | None = None, *, ingestion: Ingestion | None = None, agent: AgentService | None = None,
                inline_runs: bool | None = None, models: ModelRegistryService | None = None) -> FastAPI:
     """`models`: the model registry of the settings API; by default the registry behind the ingestion gateway."""
     config = config or Config.from_env()
+    _show_info_logs()
     dev_context = development_context(config.dev_actor, config.dev_auth)  # refused outside development
     auth = Auth(config, AuthStore(config.data_dir))
     resources = _Resources()
@@ -393,6 +403,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         if not body.wait:
             if inline_runs:
                 background.add_task(agent.execute, run.run_id, runner)
+            LOG.info("run %s queued (%s)", run.run_id, "run here" if inline_runs else "a run-worker leases it")
             return JSONResponse(status_code=202, content={"run_id": run.run_id})
         return await run_in_threadpool(finished_view, context, run.run_id, True)
 

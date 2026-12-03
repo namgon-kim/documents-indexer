@@ -163,12 +163,19 @@ class AgentService:
         return True
 
     def _execute(self, run: Run, token: int) -> None:
+        started = time.monotonic()
+        LOG.info("run %s started: status=%s token=%s", run.run_id, run.status.value, token)
         try:
             RunExecution(self.deps, run, token).execute()
         except LostRun:
-            pass
+            LOG.info("run %s lost its lease", run.run_id)
+            return
         except Exception:
             LOG.exception("run %s stopped with an error", run.run_id)
+        done = self.runs.get_run(run.run_id)
+        if done is not None:  # the question and the answer are content: only the outcome is logged
+            LOG.info("run %s ended: status=%s stop_reason=%s seconds=%.1f", run.run_id, done.status.value,
+                     done.stop_reason.value if done.stop_reason else None, time.monotonic() - started)
 
     def wait(self, run_id: RunId, timeout_seconds: float, poll_seconds: float = 0.2) -> Run:
         deadline = time.monotonic() + timeout_seconds

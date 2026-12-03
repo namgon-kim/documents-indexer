@@ -1,6 +1,7 @@
 """Question runs end to end (contract 7–9; plan A-04–A-12; appendix A cases 18–32) over the real ingestion,
 search, tools and run stores on memory and PostgreSQL, with the fake LLM of `tests.support.agent`."""
 import json
+import logging
 
 import pytest
 from indexer.agent.settings import AgentSettings, default_limits
@@ -211,7 +212,7 @@ class Crash(BaseException):
     """A process death: not an `Exception`, so nothing in the runtime handles it."""
 
 
-def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_tool_again(world):
+def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_tool_again(world, caplog):
     publish(world, BUDGET)
     world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
     # The wall-time limit counts from the run start, the downtime included; leave room for the lease expiry.
@@ -235,9 +236,13 @@ def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_
     assert [action["status"] for action in data["actions"] if action["tool"] == "search"] == ["running"]
     assert world.agent.runs.claim_next("runtime-2", world.agent.deps.settings.lease_ttl) is None  # lease alive
     world.clock.advance(minutes=10)
-    assert world.agent.work_once("runtime-2")
+    with caplog.at_level(logging.INFO, logger="indexer.agent.service"):
+        assert world.agent.work_once("runtime-2")
     finished = world.agent.runs.get_run(run.run_id)
     assert finished.status.value == "completed" and stored_answer(world, run.run_id)["answer_status"] == "answered"
+    logged = [record.getMessage() for record in caplog.records]  # the run-worker shows what it ran
+    assert any(f"run {run.run_id} started" in line for line in logged)
+    assert any(f"run {run.run_id} ended: status=completed" in line for line in logged)
     assert len(searches) == 1  # the saved result was applied; the tool did not run again
     actions = ledger(world, run.run_id)["actions"]
     assert [action["status"] for action in actions if action["tool"] == "search"] == ["succeeded"]
