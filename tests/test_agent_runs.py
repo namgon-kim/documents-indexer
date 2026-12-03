@@ -210,6 +210,63 @@ def test_refused_proposals_are_given_back_for_correction(world, caplog):
     assert "assist proposal dropped" in logged and "query for" in logged and "-> ok" in logged
 
 
+def test_a_condition_naming_no_stored_value_is_queried_as_its_only_containing_value(world):
+    """A text `eq` condition that no row holds ("영" where the column holds "영업") is not answered as 0: when one
+    value of the column contains it, the query runs with that value and says so (`resolved_conditions`)."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+
+    def proposals(user):
+        open_query = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
+        if not open_query:
+            return []
+        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
+        return [{"check_id": open_query[0]["check_id"], "tool": "query", "input": {
+            "target": table["element_ref"], "operation": "count", "filters": [
+                {"column": {"column_name": "부서"}, "operator": "eq", "blanks": "exclude",
+                 "value": {"raw": "영", "value": "영", "value_type": "text"}}]}}]
+
+    world.llm.analysis = {"goals": [goal("영 부서 건수", "aggregation", terms="부서 건수", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports"
+    world.llm.proposals = proposals
+    run = ask(world, "영 부서 건수는?")
+    data = ledger(world, run.run_id)
+    result = next(item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result")
+    output = world.agent.runs.get_tool_result(run.run_id, result["tool_call_id"])["output"]
+    assert output["matched_count"] == 2 and not output["warnings"]
+    assert output["resolved_conditions"][0] | {"basis": None} == {
+        "column": {"column_name": "부서"}, "requested": "영", "matched_value": "영업", "basis": None}
+    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
+
+
+def test_a_correctable_query_error_reopens_the_check_for_the_model(world):
+    """A query the store refuses for a reason the model can fix (here `UNIT_MISMATCH`) opens its check again and
+    the next assist round gets the reason."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    seen = []
+
+    def proposals(user):
+        open_query = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
+        if not open_query:
+            return []
+        seen.append(user.get("rejected_proposals"))
+        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
+        unit = {"unit": "%", "unit_state": "confirmed"} if len(seen) == 1 else {}
+        return [{"check_id": open_query[0]["check_id"], "tool": "query", "input": {
+            "target": table["element_ref"], "operation": "count", "filters": [
+                {"column": {"column_name": "금액(원)"}, "operator": "gte", "blanks": "exclude",
+                 "value": {"raw": "100", "value": "100", "value_type": "integer", **unit}}]}}]
+
+    world.llm.analysis = {"goals": [goal("금액 100 이상 건수", "aggregation", terms="금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports"
+    world.llm.proposals = proposals
+    run = ask(world, "금액 100원 이상 건수는?")
+    assert len(seen) >= 2 and seen[1][0]["reason"].startswith("UNIT_MISMATCH")
+    queries = [action for action in ledger(world, run.run_id)["actions"] if action["tool"] == "query"]
+    assert [action["status"] for action in queries][:2] == ["failed", "succeeded"]
+
+
 def test_access_lost_during_the_run_removes_its_evidence_and_rejudges(world):
     keep = publish(world, BUDGET)
     lost = publish(world, BUDGET, "두 번째 사본입니다.", name="b.docx", allow_duplicate=True)

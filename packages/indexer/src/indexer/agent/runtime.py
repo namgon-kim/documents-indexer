@@ -104,7 +104,7 @@ from indexer.store.model.query import dataset_of
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, accessible, make_evidence
-from indexer.tools.query import UNCONFIRMED_RESULT_WARNINGS
+from indexer.tools.query import FILTER_VALUE_NOT_FOUND, UNCONFIRMED_RESULT_WARNINGS
 
 LOG = logging.getLogger(__name__)
 SEARCHING = frozenset({CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION, CheckType.EXACT_MATCH_SCAN,
@@ -154,6 +154,19 @@ class Pending:
 
 
 MAX_INPUT_CORRECTIONS = 2  # assist rounds that may correct refused proposals (`_assist_need`)
+_CORRECTABLE_QUERY_ERRORS = frozenset({"QUERY_AMBIGUOUS", "UNIT_MISMATCH", "TOOL_INPUT_INVALID"})
+
+
+def _correctable(check, result) -> str | None:
+    """Why a structured query the model planned can be planned again, or None."""
+    if check.check_type != CheckType.STRUCTURED_QUERY:
+        return None
+    if result.outcome == ToolOutcome.ERROR and result.error and result.error.code in _CORRECTABLE_QUERY_ERRORS:
+        return f"{result.error.code}: {result.error.message}"
+    if FILTER_VALUE_NOT_FOUND in ((result.output or {}).get("warnings") or ()):
+        return ("the result is empty because a text condition names no value of its column; correct the condition "
+                "from the column's values listed in the query result's unmatched_filters")
+    return None
 
 
 class RunExecution:
@@ -1244,6 +1257,16 @@ class RunExecution:
         if state == CheckState.COMPLETED and check.check_type in EXHAUSTIVE_CHECK_TYPES \
                 and requirement.strictness == "strict" and not self._chain_evidence(check_id):
             self._record_empty_check(check_id)
+        reason = _correctable(check, result)
+        if reason and self._corrections <= MAX_INPUT_CORRECTIONS:
+            # The model can correct this plan (a contract error, or an empty result whose text condition names no
+            # value of its column): the check opens again and the next assist round gets the reason. The result
+            # stays in the ledger as unconfirmed evidence (its warning or error keeps it out of the answer).
+            self.ledger.update_check(check_id, state=CheckState.PENDING, parameters=self.ledger.checks[
+                check_id].parameters.model_copy(update={"tool_input": None}))
+            self._assist_rejected = [{"check_id": check_id, "tool": result.tool.value, "reason": reason}]
+            self._corrections += 1
+            LOG.info("run %s: %s reopened for correction: %s", self.run.run_id, check_id, reason[:300])
 
     def _confirmed_result(self, check_id: CheckId, state: CheckState, outcome: ToolOutcome, tool_input: dict) -> bool:
         """Whether code alone may judge a `query`/`calculate` result as supporting its requirement (structure 7.8,

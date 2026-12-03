@@ -78,6 +78,8 @@ You help a document search agent with semantic decisions it cannot make by code.
    "eq|ne|lt|lte|gt|gte|contains|is_blank|not_blank", "value"?: {"raw": "...", "value": "...", "value_type":
    "text|integer|decimal|date"}, "blanks": "exclude|include" (required in every filter)}]}. A calculation check takes a `calculate` input
   {"operation": "...", "operands": [{"source": {"evidence_id": "E2", "value_index": 0}}]} using listed values only.
+- A query result with resolved_conditions queried a requested value that no row holds as the only stored value
+  of the column containing it: it answers the requested value (judge it as such).
 - rejected_proposals (when present): your earlier proposals the code refused, with the reason; correct the input
   and propose the action again.
 - proposed_terms: other search queries when the evidence found so far does not answer a requirement.

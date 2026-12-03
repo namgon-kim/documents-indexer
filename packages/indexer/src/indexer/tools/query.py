@@ -10,6 +10,7 @@ depends on (`source_ranges`, excerpt: their column names) and `PerformedScope.co
 actually read (6.1).
 """
 import json
+import unicodedata
 from collections.abc import Callable
 
 from pydantic import ValidationError
@@ -42,8 +43,10 @@ from indexer.tools.common import (
 
 VIEW_ROWS = 20
 # Warnings after which a successful execution is still not a confirmed complete result (6.5, 7.3, 7.6).
+FILTER_VALUE_NOT_FOUND = "filter_value_not_found"  # an empty result whose text condition names no value of its column
+SIMILAR_VALUES = 10
 UNCONFIRMING_WARNINGS = frozenset({"ambiguous_total_rows", "formula_not_calculated", "degraded_cells_used",
-                                   "duplicated_join_values", "mixed_units"})
+                                   "duplicated_join_values", "mixed_units", FILTER_VALUE_NOT_FOUND})
 # Warnings after which a query or calculation result is not a confirmed value at all (a value of an unconfirmed
 # unit included): it may be shown as a reference, never confirmed (6.5, 6.8, 9.4).
 UNCONFIRMED_RESULT_WARNINGS = UNCONFIRMING_WARNINGS | {"unconfirmed_unit"}
@@ -169,7 +172,8 @@ def _summary(result: QueryResult, plan: QueryPlan) -> str:
     return f"{plan.operation}: matched {result.matched_count}"
 
 
-def _view(result: QueryResult, plan: QueryPlan, dataset: Dataset) -> dict:
+def _view(result: QueryResult, plan: QueryPlan, dataset: Dataset, unmatched: list[dict] | None = None,
+          resolved: list[dict] | None = None) -> dict:
     names = {column.ordinal: column.name for column in dataset.columns}
     content: dict = {"operation": plan.operation,
                      # what the value and the groups are of: without them a reader cannot tell what was counted
@@ -191,6 +195,10 @@ def _view(result: QueryResult, plan: QueryPlan, dataset: Dataset) -> dict:
         content["rows"] = [{"source_row": row.source_row, **{names.get(ordinal, str(ordinal)): value.raw
                                                               for ordinal, value in row.values.items()}}
                            for row in result.rows[:VIEW_ROWS] if hasattr(row, "values")]
+    if unmatched:
+        content["unmatched_filters"] = unmatched  # conditions naming no value of their column (`_unmatched_filters`)
+    if resolved:
+        content["resolved_conditions"] = resolved  # requested values queried as the one stored value containing them
     return content
 
 
@@ -205,6 +213,19 @@ def run_query(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_
         result = datasets.execute(scope.snapshot_id, plan)
     except StoreError as error:
         raise ToolFailure(error.error, unsupported=error.code == "CAPABILITY_UNAVAILABLE") from error
+    unmatched = _unmatched_filters(datasets, scope.snapshot_id, plan) if result.matched_count == 0 else []
+    resolved: list[dict] = []
+    if unmatched and all(len(item["similar_values"]) == 1 for item in unmatched):
+        # Each condition names no stored value and exactly one value of its column contains it: query that value
+        # (stated in `resolved_conditions`, so the answer names it). Several candidates are never guessed.
+        resolved = [{"column": item["column"], "requested": item["value"], "matched_value": item["similar_values"][0],
+                     "basis": RESOLVED_BASIS} for item in unmatched]
+        try:
+            corrected = resolved_plan(plan, resolved)
+            result = datasets.execute(scope.snapshot_id, corrected)
+            plan, unmatched = corrected, []
+        except StoreError:
+            resolved = []
     record = datasets.get_dataset(dataset_id)
     dataset = record.dataset
     has_more = result.continuation.has_more
@@ -213,16 +234,71 @@ def run_query(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_
     conditions = [plan.model_dump_json(exclude_unset=True, exclude={"cursor", "offset", "limit"})]
     done = performed(CheckType.STRUCTURED_QUERY, conditions=conditions, target=whole,
                      completed=list(result.checked_ranges), continuation=result.continuation, exhaustive=exhaustive)
-    item = query_item(element, dataset, datasets, scope, tool_call_id, plan, result)
+    output = result.to_contract()
+    if unmatched:
+        output["warnings"] = [*output.get("warnings", []), FILTER_VALUE_NOT_FOUND]
+        output["unmatched_filters"] = unmatched
+    if resolved:
+        output["resolved_conditions"] = resolved
+    item = query_item(element, dataset, datasets, scope, tool_call_id, plan, result, unmatched, resolved)
     returned = (result.value is not None or result.range is not None or bool(result.groups)
                 or bool(result.buckets) or bool(result.rows))
     if not returned and not has_more:
-        return ToolRun(ToolOutcome.EMPTY, done, result.to_contract(), [item])
-    return ToolRun(ToolOutcome.OK, done, result.to_contract(), [item])
+        return ToolRun(ToolOutcome.EMPTY, done, output, [item])
+    return ToolRun(ToolOutcome.OK, done, output, [item])
+
+
+RESOLVED_BASIS = "no row holds the requested value; this is the only value of the column that contains it"
+
+
+def resolved_plan(plan: QueryPlan, resolved: list[dict]) -> QueryPlan:
+    """The plan with each resolved condition's value replaced by the stored value it was resolved to."""
+    mapping = {(json.dumps(item["column"], sort_keys=True), item["requested"]): item["matched_value"]
+               for item in resolved}
+    filters = []
+    for rule in plan.filters or ():
+        data = rule.to_contract()
+        key = (json.dumps(data["column"], sort_keys=True),
+               (rule.value.raw or str(rule.value.value)) if rule.value is not None else None)
+        if rule.operator == "eq" and key in mapping:
+            data["value"] = {"raw": mapping[key], "value": mapping[key], "value_type": "text"}
+        filters.append(data)
+    return QueryPlan.model_validate({**plan.to_contract(), "filters": filters})
+
+
+def _unmatched_filters(datasets: DatasetStore, snapshot_id: str, plan: QueryPlan) -> list[dict]:
+    """For an empty result: the text `eq` conditions whose value no row of the column holds, with up to
+    `SIMILAR_VALUES` values of the column that contain it (`distribution` + `contains`, run in the store). An
+    empty result is then not a confirmed zero — the condition named no value of the column (e.g. "A" where the
+    column holds "A(3)") — and the model can correct the condition."""
+    found = []
+    for rule in plan.filters or ():
+        if rule.operator != "eq" or rule.value is None or rule.value.value_type != "text":
+            continue
+        probe = QueryPlan.model_validate({
+            "target": plan.target.to_contract(), "operation": "distribution", "column": rule.column.to_contract(),
+            "filters": [{"column": rule.column.to_contract(), "operator": "contains", "value": rule.value.to_contract(),
+                         "blanks": "exclude"}], "limit": SIMILAR_VALUES})
+        try:
+            buckets = datasets.execute(snapshot_id, probe).buckets or []
+        except StoreError:
+            continue
+        values = [str(bucket.value.raw if bucket.value.raw is not None else bucket.value.value) for bucket in buckets]
+        operand = _fold(str(rule.value.value))
+        if any(_fold(value) == operand for value in values):
+            continue  # the value exists: the empty result is a real zero of the combined conditions
+        found.append({"column": rule.column.to_contract(), "value": rule.value.raw or str(rule.value.value),
+                      "similar_values": values})
+    return found
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).strip().lower()
 
 
 def query_item(element: Element, dataset: Dataset, datasets: DatasetStore, scope: RunScope, tool_call_id: str,
-               plan: QueryPlan, result: QueryResult) -> Item:
+               plan: QueryPlan, result: QueryResult, unmatched: list[dict] | None = None,
+               resolved: list[dict] | None = None) -> Item:
     """The result item: checked is what the result provides (`provided_items`); the evidence's inputs are the cells
     the result depends on (`source_ranges`), shown by their column names (no row is read for them)."""
     inputs = []
@@ -241,8 +317,9 @@ def query_item(element: Element, dataset: Dataset, datasets: DatasetStore, scope
         inputs=inputs, excerpt=_summary(result, plan), values=values[:50], provenance=element.provenance,
         quality_status=element.quality_status, source_locations=[dataset.source_location],
         query_plan_hash=result.plan_hash, document_ids=[element.document_id])
-    return Item(evidence=evidence, content=_view(result, plan, dataset),
-                assess=provided_items(element, dataset, plan, result), confidence=element.provenance.confidence)
+    return Item(evidence=evidence, content=_view(result, plan, dataset, unmatched, resolved),
+                assess=provided_items(element, dataset, plan, result, unmatched, resolved),
+                confidence=element.provenance.confidence)
 
 
 def _columns(ranges: list[ElementRef]) -> set[int] | None:
@@ -260,14 +337,16 @@ def _headers(element: Element, columns: set[int] | None) -> Cells:
     return {key: value for key, value in header_cells(element).items() if columns is None or key[1] in columns}
 
 
-def provided_items(element: Element, dataset: Dataset, plan: QueryPlan, result: QueryResult) -> list[AssessmentItem]:
+def provided_items(element: Element, dataset: Dataset, plan: QueryPlan, result: QueryResult,
+                   unmatched: list[dict] | None = None, resolved: list[dict] | None = None) -> list[AssessmentItem]:
     """The pre-provision check items of a query result (module doc): the target element, the header cells of the
     columns the plan used and the result view the answer receives. Built from the result alone, so a stored
     result gives the same items (`query_check_items`)."""
     location = dataset.source_location
     source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
                                source_locations=[location])
-    view = json.dumps(_view(result, plan, dataset), ensure_ascii=False, sort_keys=True, default=str)
+    view = json.dumps(_view(result, plan, dataset, unmatched, resolved), ensure_ascii=False, sort_keys=True,
+                      default=str)
     items = [assessment_item(element)]
     headers = _headers(element, _columns(list(result.checked_ranges)))
     if headers:
@@ -298,7 +377,9 @@ def query_check_items(models: ModelStore, datasets: DatasetStore, plan: QueryPla
     if found is None:
         return None
     element, dataset = found
-    return provided_items(element, dataset, plan, QueryResult.model_validate(output))
+    resolved = output.get("resolved_conditions")
+    return provided_items(element, dataset, resolved_plan(plan, resolved) if resolved else plan,
+                          QueryResult.model_validate(output), output.get("unmatched_filters"), resolved)
 
 
 def stored_item(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_call_id: str, plan: QueryPlan,
@@ -308,4 +389,6 @@ def stored_item(models: ModelStore, datasets: DatasetStore, scope: RunScope, too
     if found is None:
         return None
     element, dataset = found
-    return query_item(element, dataset, datasets, scope, tool_call_id, plan, QueryResult.model_validate(output))
+    resolved = output.get("resolved_conditions")
+    return query_item(element, dataset, datasets, scope, tool_call_id, resolved_plan(plan, resolved) if resolved
+                      else plan, QueryResult.model_validate(output), output.get("unmatched_filters"), resolved)
