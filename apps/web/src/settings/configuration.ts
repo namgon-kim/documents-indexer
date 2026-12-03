@@ -26,7 +26,7 @@ export interface ScreenProps {
   openModel: (request: ModelEditorRequest) => void;
 }
 export const GROUPS: { label: string; pages: { page: Page; label: string }[] }[] = [
-  { label: "모델 관리", pages: [{ page: "services", label: "모델 서비스" }, { page: "models", label: "모델 목록" }] },
+  { label: "모델 관리", pages: [{ page: "services", label: "API 연결" }, { page: "models", label: "모델 목록" }] },
   { label: "문서 처리", pages: [{ page: "ingestion", label: "문서 분석 및 텍스트 추출" }] },
   { label: "검색 및 답변", pages: [{ page: "embedding", label: "임베딩 및 색인" }, { page: "search", label: "검색 및 재순위" },
     { page: "agent", label: "Agent 및 답변 생성" }] },
@@ -59,7 +59,7 @@ export const FIELD_LABELS: Record<string, string> = {
 export const FIELD_HINTS: Record<string, string> = {
   context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
-  options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 서비스 기본값", dimension_count: "문서와 질의 인코더의 호환 차원",
+  options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "문서와 질의 인코더의 호환 차원",
 };
 export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
 export const idValid = (id: string) => /^[A-Za-z0-9._:-]{1,128}$/.test(id);

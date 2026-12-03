@@ -75,7 +75,7 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
     event.preventDefault(); setNotice("");
     if (busy) return;
     if (conflict) return setNotice("모델 설정이 변경되었습니다. 닫은 뒤 다시 수정하세요.");
-    if (!type || !provider) return setNotice("모델 서비스를 선택해 주세요.");
+    if (!type || !provider) return setNotice("API 연결을 선택해 주세요.");
     if (!apiName.trim()) return setNotice(embedding ? "문서 인코더를 입력해 주세요." : "API 모델 이름을 입력해 주세요.");
     if (!idValid(modelId)) return setNotice("고급 설정의 모델 ID는 영문, 숫자, . _ : - 만 쓸 수 있습니다.");
     if (editing === null && data.models.some(item => item.model_id === modelId))
@@ -129,17 +129,17 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
         {notice && <p className="settings-alert" role="alert">{notice}</p>}
         {conflict && <p className="settings-alert">다른 변경이 먼저 반영되었습니다. 닫은 뒤 다시 수정하세요.</p>}
         {!category ? <p className="settings-alert">지원되지 않는 모델 분류입니다.</p> : !services.length ?
-          <div className="settings-empty"><strong>{label}을(를) 지원하는 모델 서비스가 없습니다.</strong>
-            <p>{category.providerKind ? (ADAPTER_LABELS[category.providerKind] ?? category.providerKind) + " API 유형의" : "이 분류를 지원하는 API 유형의"} 모델 서비스를 먼저 등록하세요.</p>
-            <button type="button" className="secondary" onClick={() => { onClose(); navigate("services"); }}>모델 서비스로 이동</button></div> :
+          <div className="settings-empty"><strong>{label}을(를) 지원하는 API 연결이 없습니다.</strong>
+            <p>{category.providerKind ? (ADAPTER_LABELS[category.providerKind] ?? category.providerKind) + " API 연결을" : "이 분류를 지원하는 API 연결을"} 먼저 등록하세요.</p>
+            <button type="button" className="secondary" onClick={() => { onClose(); navigate("services"); }}>API 연결로 이동</button></div> :
         <fieldset disabled={busy} className="settings-fields">
-          <label className="field">모델 서비스<select required disabled={editing !== null} value={form.provider_id}
+          <label className="field">API 연결<select required disabled={editing !== null} value={form.provider_id}
             onChange={event => set({ provider_id: event.target.value, values: {} })}>
-            <option value="">서비스를 선택하세요</option>
+            <option value="">연결을 선택하세요</option>
             {services.map(item => <option key={item.provider_id} value={item.provider_id}>{item.display_name} · {ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind}{item.enabled ? "" : " (비활성)"}</option>)}
           </select></label>
           {!embedding && <label className="field">API 모델 이름 *<input required value={form.provider_model_name} placeholder={NAME_EXAMPLES[categoryKey ?? ""]}
-            onChange={event => set({ provider_model_name: event.target.value })}/><small>서비스 API에 그대로 보내는 모델 이름입니다.</small></label>}
+            onChange={event => set({ provider_model_name: event.target.value })}/><small>API에 그대로 보내는 모델 이름입니다.</small></label>}
           {main.length > 0 && <div className="field-grid">
             {main.map(field => <label key={field.key}>{FIELD_LABELS[field.key] ?? field.key}{field.required ? " *" : ""}
               {input(field, field.key === "query_model" ? form.values.document_model || "문서 인코더와 같음" : undefined)}

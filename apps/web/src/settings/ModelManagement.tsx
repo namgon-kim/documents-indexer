@@ -31,8 +31,23 @@ const location = (item: ModelProvider) => item.data_location === "local" ? "내�
 const address = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 const when = (value: string | null | undefined) => value ? new Date(value).toLocaleString("ko-KR") : "";
 
+/**
+ * A connection ID made from the connection name, or from the API host when the name has no usable characters
+ * (a name with Korean or other non-ASCII text), with -2, -3, ... when it is taken. The ID keys the models and the stored credential, so it is
+ * fixed once registered.
+ */
+export function suggestedConnectionId(name: string, url: string, taken: string[]): string {
+  const slug = (value: string) => value.trim().toLowerCase().replace(/[^a-z0-9._:-]+/g, "-").replace(/^[-.]+|[-.]+$/g, "").slice(0, 120);
+  let host = "";
+  try { host = new URL(url).hostname.replace(/\./g, "-"); } catch { host = ""; }
+  const base = (/^[\x20-\x7e]+$/.test(name.trim()) ? slug(name) : "") || slug(host) || "connection";
+  let id = base, next = 2;
+  while (taken.includes(id)) id = base + "-" + next++;
+  return id;
+}
+
 const emptyService = {
-  provider_id: "", display_name: "", provider_kind: "", base_url: "", credential: "",
+  idTouched: false, provider_id: "", display_name: "", provider_kind: "", base_url: "", credential: "",
   data_location: "external" as ModelProvider["data_location"], enabled: true,
 };
 function serviceFields(form: typeof emptyService) {
@@ -57,21 +72,23 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
     setKinds(allowed);
     setEditing(item?.provider_id ?? null);
     setRevision(item?.updated_at);
-    setForm(item ? { ...serviceFields({ ...item, credential: "" }), provider_id: item.provider_id, credential: "" } :
+    setForm(item ? { ...serviceFields({ ...item, credential: "", idTouched: true, provider_id: item.provider_id }), idTouched: true, provider_id: item.provider_id, credential: "" } :
       { ...emptyService, provider_kind: allowed[0] ?? "" });
   }
+  const connectionId = editing !== null || form.idTouched ? form.provider_id :
+    suggestedConnectionId(form.display_name, form.base_url, data.providers.map(item => item.provider_id));
   async function save(event: FormEvent) {
     event.preventDefault();
     setNotice("");
     if (busy) return;
-    if (editing !== null && (!old || old.updated_at !== revision)) return setNotice("서비스 설정이 변경되었습니다. 취소한 뒤 다시 수정하세요.");
-    if (!idValid(form.provider_id) || !adapter) return setNotice("서비스 식별자 또는 API 유형을 확인해 주세요.");
-    if (editing === null && data.providers.some(item => item.provider_id === form.provider_id))
-      return setNotice("이미 등록된 서비스 식별자입니다.");
+    if (editing !== null && (!old || old.updated_at !== revision)) return setNotice("연결 설정이 변경되었습니다. 취소한 뒤 다시 수정하세요.");
+    if (!idValid(connectionId) || !adapter) return setNotice("고급 설정의 연결 ID 또는 API 유형을 확인해 주세요.");
+    if (editing === null && data.providers.some(item => item.provider_id === connectionId))
+      return setNotice("이미 있는 연결 ID입니다. 고급 설정에서 연결 ID를 바꾸세요.");
     if (adapter.requires_credential && !form.credential && !old?.credential_ref)
       return setNotice("이 API 유형은 인증 정보가 필요합니다.");
     if (old && !askChange(data, modelsOf(data, old).map(model => model.model_id), "연결 설정을 변경합니다.")) return;
-    const id = form.provider_id;
+    const id = connectionId;
     if (await perform(async () => {
       await put(editing === null ? endpoint("/v1/model-providers", id, true) : serviceEditEndpoint(id, revision!), session,
         { provider: serviceFields(form), ...(form.credential ? { credential: form.credential } : {}) });
@@ -81,20 +98,19 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
   }
   async function toggle(item: ModelProvider) {
     if (!askChange(data, modelsOf(data, item).map(model => model.model_id),
-      item.enabled ? "모델 서비스를 비활성화합니다." : "모델 서비스를 활성화합니다.")) return;
+      item.enabled ? "API 연결을 비활성화합니다." : "API 연결을 활성화합니다.")) return;
     await perform(async () => {
       await put(endpoint("/v1/model-providers", item.provider_id) + "/enabled", session, { enabled: !item.enabled });
     });
   }
   const form_ = editing !== undefined && <form className="settings-panel settings-form" data-dirty="true" onSubmit={save}>
-      <header className="settings-panel-head"><h3>{editing === null ? "새 모델 서비스" : (old?.display_name ?? editing) + " 연결 수정"}</h3></header>
+      <header className="settings-panel-head"><h3>{editing === null ? "새 API 연결" : (old?.display_name ?? editing) + " 연결 수정"}</h3></header>
       <div className="settings-panel-body">
         {notice && <p className="settings-alert" role="alert">{notice}</p>}
         {editing !== null && (!old || old.updated_at !== revision) && <p className="settings-alert">다른 변경이 반영되었습니다. 취소 후 다시 수정하세요.</p>}
         <fieldset disabled={busy} className="settings-fields"><div className="field-grid">
-          <label>서비스 이름<input required value={form.display_name} onChange={event => setForm({ ...form, display_name: event.target.value })}/></label>
-          <label>서비스 식별자<input required disabled={editing !== null} pattern={ID_PATTERN} maxLength={128} value={form.provider_id}
-            onChange={event => setForm({ ...form, provider_id: event.target.value })}/><small>등록 후 바꿀 수 없습니다.</small></label>
+          <label>연결 이름<input required value={form.display_name} placeholder="예: 사내 AI Hub, Upstage"
+            onChange={event => setForm({ ...form, display_name: event.target.value })}/></label>
           <label>API 유형<select required disabled={editing !== null} value={form.provider_kind} onChange={event => setForm({ ...form, provider_kind: event.target.value })}>
             {!adapter && <option value={form.provider_kind}>지원되지 않는 API 유형</option>}
             {(editing !== null ? data.adapters : kinds.flatMap(kind => data.adapters.filter(item => item.provider_kind === kind))).map(item => <option key={item.provider_kind} value={item.provider_kind}>{ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind}</option>)}
@@ -102,14 +118,22 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
             adapter.model_types.some(spec => spec.model_type === category.modelType)).map(category => category.label).join(", ") : ""}</small></label>
           <label>데이터 처리 위치<select value={form.data_location} onChange={event => setForm({ ...form, data_location: event.target.value as ModelProvider["data_location"] })}>
             <option value="external">외부</option><option value="local">내부</option></select>
-            <small>외부 전송이 제한된 문서는 내부 서비스만 씁니다.</small></label>
+            <small>외부 전송이 제한된 문서는 내부 처리 연결만 씁니다.</small></label>
           <label className="wide">API 주소<input required type="url" value={form.base_url} onChange={event => setForm({ ...form, base_url: event.target.value })}/></label>
           <label className="wide">인증 정보{adapter?.requires_credential ? " *" : " (선택)"}<input type="password" autoComplete="new-password"
             required={!!adapter?.requires_credential && !old?.credential_ref} value={form.credential}
             placeholder={old?.credential_ref ? "비워 두면 기존 값 유지" : "API 키 등"} onChange={event => setForm({ ...form, credential: event.target.value })}/>
             <small>저장 후에는 다시 표시하지 않습니다.</small></label>
         </div>
-        <label className="check"><input type="checkbox" checked={form.enabled} onChange={event => setForm({ ...form, enabled: event.target.checked })}/> 활성</label>
+        <details className="advanced">
+          <summary>고급 설정</summary>
+          <div className="field-grid">
+            <label>연결 ID<input required disabled={editing !== null} pattern={ID_PATTERN} maxLength={128} value={connectionId}
+              onChange={event => setForm({ ...form, provider_id: event.target.value, idTouched: true })}/>
+              <small>{editing === null ? "모델과 인증 정보가 이 ID로 연결을 찾습니다. 연결 이름(한글이면 API 주소)에서 자동으로 만들며 등록 후에는 바꿀 수 없습니다." : "등록 후에는 바꿀 수 없습니다."}</small></label>
+          </div>
+          <label className="check"><input type="checkbox" checked={form.enabled} onChange={event => setForm({ ...form, enabled: event.target.checked })}/> 활성</label>
+        </details>
         </fieldset>
         {old && <Uses data={data} ids={modelsOf(data, old).map(model => model.model_id)} navigate={navigate}/>}
       </div>
@@ -136,7 +160,7 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
             <dl className="facts">
               <div><dt>API 주소</dt><dd className="mono">{item.base_url}</dd></div>
               <div><dt>인증 정보</dt><dd>{item.credential_ref ? "등록됨" : "없음"}</dd></div>
-              <div><dt>서비스 식별자</dt><dd className="mono">{item.provider_id}</dd></div>
+              <div><dt>연결 ID</dt><dd className="mono">{item.provider_id}</dd></div>
               <div><dt>연결 버전</dt><dd>{item.connection_version} · {when(item.updated_at)}</dd></div>
             </dl>
             <span className="field-label">이 연결로 등록한 모델</span>
@@ -158,8 +182,8 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
             <div className="resource-actions">
               <button className="secondary" disabled={busy || editing !== undefined} onClick={() => open(item)}>연결 수정</button>
               <button className="secondary" disabled={busy} onClick={() => void toggle(item)}>{item.enabled ? "비활성화" : "활성화"}</button>
-              <button className="secondary danger" disabled={busy || models.length > 0} title={models.length ? "등록 모델이 있는 서비스는 삭제할 수 없습니다." : ""}
-                onClick={() => { if (askChange(data, [], "모델 서비스를 삭제합니다.")) void perform(async () => { await remove(endpoint("/v1/model-providers", item.provider_id), session); }); }}>삭제</button>
+              <button className="secondary danger" disabled={busy || models.length > 0} title={models.length ? "등록 모델이 있는 연결은 삭제할 수 없습니다." : ""}
+                onClick={() => { if (askChange(data, [], "API 연결을 삭제합니다.")) void perform(async () => { await remove(endpoint("/v1/model-providers", item.provider_id), session); }); }}>삭제</button>
             </div>
           </div>}
         </article>;
@@ -168,7 +192,7 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
   const others = data.providers.filter(item => !grouped.has(item.provider_kind));
   return <section className="settings-page">
     <header className="settings-page-head">
-      <div><h2>모델 서비스</h2><p>모델을 호출하는 API 연결입니다. 외부 업체와 사내 모델 서버를 모두 서비스로 등록하며, API 유형에 따라 등록할 수 있는 모델 분류가 정해집니다.</p></div>
+      <div><h2>API 연결</h2><p>모델을 호출할 API의 주소와 인증 정보입니다. 외부 업체와 사내 모델 서버를 모두 여기에 등록하고, 실제 모델은 모델 목록에서 이 연결을 골라 등록합니다.</p></div>
     </header>
     {groups.map(group => {
       const services = data.providers.filter(item => group.kinds.includes(item.provider_kind));
@@ -177,15 +201,15 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
           <div><h3>{group.label}<span className="count">{services.length}</span></h3>
             <p>API 유형: {group.kinds.map(kind => ADAPTER_LABELS[kind] ?? kind).join(", ")}</p></div>
           <button type="button" className="secondary add" disabled={busy || editing !== undefined}
-            onClick={() => open(undefined, group.kinds)}>+ 서비스 추가</button>
+            onClick={() => open(undefined, group.kinds)}>+ 연결 추가</button>
         </header>
         {form_ && formKind && group.kinds.includes(formKind) && form_}
         {services.length ? <div className="resource-list">{services.map(item => row(item, group.kinds.length > 1))}</div> :
-          !(form_ && formKind && group.kinds.includes(formKind)) && <p className="category-note">등록된 서비스가 없습니다.</p>}
+          !(form_ && formKind && group.kinds.includes(formKind)) && <p className="category-note">등록된 연결이 없습니다.</p>}
       </section>;
     })}
     {others.length > 0 && <section className="category"><header className="category-head"><div><h3>지원되지 않는 API 유형</h3>
-      <p>현재 어댑터가 없는 서비스입니다. 모델을 등록할 수 없고 비활성화나 삭제만 할 수 있습니다.</p></div></header>
+      <p>현재 어댑터가 없는 연결입니다. 모델을 등록할 수 없고 비활성화나 삭제만 할 수 있습니다.</p></div></header>
       <div className="resource-list">{others.map(item => row(item, true))}</div></section>}
   </section>;
 }
@@ -233,7 +257,7 @@ export function ModelList({ data, session, busy, perform, navigate, openModel, i
       </button>
       {expanded && <div className="resource-body">
         <dl className="facts">
-          <div><dt>모델 서비스</dt><dd><button type="button" className="text-button" onClick={() => navigate("services", item.provider_id)}>{serviceName(data, item.provider_id)}</button></dd></div>
+          <div><dt>API 연결</dt><dd><button type="button" className="text-button" onClick={() => navigate("services", item.provider_id)}>{serviceName(data, item.provider_id)}</button></dd></div>
           <div><dt>지정 가능한 기능</dt><dd>{activeUses(data, item).join(", ") || "없음"}</dd></div>
           <div><dt>지원 기능</dt><dd>{item.capabilities.map(cap => CAPABILITY_LABELS[cap] ?? cap).join(", ") || "없음"}</dd></div>
           <div><dt>모델 버전</dt><dd>{item.model_version}{item.availability.checked_at ? " · 마지막 검증 " + when(item.availability.checked_at) : ""}</dd></div>
@@ -261,13 +285,13 @@ export function ModelList({ data, session, busy, perform, navigate, openModel, i
     return <section key={item.key} className={nested ? "category nested" : "category"} id={"category-" + item.key}>
       <header className="category-head">
         <div><h3>{item.label}<span className="count">{data.models.filter(model => categoryOf(data, model) === item.key).length}</span></h3>
-          <p>{nested ? (item.providerKind ? (ADAPTER_LABELS[item.providerKind] ?? item.providerKind) + " API 유형의 서비스로 등록합니다." : "") :
+          <p>{nested ? (item.providerKind ? (ADAPTER_LABELS[item.providerKind] ?? item.providerKind) + " API 유형의 연결로 등록합니다." : "") :
             CATEGORY_DESCRIPTIONS[item.modelType] ?? ""}</p></div>
         <button type="button" className="secondary add" disabled={busy || !services.length}
-          title={services.length ? "" : "이 분류를 지원하는 모델 서비스가 없습니다."}
+          title={services.length ? "" : "이 분류를 지원하는 API 연결이 없습니다."}
           onClick={() => openModel({ category: item.key, providerId: services.some(service => service.provider_id === filter) ? filter : undefined })}>+ {item.label} 추가</button>
       </header>
-      {!services.length && <p className="category-note">이 분류를 지원하는 모델 서비스가 없습니다. <button type="button" className="text-button" onClick={() => navigate("services")}>모델 서비스 등록</button></p>}
+      {!services.length && <p className="category-note">이 분류를 지원하는 API 연결이 없습니다. <button type="button" className="text-button" onClick={() => navigate("services")}>API 연결 등록</button></p>}
       {models.length ? <ul className="model-rows">{models.map(row)}</ul> :
         services.length > 0 && <p className="category-note">{filter || stateFilter ? "조건에 맞는 모델이 없습니다." : "등록된 모델이 없습니다."}</p>}
     </section>;
@@ -277,15 +301,15 @@ export function ModelList({ data, session, busy, perform, navigate, openModel, i
       <div><h2>모델 목록</h2><p>분류별로 모델을 등록하고 관리합니다. 등록한 모델은 문서 처리, 검색 및 답변, 보안 판별 메뉴에서 기능에 지정합니다.</p></div>
     </header>
     <div className="filter-bar">
-      <label>서비스<select value={filter} onChange={event => setFilter(event.target.value)}><option value="">전체</option>
+      <label>API 연결<select value={filter} onChange={event => setFilter(event.target.value)}><option value="">전체</option>
         {data.providers.map(item => <option key={item.provider_id} value={item.provider_id}>{item.display_name}</option>)}</select></label>
       <label>상태<select value={stateFilter} onChange={event => setStateFilter(event.target.value)}><option value="">전체</option>
         <option value="ready">사용 가능</option><option value="disabled">비활성</option><option value="misconfigured">설정 오류</option></select></label>
       <span className="filter-summary">모델 {data.models.length}개{filter || stateFilter ? " 중 " + visibleModels.length + "개 표시" : ""}
         {(filter || stateFilter) && <button type="button" className="text-button" onClick={() => { setFilter(""); setStateFilter(""); }}>필터 해제</button>}</span>
     </div>
-    {!data.providers.length && <div className="settings-empty"><strong>먼저 모델 서비스를 등록하세요.</strong>
-      <p>모델은 서비스(API 연결)에 속합니다.</p><button type="button" className="secondary" onClick={() => navigate("services")}>모델 서비스로 이동</button></div>}
+    {!data.providers.length && <div className="settings-empty"><strong>먼저 API 연결을 등록하세요.</strong>
+      <p>모델은 API 연결(주소와 인증 정보)을 골라 등록합니다.</p><button type="button" className="secondary" onClick={() => navigate("services")}>API 연결로 이동</button></div>}
     {groups.map(group => {
       const members = all.filter(item => item.group === group);
       if (members.length === 1 && members[0].label === group) return category(members[0], false);

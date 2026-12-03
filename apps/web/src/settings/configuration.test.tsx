@@ -172,9 +172,14 @@ test("one dialog per category, the same from the model list and from a service",
   assert.ok(embeddingFromList.indexOf("벡터 차원 수") < embeddingFromList.indexOf("고급 설정"));
   assert.ok(upstage.indexOf("처리 모드") > upstage.indexOf("고급 설정"));
   const { suggestedId } = await import("./ModelEditor");
+  const { suggestedConnectionId } = await import("./ModelManagement");
+  assert.equal(suggestedConnectionId("AI Hub OpenAI", "https://aihub.example.net/v1", []), "ai-hub-openai");
+  assert.equal(suggestedConnectionId("사내 AI 허브", "https://aihub.example.net/v1", []), "aihub-example-net");
+  assert.equal(suggestedConnectionId("사내 허브", "https://aihub.example.net/v1", ["aihub-example-net"]), "aihub-example-net-2");
+  assert.equal(suggestedConnectionId("", "", []), "connection");
   assert.equal(suggestedId(" gpt-4o mini/2024 "), "gpt-4o-mini-2024");
   const none = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, providers: [] }} request={{ category: "reranker" }}/>);
-  assert.match(none, /지원하는 모델 서비스가 없습니다/);
+  assert.match(none, /지원하는 API 연결이 없습니다/);
   const list = renderToStaticMarkup(<ModelList {...props} initialModel="e1"/>);
   for (const text of ["Existing Embedding A", "Existing LLM B", "언어 모델 \\(LLM\\) 추가", "임베딩 모델 추가",
     "Upstage Document Parse 추가", "PaddleOCR-VL 추가", "재순위 모델 추가"]) assert.match(list, new RegExp(text));
@@ -187,6 +192,7 @@ test("one dialog per category, the same from the model list and from a service",
   const rerank = services.indexOf("재순위 API<");
   assert.ok(rerank > services.indexOf("문서 분석 API<") && services.indexOf("Cohere-rank") > rerank);
   assert.match(services, /등록 모델 없음/);
-  assert.doesNotMatch(services, /연결 확인/);
+  assert.doesNotMatch(services, /연결 확인|모델 서비스|서비스 식별자/);
+  assert.match(services, /API 연결/);
   assert.match(services, /외부 처리/);
 });
