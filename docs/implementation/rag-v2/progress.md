@@ -630,6 +630,16 @@
 - 미사용 코드 삭제(vulture, 진입점 기준 import 도달성, `tsc --noUnusedLocals`): 도달하지 않는 모듈 9개와 그 테스트, 쓰이지 않는 함수·상수, 웹 `Chat.tsx`의 순서 처리를 `ordering.createGeneration`으로 통일.
 - 검증: 문서 절차를 격리 환경에서 실제로 따라 함. 개발(DB·API·워커·로그인·업로드·모델 등록·게시), 운영 compose(`config -q`, `up --build --wait`, 접근 키 로그인과 요청 문맥으로 업로드 → 모델 없음 승인 대기 → 설정 API로 모델 등록 → 게시·검색 가능, 백업 후 빈 상태에서 복원 → 문서 3건 유지). 저장소 전체 ruff, pytest(PostgreSQL 17) 1451 통과·2 건너뜀, `npm test`(7)·`npm run build`, tsc 미사용 검사.
 
+## feat/document-datasets
+
+- 설계: `docs/implementation/rag-v2/table-datasets-design.md`(v0.2, 독립 검토 반영, §18 구현 중 결정, §19 계약 대조).
+- 모든 형식의 표 → `TableGrid`(공통 격자) → 구조 해석(머리글·행 머리·합계 검증·모양·단위) → cells·records 두 층 Parquet + PostgreSQL `dataset` 카탈로그(마이그레이션 0010, 이전 `model.dataset_*` 삭제). 큰 XLSX 시트는 원본을 두 번 스트리밍(프로파일 → 쓰기).
+- 질의: 모델이 SQL을 쓰고 AST 허용 목록 검증 → spawn 하위 프로세스의 잠긴 인메모리 DuckDB(2.0.1 고정)에서 실행. 표별 뷰(기준 단위, `_row` = 원본 행), 계보(행·그룹·표), 경고, 빈 결과·0행 집계의 리터럴 확인과 비슷한 저장값 제시(교정 라운드). QueryPlan DSL과 JSONB 데이터셋 저장소 삭제.
+- 에이전트: 표 카드(열·단위·대표값·질문 일치 값, 제공 전 판별), 질의 결과는 모델이 판정(코드 확정 제거), 답변 대조는 결과 행과 SQL 조건 리터럴을 구분.
+- 형식: DOCX 병합(gridSpan·vMerge·gridBefore)·머리글 행, PPTX 머리글 행, Markdown 표, 쪽 넘김 표 병합.
+- 정리: 버려진 추출 시도의 데이터셋을 작업자가 주기적으로 삭제, 문서 삭제 시 카탈로그 삭제.
+- 실데이터 확인(2026-12-03 엑셀, 111,858행 × 31열): 생성 82초, 필터 집계 약 0.04초, `= '토목공학과'` → 0행 + 비슷한 저장값 1개(교정 대상), 수정 질의 23명.
+
 ## Stacked branches summary
 
 검토 순서대로 쌓인 브랜치(각각 앞 브랜치 위):

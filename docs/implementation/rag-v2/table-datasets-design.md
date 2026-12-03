@@ -492,3 +492,28 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | read 값 조건 | 표 뷰에서 SQL로 실행(기준 단위 비교). 값의 확정 단위가 열의 확정 단위와 다르거나 백분율 값을 금액 열과 비교하면 `TOOL_INPUT_INVALID` |
 | 오류 코드 | `QUERY_AMBIGUOUS`, `UNIT_MISMATCH`, 저장소 오류 `DATASET_NOT_PREPARING`·`DATASET_BATCH_CONFLICT`·`DATASET_INCOMPLETE` 삭제, `DATASET_CONFLICT` 추가 |
 | 질의 프로세스 공유 | `datasets.access.shared_access(stores)`: 저장소 묶음마다 하나(검색·에이전트·API가 같은 풀을 쓴다) |
+
+## 19. 계약·설계 대조 (2026-12-04, 구현 후)
+
+| §13 항목 | 구현 | 비고 |
+|---|---|---|
+| 1.1 DatasetId | `contract.datasets.dataset_id_for` | `ds_` + 32자 |
+| 1.2 좌표·`query_plan_hash` | `ElementRange`는 격자 좌표, `EvidenceRef.query_plan_hash` = `query_hash` | |
+| 1.6 수식 캐시 | 캐시값을 값으로, `formula_cached` 정보 경고 | C1 |
+| 2.5.2 표 요소 | 모든 표 `dataset`, 작은 표 전체 셀, `hidden_rows`·`uncertain_total_rows` 격자 행, `dataset_structure` 추가 | 쪽 넘김 병합 표는 첫 요소에 조각별 `fragments` |
+| 2.5.8 데이터셋 | `TableDataset`·`DatasetColumnInfo`·`DatasetFile`·`DatasetGeneration` | 이전 `Dataset`·`DatasetRow` 삭제 |
+| 3.10 능력 | 추론 구조 `LIMITED(structure_inferred)`, 미해결 `LIMITED(structure_unresolved)` | 데이터셋 생성이 실패한 표는 격자 요소의 능력(구조 질의 불가)을 그대로 쓴다 |
+| 3.13 판별 | 업로드 판별 범위 유지, 카드·값 연결·결과 보기·범위 열람 셀은 제공 전 판별 | |
+| 4.2 게시 | `ComponentCheck.datasets_complete` | |
+| 4.5 저장소 | `TableDatasetStore`(등록·실패·세대 요약·조회·세대/문서 삭제) | 질의는 `datasets.QueryService` |
+| 4.6·4.7 | 객체 경로 `documents/<doc>/datasets/<gen>/<id>/<layer>.parquet`, 문서 삭제 시 카탈로그 삭제, 버려진 세대 정리 | 봉인된 이전 세대는 4.6 보존 규칙(정리 대상 아님) |
+| 5.4 정확 일치 | cells 층 `norm` 후보 + 기존 일치 규칙 | |
+| 6.1 연속 조회 | 없음, 상한 초과 `truncated`·`exhaustive=false` | |
+| 6.4 read | 큰 표 범위 열람(최대 200행), scan 값 조건은 표 뷰 SQL | |
+| 6.5 query | `TableQuery` → `TableQueryResult` | |
+| 6.8 calculate | `{query_result, row, column}` | |
+| 6.9 오류 | `SQL_INVALID`, `SQL_NOT_ALLOWED`, `QUERY_TIMEOUT`, `QUERY_LIMIT` | |
+| 7.3·7.6 | 확정 불가 경고가 있으면 `exhausted` | |
+| 9.4·9.5 | 결과 행 대조, SQL 조건 리터럴은 조건으로만 | |
+
+남은 일(이번 범위 밖): 01·02 계약 문서 본문 갱신(`docs/rag-implementation-plan` 브랜치), HWPX 캡션·중첩 표 분리, 레이아웃 파서 표의 `ColumnarGrid`(현재 HTML 격자 상한 내 처리), 활성 세대가 바뀐 뒤 이전 봉인 세대의 데이터셋 정리(스냅샷·인용 참조 판정 필요).
