@@ -26,7 +26,8 @@ def summary_text(dataset: TableDataset, title: str | None) -> str:
     return "\n".join(lines)
 
 
-def dataset_element(element: Element, built: BuiltTable, *, title: str | None = None) -> Element:
+def dataset_element(element: Element, built: BuiltTable, *, title: str | None = None,
+                    fragments: list[TableFragment] | None = None) -> Element:
     dataset = built.dataset
     if dataset.status != "ready" or element.extension is None:
         return element
@@ -34,7 +35,7 @@ def dataset_element(element: Element, built: BuiltTable, *, title: str | None = 
     rows = max(old.row_count, dataset.grid_rows)
     columns = max(old.column_count, dataset.grid_cols)
     cells = list(old.cells) if built.small else [cell for cell in old.cells if cell.is_header]
-    fragments = [fragment if index or len(old.fragments) > 1 else
+    fragments = fragments or [fragment if index or len(old.fragments) > 1 else
                  TableFragment(**(fragment.to_contract() | {"row_range": RowRange(start_row=0,
                                                                                   end_row=max(rows - 1, 0))}))
                  for index, fragment in enumerate(old.fragments)]

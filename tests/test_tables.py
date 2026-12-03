@@ -149,3 +149,44 @@ def test_irregular_tables_keep_only_cells():
     grid = grid_from_rows([["", ""], ["", ""]])
     layers = build_layers(grid, analyze(grid))
     assert layers.layout == "none" and layers.records == () and layers.cells
+
+
+def test_tables_split_across_pages_merge_without_repeated_headers():
+    from indexer.tables.grid import merge_grids
+
+    first = grid_from_html("<table><tr><th>학과</th><th>인원</th></tr><tr><td>토목</td><td>1</td></tr></table>",
+                           origin="parser", page=3)
+    second = grid_from_html("<table><tr><th>학과</th><th>인원</th></tr><tr><td>건축</td><td>2</td></tr></table>",
+                            origin="parser", page=4)
+    merged = merge_grids([(first, 3), (second, 4)])
+    assert merged.rows == 3 and [(part.page, part.first_row, part.last_row) for part in merged.fragments] == [
+        (3, 0, 1), (4, 2, 2)]
+    layers = build_layers(merged, analyze(merged))
+    assert [record[5:] for record in layers.records] == [("토목", Decimal(1)), ("건축", Decimal(2))]
+
+
+def test_docx_merges_become_spans_written_once():
+    import docx
+    from docx.oxml import OxmlElement
+    from indexer.parsing.native_documents import docx_table_html
+
+    document = docx.Document()
+    table = document.add_table(rows=3, cols=2)
+    for row in range(3):
+        for col in range(2):
+            table.cell(row, col).text = "구분" if (row, col) == (0, 0) else f"v{row}{col}"
+    table.cell(1, 0).merge(table.cell(2, 0))
+    table.rows[0]._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    grid = grid_from_html(docx_table_html(table), origin="source")
+    assert [(cell.row, cell.col, cell.row_span, cell.header) for cell in grid.cells][:3] == [
+        (0, 0, 1, True), (0, 1, 1, True), (1, 0, 2, None)]
+
+
+def test_markdown_pipe_tables():
+    from indexer.ingestion.routes.local import markdown_table
+
+    html = markdown_table("| 학과 | 인원(명) |\n|---|---:|\n| 토목 | 23 |\n| 건축 |")
+    grid = grid_from_html(html, origin="source")
+    structure = analyze(grid)
+    assert structure.header_source == "source" and structure.columns[1].unit.unit == "명"
+    assert markdown_table("값 | 설명\n그냥 문장") is None

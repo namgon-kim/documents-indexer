@@ -78,6 +78,7 @@ class BuiltTable:
     dataset: TableDataset
     structure: TableStructure | None   # None for a streamed sheet
     small: bool
+    grid_fragments: tuple = ()        # the parts of a table merged across pages (`tables.grid.GridFragment`)
 
 
 def object_key(document_id: DocumentId, generation: Generation, dataset_id: str, layer: str) -> str:
@@ -115,7 +116,8 @@ class DatasetBuilder:
                 dataset = TableDataset(**base, status="failed", failure=failure)
                 built = BuiltTable(dataset, None, False)
             self.store.register(dataset, fencing_token)
-            return BuiltTable(dataset, built.structure, built.small)
+            parts = source.fragments if isinstance(source, TableGrid) and dataset.status == "ready" else ()
+            return BuiltTable(dataset, built.structure, built.small, parts)
         finally:
             shutil.rmtree(workdir, ignore_errors=True)
 
@@ -130,7 +132,8 @@ class DatasetBuilder:
             files["records"] = _write(workdir / "records.parquet",
                                       [(column.physical, column.sql_type) for column in layers.columns],
                                       layers.records)
-        small = grid.rows <= SMALL_TABLE_ROWS and len(grid.cells) <= SMALL_TABLE_CELLS
+        # a table merged across pages is never small: its element holds the first part's cells only
+        small = grid.rows <= SMALL_TABLE_ROWS and len(grid.cells) <= SMALL_TABLE_CELLS and not grid.fragments
         dataset = TableDataset(
             **base, status="ready", shape=structure.shape, layout=layers.layout, structure_state=structure.state,
             header_source=structure.header_source, caption=structure.caption,

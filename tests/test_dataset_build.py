@@ -108,3 +108,21 @@ def test_publication_needs_every_table_dataset():
     assert not ComponentCheck(True, 0, 0, 0, (), datasets_complete=True).problems(components)
     summary = DatasetGeneration(document_id="doc1", generation=1, table_count=2, ready_count=1, failed_count=0)
     assert not summary.complete
+
+
+def test_continuation_chains_merge_into_their_first_table():
+    from types import SimpleNamespace
+
+    from indexer.contract.enums import RelationType
+    from indexer.ingestion.workers.extract import _continuation_chains, _merge_continuations
+
+    def link(source, target):
+        return SimpleNamespace(relation_type=RelationType.CONTINUES,
+                               source=SimpleNamespace(element_ref=SimpleNamespace(element_id=source)),
+                               target=SimpleNamespace(element_ref=SimpleNamespace(element_id=target)))
+
+    build = SimpleNamespace(relations=[link("b", "a"), link("c", "b")])
+    assert _continuation_chains(build) == [["a", "b", "c"]]
+    part = grid_from_html("<table><tr><th>학과</th></tr><tr><td>토목</td></tr></table>", origin="parser")
+    sources = _merge_continuations(build, {"a": part, "b": part, "c": part, "d": part})
+    assert set(sources) == {"a", "d"} and sources["a"].rows == 4 and len(sources["a"].fragments) == 3

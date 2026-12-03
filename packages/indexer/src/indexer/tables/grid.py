@@ -7,7 +7,7 @@ positions it covers hold no cell of their own. `source` locates a cell in the or
 """
 import re
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal
 
 from bs4 import BeautifulSoup, NavigableString, Tag
@@ -167,3 +167,42 @@ def grid_from_rows(rows: Sequence[Sequence[str]], *, origin: Literal["source", "
     signals = GridSignals(header_rows=header_rows)
     return TableGrid(rows=len(rows), cols=width, cells=tuple(cells), origin=origin, caption=caption,
                      signals=signals, **extra)
+
+
+def merge_grids(parts: Sequence[tuple[TableGrid, int | None]]) -> TableGrid:
+    """One table split across pages (design §4 쪽 넘김 병합): the parts in order, `(grid, page)`. A continuation's
+    leading rows that repeat the first part's header (every cell a header, same texts) are dropped; each part
+    becomes a `GridFragment` of the merged grid. The caller links only parts whose width and header agree."""
+    first, _ = parts[0]
+    header_rows = _header_texts(first)
+    cells: list[GridCell] = []
+    fragments: list[GridFragment] = []
+    offset = 0
+    hidden: set[int] = set()
+    for index, (grid, page) in enumerate(parts):
+        skip = 0
+        if index:
+            texts = _header_texts(grid)
+            while skip < len(texts) and skip < len(header_rows) and texts[skip] == header_rows[skip]:
+                skip += 1
+        for cell in grid.cells:
+            if cell.row < skip:
+                continue
+            cells.append(replace(cell, row=cell.row - skip + offset))
+        rows = grid.rows - skip
+        hidden |= {row - skip + offset for row in grid.signals.hidden_rows if row >= skip}
+        fragments.append(GridFragment(page=page, first_row=offset, last_row=offset + rows - 1))
+        offset += rows
+    return replace(first, rows=offset, cols=max(grid.cols for grid, _ in parts), cells=tuple(cells),
+                   fragments=tuple(fragments), signals=replace(first.signals, hidden_rows=frozenset(hidden)))
+
+
+def _header_texts(grid: TableGrid) -> list[tuple[str, ...]]:
+    """The leading rows whose every cell is a header, as their texts."""
+    rows: list[tuple[str, ...]] = []
+    for row in range(grid.rows):
+        cells = sorted((cell for cell in grid.cells if cell.row == row), key=lambda cell: cell.col)
+        if not cells or not all(cell.header for cell in cells):
+            break
+        rows.append(tuple(cell.text.strip() for cell in cells))
+    return rows

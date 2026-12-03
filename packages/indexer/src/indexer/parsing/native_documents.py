@@ -283,17 +283,9 @@ class NativeExtractor:
                     if inferred and block.text:
                         self.elements[-1]['_heading_origin'] = 'inferred'
                 elif isinstance(block, Table):
-                    rows = []
                     if len(block.rows) > 5000 or len(block.columns) > 100 or len(block.rows) * len(block.columns) > 25000:
                         raise IndexerError('NATIVE_TABLE_LIMIT', 'DOCX 표가 직접 추출 범위를 넘습니다.', 413)
-                    # The Word layout grid may repeat merged cells; do not invent spans.
-                    for row in block.rows:
-                        header = bool(row._tr.xpath('./*[local-name()="trPr"]/*[local-name()="tblHeader" and not(@*[local-name()="val"]="0" or @*[local-name()="val"]="false")]'))
-                        tag = 'th' if header else 'td'
-                        rows.append('<tr>' + ''.join(f'<{tag}>' + escape(cell.text) + f'</{tag}>' for cell in row.cells) + '</tr>')
-                    self.add('table', html='<table>' + ''.join(rows) + '</table>', location=location, container=container)
-                    if block._element.xpath('.//*[local-name()="gridSpan" or local-name()="vMerge"]'):
-                        self.warning('DOCX 표의 병합 셀 관계는 확인이 필요합니다.')
+                    self.add('table', html=docx_table_html(block), location=location, container=container)
                 for node in block._element.xpath('.//*[local-name()="blip"]'):
                     rel = node.get(embed_attr)
                     part = document.part.related_parts.get(rel) if rel else None
@@ -332,13 +324,15 @@ class NativeExtractor:
                             if len(table.rows) > 5000 or len(table.columns) > 100 or len(table.rows) * len(table.columns) > 25000:
                                 raise IndexerError('NATIVE_TABLE_LIMIT', '슬라이드 표가 직접 추출 범위를 넘습니다.', 413)
                             rows = []
-                            for row in table.rows:
+                            for row_index, row in enumerate(table.rows):
                                 cells = []
+                                # the table's "header row" setting marks its first row as the header
+                                tag = 'th' if row_index == 0 and table.first_row else 'td'
                                 for cell in row.cells:
                                     if cell.is_spanned:
                                         continue
                                     attrs = f' rowspan="{cell.span_height}" colspan="{cell.span_width}"' if cell.is_merge_origin else ''
-                                    cells.append(f'<td{attrs}>{escape(cell.text)}</td>')
+                                    cells.append(f'<{tag}{attrs}>{escape(cell.text)}</{tag}>')
                                 rows.append('<tr>' + ''.join(cells) + '</tr>')
                             self.add('table', html='<table>' + ''.join(rows) + '</table>', location=location, layout=layout)
                         elif shape.has_text_frame:
@@ -781,3 +775,55 @@ def reset_xlsx_review(raw, elements, names):
 
     raw, elements = _rebuild_xlsx_sheets(raw, elements, set(names), update)
     return {**raw, 'xlsx_review_state': state}, elements
+
+
+def _w_val(node, name):
+    """The `w:val` of the child `name` of a WordprocessingML node (None when absent)."""
+    found = node.xpath(f'./*[local-name()="{name}"]')
+    if not found:
+        return None
+    return next((value for key, value in found[0].attrib.items() if key.endswith('}val') or key == 'val'), '')
+
+
+def docx_table_html(table):
+    """A DOCX table as markup with its merges (design table-datasets §3.1): `gridSpan` is a colspan, a `vMerge`
+    run (restart, then continue) is one cell with a rowspan, `gridBefore`/`gridAfter` leave empty grid columns,
+    and rows marked `tblHeader` are header rows. A merged cell's value is written once, never repeated."""
+    from docx.table import _Cell
+
+    grid = []  # rows of [column, span, text, vmerge, header]
+    for tr in table._tbl.xpath('./*[local-name()="tr"]'):
+        properties = tr.xpath('./*[local-name()="trPr"]')
+        header = bool(properties) and _w_val(properties[0], 'tblHeader') not in (None, '0', 'false')
+        before = int(_w_val(properties[0], 'gridBefore') or 0) if properties else 0
+        column, cells = before, []
+        for tc in tr.xpath('./*[local-name()="tc"]'):
+            tc_properties = tc.xpath('./*[local-name()="tcPr"]')
+            span = int((_w_val(tc_properties[0], 'gridSpan') if tc_properties else None) or 1)
+            merge = _w_val(tc_properties[0], 'vMerge') if tc_properties else None
+            state = None if merge is None else ('restart' if merge == 'restart' else 'continue')
+            cells.append([column, max(1, span), _Cell(tc, table).text, state, header])
+            column += max(1, span)
+        grid.append(cells)
+    rows = []
+    for index, cells in enumerate(grid):
+        parts, at = [], 0
+        for column, span, text, state, header in cells:
+            if state == 'continue':
+                at = column + span
+                continue
+            while at < column:
+                parts.append('<td></td>')
+                at += 1
+            rowspan = 1
+            if state == 'restart':
+                for below in grid[index + 1:]:
+                    if not any(item[0] == column and item[3] == 'continue' for item in below):
+                        break
+                    rowspan += 1
+            tag = 'th' if header else 'td'
+            attrs = (f' rowspan="{rowspan}"' if rowspan > 1 else '') + (f' colspan="{span}"' if span > 1 else '')
+            parts.append(f'<{tag}{attrs}>{escape(text)}</{tag}>')
+            at = column + span
+        rows.append('<tr>' + ''.join(parts) + '</tr>')
+    return '<table>' + ''.join(rows) + '</table>'

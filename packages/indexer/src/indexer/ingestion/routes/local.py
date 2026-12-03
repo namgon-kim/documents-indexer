@@ -131,7 +131,11 @@ def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
         if not block:
             continue
         heading = _MARKDOWN_HEADING.match(block) if document_format == DocumentFormat.MARKDOWN else None
-        if heading and "\n" not in block:
+        table = markdown_table(block) if document_format == DocumentFormat.MARKDOWN else None
+        if table is not None:
+            elements.append({"category": "table", "content": {"text": block, "html": table},
+                             "_origin": "native_extraction"})
+        elif heading and "\n" not in block:
             level, title = len(heading.group(1)), heading.group(2)
             elements.append({"category": "heading", "content": {"text": title,
                                                                  "html": f"<h{level}>{escape(title)}</h{level}>"},
@@ -309,3 +313,29 @@ def read_local(path: Path, document_format: DocumentFormat) -> LocalContent:
     if document_format == DocumentFormat.PDF:
         return _pdf_text_layer(path)
     return LocalContent("none", [], False)
+
+
+_TABLE_RULE = re.compile(r"^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?$")
+
+
+def _pipe_cells(line: str) -> list[str]:
+    body = line.strip()
+    body = body.removeprefix("|")
+    if body.endswith("|") and not body.endswith("\\|"):
+        body = body[:-1]
+    return [cell.strip().replace("\\|", "|") for cell in re.split(r"(?<!\\)\|", body)]
+
+
+def markdown_table(block: str) -> str | None:
+    """A Markdown pipe table (a header line, a `---` rule line, then rows) as markup; None for any other block."""
+    lines = [line for line in block.split("\n") if line.strip()]
+    if len(lines) < 2 or "|" not in lines[0] or not _TABLE_RULE.match(lines[1].strip()):
+        return None
+    header = _pipe_cells(lines[0])
+    if len(_pipe_cells(lines[1])) != len(header) or any("|" not in line for line in lines[2:]):
+        return None
+    rows = ["<tr>" + "".join(f"<th>{escape(cell)}</th>" for cell in header) + "</tr>"]
+    for line in lines[2:]:
+        cells = (_pipe_cells(line) + [""] * len(header))[:len(header)]
+        rows.append("<tr>" + "".join(f"<td>{escape(cell)}</td>" for cell in cells) + "</tr>")
+    return "<table>" + "".join(rows) + "</table>"

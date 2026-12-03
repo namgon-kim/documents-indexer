@@ -32,11 +32,12 @@ from typing import Any
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
 from indexer.contract.documents import DocumentFormat
-from indexer.contract.enums import ElementType
+from indexer.contract.enums import ElementType, RelationType
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
-from indexer.contract.model import TableExtension
+from indexer.contract.model import TableExtension, TableFragment
 from indexer.contract.source_units import SourceUnitKind
+from indexer.contract.values import RowRange
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import DocumentFailed, RetryLater
@@ -59,6 +60,7 @@ from indexer.ingestion.workers.inspect import specs_of
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
+from indexer.tables.grid import TableGrid, merge_grids
 from indexer.tables.sources import a1, grid_from_element, grid_from_xlsx_region
 
 LOG = logging.getLogger("indexer.ingestion.extract")
@@ -200,7 +202,49 @@ def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput
             sources[element.element_id] = grid_from_element(
                 extension, origin=origin, route="native" if origin == "source" else "layout",
                 provider=output.provider, page=location.page_number if location else None)
+    return _merge_continuations(build, sources)
+
+
+def _continuation_chains(build) -> list[list[str]]:
+    """Table elements linked by `CONTINUES` (a table split across pages: the later part continues the earlier),
+    as chains from the first part."""
+    previous = {relation.source.element_ref.element_id: relation.target.element_ref.element_id
+                for relation in build.relations if relation.relation_type == RelationType.CONTINUES
+                and relation.source.element_ref is not None and relation.target.element_ref is not None}
+    following = {target: source for source, target in previous.items()}
+    chains = []
+    for head in sorted(set(previous.values()) - set(previous)):
+        chain = [head]
+        while chain[-1] in following and following[chain[-1]] not in chain:
+            chain.append(following[chain[-1]])
+        chains.append(chain)
+    return chains
+
+
+def _merge_continuations(build, sources: dict) -> dict:
+    """A table split across pages becomes one dataset on its first part (design table-datasets §4); the other
+    parts keep their grid elements."""
+    for chain in _continuation_chains(build):
+        if not all(isinstance(sources.get(element_id), TableGrid) for element_id in chain):
+            continue
+        parts = [(sources[element_id], (sources[element_id].cells[0].source.get("page")
+                                         if sources[element_id].cells else None)) for element_id in chain]
+        sources[chain[0]] = merge_grids(parts)
+        for element_id in chain[1:]:
+            sources.pop(element_id)
     return sources
+
+
+def _fragments(build, element, built) -> list | None:
+    """The fragments of a merged table's first element: one per part, in rows of the merged grid."""
+    chain = next((chain for chain in _continuation_chains(build) if chain[0] == element.element_id), None)
+    grid_fragments = built.grid_fragments
+    if chain is None or len(grid_fragments) != len(chain):
+        return None
+    by_id = {item.element_id: item for item in build.elements}
+    return [TableFragment(source_unit_id=by_id[element_id].source_locations[0].source_unit_id,
+                          row_range=RowRange(start_row=part.first_row, end_row=part.last_row))
+            for element_id, part in zip(chain, grid_fragments, strict=True)]
 
 
 def _stream_source(ctx: JobContext, record: DocumentRecord, region: Mapping) -> StreamSource:
@@ -269,7 +313,9 @@ def run(ctx: JobContext) -> None:
     datasets = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)
     if datasets:
         build = replace_elements(build, output, options, [
-            dataset_element(element, datasets[element.element_id]) if element.element_id in datasets else element
+            dataset_element(element, datasets[element.element_id],
+                            fragments=_fragments(build, element, datasets[element.element_id]))
+            if element.element_id in datasets else element
             for element in build.elements])
     models.write_generation(ctx.document_id, generation, fencing_token=lease.fencing_token,
                             elements=build.elements, relations=build.relations, source_units=build.source_units,
