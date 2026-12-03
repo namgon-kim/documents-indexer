@@ -169,6 +169,8 @@ export const categoriesOf = (data: Configuration, provider: ModelProvider) =>
  * Services grouped the way the model list is: by the model categories their API type serves (OpenAI-compatible
  * APIs serve language and embedding models, Upstage and PaddleOCR-VL document parsing, Cohere reranking).
  */
+/** What a connection is for, in the services' group headings (a connection is not a model). */
+const API_WORDS: Record<string, string> = { llm: "언어", embedding: "임베딩", document_parser: "문서 분석", reranker: "재순위" };
 export interface ServiceGroup { key: string; label: string; kinds: string[]; modelType: string }
 export function serviceGroups(data: Configuration): ServiceGroup[] {
   const all = categories(data);
@@ -180,9 +182,9 @@ export function serviceGroups(data: Configuration): ServiceGroup[] {
     const served = all.filter(category => category.providerKind ? category.providerKind === adapter.provider_kind :
       adapter.model_types.some(spec => spec.model_type === category.modelType));
     if (!served.length) continue;
-    const labels = [...new Set(served.map(category => category.group))];
-    const key = labels.join("|");
-    const group = groups.get(key) ?? { key, label: labels.join(" · "), kinds: [], modelType: served[0].modelType };
+    const types = [...new Set(served.map(category => category.modelType))];
+    const key = types.join("|");
+    const group = groups.get(key) ?? { key, label: types.map(type => API_WORDS[type] ?? type).join("·") + " API", kinds: [], modelType: types[0] };
     group.kinds.push(adapter.provider_kind);
     groups.set(key, group);
   }

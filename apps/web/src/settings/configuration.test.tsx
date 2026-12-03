@@ -116,9 +116,9 @@ test("categories follow the adapter declarations, one per document parser adapte
 
 test("services are grouped by the model categories their API type serves", () => {
   assert.deepEqual(serviceGroups(fixture).map(group => [group.label, group.kinds]), [
-    ["언어 모델 (LLM) · 임베딩 모델", ["openai_compatible"]],
-    ["문서 분석 모델", ["upstage", "paddle_vl"]],
-    ["재순위 모델", ["cohere"]],
+    ["언어·임베딩 API", ["openai_compatible"]],
+    ["문서 분석 API", ["upstage", "paddle_vl"]],
+    ["재순위 API", ["cohere"]],
   ]);
 });
 
@@ -184,8 +184,8 @@ test("one dialog per category, the same from the model list and from a service",
   assert.match(services, /언어 모델 \(LLM\)/);
   assert.doesNotMatch(services.slice(services.indexOf("OpenAI-local"), services.indexOf("OpenAI-other")), /재순위 모델|Upstage Document Parse/);
   // The same categories as the model list: the reranking service sits under 재순위 모델, not in one flat list.
-  const rerank = services.indexOf("재순위 모델<");
-  assert.ok(rerank > services.indexOf("문서 분석 모델<") && services.indexOf("Cohere-rank") > rerank);
+  const rerank = services.indexOf("재순위 API<");
+  assert.ok(rerank > services.indexOf("문서 분석 API<") && services.indexOf("Cohere-rank") > rerank);
   assert.match(services, /등록 모델 없음/);
   assert.doesNotMatch(services, /연결 확인/);
   assert.match(services, /외부 처리/);

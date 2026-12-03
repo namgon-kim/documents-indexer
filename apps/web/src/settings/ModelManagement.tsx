@@ -139,6 +139,7 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
               <div><dt>서비스 식별자</dt><dd className="mono">{item.provider_id}</dd></div>
               <div><dt>연결 버전</dt><dd>{item.connection_version} · {when(item.updated_at)}</dd></div>
             </dl>
+            <span className="field-label">이 연결로 등록한 모델</span>
             <div className="service-models">
               {categoriesOf(data, item).map(category => {
                 const inCategory = models.filter(model => categoryOf(data, model) === category.key);

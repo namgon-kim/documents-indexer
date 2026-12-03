@@ -383,6 +383,7 @@ label.field { max-width: 560px; }
 .settings-uses .text-button { padding: 0; }
 
 /* Models of one service, by category */
+.field-label + .service-models { margin-top: -8px; }
 .service-models { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
 .service-category { display: grid; align-content: start; gap: 8px; padding: 12px 14px; border: 1px solid var(--line-soft); border-radius: var(--radius); background: var(--surface-muted); }
 .service-category > header { display: flex; align-items: center; justify-content: space-between; gap: 8px; color: var(--text-strong); font-size: .84rem; font-weight: 700; }
