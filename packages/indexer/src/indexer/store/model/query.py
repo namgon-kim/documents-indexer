@@ -19,12 +19,13 @@ Semantics (from the PoC `xlsx_query`, restated over typed dataset rows):
   or none (`unit_state = not_applicable`: identifiers and years, see `ingestion.datasets`). A numeric filter
   checks every numeric value of its column in range (and the operand's unit when it carries one; a unitless
   operand takes the column's basis); `group_by`, numeric `distribution` and `sort` keys check the matched rows.
-  Different bases fail `UNIT_MISMATCH`. A value whose unit is `unconfirmed` gives no basis at all — a uniformly
-  unconfirmed column shares no evidenced unit — so the comparison fails `QUERY_AMBIGUOUS`, as aggregates do
-  (1.6: unconfirmed values are not inputs of a unit-dependent confirmed result).
-- Numeric aggregates use `value × scale` of numeric cells. A value whose unit is `unconfirmed` is never a
-  confirmed input: the plan fails `QUERY_AMBIGUOUS` (`unconfirmed_unit`); confirmed values with different units
-  fail `UNIT_MISMATCH`. Blank or non-numeric values count as missing; formulas without a stored result count as
+  Different bases fail `UNIT_MISMATCH`. A number whose unit is `unconfirmed` (none stated in the source) compares
+  as written — among numbers without a stated unit and with a unitless operand — and fails `QUERY_AMBIGUOUS`
+  only next to numbers of a known unit (user decision, 2026-12-03: whether a column has a unit is not guessed).
+- Numeric aggregates use `value × scale` of numeric cells. Numbers without a stated unit aggregate as written into
+  a result whose unit is `unconfirmed`, with the `unconfirmed_unit` warning (the answer states no unit); mixed
+  with numbers of a known unit, or with a `target_unit`, they fail `QUERY_AMBIGUOUS`; confirmed values with
+  different units fail `UNIT_MISMATCH`. Blank or non-numeric values count as missing; formulas without a stored result count as
   missing with `formula_not_calculated`. An empty set has no value (never 0); `count` may be 0.
 - `distribution` and `group_by` keys are the typed values (numbers by `value × scale`, so `1` and `1.0` are one
   key); groups and buckets are ordered by row count, then key.
@@ -46,7 +47,7 @@ Semantics (from the PoC `xlsx_query`, restated over typed dataset rows):
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 
 from indexer.contract.base import canonical_hash
 from indexer.contract.model import Dataset, DatasetRow
@@ -200,9 +201,19 @@ def basis(value: TypedValue | None) -> str | None:
 
 
 def compares_numbers(rule: Filter) -> bool:
-    """A filter whose outcome depends on the unit: an order or equality test against a numeric operand."""
+    """A filter whose outcome depends on the unit: an order or equality test against a numeric operand other than
+    zero. A unit only scales a number by a positive factor, so a test against zero (`> 0`, `= 0` …) holds the same
+    in every unit and needs no confirmed unit."""
     return (rule.operator not in (FilterOperator.IS_BLANK, FilterOperator.NOT_BLANK, FilterOperator.CONTAINS)
-            and rule.value is not None and ValueType(rule.value.value_type) in NUMERIC_TYPES)
+            and rule.value is not None and ValueType(rule.value.value_type) in NUMERIC_TYPES
+            and not _is_zero(rule.value))
+
+
+def _is_zero(value: TypedValue) -> bool:
+    try:
+        return Decimal(str(value.value)) == 0
+    except (InvalidOperation, ValueError, TypeError):
+        return False
 
 
 def key_columns(compiled: "Compiled") -> set[int]:
@@ -216,9 +227,11 @@ def key_columns(compiled: "Compiled") -> set[int]:
 
 
 def one_basis(found: set[str]) -> None:
-    """6.5: numbers compared together share one known basis; an unconfirmed unit is none (`QUERY_AMBIGUOUS`)."""
-    if UNCONFIRMED_BASIS in found:
-        raise store_error("QUERY_AMBIGUOUS", "numbers with an unconfirmed unit cannot be compared (6.5)")
+    """6.5: numbers compared together share one basis. Numbers without a stated unit (`?`) compare as written,
+    among themselves or with a unitless operand; with numbers of a known unit they are `QUERY_AMBIGUOUS`."""
+    if UNCONFIRMED_BASIS in found and len(found) > 1:
+        raise store_error("QUERY_AMBIGUOUS",
+                          "numbers without a stated unit cannot be compared with numbers of a known unit (6.5)")
     if len(found) > 1:
         raise store_error("UNIT_MISMATCH", "numbers with different units cannot be compared (6.5)")
 
@@ -441,9 +454,14 @@ def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> Query
     if summary.not_calculated:
         warnings.append(QueryWarning.FORMULA_NOT_CALCULATED)
     unit = ResultUnit(unit=None, scale=None, unit_state="not_applicable")
-    if operation in NUMERIC_OPERATIONS:
-        if summary.unconfirmed:
-            raise store_error("QUERY_AMBIGUOUS", "values with an unconfirmed unit cannot be aggregated (6.5)")
+    if operation in NUMERIC_OPERATIONS and summary.unconfirmed:
+        # Numbers without a stated unit are aggregated as written; the result states no unit (`unconfirmed`).
+        # Mixed with numbers of a known unit, or converted to a target unit, they would need the unit they lack.
+        if any(found is not None for found in summary.units) or plan.target_unit is not None:
+            raise store_error("QUERY_AMBIGUOUS", "numbers without a stated unit cannot be combined with numbers "
+                                                 "of a known unit or converted (6.5)")
+        unit = ResultUnit(unit=None, scale=None, unit_state="unconfirmed")
+    elif operation in NUMERIC_OPERATIONS:
         units = summary.units
         if len(units) > 1:
             raise store_error("UNIT_MISMATCH", "the values have different units")
@@ -512,10 +530,10 @@ def result_of(compiled: Compiled, summary: Summary, target: ElementRef) -> Query
         has_more = compiled.start + page_size < total_items
     else:
         has_more = False
-    # 6.5: a unit-independent operation that reads (filters) or returns a value whose unit is unconfirmed runs
-    # and warns; unit-dependent uses of such values failed above.
-    if summary.unconfirmed_read or any(basis(value) == UNCONFIRMED_BASIS for row in values.get("rows", ())
-                                       for value in row.values.values()):
+    # 6.5: a result that returns a number without a stated unit (an aggregate of such numbers, or returned rows
+    # holding them) warns, so the answer gives no unit; filters and group keys compare them as written.
+    if unit.unit_state == "unconfirmed" or any(basis(value) == UNCONFIRMED_BASIS for row in values.get("rows", ())
+                                               for value in row.values.values()):
         warnings.append(QueryWarning.UNCONFIRMED_UNIT)
     next_position = compiled.start + page_size
     continuation = Continuation(has_more=has_more,

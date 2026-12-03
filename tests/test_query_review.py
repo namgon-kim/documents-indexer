@@ -121,7 +121,9 @@ def test_numeric_filters_compare_on_one_unit_basis(loaded):
                                                                                 unit_state="confirmed")))
     plain = run(loaded, operation="count", filters=where("단가(원)", "gte", number(20)))
     assert same.value.value == plain.value.value == 4 and not plain.warnings
-    fails(loaded, "QUERY_AMBIGUOUS", operation="count", filters=where("코드", "eq", number(1)))  # unknown unit
+    # 코드 states no unit: its numbers compare as written with a unitless operand (user decision 2026-12-03).
+    codes = run(loaded, operation="count", filters=where("코드", "eq", number(1)))
+    assert codes.value.value == 2 and not codes.warnings
     years = run(loaded, operation="count", filters=where("연도", "gte", number(2025)))
     assert years.value.value == 3 and not years.warnings
     kept = run(loaded, operation="count", filters=[{"column": col("코드"), "operator": "not_blank",
@@ -133,10 +135,16 @@ def test_numeric_filters_compare_on_one_unit_basis(loaded):
 
 
 def test_groups_distributions_and_sorts_need_one_unit_basis(loaded):
-    for name, code in (("금액(원)", "UNIT_MISMATCH"), ("혼합", "QUERY_AMBIGUOUS"), ("코드", "QUERY_AMBIGUOUS")):
+    for name, code in (("금액(원)", "UNIT_MISMATCH"), ("혼합", "QUERY_AMBIGUOUS")):  # unlike units in a column
         fails(loaded, code, operation="count", group_by=col(name))
         fails(loaded, code, operation="distribution", column=col(name))
         fails(loaded, code, operation="rows", sort=[{"column": col(name), "direction": "desc"}])
+    # A column of numbers without a stated unit groups, buckets and sorts as written.
+    codes = run(loaded, operation="count", group_by=col("코드"))
+    assert {float(group.key.value): group.row_count for group in codes.groups} == {1: 2, 2.5: 1, 3: 1, 4: 1}
+    assert not codes.warnings
+    ordered = run(loaded, operation="rows", sort=[{"column": col("코드"), "direction": "desc"}])
+    assert ordered.rows[0].source_row == 6
     narrowed = run(loaded, operation="count", group_by=col("금액(원)"), filters=where("부서", "ne", {
         "raw": "영업", "value": "영업", "value_type": "text"}))  # only 원 values remain in the groups
     assert {group.key.value: group.row_count for group in narrowed.groups} == {300: 1, 50: 1, 70: 1}
@@ -283,13 +291,13 @@ def test_blank_values_form_one_group_on_both_stores(texts):
     assert buckets.omitted_count == 4
 
 
-def test_unit_independent_operations_on_unconfirmed_values_warn(texts):
+def test_only_results_returning_numbers_without_a_unit_warn(texts):
     assert run(texts, operation="rows").warnings == ["unconfirmed_unit"]  # returned 수량 values
     assert run(texts, operation="rows", filters=where("이름", "eq", text("x"))).warnings == []  # nothing returned
     assert run(texts, operation="count").warnings == []  # no value read
     read = run(texts, operation="count", filters=[{"column": col("수량"), "operator": "not_blank",
                                                    "blanks": "exclude"}])
-    assert read.value.value == 7 and read.warnings == ["unconfirmed_unit"]
+    assert read.value.value == 7 and read.warnings == []  # a filter compares them as written; no number returned
     assert run(texts, operation="count", filters=[{"column": col("이름"), "operator": "not_blank",
                                                    "blanks": "exclude"}]).warnings == []
 

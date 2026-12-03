@@ -1,12 +1,15 @@
 """`query` (6.5) over `DatasetStore.execute`.
 
-Pre-provision check of the inputs (4.9, 6.9, plan A-01 구조 질의의 입력 경계): the item checked before provision
-is exactly the cells the plan read, `QueryResult.checked_ranges` (filter columns over every row in range, operation
-columns over the matched rows), as one table-value item of the dataset's source unit, besides the target element
-(its text carries the column names the view shows). Unrelated columns are not the query's input and are not
-checked; a result is never released on the strength of its own value alone. The result's evidence names the cells
-it depends on (`source_ranges`) and `PerformedScope.completed_ranges` records the ranges actually read (6.1).
+Pre-provision check (4.9, 6.9): the query runs in the dataset store (SQL), and what is checked before provision is
+what the result provides — the target element (its text carries the column names), the header cells of the
+columns the plan used (`checked_ranges` columns) and the result view itself (value, groups, buckets, returned
+rows), as table-value items of the dataset's source unit. The rows behind an aggregate are not read for the check:
+a dataset can hold hundreds of thousands of rows, and only the result reaches the answer (user decision,
+2026-12-03, replacing the earlier check of every cell the plan read). The result's evidence names the cells it
+depends on (`source_ranges`, excerpt: their column names) and `PerformedScope.completed_ranges` records the ranges
+actually read (6.1).
 """
+import json
 from collections.abc import Callable
 
 from pydantic import ValidationError
@@ -209,16 +212,14 @@ def run_query(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_
 
 def query_item(element: Element, dataset: Dataset, datasets: DatasetStore, scope: RunScope, tool_call_id: str,
                plan: QueryPlan, result: QueryResult) -> Item:
-    """The result item: checked are the target element and the cells the plan read (`checked_ranges`); the
-    evidence's inputs are the cells the result depends on (`source_ranges`), shown only as far as they were
-    checked."""
-    checked = dataset_cells(element, dataset, datasets, list(result.checked_ranges), scope.check_deadline)
+    """The result item: checked is what the result provides (`provided_items`); the evidence's inputs are the cells
+    the result depends on (`source_ranges`), shown by their column names (no row is read for them)."""
     inputs = []
     for source in result.source_ranges:
-        shown = {key: value for key, value in checked.items() if covers(source.range, *key)}
+        names = cells_text(_headers(element, _columns([source])))
         inputs.append(make_evidence(
             kind="element", document_ids=[element.document_id], element_ref=source, snapshot_id=scope.snapshot_id,
-            source_locations=[dataset.source_location], excerpt=cells_text(shown)[:EXCERPT_CHARS], values=[],
+            source_locations=[dataset.source_location], excerpt=names[:EXCERPT_CHARS], values=[],
             provenance=element.provenance, quality_status=element.quality_status))
     values = [value for value in (result.value, *(group.value for group in result.groups or ()),
                                   *(bucket.value for bucket in result.buckets or ())) if value is not None]
@@ -229,13 +230,40 @@ def query_item(element: Element, dataset: Dataset, datasets: DatasetStore, scope
         inputs=inputs, excerpt=_summary(result, plan), values=values[:50], provenance=element.provenance,
         quality_status=element.quality_status, source_locations=[dataset.source_location],
         query_plan_hash=result.plan_hash, document_ids=[element.document_id])
-    return Item(evidence=evidence, content=_view(result, plan, dataset), assess=check_items(element, dataset, checked),
-                confidence=element.provenance.confidence)
+    return Item(evidence=evidence, content=_view(result, plan, dataset),
+                assess=provided_items(element, dataset, plan, result), confidence=element.provenance.confidence)
 
 
-def check_items(element: Element, dataset: Dataset, checked: Cells) -> list[AssessmentItem]:
-    """The pre-provision check items of a query result: the target element and the cells the plan read."""
-    return [assessment_item(element)] + ([cells_item(element, dataset, checked)] if checked else [])
+def _columns(ranges: list[ElementRef]) -> set[int] | None:
+    """Table columns the ranges name; None when a range spans every column (a row range or a whole element)."""
+    columns: set[int] = set()
+    for ref in ranges:
+        element_range = ref.range
+        if element_range is None or element_range.kind != "cell_range":
+            return None
+        columns.update(range(element_range.cell_range.start_col, element_range.cell_range.end_col + 1))
+    return columns
+
+
+def _headers(element: Element, columns: set[int] | None) -> Cells:
+    return {key: value for key, value in header_cells(element).items() if columns is None or key[1] in columns}
+
+
+def provided_items(element: Element, dataset: Dataset, plan: QueryPlan, result: QueryResult) -> list[AssessmentItem]:
+    """The pre-provision check items of a query result (module doc): the target element, the header cells of the
+    columns the plan used and the result view the answer receives. Built from the result alone, so a stored
+    result gives the same items (`query_check_items`)."""
+    location = dataset.source_location
+    source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
+                               source_locations=[location])
+    view = json.dumps(_view(result, plan, dataset), ensure_ascii=False, sort_keys=True, default=str)
+    items = [assessment_item(element)]
+    headers = _headers(element, _columns(list(result.checked_ranges)))
+    if headers:
+        items.append(cells_item(element, dataset, headers))
+    items.append(make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE,
+                                                                                    text=view)))
+    return items
 
 
 def _stored_target(models: ModelStore, datasets: DatasetStore, plan: QueryPlan) -> tuple[Element, Dataset] | None:
@@ -253,14 +281,13 @@ def _stored_target(models: ModelStore, datasets: DatasetStore, plan: QueryPlan) 
 def query_check_items(models: ModelStore, datasets: DatasetStore, plan: QueryPlan, output: dict
                       ) -> list[AssessmentItem] | None:
     """The check items of a saved query result, rebuilt from its immutable output exactly as the first run built
-    them (`checked_ranges` cells read through the store; nothing is executed again). `None` when the target element
+    them (`provided_items`; nothing is executed or read again). `None` when the target element
     or its dataset no longer exists: the result can then not be checked (and is not provided)."""
     found = _stored_target(models, datasets, plan)
     if found is None:
         return None
     element, dataset = found
-    result = QueryResult.model_validate(output)
-    return check_items(element, dataset, dataset_cells(element, dataset, datasets, list(result.checked_ranges)))
+    return provided_items(element, dataset, plan, QueryResult.model_validate(output))
 
 
 def stored_item(models: ModelStore, datasets: DatasetStore, scope: RunScope, tool_call_id: str, plan: QueryPlan,

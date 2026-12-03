@@ -85,8 +85,12 @@ def test_counts_sums_filters_groups_and_units(loaded):
     assert average.value.value == 130
     groups = run(world, snapshot, target, operation="sum", column=col("금액(원)"), group_by=col("부서"))
     assert {group.key.value: group.value.value for group in groups.groups} == {"영업": 150, "개발": 300, "지원": 70}
-    with pytest.raises(StoreError) as caught:
-        run(world, snapshot, target, operation="sum", column=col("수량"))  # no unit in the header
+    quantity = run(world, snapshot, target, operation="sum", column=col("수량"))  # no unit in the header
+    assert quantity.value.value == 15 and quantity.unit.unit_state == "unconfirmed"  # summed as written, no unit
+    assert quantity.warnings == ["unconfirmed_unit"]
+    with pytest.raises(StoreError) as caught:  # converting needs the unit the column does not state
+        run(world, snapshot, target, operation="sum", column=col("수량"),
+            target_unit={"unit": "원", "scale": "1000"})
     assert caught.value.code == "QUERY_AMBIGUOUS"
     kept = run(world, snapshot, target, operation="count", column=col("수량"))
     assert kept.value.value == 5
@@ -94,6 +98,22 @@ def test_counts_sums_filters_groups_and_units(loaded):
                     target_unit={"unit": "원", "scale": "10"})
     assert converted.value.value == 52 and converted.unit.scale == 10
     assert total.plan_hash == run(world, snapshot, target, operation="sum", column=col("금액(원)")).plan_hash
+
+
+def test_numbers_without_a_stated_unit_compare_as_written(loaded):
+    """6.5 (user decision 2026-12-03): a column that states no unit is filtered and grouped as written."""
+    world, target, snapshot, _ = loaded
+
+    def over(number):
+        return [{"column": col("수량"), "operator": "gt", "blanks": "exclude",
+                 "value": {"raw": str(number), "value": str(number), "value_type": "decimal"}}]
+
+    positive = run(world, snapshot, target, operation="count", filters=over(0), group_by=col("부서"))
+    assert {group.key.value: group.value.value for group in positive.groups} == {"영업": 2, "개발": 2, "지원": 1}
+    assert run(world, snapshot, target, operation="count", filters=over(2)).value.value == 3
+    by_quantity = run(world, snapshot, target, operation="count", group_by=col("수량"))
+    assert {int(group.key.value): group.row_count for group in by_quantity.groups} == {1: 1, 2: 1, 3: 1, 4: 1, 5: 1}
+    assert not positive.warnings and not by_quantity.warnings
 
 
 def test_distribution_dates_rows_and_cursor(loaded):

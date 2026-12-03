@@ -103,7 +103,7 @@ def test_partial_exact_channel_keeps_confirmed_hits(world):
 # --- R02: query checks its input ranges and records them ---------------------------------------------------
 
 
-def test_query_checks_and_records_the_cells_it_read(world):
+def test_query_checks_what_it_provides_and_records_the_cells_it_read(world):
     document_id = _budget(world)
     table = _dataset_table(world, document_id)
     runner = Runner(world)
@@ -117,8 +117,10 @@ def test_query_checks_and_records_the_cells_it_read(world):
     assert [ref.to_contract() for ref in result.performed.completed_ranges] == output["checked_ranges"]
     [item] = executed.items
     cells = [value for assess in item.assess for _, value in (assess.content or {}).get("cells") or ()]
-    assert "영업" in cells and "개발" in cells  # the filter column over every row in range
-    assert "소모품" not in cells and "장비" not in cells  # an unrelated column is not the query's input
+    assert set(cells) == {"부서", "금액(원)"}  # the headers of the columns the plan used, no row values
+    texts = " ".join((assess.content or {}).get("text") or "" for assess in item.assess)
+    assert '"value": "150"' in texts or "150" in texts  # the result view the answer receives is checked
+    assert "개발" not in texts and "소모품" not in texts  # rows behind the aggregate are not read or provided
     inputs = [ref.element_ref.to_contract() for ref in item.evidence.inputs]
     assert inputs == output["source_ranges"]  # the result's evidence is the cells it depends on
 
