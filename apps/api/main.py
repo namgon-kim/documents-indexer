@@ -39,6 +39,7 @@ from indexer.model_gateway.factory import build_gateway
 from indexer.model_registry import ModelError, ModelRegistryService
 from indexer.observability import log_context
 from indexer.security import BaseInstructions, SecurityServiceError
+from indexer.security.gateway_assessor import GatewayAssessor
 from indexer.store.errors import StoreError
 from indexer.store.objects.interface import CHUNK_SIZE
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -148,7 +149,10 @@ def build_ingestion(config: Config, resources: _Resources) -> tuple[Ingestion, s
         stores = memory_stores(config.objects_root)
         registry, kind = MemoryModelRegistryStore(stores.db), "memory"
     gateway = build_gateway(registry, stores.documents, secrets_dir=config.secrets_root, client=client)
-    return assemble(stores, IngestionSettings(), _base_instructions(config), gateway=gateway), kind
+    # The API checks content before providing it (citations of a finished run, direct reads): content not yet
+    # assessed is assessed here, with the same assessor as the workers (`GatewayAssessor`).
+    return assemble(stores, IngestionSettings(), _base_instructions(config), assessor=GatewayAssessor(gateway),
+                    gateway=gateway), kind
 
 
 def _parse_json_part(value: str | None, adapter: TypeAdapter, name: str):
