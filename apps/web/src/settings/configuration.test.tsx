@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  activeUses, categories, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
+  activeUses, categories, serviceGroups, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
   moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
@@ -113,6 +113,14 @@ test("categories follow the adapter declarations, one per document parser adapte
   assert.deepEqual(activeUses(fixture, modelB), ["Agent 추론 모델", "답변 생성 모델"]);
 });
 
+test("services are grouped by the model categories their API type serves", () => {
+  assert.deepEqual(serviceGroups(fixture).map(group => [group.label, group.kinds]), [
+    ["언어 모델 (LLM) · 임베딩 모델", ["openai_compatible"]],
+    ["문서 분석 모델", ["upstage", "paddle_vl"]],
+    ["재순위 모델", ["cohere"]],
+  ]);
+});
+
 test("a saved model is added to the shown list at once, and filters are only the ones set", () => {
   const added = { ...modelA, model_id: "e2", display_name: "New Embedding C" };
   const shown = withModel(fixture, added);
@@ -157,4 +165,9 @@ test("one dialog per category, the same from the model list and from a service",
   assert.match(services, /Existing Embedding A/);
   assert.match(services, /언어 모델 \(LLM\)/);
   assert.doesNotMatch(services.slice(services.indexOf("OpenAI-local"), services.indexOf("OpenAI-other")), /재순위 모델|Upstage Document Parse/);
+  // The same categories as the model list: the reranking service sits under 재순위 모델, not in one flat list.
+  const rerank = services.indexOf("재순위 모델<");
+  assert.ok(rerank > services.indexOf("문서 분석 모델<") && services.indexOf("Cohere-rank") > rerank);
+  assert.match(services, /등록 모델 없음/);
+  assert.match(services, /외부 처리/);
 });

@@ -5,7 +5,7 @@ import type { ModelProvider, RegisteredModel, Validation } from "../api";
 import {
   ADAPTER_LABELS, CAPABILITY_LABELS, FIELD_LABELS, ID_PATTERN,
   activeUses, categories, categoriesOf, categoryOf, endpoint, filterModels, idValid, serviceEditEndpoint, serviceName,
-  servicesFor, statusLabel, statusTone, usage, CATEGORY_DESCRIPTIONS,
+  serviceGroups, servicesFor, statusLabel, statusTone, usage, CATEGORY_DESCRIPTIONS,
 } from "./configuration";
 import type { Category, Configuration, ScreenProps } from "./configuration";
 
@@ -27,7 +27,8 @@ export function askChange(data: ScreenProps["data"], ids: string[], action: stri
 function StatusBadge({ model }: { model: RegisteredModel }) {
   return <span className={"badge " + statusTone(model)}>{statusLabel(model)}</span>;
 }
-const location = (item: ModelProvider) => item.data_location === "local" ? "내부" : "외부";
+const location = (item: ModelProvider) => item.data_location === "local" ? "내부 처리" : "외부 처리";
+const address = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 const when = (value: string | null | undefined) => value ? new Date(value).toLocaleString("ko-KR") : "";
 
 const emptyService = {
@@ -43,18 +44,22 @@ const modelsOf = (data: Configuration, provider: ModelProvider) => data.models.f
 export function ModelServices({ data, session, busy, perform, navigate, openModel, initialService }: ScreenProps & { initialService?: string }) {
   const [revision, setRevision] = useState<string>();
   const [editing, setEditing] = useState<string | null>();
+  const [kinds, setKinds] = useState<string[]>([]);
   const [form, setForm] = useState(emptyService);
   const [notice, setNotice] = useState("");
   const [opened, setOpened] = useState<string | undefined>(initialService ?? (data.providers.length === 1 ? data.providers[0].provider_id : undefined));
   const [checked, setChecked] = useState<Record<string, { revision: string; message: string; ok: boolean }>>({});
   const old = data.providers.find(item => item.provider_id === editing);
   const adapter = data.adapters.find(item => item.provider_kind === form.provider_kind);
-  function open(item?: ModelProvider) {
+  const groups = serviceGroups(data);
+  const grouped = new Set(groups.flatMap(group => group.kinds));
+  function open(item?: ModelProvider, allowed: string[] = data.adapters.map(adapter => adapter.provider_kind)) {
     setNotice("");
+    setKinds(allowed);
     setEditing(item?.provider_id ?? null);
     setRevision(item?.updated_at);
     setForm(item ? { ...serviceFields({ ...item, credential: "" }), provider_id: item.provider_id, credential: "" } :
-      { ...emptyService, provider_kind: data.adapters[0]?.provider_kind ?? "" });
+      { ...emptyService, provider_kind: allowed[0] ?? "" });
   }
   async function save(event: FormEvent) {
     event.preventDefault();
@@ -93,12 +98,7 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
       await put(endpoint("/v1/model-providers", item.provider_id) + "/enabled", session, { enabled: !item.enabled });
     })) setChecked({});
   }
-  return <section className="settings-page">
-    <header className="settings-page-head">
-      <div><h2>모델 서비스</h2><p>모델을 호출하는 API 연결입니다. 외부 업체와 사내 모델 서버를 모두 서비스로 등록합니다.</p></div>
-      <button className="primary" disabled={busy || editing !== undefined || !data.adapters.length} onClick={() => open()}>서비스 추가</button>
-    </header>
-    {editing !== undefined && <form className="settings-panel settings-form" data-dirty="true" onSubmit={save}>
+  const form_ = editing !== undefined && <form className="settings-panel settings-form" data-dirty="true" onSubmit={save}>
       <header className="settings-panel-head"><h3>{editing === null ? "새 모델 서비스" : (old?.display_name ?? editing) + " 연결 수정"}</h3></header>
       <div className="settings-panel-body">
         {notice && <p className="settings-alert" role="alert">{notice}</p>}
@@ -109,7 +109,7 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
             onChange={event => setForm({ ...form, provider_id: event.target.value })}/><small>등록 후 바꿀 수 없습니다.</small></label>
           <label>API 유형<select required disabled={editing !== null} value={form.provider_kind} onChange={event => setForm({ ...form, provider_kind: event.target.value })}>
             {!adapter && <option value={form.provider_kind}>지원되지 않는 API 유형</option>}
-            {data.adapters.map(item => <option key={item.provider_kind} value={item.provider_kind}>{ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind}</option>)}
+            {(editing !== null ? data.adapters : kinds.flatMap(kind => data.adapters.filter(item => item.provider_kind === kind))).map(item => <option key={item.provider_kind} value={item.provider_kind}>{ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind}</option>)}
           </select><small>{adapter ? "등록 가능한 모델: " + categories(data).filter(category => category.providerKind ? category.providerKind === adapter.provider_kind :
             adapter.model_types.some(spec => spec.model_type === category.modelType)).map(category => category.label).join(", ") : ""}</small></label>
           <label>데이터 처리 위치<select value={form.data_location} onChange={event => setForm({ ...form, data_location: event.target.value as ModelProvider["data_location"] })}>
@@ -128,19 +128,21 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
       <footer className="settings-panel-foot"><button type="button" className="secondary" disabled={busy}
         onClick={() => { setEditing(undefined); setForm(emptyService); }}>취소</button>
         <button className="primary" disabled={busy || (editing !== null && (!old || old.updated_at !== revision))}>{editing === null ? "등록" : "저장"}</button></footer>
-    </form>}
-    {!data.providers.length ? <div className="settings-empty"><strong>등록된 모델 서비스가 없습니다.</strong>
-      <p>서비스를 추가한 다음 그 서비스에 모델을 등록합니다.</p></div> :
-    <div className="resource-list">
-      {data.providers.map(item => {
+    </form>;
+  function row(item: ModelProvider, showKind: boolean) {
         const models = modelsOf(data, item);
         const expanded = opened === item.provider_id;
         const check = checked[item.provider_id]?.revision === item.updated_at ? checked[item.provider_id] : undefined;
         return <article className="resource" key={item.provider_id} data-open={expanded} data-highlight={initialService === item.provider_id}>
           <button type="button" className="resource-head" aria-expanded={expanded} onClick={() => setOpened(expanded ? undefined : item.provider_id)}>
             <span className="resource-title"><strong>{item.display_name}</strong>
-              <small>{ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind} · {location(item)} · 모델 {models.length}개</small></span>
-            <span className={"badge " + (item.enabled ? "completed" : "")}>{item.enabled ? "활성" : "비활성"}</span>
+              <small className="mono">{address(item.base_url)}</small></span>
+            <span className="resource-tags">
+              {showKind && <span className="tag">{ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind}</span>}
+              <span className="tag">{location(item)}</span>
+              <span className="tag">{models.length ? "모델 " + models.length + "개" : "등록 모델 없음"}</span>
+              <span className={"badge " + (item.enabled ? "completed" : "")}>{item.enabled ? "활성" : "비활성"}</span>
+            </span>
             <svg className="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
           </button>
           {expanded && <div className="resource-body">
@@ -175,8 +177,30 @@ export function ModelServices({ data, session, busy, perform, navigate, openMode
             </div>
           </div>}
         </article>;
-      })}
-    </div>}
+  }
+  const formKind = editing === null ? kinds[0] : old?.provider_kind;
+  const others = data.providers.filter(item => !grouped.has(item.provider_kind));
+  return <section className="settings-page">
+    <header className="settings-page-head">
+      <div><h2>모델 서비스</h2><p>모델을 호출하는 API 연결입니다. 외부 업체와 사내 모델 서버를 모두 서비스로 등록하며, API 유형에 따라 등록할 수 있는 모델 분류가 정해집니다.</p></div>
+    </header>
+    {groups.map(group => {
+      const services = data.providers.filter(item => group.kinds.includes(item.provider_kind));
+      return <section key={group.key} className="category">
+        <header className="category-head">
+          <div><h3>{group.label}<span className="count">{services.length}</span></h3>
+            <p>API 유형: {group.kinds.map(kind => ADAPTER_LABELS[kind] ?? kind).join(", ")}</p></div>
+          <button type="button" className="secondary add" disabled={busy || editing !== undefined}
+            onClick={() => open(undefined, group.kinds)}>+ 서비스 추가</button>
+        </header>
+        {form_ && formKind && group.kinds.includes(formKind) && form_}
+        {services.length ? <div className="resource-list">{services.map(item => row(item, group.kinds.length > 1))}</div> :
+          !(form_ && formKind && group.kinds.includes(formKind)) && <p className="category-note">등록된 서비스가 없습니다.</p>}
+      </section>;
+    })}
+    {others.length > 0 && <section className="category"><header className="category-head"><div><h3>지원되지 않는 API 유형</h3>
+      <p>현재 어댑터가 없는 서비스입니다. 모델을 등록할 수 없고 비활성화나 삭제만 할 수 있습니다.</p></div></header>
+      <div className="resource-list">{others.map(item => row(item, true))}</div></section>}
   </section>;
 }
 

@@ -156,6 +156,29 @@ export const servicesFor = (data: Configuration, category: Category) => data.pro
 /** Categories a service can register models in. */
 export const categoriesOf = (data: Configuration, provider: ModelProvider) =>
   categories(data).filter(category => servicesFor(data, category).some(item => item.provider_id === provider.provider_id));
+/**
+ * Services grouped the way the model list is: by the model categories their API type serves (OpenAI-compatible
+ * APIs serve language and embedding models, Upstage and PaddleOCR-VL document parsing, Cohere reranking).
+ */
+export interface ServiceGroup { key: string; label: string; kinds: string[]; modelType: string }
+export function serviceGroups(data: Configuration): ServiceGroup[] {
+  const all = categories(data);
+  const groups = new Map<string, ServiceGroup>();
+  const first = (kind: string) => all.findIndex(category => category.providerKind === kind ||
+    (!category.providerKind && data.adapters.some(adapter => adapter.provider_kind === kind &&
+      adapter.model_types.some(spec => spec.model_type === category.modelType))));
+  for (const adapter of [...data.adapters].sort((a, b) => first(a.provider_kind) - first(b.provider_kind))) {
+    const served = all.filter(category => category.providerKind ? category.providerKind === adapter.provider_kind :
+      adapter.model_types.some(spec => spec.model_type === category.modelType));
+    if (!served.length) continue;
+    const labels = [...new Set(served.map(category => category.group))];
+    const key = labels.join("|");
+    const group = groups.get(key) ?? { key, label: labels.join(" · "), kinds: [], modelType: served[0].modelType };
+    group.kinds.push(adapter.provider_kind);
+    groups.set(key, group);
+  }
+  return [...groups.values()].sort((a, b) => rank(a.modelType) - rank(b.modelType));
+}
 /** Settings the adapter actually reads (PaddleOCR-VL ignores the Upstage `mode`). */
 export const fieldsFor = (spec: TypeSpec, providerKind: string | undefined) =>
   spec.settings.filter(field => !(providerKind === "paddle_vl" && field.key === "mode"));
