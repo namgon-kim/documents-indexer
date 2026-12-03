@@ -24,7 +24,7 @@ from typing import Any
 from indexer.agent.answer_status import fact_check_verdict
 from indexer.agent.citation_text import Unit, citation_numbers, renumber, split_units, strip_citations
 from indexer.agent.claims import Content, Verified, top_goal, verify
-from indexer.agent.judgment import stances
+from indexer.agent.judgment import mentions, stances
 from indexer.agent.ledger import Ledger
 from indexer.agent.result_view import fit, size
 from indexer.contract.agent import GoalVerdict, Stance
@@ -332,7 +332,7 @@ def clarifications(ledger: Ledger, valid: set[EvidenceId],
         for candidate in goal.candidates:
             label = candidate.description
             evidence_ids = [evidence_id for evidence_id in goal_evidence(goal.goal_id) & valid
-                            if _mentions(ledger.evidence[evidence_id].evidence_ref, label)]
+                            if mentions(ledger.evidence[evidence_id].evidence_ref, label)]
             if evidence_ids:
                 candidates.append(ClarificationCandidate(label=label, condition_kind=kinds.get(label, "other"),
                                                          evidence_ids=sorted(evidence_ids, key=_number)))
@@ -342,14 +342,6 @@ def clarifications(ledger: Ledger, valid: set[EvidenceId],
 
 def _number(evidence_id: str) -> int:
     return int(evidence_id[1:]) if evidence_id[1:].isdigit() else 0
-
-
-def _fold(text: str) -> str:
-    return unicodedata.normalize("NFKC", text).casefold()
-
-
-def _mentions(ref: EvidenceRef, label: str) -> bool:
-    return _fold(label) in _fold(ref.excerpt or "")
 
 
 def steps_of(ledger: Ledger, claims: list[Claim]) -> list[AnswerStep] | None:

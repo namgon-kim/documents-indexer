@@ -106,6 +106,17 @@ def test_ambiguous_question_returns_clarifications_and_a_follow_up_makes_the_con
     assert [turn["run_id"] for turn in turns] == [first.run_id, second.run_id]
 
 
+def test_failed_turns_are_not_given_to_the_goal_analysis_as_previous_turns(world):
+    publish(world, BUDGET)
+    world.llm.analysis = {"goals": "not a plan"}
+    failed = ask(world, "교육혁신 사업 예산은?", conversation_id="conv-f")
+    assert failed.status.value == "failed"
+    seen = []
+    world.llm.analysis = lambda user: seen.append(user) or {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
+    ask(world, "교육혁신 사업 예산은?", conversation_id="conv-f")
+    assert seen[0]["previous_turns"] == []  # the failed turn has no answer to resolve a reference with
+
+
 def test_aggregation_runs_the_query_plan_the_model_resolves_and_completes_only_over_all_rows(world):
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
@@ -142,6 +153,32 @@ def test_aggregation_runs_the_query_plan_the_model_resolves_and_completes_only_o
     assert checks(data)["structured_query"] == ["exhausted"]
     assert data["requirements"][0]["status"] == "partial" and data["goals"][0]["verdict"] == "insufficient"
     assert stored_answer(world, partial.run_id)["answer_status"] != "answered"
+
+
+def test_an_analysis_ambiguity_the_documents_do_not_bear_out_does_not_stop_the_answer(world):
+    """The goal analysis guesses an ambiguity before reading anything; when the evidence names none (or one) of its
+    candidates — the phrase is one column of the table — the goal is judged on its evidence (user decision)."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+
+    def plan(user):
+        [check] = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
+        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
+        return [{"check_id": check["check_id"], "tool": "query", "input": {
+            "target": table["element_ref"], "operation": "sum", "column": {"column_name": "금액(원)"}}}]
+
+    ambiguity = {"question": "예산과 금액을 모두 볼까요, 하나라도 볼까요?", "options": [
+        {"label": "모두 해당", "condition_kind": "target_set"}, {"label": "하나라도 해당", "condition_kind": "target_set"}]}
+    world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True,
+                                         ambiguity=ambiguity)]}
+    world.llm.stance = lambda requirement, text: "supports"
+    world.llm.proposals = lambda user: plan(user) if any(
+        item["check_type"] == "structured_query" for item in user["open_checks"]) else []
+    run = ask(world, "예산 및 금액 합계는?")
+    answer = stored_answer(world, run.run_id)
+    assert ledger(world, run.run_id)["goals"][0]["verdict"] == "satisfied"
+    assert answer["answer_status"] == "answered" and not answer["clarifications"]
+    assert any("520" in claim["text"] for claim in answer["claims"])
 
 
 def test_access_lost_during_the_run_removes_its_evidence_and_rejudges(world):

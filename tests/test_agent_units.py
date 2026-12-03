@@ -296,6 +296,14 @@ def test_goal_analysis_is_validated_by_code():
                             {"ref": "b", "goal_type": "lookup", "statement": "y", "depends_on": ["a"]}]}, "q", [], 4)
     with pytest.raises(AnalysisInvalid):
         validate({"goals": [{"ref": "a", "goal_type": "guess", "statement": "x"}]}, "q", [], 4)
+    # A described "calculation" on a goal with nothing to combine is dropped; on a goal with operands it fails.
+    [table] = validate({"goals": [{"ref": "a", "goal_type": "aggregation", "statement": "x", "structured": True,
+                                   "calculation": "코드별 사람 수 집계"}]}, "q", [], 4)
+    assert table.calculation is None and table.structured
+    with pytest.raises(AnalysisInvalid):
+        validate({"goals": [{"ref": "a", "goal_type": "lookup", "statement": "x"},
+                            {"ref": "b", "goal_type": "comparison", "statement": "y", "depends_on": ["a"],
+                             "calculation": "비교"}]}, "q", [], 4)
     chain = [{"ref": f"g{index}", "goal_type": "lookup", "statement": "x",
               "depends_on": [f"g{index - 1}"] if index else []} for index in range(3)]
     with pytest.raises(AnalysisInvalid):

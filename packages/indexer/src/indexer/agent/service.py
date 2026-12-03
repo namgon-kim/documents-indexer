@@ -385,9 +385,15 @@ class AgentService:
         context = run.request.request_context
         allowed = self._allowed(context)
         found = []
-        for turn in [turn for turn in state.turns if turn["run_id"] != run.run_id][-self.deps.settings.history_turns:]:
+        for turn in reversed([turn for turn in state.turns if turn["run_id"] != run.run_id]):
+            if len(found) == self.deps.settings.history_turns:
+                break
             answer = self.redacted_answer(context, turn["run_id"])
             view = self._turn_view(turn, answer, allowed)
+            if answer is None and not view["clarifications"]:
+                # A failed or cancelled turn has nothing to resolve a reference with; repeated, it made the goal
+                # analysis copy the question into its plan instead of analysing it.
+                continue
             documents = sorted({doc for claim in (answer.claims if answer else [])
                                 for doc in claim.dependency_document_ids or ()}
                                | {doc for citation in (answer.citations if answer else [])
@@ -397,7 +403,7 @@ class AgentService:
                           "clarifications": view["clarifications"],
                           "past_citations": [ref["element_id"] for ref in view["focus"]["element_refs"]],
                           "documents": documents})
-        return found
+        return found[::-1]
 
     # --- citations (9.3) --------------------------------------------------------------------------------
 

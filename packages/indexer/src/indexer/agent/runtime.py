@@ -53,7 +53,13 @@ from indexer.agent.goal_analysis import (
     physical_pdf_pages,
     validate,
 )
-from indexer.agent.judgment import ambiguous, goal_outputs, goal_verdict, requirement_status, stances
+from indexer.agent.judgment import (
+    ambiguity_holds,
+    goal_outputs,
+    goal_verdict,
+    requirement_status,
+    stances,
+)
 from indexer.agent.ledger import Ledger
 from indexer.agent.limits import Budget
 from indexer.agent.llm import AgentModelError, ModelCaller
@@ -287,8 +293,8 @@ class RunExecution:
                      for candidate in item.get("candidates", [])]
         try:
             planned = validate(reply.value, self.request.question, clarified, self.run.limits.max_logical_depth)
-        except AnalysisInvalid:
-            LOG.warning("run %s: the goal analysis did not satisfy the plan contract", self.run.run_id)
+        except AnalysisInvalid as error:
+            LOG.warning("run %s: the goal analysis did not satisfy the plan contract: %s", self.run.run_id, error)
             return "fail"
         self._register(planned)
         self._checkpoint(force=True)
@@ -641,6 +647,10 @@ class RunExecution:
                         found[evidence_id].append(requirement.requirement_id)
         return found
 
+    def _ambiguity_holds(self, goal) -> bool:
+        return ambiguity_holds(self.ledger, goal, self._goal_evidence(goal.goal_id) & self.valid,
+                               settled=self.settled)
+
     def _goal_evidence(self, goal_id: GoalId) -> set[EvidenceId]:
         return {evidence_id for requirement in self.ledger.requirements_of(goal_id)
                 for evidence_id in self._requirement_evidence(requirement.requirement_id)}
@@ -722,7 +732,7 @@ class RunExecution:
             checks = self.ledger.checks_of(requirement.requirement_id)
             goal = self.ledger.goals[requirement.goal_id]
             coverage = requirement.coverage.model_copy(update={
-                "scope": scope_of(checks, ambiguous(goal)),
+                "scope": scope_of(checks, self._ambiguity_holds(goal)),
                 "source_processing": source_processing_of(self._relevant_source(requirement), checks, facts),
                 "execution": execution_of(checks, limit_exhausted=self.limit_hit)})
             requirement = self.ledger.update_requirement(requirement.requirement_id, coverage=coverage)
@@ -732,7 +742,8 @@ class RunExecution:
                 evidence_ids=stances(self.ledger, requirement, self.valid, Stance.SUPPORTS),
                 counter_evidence_ids=stances(self.ledger, requirement, self.valid, Stance.REFUTES))
         for goal in list(self.ledger.goals.values()):
-            verdict = goal_verdict(self.ledger, goal, self.valid, settled=self.settled)
+            verdict = goal_verdict(self.ledger, goal, self.valid, settled=self.settled,
+                                   evidence=self._goal_evidence(goal.goal_id) & self.valid)
             if goal.goal_id in self.reopened and verdict == GoalVerdict.SATISFIED:
                 verdict = GoalVerdict.INSUFFICIENT
             outputs = goal_outputs(self.ledger, goal, self.valid) if verdict == GoalVerdict.SATISFIED else []

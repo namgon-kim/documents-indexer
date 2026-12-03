@@ -289,6 +289,20 @@
   - 남은 일: 질의 도구의 제공 전 판별이 `checked_ranges`의 셀 전체를 한 항목으로 판별하므로, 대용량 데이터셋 집계의 판별 방식은 정하지 않았다.
   - 실측(시트 1개, 111,858행 × 31열, 시트 XML 161MB): 판별 23초, 행 변환 30초, 최대 메모리 134MiB. PostgreSQL 적재까지 끝까지 134초.
 
+- 단위 없는 숫자(사용자 결정, 2026-12-03): 머리글에 단위가 없는 숫자(`unit_state = unconfirmed`)는 열 이름으로 단위 유무를 짐작하지 않는다.
+  - 필터·그룹·정렬·집계는 원본에 적힌 숫자 그대로 계산한다.
+  - 확인된 단위가 있는 값과 섞이거나 `target_unit`으로 환산할 때만 `QUERY_AMBIGUOUS`이다.
+  - 집계 결과나 반환 행이 그런 숫자를 내면 결과 단위는 `unconfirmed`이고 `unconfirmed_unit` 경고가 붙는다(답에 단위를 붙이지 않음). 개수와 필터·그룹 키에는 경고가 없다.
+- 질의 결과의 제공 전 판별(사용자 결정, 2026-12-03): 질의가 읽은 모든 셀(`checked_ranges`)이 아니라 결과가 제공하는 것만 판별한다(`tools.query.provided_items`).
+  - 판별 대상은 대상 요소, 쓰인 열의 머리글 셀, 답이 받는 결과 보기(값·그룹·구간·반환 행)이다.
+  - 집계 뒤의 행은 판별을 위해 읽지 않는다. 실측(111,858행 시트, 소득분위별 개수): 판별 입력이 셀 115,591개(읽기 116초)에서 항목 3개(4,295자)로 줄었고, 질의 도구 전체는 7.2초다.
+  - 정확 일치 검색과 `read` scan의 데이터셋 셀 읽기는 그대로다.
+- 목표 분석의 되묻기(사용자 결정, 2026-12-03): 문서를 읽기 전에 붙인 `ambiguity`는 가설로 다룬다(`judgment.ambiguity_holds`).
+  - 목표 탐색이 끝나기 전에는 유지한다.
+  - 탐색이 끝난 뒤에는 그 목표의 접근 가능한 근거가 후보를 둘 이상 언급할 때만 되묻는다.
+  - 그 밖에는(예: 구절 전체가 표의 열 이름 하나) 근거로 판정한다.
+  - 요구 사항의 범위 완전성과 목표 판정이 같은 규칙을 쓴다. 되묻기 후보의 근거 판정도 같은 언급 규칙(`judgment.mentions`)이다.
+
 ### 삭제·이동한 기존 모듈
 - 삭제: `bm25_index`(→ `search/lexical_rules.py`·`lexical_index.py`), `search_engine`(→ `search/fusion.py`), `dense_index`(`EmbeddingClient` → `model_gateway/adapters/clients.py`, `DenseIndex` → `search/vector_index.py`), `reranker`(→ `adapters/clients.CohereReranker`, 재순위 어댑터는 `(후보 순번, 점수)`를 돌려줌), `diagnostics`(호출자 없음), `embedding_adaptation`·`representation`·`table_evidence`(기존 청크 사전 전용, 새 표현이 대체). `embedding_input`은 말단 규칙 모듈로 유지(`render_embedding` 삭제, `EMBEDDING_INPUT_RULE` 추가).
 - 테스트: `test_search_engine`·`test_search_limits` 삭제(새 `test_representation`·`test_search`가 대체), `test_new_adapters`의 Dense 색인 사례 삭제·이동 클래스로 갱신, `test_split_and_parser_regressions`의 `split_cell_source` 사례 삭제. 의존 허용 목록에 `search`(contract·element_types·embedding_input·store·access·security·model_gateway), `ingestion → search·xlsx_structure`, `element_types → embedding_input` 추가, `model_gateway`에서 삭제 모듈 제거.
