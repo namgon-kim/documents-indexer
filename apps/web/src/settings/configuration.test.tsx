@@ -2,8 +2,8 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  activeUses, compatible, endpoint, filterModels, idValid, modelEditEndpoint, moveFallback, parseSettings,
-  providerForPurpose, providersForPurpose, purposeTypes, serviceEditEndpoint, usage,
+  activeUses, categories, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
+  moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
 import type { ModelProvider, RegisteredModel } from "../api";
@@ -63,7 +63,7 @@ test("the embedding screen displays the default but not fallback controls or res
   const { FunctionSettings } = await import("./FunctionSettings");
   const markup = renderToStaticMarkup(<FunctionSettings data={{ ...data, tasks: [task,
     { ...task, task_type: "query_rewrite", active: false }] }} session={{ csrf: "test" }} busy={false}
-    page="embedding" refresh={0} perform={async () => true} navigate={() => {}} openModel={() => {}} onError={() => {}}/>);
+    page="embedding" refresh={0} perform={async () => true} patch={() => {}} navigate={() => {}} openModel={() => {}} onError={() => {}}/>);
   assert.match(markup, /Embedding A/);
   assert.match(markup, /기본 모델/);
   assert.doesNotMatch(markup, /대체 모델 추가|질의 재작성/);
@@ -95,56 +95,66 @@ const fixture: Configuration = { ...data,
     { task_type: "answer_generation", active: true, model_types: ["llm"], capabilities: ["text_generation"], fallback_supported: true },
     { task_type: "query_rewrite", active: false, model_types: ["llm"], capabilities: ["text_generation"], fallback_supported: true }],
 };
-const allFilters = { providerId: "", modelType: "", state: "" };
+const allFilters = { providerId: "", state: "" };
+const category = (key: string) => categories(fixture).find(item => item.key === key)!;
 
-test("purpose selection filters registered services and resets an incompatible selection", () => {
-  assert.deepEqual(purposeTypes(fixture), ["llm", "embedding", "document_parser", "reranker"]);
-  assert.deepEqual(providersForPurpose(fixture, "embedding").map(item => item.provider_id), ["OpenAI-local", "OpenAI-other"]);
-  assert.deepEqual(providersForPurpose(fixture, "document_parser").map(item => item.provider_id), ["Upstage-doc", "Paddle-doc"]);
-  assert.deepEqual(providersForPurpose(fixture, "reranker").map(item => item.provider_id), ["Cohere-rank"]);
-  assert.equal(providerForPurpose(fixture, "embedding", "OpenAI-local"), "OpenAI-local");
-  assert.equal(providerForPurpose(fixture, "embedding", "Upstage-doc"), "");
-  assert.equal(providerForPurpose(fixture, "reranker", "OpenAI-local"), "Cohere-rank");
-  assert.equal(providerForPurpose(fixture, "ocr", "OpenAI-local"), "");
+test("categories follow the adapter declarations, one per document parser adapter", () => {
+  assert.deepEqual(categories(fixture).map(item => item.key),
+    ["llm", "embedding", "document_parser:upstage", "document_parser:paddle_vl", "reranker"]);
+  assert.deepEqual(servicesFor(fixture, category("embedding")).map(item => item.provider_id), ["OpenAI-local", "OpenAI-other"]);
+  assert.deepEqual(servicesFor(fixture, category("document_parser:upstage")).map(item => item.provider_id), ["Upstage-doc"]);
+  assert.deepEqual(servicesFor(fixture, category("document_parser:paddle_vl")).map(item => item.provider_id), ["Paddle-doc"]);
+  assert.deepEqual(servicesFor(fixture, category("reranker")).map(item => item.provider_id), ["Cohere-rank"]);
+  assert.deepEqual(categoriesOf(fixture, fixture.providers[0]).map(item => item.key), ["llm", "embedding"]);
+  assert.deepEqual(categoriesOf(fixture, fixture.providers[2]).map(item => item.key), ["document_parser:upstage"]);
+  assert.equal(categoryOf(fixture, { model_type: "document_parser", provider_id: "Paddle-doc" }), "document_parser:paddle_vl");
+  assert.deepEqual(fieldsFor(parser, "paddle_vl").map(item => item.key), []);
+  assert.deepEqual(fieldsFor(parser, "upstage").map(item => item.key), ["mode"]);
   assert.deepEqual(activeUses(fixture, modelB), ["Agent 추론 모델", "답변 생성 모델"]);
 });
 
-test("a successful registration refresh adds to the existing list without imposing a model filter", () => {
+test("a saved model is added to the shown list at once, and filters are only the ones set", () => {
   const added = { ...modelA, model_id: "e2", display_name: "New Embedding C" };
-  const refreshed = [...fixture.models, added];
-  assert.deepEqual(filterModels(refreshed, allFilters).map(item => item.model_id), ["e1", "llm1", "e2"]);
-  assert.deepEqual(filterModels(refreshed, { ...allFilters, providerId: "OpenAI-local" }).map(item => item.model_id), ["e1", "e2"]);
-  assert.deepEqual(filterModels(refreshed, { ...allFilters, modelType: "llm" }).map(item => item.model_id), ["llm1"]);
+  const shown = withModel(fixture, added);
+  assert.deepEqual(shown.models.map(item => item.model_id), ["e1", "llm1", "e2"]);
+  assert.deepEqual(withModel(shown, { ...added, display_name: "Renamed" }).models.map(item => item.display_name),
+    ["Existing Embedding A", "Existing LLM B", "Renamed"]);
+  assert.deepEqual(filterModels(shown.models, allFilters).map(item => item.model_id), ["e1", "llm1", "e2"]);
+  assert.deepEqual(filterModels(shown.models, { ...allFilters, providerId: "OpenAI-local" }).map(item => item.model_id), ["e1", "e2"]);
 });
 
-test("shared editor and management pages render purpose-specific fields and preserve all rows", async () => {
+test("one dialog per category, the same from the model list and from a service", async () => {
   Object.assign(globalThis, { document: { baseURI: "https://test.example/" }, location: { pathname: "/" } });
   const { ModelEditor } = await import("./ModelEditor");
   const { ModelServices, ModelList } = await import("./ModelManagement");
   const props = { data: fixture, session: { csrf: "test" }, busy: false,
-    perform: async () => true, navigate: () => {}, openModel: () => {} };
+    perform: async () => true, patch: () => {}, navigate: () => {}, openModel: () => {} };
   const dialog = { ...props, saving: false, onClose: () => {}, onSaved: () => {} };
-  const initial = renderToStaticMarkup(<ModelEditor {...dialog} request={{}}/>);
-  assert.match(initial, /모델 용도/);
-  assert.match(initial, /용도를 먼저 선택하세요/);
-  assert.doesNotMatch(initial, /문서 인코더|API 모델 이름/);
-  const embeddingDialog = renderToStaticMarkup(<ModelEditor {...dialog} request={{ modelType: "embedding", providerId: "OpenAI-local" }}/>);
-  assert.match(embeddingDialog, /OpenAI-local/);
-  assert.match(embeddingDialog, /OpenAI-other/);
-  assert.doesNotMatch(embeddingDialog, /Upstage-doc|Paddle-doc|Cohere-rank/);
-  assert.match(embeddingDialog, /문서 인코더/);
-  assert.match(embeddingDialog, /벡터 차원 수/);
-  const parserDialog = renderToStaticMarkup(<ModelEditor {...dialog} request={{ modelType: "document_parser", providerId: "Upstage-doc" }}/>);
-  assert.match(parserDialog, /Upstage-doc/);
-  assert.match(parserDialog, /Paddle-doc/);
-  assert.doesNotMatch(parserDialog, /OpenAI-local|벡터 차원 수/);
-  assert.match(parserDialog, /처리 모드/);
+  const render = (request: object) => renderToStaticMarkup(<ModelEditor {...dialog} request={request}/>);
+  // No purpose choice: the category is fixed and only its services are offered.
+  const embeddingFromList = render({ category: "embedding" });
+  const embeddingFromService = render({ category: "embedding", providerId: "OpenAI-local" });
+  for (const markup of [embeddingFromList, embeddingFromService]) {
+    assert.match(markup, /임베딩 모델 추가/);
+    assert.doesNotMatch(markup, /모델 용도|Upstage-doc|Paddle-doc|Cohere-rank/);
+    assert.match(markup, /문서 인코더/);
+  }
+  assert.equal(embeddingFromList.replace(/ selected=""/g, ""), embeddingFromService.replace(/ selected=""/g, ""));
+  const upstage = render({ category: "document_parser:upstage" });
+  assert.match(upstage, /Upstage Document Parse 추가/);
+  assert.match(upstage, /처리 모드/);
+  assert.doesNotMatch(upstage, /Paddle-doc|OpenAI-local/);
+  const paddle = render({ category: "document_parser:paddle_vl" });
+  assert.match(paddle, /PaddleOCR-VL 추가/);
+  assert.doesNotMatch(paddle, /처리 모드|Upstage-doc/);
+  const none = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, providers: [] }} request={{ category: "reranker" }}/>);
+  assert.match(none, /지원하는 모델 서비스가 없습니다/);
   const list = renderToStaticMarkup(<ModelList {...props} initialModel="e1"/>);
-  assert.match(list, /Existing Embedding A/);
-  assert.match(list, /Existing LLM B/);
-  assert.match(list, /등록 모델 2개 · 표시 2개/);
+  for (const text of ["Existing Embedding A", "Existing LLM B", "언어 모델 \\(LLM\\) 추가", "임베딩 모델 추가",
+    "Upstage Document Parse 추가", "PaddleOCR-VL 추가", "재순위 모델 추가"]) assert.match(list, new RegExp(text));
+  assert.doesNotMatch(list, /모델 용도/);
   const services = renderToStaticMarkup(<ModelServices {...props} initialService="OpenAI-local"/>);
   assert.match(services, /Existing Embedding A/);
-  assert.match(services, /Existing LLM B/);
-  assert.match(services, /모델 추가/);
+  assert.match(services, /언어 모델 \(LLM\)/);
+  assert.doesNotMatch(services.slice(services.indexOf("OpenAI-local"), services.indexOf("OpenAI-other")), /재순위 모델|Upstage Document Parse/);
 });

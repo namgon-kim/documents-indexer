@@ -68,32 +68,40 @@ export function Settings({ session, onError }: { session: Session; onError: (rea
   }
   const visible = (next: Page) => next === "services" || next === "models" ||
     !!data?.tasks.some(item => item.active && TASKS[item.task_type]?.page === next);
+  function patch(update: (current: Configuration) => Configuration) {
+    if (!mounted.current || latestSession.current !== session) return;
+    setHeld(current => current && current.session === session ? { session, data: update(current.data) } : current);
+  }
   function openModel(request: ModelEditorRequest) {
     if (busy || loading || failure || !data || editor) return;
     setSavedModel(undefined); setEditor(request);
   }
-  const props: ScreenProps | undefined = data && { data, session, busy: busy || loading || failure, perform, navigate, openModel };
+  const props: ScreenProps | undefined = data && { data, session, busy: busy || loading || failure, perform, patch, navigate, openModel };
+  const counts: Partial<Record<Page, number>> = data ? { services: data.providers.length, models: data.models.length } : {};
+  const saved = savedModel && data?.models.find(item => item.model_id === savedModel);
   return <div className="server-settings" ref={root}>
-    <div className="settings-heading"><div><span className="eyebrow">SETTINGS</span><h2>설정</h2>
-      <p className="hint">모델을 등록하고 문서 처리, 검색 및 답변, 보안 판별에 연결합니다.</p></div>
-      <button className="secondary" disabled={busy || loading} onClick={() => void reload()}>새로 고침</button></div>
-    {failure && <div className="settings-notice" role="alert"><strong>설정 조회에 실패했습니다.</strong>
-      <p>최신 설정을 다시 불러온 후 편집할 수 있습니다.</p></div>}
-    {!data ? <section className="card"><p className="hint">{failure ? "새로 고침을 눌러 다시 시도하세요." : "설정을 불러오는 중입니다."}</p></section> :
+    <header className="settings-heading">
+      <div><h1>설정</h1><p>모델을 등록하고 문서 처리, 검색 및 답변, 보안 판별 기능에 연결합니다.</p></div>
+      <button type="button" className="secondary compact" disabled={busy || loading} onClick={() => void reload()}>새로 고침</button>
+    </header>
+    {failure && <div className="settings-alert" role="alert"><strong>설정을 불러오지 못했습니다.</strong> 새로 고침으로 최신 설정을 다시 불러온 뒤 편집할 수 있습니다.</div>}
+    {!data ? <section className="settings-page"><p className="hint">{failure ? "새로 고침을 눌러 다시 시도하세요." : "설정을 불러오는 중입니다."}</p></section> :
       <div className="settings-layout">
         <nav className="settings-navigation" aria-label="설정 메뉴">
           {GROUPS.map(group => {
             const pages = group.pages.filter(item => visible(item.page));
             return pages.length > 0 && <div className="settings-nav-group" key={group.label}>
-              <h3>{group.label}</h3>
+              <h2>{group.label}</h2>
               {pages.map(item => <button type="button" key={item.page} className="settings-nav-item"
                 aria-current={page === item.page ? "page" : undefined} disabled={busy}
-                onClick={() => navigate(item.page)}>{item.label}</button>)}
+                onClick={() => navigate(item.page)}><span>{item.label}</span>
+                {counts[item.page] !== undefined && <span className="nav-count">{counts[item.page]}</span>}</button>)}
             </div>;
           })}
         </nav>
         <div className="settings-content">
-          {savedModel && <p className="settings-notice" role="status">모델 {data.models.find(item => item.model_id === savedModel)?.display_name ?? savedModel} 저장 완료. <button type="button" className="text-button" onClick={() => navigate("models")}>전체 모델 보기</button></p>}
+          {saved && <p className="settings-ok" role="status">{saved.display_name} 모델을 저장했습니다.
+            {page !== "models" && <button type="button" className="text-button" onClick={() => navigate("models", undefined, saved.model_id)}>모델 목록에서 보기</button>}</p>}
           {props && (page === "services" ? <ModelServices key={navigation} {...props} initialService={service}/> :
             page === "models" ? <ModelList key={navigation} {...props} initialService={service} initialModel={model}/> :
               <FunctionSettings key={navigation} {...props} page={page} onError={onError} refresh={refresh}/>)}

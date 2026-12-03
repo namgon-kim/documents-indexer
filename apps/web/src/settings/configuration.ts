@@ -15,10 +15,13 @@ export interface Configuration {
   models: RegisteredModel[]; defaults: TaskModelDefault[];
 }
 export type Page = "services" | "models" | "ingestion" | "embedding" | "search" | "agent" | "security";
-export interface ModelEditorRequest { providerId?: string; modelType?: string; model?: RegisteredModel }
+/** Opens the model dialog for one category (new model) or for an existing model (its category follows from it). */
+export interface ModelEditorRequest { category?: string; providerId?: string; model?: RegisteredModel }
 export interface ScreenProps {
   data: Configuration; session: Session; busy: boolean;
   perform: (action: () => Promise<void>) => Promise<boolean>;
+  /** Applies a change already saved on the server to the shown configuration until the next full read. */
+  patch: (update: (data: Configuration) => Configuration) => void;
   navigate: (page: Page, service?: string, model?: string) => void;
   openModel: (request: ModelEditorRequest) => void;
 }
@@ -77,8 +80,7 @@ export const usage = (data: Configuration, ids: string[]) => data.defaults.flatM
 export const compatible = (model: RegisteredModel, task: TaskSpec) =>
   task.model_types.includes(model.model_type) && task.capabilities.every(cap => model.capabilities.includes(cap));
 export const statusLabel = (model: RegisteredModel) => model.availability.state === "disabled" ? "비활성" :
-  model.availability.state === "misconfigured" ? "설정 오류" :
-    model.availability.checked_at ? "사용 가능 후보 · 확인 기록 있음" : "사용 가능 후보 · 미확인";
+  model.availability.state === "misconfigured" ? "설정 오류" : model.availability.checked_at ? "검증됨" : "미검증";
 export function parseSettings(spec: TypeSpec, values: Record<string, string>): Record<string, SettingValue> {
   const result: Record<string, SettingValue> = {};
   for (const field of spec.settings) {
@@ -113,21 +115,63 @@ export function moveFallback(ids: string[], index: number, direction: -1 | 1): s
   return result;
 }
 
-/** Model purpose is a reusable model type; actual task defaults are set independently. */
-export const purposeTypes = (data: Configuration) => [...new Set(data.adapters.flatMap(adapter =>
-  adapter.model_types.map(spec => spec.model_type)))];
-export const providersForPurpose = (data: Configuration, modelType: string) =>
-  modelType ? data.providers.filter(provider => data.adapters.some(adapter => adapter.provider_kind === provider.provider_kind &&
-    adapter.model_types.some(spec => spec.model_type === modelType))) : [];
-export function providerForPurpose(data: Configuration, modelType: string, current: string): string {
-  const providers = providersForPurpose(data, modelType);
-  return providers.some(provider => provider.provider_id === current) ? current : providers.length === 1 ? providers[0].provider_id : "";
+/**
+ * Model categories, derived from the adapters the server declares: one per model type, except document parsers,
+ * which get one per adapter (Upstage Document Parse, PaddleOCR-VL) since each takes its own settings.
+ */
+export interface Category { key: string; modelType: string; providerKind?: string; label: string; group: string }
+const TYPE_ORDER = ["llm", "embedding", "document_parser", "reranker"];
+export const PARSER_LABELS: Record<string, string> = { upstage: "Upstage Document Parse", paddle_vl: "PaddleOCR-VL" };
+export const CATEGORY_DESCRIPTIONS: Record<string, string> = {
+  llm: "Agent 추론, 답변 생성, 보안 판별에 쓰는 생성 모델입니다.",
+  embedding: "문서 색인과 질문 검색에 쓰는 문서·질의 인코더 쌍입니다.",
+  document_parser: "업로드한 문서의 레이아웃 분석과 텍스트 추출에 씁니다.",
+  reranker: "검색 후보의 관련도를 다시 매깁니다.",
+};
+export function categories(data: Configuration): Category[] {
+  const types = [...new Set(data.adapters.flatMap(adapter => adapter.model_types.map(spec => spec.model_type)))]
+    .sort((a, b) => rank(a) - rank(b));
+  return types.flatMap(modelType => modelType !== "document_parser"
+    ? [{ key: modelType, modelType, label: TYPE_LABELS[modelType] ?? modelType, group: TYPE_LABELS[modelType] ?? modelType }]
+    : data.adapters.filter(adapter => adapter.model_types.some(spec => spec.model_type === modelType))
+      .sort((a, b) => parserRank(a.provider_kind) - parserRank(b.provider_kind)).map(adapter => ({
+      key: modelType + ":" + adapter.provider_kind, modelType, providerKind: adapter.provider_kind,
+      label: PARSER_LABELS[adapter.provider_kind] ?? ADAPTER_LABELS[adapter.provider_kind] ?? adapter.provider_kind,
+      group: TYPE_LABELS[modelType],
+    })));
 }
+const parserRank = (kind: string) => (Object.keys(PARSER_LABELS).indexOf(kind) + 1) || 99;
+const rank = (type: string) => (TYPE_ORDER.indexOf(type) + 1) || TYPE_ORDER.length + 1;
+/** The category of a registered model: its type, and for a document parser the adapter of its service. */
+export function categoryOf(data: Configuration, model: Pick<RegisteredModel, "model_type" | "provider_id">): string {
+  if (model.model_type !== "document_parser") return model.model_type;
+  const kind = data.providers.find(item => item.provider_id === model.provider_id)?.provider_kind;
+  return model.model_type + ":" + (kind ?? "unknown");
+}
+/** Services that can register a model of the category: the adapter declares its type (and is its adapter). */
+export const servicesFor = (data: Configuration, category: Category) => data.providers.filter(provider =>
+  (!category.providerKind || provider.provider_kind === category.providerKind) &&
+  data.adapters.some(adapter => adapter.provider_kind === provider.provider_kind &&
+    adapter.model_types.some(spec => spec.model_type === category.modelType)));
+/** Categories a service can register models in. */
+export const categoriesOf = (data: Configuration, provider: ModelProvider) =>
+  categories(data).filter(category => servicesFor(data, category).some(item => item.provider_id === provider.provider_id));
+/** Settings the adapter actually reads (PaddleOCR-VL ignores the Upstage `mode`). */
+export const fieldsFor = (spec: TypeSpec, providerKind: string | undefined) =>
+  spec.settings.filter(field => !(providerKind === "paddle_vl" && field.key === "mode"));
 export const supportedPurposeNames = (data: Configuration, model: Pick<RegisteredModel, "model_type" | "capabilities">) =>
   data.tasks.filter(task => task.active && task.model_types.includes(model.model_type) &&
     task.capabilities.every(cap => model.capabilities.includes(cap))).map(task => taskName(task.task_type));
 export const activeUses = supportedPurposeNames;
-export function filterModels(models: RegisteredModel[], filters: { providerId: string; modelType: string; state: string }) {
+export function filterModels(models: RegisteredModel[], filters: { providerId: string; state: string }) {
   return models.filter(model => (!filters.providerId || model.provider_id === filters.providerId) &&
-    (!filters.modelType || model.model_type === filters.modelType) && (!filters.state || model.availability.state === filters.state));
+    (!filters.state || model.availability.state === filters.state));
 }
+/** The configuration with one model inserted or replaced, kept in place until the next full read. */
+export function withModel(data: Configuration, model: RegisteredModel): Configuration {
+  const exists = data.models.some(item => item.model_id === model.model_id);
+  return { ...data, models: exists ? data.models.map(item => item.model_id === model.model_id ? model : item) : [...data.models, model] };
+}
+export type StatusTone = "completed" | "partial" | "failed" | "";
+export const statusTone = (model: RegisteredModel): StatusTone => model.availability.state === "misconfigured" ? "failed" :
+  model.availability.state === "disabled" ? "" : model.availability.checked_at ? "completed" : "partial";
