@@ -12,7 +12,7 @@ import type { FieldSpec, ModelEditorRequest, ScreenProps } from "./configuration
 /** Declared settings the runtime does not read: kept as stored, never asked for. */
 const UNUSED_FIELDS = new Set(["context_tokens"]);
 const NAME_EXAMPLES: Record<string, string> = {
-  llm: "예: gpt-4o-mini", "document_parser:upstage": "예: document-parse", "document_parser:paddle_vl": "예: PaddleOCR-VL",
+  llm: "예: gpt-4o-mini", embedding: "예: text-embedding-3-large", "document_parser:upstage": "예: document-parse", "document_parser:paddle_vl": "예: PaddleOCR-VL",
   reranker: "예: rerank-v3.5",
 };
 /** A model ID made from the API model name (the characters an ID allows). */
@@ -39,7 +39,9 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
   const [form, setForm] = useState(() => original ? {
     model_id: original.model_id, provider_id: original.provider_id, provider_model_name: original.provider_model_name,
     display_name: original.display_name, enabled: original.enabled, idTouched: true,
-    values: Object.fromEntries(Object.entries(original.settings).map(([key, value]) => [key, String(value)])),
+    values: Object.fromEntries(Object.entries(original.settings)
+      .filter(([key, value]) => !(key === "query_model" && value === original.settings.document_model))
+      .map(([key, value]) => [key, String(value)])),
   } : {
     model_id: "", provider_model_name: "", display_name: "", enabled: true, idTouched: false, values: {} as Record<string, string>,
     provider_id: services.some(item => item.provider_id === request.providerId) ? request.providerId! :
@@ -63,9 +65,12 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
   const adapter = data.adapters.find(item => item.provider_kind === kind);
   const type = adapter?.model_types.find(item => item.model_type === modelType);
   const fields = (type ? fieldsFor(type, kind) : []).filter(field => !UNUSED_FIELDS.has(field.key));
-  // The encoders replace the API model name of an embedding model; the query encoder defaults to the document one.
-  const main = fields.filter(field => field.required).map(field => embedding && field.key === "query_model" ? { ...field, required: false } : field);
-  const advanced = fields.filter(field => !field.required);
+  // An embedding model has one API model name for documents and queries (document_model = query_model). A
+  // different query model (e.g. Upstage Solar's passage/query pair) is an advanced setting.
+  const ENCODERS = ["document_model", "query_model"];
+  const main = fields.filter(field => field.required && !ENCODERS.includes(field.key));
+  const queryField = embedding ? fields.find(field => field.key === "query_model") : undefined;
+  const advanced = [...(queryField ? [{ ...queryField, required: false }] : []), ...fields.filter(field => !field.required)];
   const apiName = embedding ? form.values.document_model ?? "" : form.provider_model_name;
   const modelId = form.idTouched ? form.model_id : suggestedId(apiName);
   const old = data.models.find(item => item.model_id === editing);
@@ -76,7 +81,7 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
     if (busy) return;
     if (conflict) return setNotice("모델 설정이 변경되었습니다. 닫은 뒤 다시 수정하세요.");
     if (!type || !provider) return setNotice("API 연결을 선택해 주세요.");
-    if (!apiName.trim()) return setNotice(embedding ? "문서 인코더를 입력해 주세요." : "API 모델 이름을 입력해 주세요.");
+    if (!apiName.trim()) return setNotice("API 모델 이름을 입력해 주세요.");
     if (!idValid(modelId)) return setNotice("고급 설정의 모델 ID는 영문, 숫자, . _ : - 만 쓸 수 있습니다.");
     if (editing === null && data.models.some(item => item.model_id === modelId))
       return setNotice("같은 모델 ID(" + modelId + ")가 이미 있습니다. 고급 설정에서 모델 ID를 바꾸세요.");
@@ -85,7 +90,7 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
     let settings: RegisteredModel["settings"];
     try { settings = parseSettings({ ...type, settings: fields }, values); } catch (error) { return setNotice((error as Error).message); }
     for (const key of UNUSED_FIELDS) if (original && key in original.settings) settings[key] = original.settings[key];
-    const name = embedding ? (original?.provider_model_name || apiName) : apiName;
+    const name = apiName;
     if (old && !askChange(data, [old.model_id], "모델 설정을 변경합니다.")) return;
     if (await perform(async () => {
       let saved: RegisteredModel;
@@ -138,15 +143,15 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
             <option value="">연결을 선택하세요</option>
             {services.map(item => <option key={item.provider_id} value={item.provider_id}>{item.display_name} · {ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind}{item.enabled ? "" : " (비활성)"}</option>)}
           </select></label>
-          {!embedding && <label className="field">API 모델 이름 *<input required value={form.provider_model_name} placeholder={NAME_EXAMPLES[categoryKey ?? ""]}
-            onChange={event => set({ provider_model_name: event.target.value })}/><small>API에 그대로 보내는 모델 이름입니다.</small></label>}
+          <label className="field">API 모델 이름 *<input required value={apiName} placeholder={NAME_EXAMPLES[categoryKey ?? ""]}
+            onChange={event => embedding ? set({ values: { ...form.values, document_model: event.target.value } }) :
+              set({ provider_model_name: event.target.value })}/>
+            <small>{embedding ? "API에 보내는 모델 이름입니다. 문서 색인과 질문 검색에 같은 모델을 씁니다." : "API에 그대로 보내는 모델 이름입니다."}</small></label>
           {main.length > 0 && <div className="field-grid">
             {main.map(field => <label key={field.key}>{FIELD_LABELS[field.key] ?? field.key}{field.required ? " *" : ""}
-              {input(field, field.key === "query_model" ? form.values.document_model || "문서 인코더와 같음" : undefined)}
-              {field.key === "query_model" ? <small>비우면 문서 인코더를 씁니다.</small> :
-                FIELD_HINTS[field.key] && <small>{FIELD_HINTS[field.key]}</small>}</label>)}
+              {input(field)}{FIELD_HINTS[field.key] && <small>{FIELD_HINTS[field.key]}</small>}</label>)}
           </div>}
-          <label className="field">표시 이름<input value={form.display_name} placeholder={apiName || (embedding ? "비우면 문서 인코더 이름" : "비우면 API 모델 이름")}
+          <label className="field">표시 이름<input value={form.display_name} placeholder={apiName || "비우면 API 모델 이름"}
             onChange={event => set({ display_name: event.target.value })}/><small>기능 설정과 업로드·질문 화면의 선택지에 보이는 이름입니다.</small></label>
           <details className="advanced" open={editing !== null && advanced.some(field => form.values[field.key] !== undefined)}>
             <summary>고급 설정</summary>
@@ -154,7 +159,10 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
               <label>모델 ID<input required disabled={editing !== null} maxLength={128} pattern={ID_PATTERN} value={modelId}
                 onChange={event => set({ model_id: event.target.value, idTouched: true })}/>
                 <small>{editing === null ? "기능 설정이 참조하는 ID입니다. API 모델 이름에서 자동으로 만들며 등록 후에는 바꿀 수 없습니다." : "등록 후에는 바꿀 수 없습니다."}</small></label>
-              {advanced.map(field => <label key={field.key}>{FIELD_LABELS[field.key] ?? field.key}
+              {advanced.map(field => field.key === "query_model" ?
+                <label key={field.key} className="wide">질의용 모델 이름 (다를 때만){input(field, apiName || "API 모델 이름과 같음")}
+                  <small>질문 검색에 문서와 다른 모델을 쓰는 경우에만 입력합니다. 예: Upstage Solar는 문서용 solar-embedding-1-large-passage, 질의용 solar-embedding-1-large-query.</small></label> :
+                <label key={field.key}>{FIELD_LABELS[field.key] ?? field.key}
                 {input(field, FIELD_HINTS[field.key]?.startsWith("미입력 시") ? FIELD_HINTS[field.key].replace("미입력 시 ", "기본 ") : undefined)}
                 {FIELD_HINTS[field.key] && !FIELD_HINTS[field.key].startsWith("미입력 시") && <small>{FIELD_HINTS[field.key]}</small>}</label>)}
             </div>

@@ -153,7 +153,10 @@ test("one dialog per category, the same from the model list and from a service",
   for (const markup of [embeddingFromList, embeddingFromService]) {
     assert.match(markup, /임베딩 모델 추가/);
     assert.doesNotMatch(markup, /모델 용도|Upstage-doc|Paddle-doc|Cohere-rank/);
-    assert.match(markup, /문서 인코더/);
+    assert.doesNotMatch(markup, /문서 인코더/);
+    // One API model name for documents and queries; a different query model only under the advanced settings.
+    assert.ok(markup.indexOf("API 모델 이름") < markup.indexOf("고급 설정"));
+    assert.ok(markup.indexOf("질의용 모델 이름") > markup.indexOf("고급 설정"));
   }
   assert.equal(embeddingFromList.replace(/ selected=""/g, ""), embeddingFromService.replace(/ selected=""/g, ""));
   const upstage = render({ category: "document_parser:upstage" });
@@ -171,6 +174,14 @@ test("one dialog per category, the same from the model list and from a service",
   assert.ok(embeddingFromList.indexOf("배치 크기") > embeddingFromList.indexOf("고급 설정"));
   assert.ok(embeddingFromList.indexOf("벡터 차원 수") < embeddingFromList.indexOf("고급 설정"));
   assert.ok(upstage.indexOf("처리 모드") > upstage.indexOf("고급 설정"));
+  // An existing model whose query model equals its document model shows no separate query model.
+  const stored = { ...modelA, provider_id: "OpenAI-local", settings: { document_model: "m", query_model: "m", dimension_count: 8 } };
+  const editSame = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, models: [stored] }} request={{ model: stored }}/>);
+  assert.doesNotMatch(editSame, /<details class="advanced" open/);
+  const pair = { ...stored, settings: { ...stored.settings, query_model: "q" } };
+  const editPair = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, models: [pair] }} request={{ model: pair }}/>);
+  assert.match(editPair, /<details class="advanced" open/);
+  assert.match(editPair, /value="q"/);
   const { suggestedId } = await import("./ModelEditor");
   const { suggestedConnectionId } = await import("./ModelManagement");
   assert.equal(suggestedConnectionId("AI Hub OpenAI", "https://aihub.example.net/v1", []), "ai-hub-openai");

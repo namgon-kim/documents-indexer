@@ -59,7 +59,7 @@ export const FIELD_LABELS: Record<string, string> = {
 export const FIELD_HINTS: Record<string, string> = {
   context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
-  options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "문서와 질의 인코더의 호환 차원",
+  options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "모델이 반환하는 벡터의 길이 (예: 1024)",
 };
 export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
 export const idValid = (id: string) => /^[A-Za-z0-9._:-]{1,128}$/.test(id);
@@ -133,7 +133,7 @@ const TYPE_ORDER = ["llm", "embedding", "document_parser", "reranker"];
 export const PARSER_LABELS: Record<string, string> = { upstage: "Upstage Document Parse", paddle_vl: "PaddleOCR-VL" };
 export const CATEGORY_DESCRIPTIONS: Record<string, string> = {
   llm: "Agent 추론, 답변 생성, 보안 판별에 쓰는 생성 모델입니다.",
-  embedding: "문서 색인과 질문 검색에 쓰는 문서·질의 인코더 쌍입니다.",
+  embedding: "문서 색인과 질문 검색에 쓰는 임베딩 모델입니다.",
   document_parser: "업로드한 문서의 레이아웃 분석과 텍스트 추출에 씁니다.",
   reranker: "검색 후보의 관련도를 다시 매깁니다.",
 };
