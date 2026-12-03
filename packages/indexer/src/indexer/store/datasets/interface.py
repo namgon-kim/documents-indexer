@@ -26,3 +26,10 @@ class TableDatasetStore(Protocol):
 
     def delete_generation(self, document_id: DocumentId, generation: Generation) -> list[str]:
         """Remove the catalog of one generation (cleanup, design §10.4); returns the object keys it held."""
+
+    def generations(self) -> list[tuple[DocumentId, Generation]]:
+        """Every (document, generation) that has datasets in the catalog."""
+
+    def delete_document(self, document_id: DocumentId) -> list[str]:
+        """Remove the catalog of every generation of the document (deletion, design §10.5); returns the object
+        keys it held."""

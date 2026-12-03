@@ -126,3 +126,27 @@ def test_continuation_chains_merge_into_their_first_table():
     part = grid_from_html("<table><tr><th>학과</th></tr><tr><td>토목</td></tr></table>", origin="parser")
     sources = _merge_continuations(build, {"a": part, "b": part, "c": part, "d": part})
     assert set(sources) == {"a", "d"} and sources["a"].rows == 4 and len(sources["a"].fragments) == 3
+
+
+def test_datasets_of_abandoned_generations_are_cleaned(builder, tmp_path):
+    from datetime import UTC, datetime, timedelta
+    from io import BytesIO
+    from types import SimpleNamespace
+
+    from indexer.ingestion.workers.datasets_cleanup import cleanup_datasets
+
+    builder, store = builder
+    now = datetime(2026, 12, 4, tzinfo=UTC)
+    old, newer = builder.build("doc1", 1, "el1", LOCATION, grid_from_html(HTML, origin="parser"), 1), None
+    builder.objects.put("documents/doc1/datasets/1/ds_orphan/cells.parquet", BytesIO(b"x"))  # uploaded, never cataloged
+    newer = builder.build("doc1", 2, "el1", LOCATION, grid_from_html(HTML, origin="parser"), 1)
+    records = {1: SimpleNamespace(status="preparing", created_at=now - timedelta(hours=2)),
+               2: SimpleNamespace(status="sealed", created_at=now)}
+    models = SimpleNamespace(get_generation=lambda document_id, generation: records[generation],
+                             generation_state=lambda document_id: SimpleNamespace(latest_generation=2))
+    runtime = SimpleNamespace(stores=SimpleNamespace(table_datasets=store, models=models, objects=builder.objects),
+                              settings=SimpleNamespace(lease_ttl=timedelta(minutes=10)), clock=lambda: now)
+    assert cleanup_datasets(runtime) == 1
+    assert store.list_generation("doc1", 1) == [] and builder.objects.list_keys("documents/doc1/datasets/1") == []
+    assert store.get(newer.dataset.dataset_id).status == "ready" and old.dataset.dataset_id != newer.dataset.dataset_id
+    assert cleanup_datasets(runtime) == 0  # nothing left; a sealed generation is kept

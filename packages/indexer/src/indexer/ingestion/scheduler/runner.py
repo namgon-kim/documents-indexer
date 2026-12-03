@@ -30,6 +30,7 @@ from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import FAILABLE_PHASES, reprocess_status
 from indexer.ingestion.workers import assess, delete, extract, inspect, publish
 from indexer.ingestion.workers.context import JobContext
+from indexer.ingestion.workers.datasets_cleanup import CLEANUP_INTERVAL, cleanup_datasets
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobRecord
@@ -145,6 +146,7 @@ class IngestWorker:
         return count
 
     def run_forever(self, stop: threading.Event, idle_seconds: float = 1.0) -> None:
+        last_cleanup = None
         while not stop.is_set():
             try:
                 ran = self.run_once()
@@ -152,6 +154,13 @@ class IngestWorker:
                 LOG.exception("worker loop error")
                 ran = None
             if ran is None:
+                now = self.runtime.clock()
+                if last_cleanup is None or now - last_cleanup >= CLEANUP_INTERVAL:
+                    last_cleanup = now
+                    try:
+                        cleanup_datasets(self.runtime)  # datasets of abandoned attempts (table-datasets §10.4)
+                    except Exception:
+                        LOG.exception("dataset cleanup error")
                 stop.wait(idle_seconds)
 
     def _park(self, ctx: JobContext, status: JobStatus) -> None:

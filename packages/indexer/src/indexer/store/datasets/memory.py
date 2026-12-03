@@ -52,3 +52,15 @@ class MemoryTableDatasetStore:
             self._db.table(GENERATIONS).pop((document_id, generation), None)
             return keys
 
+    def generations(self) -> list[tuple[str, int]]:
+        return sorted({(item.document_id, item.generation) for item in self._db.table(DATASETS).values()})
+
+    def delete_document(self, document_id) -> list[str]:
+        with self._db.transaction():
+            keys = []
+            for generation in sorted({gen for doc, gen in self.generations() if doc == document_id}):
+                keys += self.delete_generation(document_id, generation)
+            for key in [key for key in self._db.table(GENERATIONS) if key[0] == document_id]:
+                del self._db.table(GENERATIONS)[key]
+            return keys
+

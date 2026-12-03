@@ -77,3 +77,19 @@ class PostgresTableDatasetStore:
             self._db.run(conn, "DELETE FROM {dataset}.generations WHERE document_id = %s AND generation = %s",
                          (document_id, generation))
             return keys
+
+    def generations(self) -> list[tuple[str, int]]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT DISTINCT document_id, generation FROM {dataset}.datasets
+                ORDER BY document_id, generation""")
+        return [(row["document_id"], row["generation"]) for row in rows]
+
+    def delete_document(self, document_id) -> list[str]:
+        with self._db.transaction() as conn:
+            keys = [row["object_key"] for row in self._db.all(conn, """SELECT f.object_key FROM {dataset}.files f
+                JOIN {dataset}.datasets d ON d.dataset_id = f.dataset_id WHERE d.document_id = %s""",
+                                                             (document_id,))]
+            self._db.run(conn, "DELETE FROM {dataset}.datasets WHERE document_id = %s", (document_id,))
+            self._db.run(conn, "DELETE FROM {dataset}.generations WHERE document_id = %s", (document_id,))
+            return keys
+

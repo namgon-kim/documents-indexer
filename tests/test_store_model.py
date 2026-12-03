@@ -228,9 +228,13 @@ def test_table_dataset_register_is_idempotent_and_conflicts_are_rejected(stores)
     stores.datasets.record_generation(DatasetGeneration(document_id="d1", generation=generation, table_count=1,
                                                         ready_count=1, failed_count=0), token)
     assert stores.datasets.generation("d1", generation).complete
+    assert stores.datasets.generations() == [("d1", generation)]
     assert stores.datasets.delete_generation("d1", generation) == [item.files[0].object_key]
     assert stores.datasets.list_generation("d1", generation) == []
     assert code(lambda: stores.datasets.get(item.dataset_id)) == "RESOURCE_NOT_FOUND"
+    stores.datasets.register(item, token)
+    assert stores.datasets.delete_document("d1") == [item.files[0].object_key]
+    assert stores.datasets.generations() == []
 
 
 def test_table_dataset_writes_follow_generation_and_document(stores):
