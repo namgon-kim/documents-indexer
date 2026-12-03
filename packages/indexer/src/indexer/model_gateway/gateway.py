@@ -8,6 +8,7 @@ the `ModelUsage` to record. Callers never see providers, credentials or adapters
 Question-path input must already have passed access judgment and pre-delivery assessment (contract 4.9);
 the gateway only enforces the external-transfer policy of that input's source documents.
 """
+import logging
 import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field, replace
@@ -28,6 +29,7 @@ from indexer.model_registry.secrets import SecretUnavailable
 from indexer.model_registry.service import ModelRegistryService
 
 T = TypeVar("T")
+LOG = logging.getLogger(__name__)
 
 
 _TOO_LONG = re.compile(r"too long|too many tokens|maximum context|context length|max(imum)?[ _]?(input|sequence|token)|"
@@ -202,6 +204,12 @@ class ModelGateway:
         circuit breaker and becomes `DEPENDENCY_UNAVAILABLE` or `DEADLINE_EXCEEDED`. Other errors (rejected
         request, invalid response) reach the caller unchanged and say nothing about the provider's health."""
         self._verify_call(decision, call)
+        # The operator's trace of which registered versions served the call (never the credential): a connection
+        # or model edited in the settings shows here as its new version. Embedding batches are many: debug.
+        LOG.log(logging.DEBUG if call.task_type == TaskType.EMBEDDING else logging.INFO,
+                "model call: task=%s model=%s v%s connection=%s v%s (%s)", call.task_type.value,
+                decision.model.model_id, decision.model.model_version, decision.provider.provider_id,
+                decision.provider.connection_version, decision.selected_by)
         try:
             secret = self.registry.credential(decision.provider)
         except SecretUnavailable:

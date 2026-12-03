@@ -235,6 +235,25 @@ def test_failed_document_can_be_retried(world, caplog):
     assert [kind for kind, _ in world.jobs(document_id)].count("inspect") == 2
 
 
+def test_a_parser_refusal_keeps_its_code_and_message(world, monkeypatch, caplog):
+    """A leaf reader's or parser's `IndexerError` reaches the job and the document with its own code and message
+    (e.g. a parser's HTTP 401), not as `INTERNAL_ERROR`."""
+    from indexer.contracts import IndexerError
+    from indexer.ingestion.scheduler import runner
+
+    def refuse(ctx):
+        raise IndexerError("PARSER_HTTP_ERROR", "파서 서버가 요청을 거부했습니다 (HTTP 401).", 401)
+
+    monkeypatch.setitem(runner.HANDLERS, JobKind.EXTRACT, refuse)
+    document_id = world.upload(docx_bytes("본문")).document_id
+    with caplog.at_level(logging.INFO, logger="indexer.ingestion.worker"):
+        world.run()
+    state = world.stores.documents.get_processing_state(document_id)
+    assert state.phase == "failed" and state.failure.error.code == "PARSER_HTTP_ERROR"
+    assert state.failure.reason == "provider_unavailable" and "401" in state.failure.error.message
+    assert any("code=PARSER_HTTP_ERROR" in record.getMessage() for record in caplog.records)
+
+
 def test_duplicate_upload_is_limited_to_visible_documents(world):
     data = docx_bytes("같은 파일")
     first = world.upload(data).document_id

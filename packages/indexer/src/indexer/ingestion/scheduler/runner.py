@@ -24,6 +24,7 @@ from indexer.contract.ingestion import (
     UserAction,
 )
 from indexer.contract.jobs import JobKind, JobStatus
+from indexer.contracts import IndexerError
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import FAILABLE_PHASES, reprocess_status
@@ -102,6 +103,12 @@ class IngestWorker:
             else:
                 LOG.exception("job %s failed", record.job_id)
                 self._fail(ctx, error.error, retryable=True, reason=FailureReason.INTERNAL)
+        except IndexerError as error:  # a leaf reader or parser adapter refused (e.g. a parser's HTTP error)
+            # Its own code and system message, not "INTERNAL_ERROR": the operator and the user see why it failed.
+            retryable = error.retryable or error.status >= 500
+            refused = make_error(error.code, error.message, category=ErrorCategory.UNAVAILABLE).model_copy(
+                update={"retryable": retryable})
+            self._fail(ctx, refused, retryable=retryable, reason=FailureReason.PROVIDER_UNAVAILABLE)
         except Exception as error:
             contract_error = getattr(error, "error", None)
             if isinstance(contract_error, Error):
