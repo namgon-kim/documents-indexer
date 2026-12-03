@@ -65,6 +65,13 @@ class FileSystemObjectStore:
         except FileNotFoundError:
             raise store_error("RESOURCE_NOT_FOUND", "object does not exist") from None
 
+    def local_path(self, key: str) -> Path:
+        """The file holding the object (read only by convention); `RESOURCE_NOT_FOUND` when absent."""
+        path = self._path(key)
+        if not path.is_file():
+            raise store_error("RESOURCE_NOT_FOUND", "object does not exist")
+        return path
+
     def delete(self, key: str) -> None:
         path = self._path(key)
         path.unlink(missing_ok=True)

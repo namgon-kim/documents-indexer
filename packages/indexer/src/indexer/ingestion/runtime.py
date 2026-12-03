@@ -10,6 +10,7 @@ from indexer.ingestion.quality import QualityPolicy
 from indexer.search.indexing import SearchIndexes
 from indexer.security import SecurityService
 from indexer.store.base import Clock, Transactional, utc_now
+from indexer.store.datasets.interface import TableDatasetStore
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.jobs.interface import JobStore
 from indexer.store.lease import RetryPolicy
@@ -41,6 +42,7 @@ class IngestionStores:
     objects: ObjectStore
     datasets: DatasetStore | None = None
     indexes: SearchIndexes | None = None  # search channels written at publication (module `search`)
+    table_datasets: TableDatasetStore | None = None  # table datasets (design table-datasets §6.3)
 
 
 @dataclass(frozen=True)

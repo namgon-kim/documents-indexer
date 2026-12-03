@@ -26,7 +26,8 @@ from indexer.deadline import remaining
 from indexer.store.errors import store_error
 
 DATABASE_URL_ENV = "INDEXER_DATABASE_URL"
-SCHEMAS = ("meta", "documents", "security", "runs", "registry", "model", "jobs", "publication", "search")
+SCHEMAS = ("meta", "documents", "security", "runs", "registry", "model", "jobs", "publication", "search",
+           "dataset")
 MIGRATIONS_DIR = Path(__file__).with_name("migrations")
 _TOKEN = re.compile(r"\{(" + "|".join(SCHEMAS) + r")\}")
 _PREFIX = re.compile(r"[a-z][a-z0-9_]{0,40}")

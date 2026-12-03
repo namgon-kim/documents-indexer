@@ -27,6 +27,7 @@ STORE_CODES: dict[str, ErrorCategory] = {
     "DATASET_NOT_PREPARING": ErrorCategory.CONFLICT,
     "DATASET_BATCH_CONFLICT": ErrorCategory.CONFLICT,
     "DATASET_INCOMPLETE": ErrorCategory.CONFLICT,
+    "DATASET_CONFLICT": ErrorCategory.CONFLICT,  # table datasets: other content under the same dataset id
     # Contract codes the ingestion and publication stores enforce (3.15, 4.8).
     "SECURITY_APPROVAL_REQUIRED": ErrorCategory.CONFLICT,
     "PUBLICATION_NOT_READY": ErrorCategory.CONFLICT,

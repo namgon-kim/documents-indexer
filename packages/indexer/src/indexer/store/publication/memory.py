@@ -24,6 +24,7 @@ from indexer.contract.publication import (
 )
 from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
 from indexer.store.base import Clock, MemoryDatabase, ensure_not_deleted, new_uuid7, same_or_conflict, utc_now
+from indexer.store.datasets.memory import GENERATIONS as DATASET_GENERATIONS
 from indexer.store.errors import StoreError, store_error
 from indexer.store.jobs.interface import JobFence
 from indexer.store.jobs.memory import document_paused, verify_fence
@@ -254,8 +255,10 @@ class MemoryPublicationStore:
         covered = {coverage_key[2] for coverage_key in self._db.table(COVERAGE) if coverage_key[:2] == key}
         members = [rep_id for pub_id, rep_id in self._db.table(MEMBERSHIPS) if pub_id == manifest.publication_id]
         stored = sum(1 for rep_id in members if rep_id in self._db.table(REPRESENTATIONS))
+        datasets = self._db.table(DATASET_GENERATIONS).get(key)
         return ComponentCheck(row is not None and row.status == "sealed", len(set(units) - covered), stored,
-                              manifest.representation_count, unready_channels(manifest))
+                              manifest.representation_count, unready_channels(manifest),
+                              datasets_complete=datasets is not None and datasets.complete)
 
     def mark_ready(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest:
         with self._db.transaction():

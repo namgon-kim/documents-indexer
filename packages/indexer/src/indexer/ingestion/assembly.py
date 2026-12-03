@@ -68,6 +68,7 @@ def vector_index(qdrant_url: str | None = None, *, prefix: str = "rep_"):
 
 def memory_stores(objects_root: Path, *, clock: Clock = utc_now, vectors=None) -> IngestionStores:
     from indexer.search.lexical_index import MemoryLexicalIndex
+    from indexer.store.datasets.memory import MemoryTableDatasetStore
     from indexer.store.documents.memory import MemoryDocumentStore
     from indexer.store.jobs.memory import MemoryJobStore
     from indexer.store.model.memory import MemoryDatasetStore, MemoryModelStore
@@ -79,12 +80,14 @@ def memory_stores(objects_root: Path, *, clock: Clock = utc_now, vectors=None) -
     return IngestionStores(db, MemoryDocumentStore(db, clock=clock), MemorySecurityStore(db, clock=clock),
                            MemoryJobStore(db, clock=clock), models, MemoryPublicationStore(db, clock=clock),
                            FileSystemObjectStore(objects_root), MemoryDatasetStore(db, models),
-                           SearchIndexes(MemoryLexicalIndex(db), vectors if vectors is not None else vector_index()))
+                           SearchIndexes(MemoryLexicalIndex(db), vectors if vectors is not None else vector_index()),
+                           MemoryTableDatasetStore(db, models, clock=clock))
 
 
 def postgres_stores(db, objects_root: Path, *, clock: Clock = utc_now, vectors=None) -> IngestionStores:
     """`db`: a migrated `store.db.Database`; `vectors`: the Qdrant index of the dense channels (None: BM25 only)."""
     from indexer.search.lexical_index import PostgresLexicalIndex
+    from indexer.store.datasets.postgres import PostgresTableDatasetStore
     from indexer.store.documents.postgres import PostgresDocumentStore
     from indexer.store.jobs.postgres import PostgresJobStore
     from indexer.store.model.postgres import PostgresDatasetStore, PostgresModelStore
@@ -99,4 +102,5 @@ def postgres_stores(db, objects_root: Path, *, clock: Clock = utc_now, vectors=N
     return IngestionStores(db, PostgresDocumentStore(db, clock=clock), PostgresSecurityStore(db, clock=clock),
                            PostgresJobStore(db, clock=clock), models, PostgresPublicationStore(db, clock=clock),
                            FileSystemObjectStore(objects_root), PostgresDatasetStore(db, models),
-                           SearchIndexes(PostgresLexicalIndex(db), vectors))
+                           SearchIndexes(PostgresLexicalIndex(db), vectors),
+                           PostgresTableDatasetStore(db, models, clock=clock))

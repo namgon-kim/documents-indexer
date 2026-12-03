@@ -98,6 +98,7 @@ class ComponentCheck:
     membership_count: int
     representation_count: int
     unready_required_channels: tuple[str, ...]
+    datasets_complete: bool = True  # every table element has a ready or failed dataset (design table-datasets §10.2)
 
     def problems(self, components: PublicationComponents) -> list[str]:
         found = []
@@ -109,6 +110,8 @@ class ComponentCheck:
             found.append("the stored memberships do not match representation_count")
         if self.unready_required_channels:
             found.append("a required channel is not ready")
+        if components.datasets and not self.datasets_complete:
+            found.append("the generation's table datasets are not complete")
         return found
 
 

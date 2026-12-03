@@ -24,23 +24,21 @@ group 1 I-09 minimal gate, plan P-02 model build).
 """
 import json
 import logging
-from dataclasses import replace
+from collections.abc import Mapping
+from contextlib import contextmanager
 from io import BytesIO
 from typing import Any
 
 from indexer.contract.common import Actor, AttemptId
+from indexer.contract.datasets import DatasetGeneration
 from indexer.contract.documents import DocumentFormat
+from indexer.contract.enums import ElementType
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
+from indexer.contract.model import TableExtension
 from indexer.contract.source_units import SourceUnitKind
-from indexer.ingestion.datasets import (
-    BATCH_ROWS,
-    DatasetPlan,
-    as_dataset_element,
-    batches,
-    dataset_plans,
-    stream_rows,
-)
+from indexer.datasets.build import DatasetBuilder, StreamSource
+from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import DocumentFailed, RetryLater
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
 from indexer.ingestion.model_build import BuildOptions, build_model, replace_elements
@@ -61,6 +59,7 @@ from indexer.ingestion.workers.inspect import specs_of
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
+from indexer.tables.sources import a1, grid_from_element, grid_from_xlsx_region
 
 LOG = logging.getLogger("indexer.ingestion.extract")
 
@@ -176,43 +175,76 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
                         unavailable_pages=frozenset(raw.get("unavailable", ())), units=specs), None
 
 
-def _load_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutput, generation, build,
-                   fencing_token: int) -> dict:
-    """Confirmed XLSX table regions → datasets, loaded in row batches under the generation lease (P-17). A
-    streamed sheet's rows are read again from the source as a stream (`datasets.stream_rows`)."""
-    store = ctx.runtime.stores.datasets
-    if store is None or output.format != DocumentFormat.XLSX:
-        return {}
-    plans = dataset_plans(ctx.document_id, generation, build.elements, output.elements)
-    for element_id, plan in plans.items():
-        store.prepare_dataset(plan.dataset, fencing_token)
-        if plan.stream is None:
-            for batch_key, rows in batches(plan.rows):
-                store.append_rows(plan.dataset.dataset_id, batch_key, rows, fencing_token)
+def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build) -> dict:
+    """element id → what its dataset is built from (design table-datasets §3.1): an XLSX region's typed cells,
+    a streamed XLSX sheet, or the cells of the table element (every other format)."""
+    from indexer.ingestion.datasets import region_confirmed
+
+    regions = {(region.get("sheet"), f"{region.get('start')}:{region.get('end')}"): region
+               for item in output.elements if isinstance(region := item.get("_xlsx_region"), Mapping)}
+    origin = "source" if output.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS else "parser"
+    sources = {}
+    for element in build.elements:
+        if element.element_type != ElementType.TABLE or element.extension is None:
+            continue
+        extension = TableExtension.model_validate(element.extension.data)
+        if not extension.cells:
+            continue
+        location = element.source_locations[0] if element.source_locations else None
+        region = regions.get((location.sheet_name, location.a1_range)) if location is not None else None
+        if region is not None and isinstance(region.get("stream"), Mapping):
+            sources[element.element_id] = _stream_source(ctx, record, region)
+        elif region is not None:
+            sources[element.element_id] = grid_from_xlsx_region(region, header_confirmed=region_confirmed(region))
         else:
-            plans[element_id] = _load_stream(ctx, record, plan, fencing_token)
-        store.mark_dataset_ready(plan.dataset.dataset_id, fencing_token)
-        LOG.info("dataset %s of document %s ready: %s rows x %s columns", plan.dataset.dataset_id, ctx.document_id,
-                 plan.dataset.row_count, len(plan.dataset.columns))
-    return plans
+            sources[element.element_id] = grid_from_element(
+                extension, origin=origin, route="native" if origin == "source" else "layout",
+                provider=output.provider, page=location.page_number if location else None)
+    return sources
 
 
-def _load_stream(ctx: JobContext, record: DocumentRecord, plan: DatasetPlan, fencing_token: int) -> DatasetPlan:
+def _stream_source(ctx: JobContext, record: DocumentRecord, region: Mapping) -> StreamSource:
     from indexer.parsing.xlsx_stream import WorkbookStream, data_sheet_from_json
 
-    store, hidden, loaded = ctx.runtime.stores.datasets, [], 0
-    with ctx.source_file(record) as path, WorkbookStream(path) as book:
-        rows = stream_rows(book.iter_data_rows(data_sheet_from_json(plan.stream["sheet"])), plan)
-        for batch_key, batch in batches(rows):
-            store.append_rows(plan.dataset.dataset_id, batch_key, batch, fencing_token)
-            hidden += [row.row_index for row in batch if row.hidden]
-            loaded += len(batch)
-            if loaded % (BATCH_ROWS * 40) == 0:
-                ctx.checkpoint()  # a worker that lost the job lease stops loading
-                LOG.info("dataset %s: %s of %s rows loaded", plan.dataset.dataset_id, loaded, plan.dataset.row_count)
-    if loaded != plan.dataset.row_count:
-        raise ValueError("the streamed sheet gave another row count than its scan")
-    return replace(plan, hidden_rows=hidden)
+    sheet = region["stream"]["sheet"]
+    width = len(region["stream"]["columns"])
+
+    @contextmanager
+    def rows():
+        with ctx.source_file(record) as path, WorkbookStream(path) as book:
+            yield book.iter_data_rows(data_sheet_from_json(sheet))
+
+    headers = {a1(cell["address"])[1]: cell for cell in region.get("cells") or () if cell.get("address")}
+    return StreamSource(sheet=region["sheet"], header_row=sheet["header_row"], left=sheet["left"],
+                        right=sheet["left"] + width - 1, headers=headers, row_count=sheet["row_count"], rows=rows,
+                        caption=region.get("title_text"))
+
+
+def _build_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutput, generation, build,
+                    fencing_token: int) -> dict:
+    """Every table element → a dataset under the generation lease (design table-datasets §6.4); the generation's
+    summary is recorded last, so its publication can check that each table has a ready or failed dataset."""
+    store = ctx.runtime.stores.table_datasets
+    if store is None:
+        return {}
+    sources = _table_sources(ctx, record, output, build)
+    builder = DatasetBuilder(ctx.runtime.stores.objects, store, checkpoint=ctx.checkpoint)
+    by_id = {element.element_id: element for element in build.elements}
+    built = {}
+    for element_id, source in sources.items():
+        element = by_id[element_id]
+        built[element_id] = builder.build(ctx.document_id, generation, element_id, element.source_locations[0],
+                                          source, fencing_token)
+        dataset = built[element_id].dataset
+        LOG.info("dataset %s of document %s %s: %s rows x %s columns (%s, %s)", dataset.dataset_id,
+                 ctx.document_id, dataset.status, dataset.row_count, dataset.column_count, dataset.shape,
+                 dataset.structure_state)
+        ctx.checkpoint()
+    ready = sum(1 for item in built.values() if item.dataset.status == "ready")
+    store.record_generation(DatasetGeneration(document_id=ctx.document_id, generation=generation,
+                                              table_count=len(built), ready_count=ready,
+                                              failed_count=len(built) - ready), fencing_token)
+    return built
 
 
 def run(ctx: JobContext) -> None:
@@ -234,10 +266,10 @@ def run(ctx: JobContext) -> None:
         raise DocumentFailed(FailureReason.INTERNAL, make_error("INTERNAL_ERROR", "문서 모델을 만들 수 없습니다.",
                                                                  category=ErrorCategory.INTERNAL),
                              UserAction.CONTACT_OPERATOR) from error
-    datasets = _load_datasets(ctx, record, output, generation, build, lease.fencing_token)
+    datasets = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)
     if datasets:
         build = replace_elements(build, output, options, [
-            as_dataset_element(element, datasets[element.element_id]) if element.element_id in datasets else element
+            dataset_element(element, datasets[element.element_id]) if element.element_id in datasets else element
             for element in build.elements])
     models.write_generation(ctx.document_id, generation, fencing_token=lease.fencing_token,
                             elements=build.elements, relations=build.relations, source_units=build.source_units,

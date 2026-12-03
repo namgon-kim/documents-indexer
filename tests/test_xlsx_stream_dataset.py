@@ -7,16 +7,14 @@ import json
 from datetime import date
 from pathlib import Path
 
+import duckdb
 import pytest
 from indexer.contract.documents import DocumentFormat
-from indexer.contract.query import QueryPlan
-from indexer.element_types.bundle import element_ref
 from indexer.ingestion.routes.local import read_local
 from indexer.office_inspection import NATIVE_SHEET_LIMITS
 from openpyxl import Workbook, load_workbook
 
 from tests.support.contract_suite import implementations
-from tests.support.ingestion import context
 from tests.support.search import search_world
 
 world = implementations(memory=lambda request: search_world(request, "memory"),
@@ -69,35 +67,38 @@ def loaded(world):
     document_id = world.upload(large_workbook(), name="students.xlsx").document_id
     world.run()
     tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
-    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"]
-    snapshot = world.ingestion.search.capture_snapshot(context())
-    return world, document_id, table, snapshot
+    [table] = [item for item in tables if item.extension and f"{ROWS}행" in item.text]
+    return world, document_id, table
 
 
-def run(world, snapshot, table, **plan):
-    return world.stores.datasets.execute(snapshot.snapshot_id, QueryPlan.model_validate(
-        {"target": element_ref(table).to_contract(), **plan}))
+def records(world, dataset):
+    [file] = [file for file in dataset.files if file.layer == "records"]
+    return duckdb.read_parquet(str(world.stores.objects.local_path(file.object_key)))
 
 
 def test_large_data_sheet_is_published_as_a_dataset(loaded):
-    world, document_id, table, snapshot = loaded
+    world, document_id, table = loaded
     assert world.phase(document_id) == "basic_published"
-    record = world.stores.datasets.get_dataset(table.extension.data["dataset_id"])
-    assert record.status == "ready" and record.dataset.row_count == ROWS and record.loaded_rows == ROWS
-    columns = {column.name: column for column in record.dataset.columns}
-    assert columns["학생번호"].is_identifier and columns["장학금(천원)"].scale == 1000
-    assert columns["학과"].inferred_type.value == "text"
-    rows = world.stores.datasets.list_rows(record.dataset.dataset_id, 0, 20)
-    assert rows[0].source_row == 2 and rows[10].source_row == 13  # the empty sheet row 12 is skipped
-    assert rows[3].hidden  # sheet row 5
-    assert table.extension.data["row_count"] == ROWS + 2 and f"{ROWS}행" in table.text
-    count = run(world, snapshot, table, operation="count")
-    assert count.value.value == ROWS
-    groups = run(world, snapshot, table, operation="count", group_by={"column_name": "학과"})
-    assert {group.key.value: group.value.value for group in groups.groups} == {
-        name: ROWS // 4 for name in DEPARTMENTS}
-    total = run(world, snapshot, table, operation="sum", column={"column_name": "장학금(천원)"})
-    assert total.value.value == sum(100 * (index % 5) for index in range(ROWS)) * 1000
+    data = table.extension.data
+    assert data["representation"] == "dataset"
+    dataset = world.stores.table_datasets.get(data["dataset_id"])
+    assert dataset.status == "ready" and dataset.row_count == ROWS and dataset.structure_state == "source"
+    columns = {column.name: column for column in dataset.columns}
+    assert (columns["장학금(천원)"].unit, columns["장학금(천원)"].scale) == ("원", 1000)
+    assert columns["학과"].sql_type == "VARCHAR" and columns["입학일"].sql_type == "DATE"
+    assert columns["평점"].sql_type == "DECIMAL(38,1)"
+    rows = records(world, dataset)
+    assert rows.query("rows", "select count(*) from rows").fetchall()[0][0] == ROWS
+    first = rows.query("rows", "select _src_rows, _hidden from rows order by _row limit 11").fetchall()
+    assert first[0][0] == [1] and first[10][0] == [12]  # grid rows: the empty sheet row 12 is skipped
+    assert first[3][1]  # sheet row 5 is hidden
+    groups = dict(rows.query("rows", "select c1, count(*) from rows group by c1").fetchall())
+    assert groups == {name: ROWS // 4 for name in DEPARTMENTS}
+    total = rows.query("rows", "select sum(c5) from rows").fetchall()[0][0]
+    assert total == sum(100 * (index % 5) for index in range(ROWS))  # as written; the view applies 천원
+    assert data["row_count"] == ROWS + 2 and f"{ROWS}행" in table.text
+    summary = world.stores.table_datasets.generation(document_id, 1)
+    assert summary.complete and summary.table_count == summary.ready_count >= 2
     # Only the header and a sample were assessed at upload: the sheet stays an unconfirmed range.
     state = world.ingestion.security.state(document_id)
     assert state.assessment_coverage.state == "partial"

@@ -63,6 +63,11 @@ _TEMPORAL = {"date": ValueType.DATE, "datetime": ValueType.DATETIME, "time": Val
 _SOURCE = Provenance(origin=Origin.SOURCE, confidence=None)
 
 
+def region_confirmed(region: Mapping[str, Any]) -> bool:
+    """The region is a table whose header cells were confirmed (`xlsx_structure.confirmed`)."""
+    return _confirmed(region)
+
+
 def _confirmed(region: Mapping[str, Any]) -> bool:
     from indexer.xlsx_structure import confirmed
 

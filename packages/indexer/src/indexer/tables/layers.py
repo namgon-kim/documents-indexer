@@ -66,12 +66,15 @@ class _Stats:
     nulls: int = 0
     distinct: set = field(default_factory=set)
     top: Counter = field(default_factory=Counter)
+    clock_times: bool = False   # a datetime with a time of day (not only midnights)
 
     def add(self, value: Parsed, text: str) -> None:
         if value.kind == "empty":
             self.nulls += 1
             return
         self.kinds[value.kind] += 1
+        if value.kind == "datetime" and isinstance(value.value, datetime) and value.value.time() != time():
+            self.clock_times = True
         if value.is_number and isinstance(value.value, Decimal):
             self.places[value.kind] = max(self.places[value.kind], value.places)
             whole = abs(value.value).to_integral_value(rounding="ROUND_DOWN")
@@ -104,7 +107,7 @@ def _decide(stats: _Stats, unit: Unit | None) -> tuple[str, str, int, bool]:
             return "VARCHAR", "text", 0, True
         value_type = "percent" if percent else ("integer" if places == 0 else "decimal")
         return f"DECIMAL(38,{places})", value_type, places, False
-    if share("date") >= TYPE_SHARE:
+    if share("date") >= TYPE_SHARE or (share("date", "datetime") >= TYPE_SHARE and not stats.clock_times):
         return "DATE", "date", 0, False
     if share("date", "datetime") >= TYPE_SHARE:
         return "TIMESTAMP", "datetime", 0, False
@@ -135,7 +138,7 @@ class Profiler:
                            if (numeric and kind not in ("number", "percent"))
                            or (numeric and kind in ("number", "percent") and _kind_mismatch(kind, wanted, unit))
                            or (not numeric and sql_type != "VARCHAR" and kind != value_type
-                               and not (sql_type == "TIMESTAMP" and kind == "date")))
+                               and not (sql_type in ("TIMESTAMP", "DATE") and kind in ("date", "datetime"))))
             cell_units = {key for key in stats.units if key[0] is not None}
             resolved, scope, mixed = unit, unit.scope if unit else None, False
             if numeric and value_type != "percent" and cell_units:
@@ -189,6 +192,8 @@ def convert(spec: ColumnSpec, value: Parsed, text: str) -> Any:
             return None
         return number.quantize(Decimal(1).scaleb(-spec.places))
     if spec.sql_type == "DATE":
+        if value.kind == "datetime" and isinstance(value.value, datetime):
+            return value.value.date()
         return value.value if value.kind == "date" else None
     if spec.sql_type == "TIMESTAMP":
         if value.kind == "datetime":

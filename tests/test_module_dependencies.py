@@ -60,7 +60,7 @@ ALLOWED = {
                   "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
                   "indexer.parsing.native_documents", "indexer.parsing.xlsx_stream", "indexer.parsing.contracts",
                   "indexer.contracts",
-                  "indexer.search", "indexer.xlsx_structure"),
+                  "indexer.search", "indexer.xlsx_structure", "indexer.datasets", "indexer.tables"),
     # Contract 11.2 search → store.publication, store.model, access; model_gateway (query encoders, reranking,
     # document embeddings), security (pre-provision checks before reranking), element_types (`represent`).
     "search": ("indexer.contract", "indexer.element_types", "indexer.embedding_input", "indexer.store",
