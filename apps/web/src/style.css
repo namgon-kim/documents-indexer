@@ -460,3 +460,10 @@ label.field { max-width: 560px; }
   .filter-summary { margin-left: 0; }
   .settings-panel-head, .settings-panel-body, .settings-panel-foot { padding-left: 16px; padding-right: 16px; }
 }
+
+.advanced { border-top: 1px solid var(--line-soft); padding-top: 12px; }
+.advanced > summary { color: var(--text-secondary); font-size: .85rem; font-weight: 700; }
+.advanced[open] > summary { margin-bottom: 12px; }
+.advanced > .check { margin-top: 12px; }
+.model-dialog-foot > .hint { margin-right: auto; align-self: center; font-size: .8rem; }
+.model-dialog-body label.field { max-width: none; }

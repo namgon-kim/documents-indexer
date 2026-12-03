@@ -59,7 +59,7 @@ export const FIELD_LABELS: Record<string, string> = {
 export const FIELD_HINTS: Record<string, string> = {
   context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
-  options: "key=value;key=value 형식 (예약 키 제외)", dimension_count: "문서와 질의 인코더의 호환 차원",
+  options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 서비스 기본값", dimension_count: "문서와 질의 인코더의 호환 차원",
 };
 export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
 export const idValid = (id: string) => /^[A-Za-z0-9._:-]{1,128}$/.test(id);

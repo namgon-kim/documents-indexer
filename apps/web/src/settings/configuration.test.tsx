@@ -70,7 +70,8 @@ test("the embedding screen displays the default but not fallback controls or res
 });
 
 
-const llm: TypeSpec = { model_type: "llm", capabilities: ["text_generation", "structured_output"], settings: [] };
+const llm: TypeSpec = { model_type: "llm", capabilities: ["text_generation", "structured_output"],
+  settings: [{ key: "context_tokens", types: ["int"], required: false }] };
 const parser: TypeSpec = { model_type: "document_parser", capabilities: ["layout_analysis"], settings: [
   { key: "mode", types: ["str"], required: false },
 ] };
@@ -155,6 +156,16 @@ test("one dialog per category, the same from the model list and from a service",
   const paddle = render({ category: "document_parser:paddle_vl" });
   assert.match(paddle, /PaddleOCR-VL 추가/);
   assert.doesNotMatch(paddle, /처리 모드|Upstage-doc/);
+  // Only what identifies the model is asked up front; unused settings are not asked; optional ones are advanced.
+  const llmDialog = render({ category: "llm" });
+  assert.doesNotMatch(llmDialog, /컨텍스트 토큰/);
+  assert.ok(llmDialog.indexOf("API 모델 이름") < llmDialog.indexOf("고급 설정"));
+  assert.ok(llmDialog.indexOf("모델 ID") > llmDialog.indexOf("고급 설정"));
+  assert.ok(embeddingFromList.indexOf("배치 크기") > embeddingFromList.indexOf("고급 설정"));
+  assert.ok(embeddingFromList.indexOf("벡터 차원 수") < embeddingFromList.indexOf("고급 설정"));
+  assert.ok(upstage.indexOf("처리 모드") > upstage.indexOf("고급 설정"));
+  const { suggestedId } = await import("./ModelEditor");
+  assert.equal(suggestedId(" gpt-4o mini/2024 "), "gpt-4o-mini-2024");
   const none = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, providers: [] }} request={{ category: "reranker" }}/>);
   assert.match(none, /지원하는 모델 서비스가 없습니다/);
   const list = renderToStaticMarkup(<ModelList {...props} initialModel="e1"/>);
