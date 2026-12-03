@@ -318,7 +318,10 @@ class RunExecution:
             self.budget.settle({"max_model_tokens": 0}, max_model_calls=1, max_model_tokens=tokens)
             # The operator's only trace of a missing or failing model (no default model for the task, provider
             # down): the task and the error code, never the content sent.
-            LOG.warning("run %s: %s model call failed: %s", self.run.run_id, task.value, error.error.code)
+            details = error.error.details or {}
+            LOG.warning("run %s: %s model call failed: %s%s", self.run.run_id, task.value, error.error.code,
+                        f" (HTTP {details['status']}: {details.get('provider_message', '')})"
+                        if "status" in details else "")
             raise
         self.budget.settle({"max_model_tokens": reply.tokens}, max_model_calls=1, max_model_tokens=tokens)
         if reply.prompt_tokens:

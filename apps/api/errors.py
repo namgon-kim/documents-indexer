@@ -32,6 +32,7 @@ API_CODES: dict[str, ErrorCategory] = {
     # 8.7 run codes not raised through the store registry
     "RUN_NOT_FOUND": ErrorCategory.NOT_FOUND,
     "LLM_INVALID_RESPONSE": ErrorCategory.UNAVAILABLE,
+    "MODEL_REQUEST_REJECTED": ErrorCategory.UNAVAILABLE,  # the provider refused the model's parameters (settings)
     # parser adapters (plan X-02 table: provider detail codes are `unavailable`, request problems
     # `invalid_request`, format gaps `unsupported`, page limits `limit_exceeded`)
     "PARSER_CONNECTION_FAILED": ErrorCategory.UNAVAILABLE,

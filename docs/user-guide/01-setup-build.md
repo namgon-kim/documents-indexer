@@ -161,10 +161,12 @@ curl -fsS http://127.0.0.1:8000/health
 
 | 공급자 종류 | 모델 유형 | 모델 설정 키 | 호출 |
 |---|---|---|---|
-| `openai_compatible` | `llm` | `context_tokens`(정수, 현재 사용하지 않음) | `{주소}/chat/completions` |
+| `openai_compatible` | `llm` | `context_tokens`(정수, 현재 사용하지 않음), `reasoning_effort`(추론 수준 문자열), `temperature`(숫자), `max_output_tokens`(정수) | `{주소}/chat/completions` |
 | `openai_compatible` | `embedding` | `document_model`, `query_model`, `dimension_count`(필수), `max_input_bytes`, `batch_size` | `{주소}/embeddings` |
 | `upstage`, `paddle_vl` | `document_parser` | `mode`, `options`, `sync_timeout` ([파서 설정](../implementation/05-processing-settings.md)) | 각 파서 API |
 | `cohere` | `reranker` | 없음 | `{주소}/rerank` |
+
+LLM의 `reasoning_effort`와 `temperature`는 값을 넣은 경우에만 요청에 실린다. 추론 모델(예: GPT 추론 계열)은 `temperature`를 1만 받는 경우가 많다. 추론 수준이 `none`이 아니면 0을 넣지 않는다. `max_output_tokens`를 비워 두면, 모델이 더 큰 `max_tokens`를 거부하면서 알려 준 상한으로 한 번 다시 보내고, 그 상한을 프로세스가 기억한다. 모델이 요청을 거부하면 실행 작업자 로그에 `MODEL_REQUEST_REJECTED (HTTP 400: …)`와 공급자의 거부 사유가 찍힌다.
 
 `upstage`와 `cohere`는 인증 정보가 필요하고 `openai_compatible`과 `paddle_vl`은 선택이다. 연결 검증은 `openai_compatible`만 `{주소}/models`를 실제로 호출하고 나머지는 설정 형식만 확인한다.
 

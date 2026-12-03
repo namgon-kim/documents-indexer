@@ -12,10 +12,30 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
+
 from indexer.contract.common import DataPolicy
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection, ModelUsage, TaskType
 from indexer.model_gateway import ModelCall, ModelError
+
+
+def rejected_error(error: httpx.HTTPStatusError) -> Error:
+    """`MODEL_REQUEST_REJECTED` with the HTTP status and the provider's own reason (its error message, cut short),
+    so the operator sees which parameter or setting to change. Provider messages name parameters, not content."""
+    reason = ""
+    try:
+        body = error.response.json()
+        found = body.get("error") if isinstance(body, dict) else None
+        reason = str(found.get("message") if isinstance(found, dict) else found or body)
+    except Exception:  # noqa: BLE001 - a body that is not JSON
+        try:
+            reason = error.response.text
+        except Exception:  # noqa: BLE001
+            reason = ""
+    return make_error("MODEL_REQUEST_REJECTED", "the model provider refused the request; check the model settings",
+                      category=ErrorCategory.UNAVAILABLE,
+                      details={"status": error.response.status_code, "provider_message": " ".join(reason.split())[:300]})
 
 
 class AgentModelError(Exception):
@@ -61,6 +81,8 @@ class ModelCaller:
             result = self.gateway.invoke(call, lambda adapter: adapter.complete(payload, timeout=seconds))
         except ModelError as error:
             raise AgentModelError(error.error) from error
+        except httpx.HTTPStatusError as error:  # the provider refused the request (4xx other than 429)
+            raise AgentModelError(rejected_error(error)) from error
         except Exception as error:
             raise AgentModelError(make_error("DEPENDENCY_UNAVAILABLE", "the model call failed")) from error
         return result.value, result.usage
@@ -89,7 +111,9 @@ class ModelCaller:
 
     @classmethod
     def _payload(cls, system: str, user: dict[str, Any], max_tokens: int | None, **extra) -> dict[str, Any]:
-        payload = {"messages": cls._messages(system, user), "temperature": 0, **extra}
+        # No sampling parameters here: the model's registered settings add them (the adapter), since a reasoning
+        # model refuses `temperature = 0`.
+        payload = {"messages": cls._messages(system, user), **extra}
         if max_tokens is not None:
             payload["max_tokens"] = max_tokens
         return payload

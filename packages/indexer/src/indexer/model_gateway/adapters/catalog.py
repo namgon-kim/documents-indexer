@@ -2,13 +2,17 @@
 
 Allowed `settings` keys per adapter (contract 13.1, decided while porting); `SPECS` declares their types and
 which are required, and registration refuses settings that do not match:
-- `openai_compatible` llm: `context_tokens` (int); embedding: `document_model`, `query_model` (str, required),
+- `openai_compatible` llm: `context_tokens` (int), `reasoning_effort` (str, sent as is), `temperature` (number),
+  `max_output_tokens` (int, caps `max_tokens`) — sampling and reasoning parameters are sent only when set,
+  since models differ in what they accept (a reasoning model refuses `temperature = 0`); embedding: `document_model`, `query_model` (str, required),
   `dimension_count` (int, required), `max_input_bytes`, `batch_size` (int) (the existing `EmbeddingProfile`
   fields)
 - `upstage`, `paddle_vl` document_parser: `mode` (str), `options` (str, the existing `key=value;...` text),
   `sync_timeout` (int)
 - `cohere` reranker: none
 """
+import logging
+import re
 from typing import Any
 
 import httpx
@@ -24,8 +28,10 @@ from indexer.parsing.contracts import Parser, ParserConfig
 from indexer.parsing.registry import build_registry
 from indexer.parsing.settings import parse_options
 
+LOG = logging.getLogger(__name__)
 _PARSER_CAPS = frozenset({Cap.LAYOUT_ANALYSIS, Cap.TEXT_RECOGNITION})
-_INT, _STR = Setting((int,)), Setting((str,))
+_INT, _STR, _NUMBER = Setting((int,)), Setting((str,)), Setting((int, float))
+LLM_SETTINGS = {"context_tokens": _INT, "reasoning_effort": _STR, "temperature": _NUMBER, "max_output_tokens": _INT}
 _PARSER_SETTINGS = {"mode": _STR, "options": _STR, "sync_timeout": _INT}
 EMBEDDING_SETTINGS = {"document_model": Setting((str,), required=True), "query_model": Setting((str,), required=True),
                       "dimension_count": Setting((int,), required=True), "max_input_bytes": _INT, "batch_size": _INT}
@@ -35,7 +41,7 @@ SPECS: dict[str, AdapterSpec] = {
         "openai_compatible",
         {ModelType.LLM: frozenset({Cap.TEXT_GENERATION, Cap.STRUCTURED_OUTPUT}),
          ModelType.EMBEDDING: frozenset({Cap.DOCUMENT_EMBEDDING, Cap.QUERY_EMBEDDING})},
-        {ModelType.LLM: {"context_tokens": _INT}, ModelType.EMBEDDING: EMBEDDING_SETTINGS},
+        {ModelType.LLM: LLM_SETTINGS, ModelType.EMBEDDING: EMBEDDING_SETTINGS},
         requires_credential=False),
     "upstage": AdapterSpec("upstage", {ModelType.DOCUMENT_PARSER: _PARSER_CAPS},
                            {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS}),
@@ -53,15 +59,65 @@ def _bearer(secret: Secret | None) -> dict[str, str]:
     return {"Authorization": f"Bearer {secret.reveal()}"} if secret else {}
 
 
-class OpenAICompatibleLLM:
-    def __init__(self, client: httpx.Client, base_url: str, secret: Secret | None, model_name: str):
-        self._client, self._url, self._secret, self.model_name = client, base_url.rstrip("/"), secret, model_name
+# Output caps a provider stated when it refused a larger `max_tokens` ("supports at most N completion tokens"),
+# per (base URL, model name): later calls of this process send the cap at once instead of being refused first.
+_OUTPUT_CAPS: dict[tuple[str, str], int] = {}
+_AT_MOST = re.compile(r"at most (\d+)")
 
-    def complete(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
-        response = self._client.post(self._url + "/chat/completions", headers=_bearer(self._secret),
-                                     json={**payload, "model": self.model_name}, timeout=timeout)
+
+def _stated_output_cap(error: httpx.HTTPStatusError) -> int | None:
+    """The cap a 400 refusal of `max_tokens` states, if it states one."""
+    if error.response.status_code != 400:
+        return None
+    try:
+        text = error.response.text
+    except Exception:  # noqa: BLE001 - an unreadable body states nothing
+        return None
+    if "max_tokens" not in text:
+        return None
+    match = _AT_MOST.search(text)
+    return int(match.group(1)) if match and int(match.group(1)) > 0 else None
+
+
+class OpenAICompatibleLLM:
+    """`/chat/completions` with the registered model's parameters (`LLM_SETTINGS`): `reasoning_effort` and
+    `temperature` are added only when the model sets them, and `max_tokens` is capped by `max_output_tokens` or by
+    the cap the provider stated when it refused a larger value (the call is then sent once more with it)."""
+
+    def __init__(self, client: httpx.Client, base_url: str, secret: Secret | None, model_name: str,
+                 settings: dict[str, Any] | None = None):
+        self._client, self._url, self._secret, self.model_name = client, base_url.rstrip("/"), secret, model_name
+        self._settings = settings or {}
+
+    def _body(self, payload: dict[str, Any]) -> dict[str, Any]:
+        body = {**payload, "model": self.model_name}
+        for key in ("reasoning_effort", "temperature"):
+            if self._settings.get(key) not in (None, ""):
+                body[key] = self._settings[key]
+        caps = [cap for cap in (self._settings.get("max_output_tokens"), _OUTPUT_CAPS.get((self._url, self.model_name)))
+                if isinstance(cap, int) and cap > 0]
+        if isinstance(body.get("max_tokens"), int) and caps:
+            body["max_tokens"] = min(body["max_tokens"], *caps)
+        return body
+
+    def _post(self, body: dict[str, Any], timeout: float) -> dict[str, Any]:
+        response = self._client.post(self._url + "/chat/completions", headers=_bearer(self._secret), json=body,
+                                     timeout=timeout)
         response.raise_for_status()
         return response.json()
+
+    def complete(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        body = self._body(payload)
+        try:
+            return self._post(body, timeout)
+        except httpx.HTTPStatusError as error:
+            cap = _stated_output_cap(error)
+            if cap is None or not isinstance(body.get("max_tokens"), int) or body["max_tokens"] <= cap:
+                raise
+            _OUTPUT_CAPS[(self._url, self.model_name)] = cap
+            LOG.warning("model %s accepts at most %s output tokens; sending the call again with that cap "
+                        "(set max_output_tokens on the model to skip this)", self.model_name, cap)
+            return self._post({**body, "max_tokens": cap}, timeout)
 
 
 class OpenAICompatibleEmbedding:
@@ -150,7 +206,8 @@ class ProviderAdapters:
     def create(self, provider: ModelProvider, model: RegisteredModel, secret: Secret | None):
         kind, model_type = provider.provider_kind, model.model_type
         if kind == "openai_compatible" and model_type == ModelType.LLM:
-            return OpenAICompatibleLLM(self.client, provider.base_url, secret, model.provider_model_name)
+            return OpenAICompatibleLLM(self.client, provider.base_url, secret, model.provider_model_name,
+                                       dict(model.settings))
         if kind == "openai_compatible" and model_type == ModelType.EMBEDDING:
             return OpenAICompatibleEmbedding(self.client, provider.base_url, secret, model)
         if kind == "cohere" and model_type == ModelType.RERANKER:

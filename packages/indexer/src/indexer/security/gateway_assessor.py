@@ -66,7 +66,7 @@ class GatewayAssessor:
     def __init__(self, gateway: ModelGateway, *, timeout_seconds: float = 120.0,
                  payload_options: Callable[[], dict[str, Any]] | None = None):
         self._gateway, self._timeout = gateway, timeout_seconds
-        self._options = payload_options or (lambda: {"temperature": 0, "response_format": {"type": "json_object"}})
+        self._options = payload_options or (lambda: {"response_format": {"type": "json_object"}})
 
     def _payload(self, request: AssessmentRequest) -> dict[str, Any]:
         system = request.base_instructions.text
