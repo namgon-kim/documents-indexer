@@ -224,8 +224,12 @@ class TableBundle:
         extension = self.extension(element)
         if extension is not None and extension.representation == "dataset":
             # Structured queries run on the dataset (SQL over its views, 6.5; design table-datasets §7).
-            state = (CapabilityState.AVAILABLE if element.quality_status in CONFIRMED
-                     else (CapabilityState.LIMITED, ["dataset_unverified"]))
+            reasons = [] if element.quality_status in CONFIRMED else ["dataset_unverified"]
+            if extension.dataset_structure == "inferred":
+                reasons.append("structure_inferred")  # header and totals read by rule (design table-datasets §9.4)
+            elif extension.dataset_structure == "unresolved":
+                reasons.append("structure_unresolved")  # only the source cells can be queried
+            state = (CapabilityState.LIMITED, reasons) if reasons else CapabilityState.AVAILABLE
             return capabilities_of(element, operations(
                 exact_lookup=state, filter=state, sort=state, aggregate=state, enumerate=state, range_scan=state))
         if extension is None or not extension.cells:

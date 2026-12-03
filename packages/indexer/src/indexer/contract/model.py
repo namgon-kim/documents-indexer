@@ -201,6 +201,8 @@ class TableExtension(ContractModel):
     hidden_rows: list[NonNegative] | None = None
     uncertain_total_rows: list[NonNegative] | None = None
     dataset_id: DatasetId | None = None
+    # how the dataset's structure was read (design table-datasets §4): `source`, `inferred` or `unresolved`
+    dataset_structure: Literal["source", "inferred", "unresolved"] | None = None
 
     @model_validator(mode="after")
     def _check(self):

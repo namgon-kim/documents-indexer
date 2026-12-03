@@ -124,3 +124,18 @@ def test_package_without_the_streamed_sheet_still_reads(tmp_path: Path):
     write_without_sheets(path, {target}, copy)
     book = load_workbook(copy)
     assert book.sheetnames == ["설명"] and book["설명"]["B2"].value == "4.5 만점"
+
+
+def test_dataset_capabilities_follow_the_structure_state(loaded):
+    from indexer.contract.capabilities import CapabilityState
+    from indexer.contract.enums import ElementType
+    from indexer.element_types import default_registry
+
+    _, _, table = loaded
+    bundle = default_registry()[ElementType.TABLE]
+    assert table.extension.data["dataset_structure"] == "source"
+    assert bundle.capabilities(table).operations["aggregate"].state == CapabilityState.AVAILABLE
+    inferred = table.model_copy(update={"extension": table.extension.model_copy(update={
+        "data": {**table.extension.data, "dataset_structure": "inferred"}})})
+    aggregate = bundle.capabilities(inferred).operations["aggregate"]
+    assert aggregate.state == CapabilityState.LIMITED and "structure_inferred" in aggregate.limitations

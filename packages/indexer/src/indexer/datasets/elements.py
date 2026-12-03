@@ -42,6 +42,7 @@ def dataset_element(element: Element, built: BuiltTable, *, title: str | None = 
     extension = old.model_copy(update={
         "row_count": rows, "column_count": columns, "cells": cells, "fragments": fragments, "sum_checks": [],
         "representation": "dataset", "dataset_id": dataset.dataset_id,
+        "dataset_structure": dataset.structure_state,
         "hidden_rows": dataset.hidden_rows or None, "uncertain_total_rows": dataset.uncertain_total_rows or None})
     TableExtension.model_validate(extension.to_contract())
     text = element.text if built.small else summary_text(dataset, title)
