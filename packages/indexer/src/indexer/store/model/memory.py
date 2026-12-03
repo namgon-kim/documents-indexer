@@ -1,14 +1,12 @@
-"""In-memory ModelStore and DatasetStore (reads `documents.documents` for `deleted_at`)."""
+"""In-memory ModelStore (reads `documents.documents` for `deleted_at`)."""
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 
-from indexer.contract.base import canonical_hash
-from indexer.contract.common import DatasetId, DocumentId, ElementId, Generation, SourceUnitId
+from indexer.contract.common import DocumentId, ElementId, Generation, SourceUnitId
 from indexer.contract.enums import ElementType
-from indexer.contract.model import Dataset, DatasetRow, DocumentOverview, Element, ModelVersion, Relation
+from indexer.contract.model import DocumentOverview, Element, ModelVersion, Relation
 from indexer.contract.publication import DocumentGenerationState, ElementLineage
-from indexer.contract.query import QueryPlan, QueryResult
 from indexer.contract.regions import EvidenceCoverage, SourceUnit
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Continuation, Page
@@ -27,10 +25,8 @@ from indexer.store.lease import MemoryLeases
 from indexer.store.model.interface import (
     LIST_ELEMENTS,
     UNSET,
-    DatasetRecord,
     GenerationRecord,
     ReadableExtension,
-    check_rows,
     check_write,
     coverage_key,
     coverage_order,
@@ -38,7 +34,6 @@ from indexer.store.model.interface import (
     readable,
     unit_without_coverage,
 )
-from indexer.store.model.query import check_visible, compile_plan, dataset_of, evaluate_rows, result_of
 
 DOCUMENTS = "documents.documents"  # read: deleted_at of the document store's rows
 ACTIVE = "publication.document_state"  # read: the active pointer of the publication store (4.1)
@@ -49,9 +44,6 @@ ELEMENTS = "model.elements"
 RELATIONS = "model.relations"
 COVERAGE = "model.coverage"
 LINEAGE = "model.lineage"
-DATASETS = "model.datasets"
-BATCHES = "model.dataset_batches"
-ROWS = "model.dataset_rows"
 _UNIT_ORDER = list(SourceUnitKind)
 
 
@@ -62,12 +54,6 @@ class _Generation:
     sealed_at: datetime | None = None
     model_version: ModelVersion | None = None
     overview: DocumentOverview | None = None
-
-
-@dataclass(frozen=True)
-class _Dataset:
-    dataset: Dataset
-    status: str = "preparing"
 
 
 class MemoryModelStore:
@@ -248,86 +234,3 @@ def _position(element: Element) -> str:
     return f"{parent}\x00{order:012d}\x00{element_id}"
 
 
-class MemoryDatasetStore:
-    def __init__(self, db: MemoryDatabase, models: MemoryModelStore):
-        self._db, self._models = db, models
-
-    def _dataset(self, dataset_id: DatasetId) -> _Dataset:
-        row = self._db.table(DATASETS).get(dataset_id)
-        if row is None:
-            raise store_error("RESOURCE_NOT_FOUND", "dataset does not exist")
-        return row
-
-    def _writable(self, dataset_id: DatasetId, fencing_token: int) -> _Dataset:
-        row = self._dataset(dataset_id)
-        self._models._preparing(row.dataset.document_id, row.dataset.generation, fencing_token)
-        if row.status != "preparing":
-            raise store_error("DATASET_NOT_PREPARING", "the dataset is ready and does not change")
-        return row
-
-    def prepare_dataset(self, dataset: Dataset, fencing_token: int) -> None:
-        with self._db.transaction():
-            self._models._preparing(dataset.document_id, dataset.generation, fencing_token)
-            existing = self._db.table(DATASETS).get(dataset.dataset_id)
-            if not same_or_conflict(existing and existing.dataset, dataset, "dataset"):
-                self._db.table(DATASETS)[dataset.dataset_id] = _Dataset(dataset)
-
-    def append_rows(self, dataset_id: DatasetId, batch_key: str, rows: Sequence[DatasetRow],
-                    fencing_token: int) -> bool:
-        content_hash = canonical_hash([row.to_contract() for row in rows])
-        with self._db.transaction():
-            existing = self._db.table(BATCHES).get((dataset_id, batch_key))
-            row = self._writable(dataset_id, fencing_token)
-            if existing is not None:
-                if existing != content_hash:
-                    raise store_error("DATASET_BATCH_CONFLICT", "the batch key was loaded with other rows")
-                return False
-            check_rows(row.dataset, rows)
-            table = self._db.table(ROWS)
-            if any((dataset_id, item.row_index) in table for item in rows):
-                raise store_error("DATASET_BATCH_CONFLICT", "a row index was loaded by another batch")
-            self._db.table(BATCHES)[dataset_id, batch_key] = content_hash
-            for item in rows:
-                table[dataset_id, item.row_index] = item
-            return True
-
-    def mark_dataset_ready(self, dataset_id: DatasetId, fencing_token: int) -> None:
-        with self._db.transaction():
-            row = self._dataset(dataset_id)
-            if row.status == "ready":
-                return
-            row = self._writable(dataset_id, fencing_token)
-            loaded = sum(1 for key in self._db.table(ROWS) if key[0] == dataset_id)
-            if loaded != row.dataset.row_count:
-                raise store_error("DATASET_INCOMPLETE", "not every dataset row is loaded")
-            self._db.table(DATASETS)[dataset_id] = replace(row, status="ready")
-
-    def get_dataset(self, dataset_id: DatasetId) -> DatasetRecord | None:
-        with self._db.transaction():
-            row = self._db.table(DATASETS).get(dataset_id)
-            if row is None:
-                return None
-            loaded = sum(1 for key in self._db.table(ROWS) if key[0] == dataset_id)
-            return DatasetRecord(row.dataset, row.status, loaded)
-
-    def list_rows(self, dataset_id: DatasetId, start_row: int = 0, limit: int = 1000) -> list[DatasetRow]:
-        with self._db.transaction():
-            keys = sorted(key for key in self._db.table(ROWS) if key[0] == dataset_id and key[1] >= start_row)
-            return [self._db.table(ROWS)[key] for key in keys[:limit]]
-
-    def execute(self, snapshot_id: str, plan: QueryPlan) -> QueryResult:
-        """Contract 4.5/6.5 over the memory rows (`query.evaluate_rows`, the reference meaning)."""
-        with self._db.transaction():
-            snapshot = self._db.table("publication.snapshots").get(snapshot_id)
-            row = self._db.table("publication.snapshot_documents").get((snapshot_id, plan.target.document_id))
-            check_visible(snapshot, row.visibility.visible_generation if row else None, plan, self._models._clock())
-            target = plan.target
-            dataset_id = dataset_of(self._models.get_element(target.document_id, target.generation,
-                                                             target.element_id), plan)
-            record = self._dataset(dataset_id)
-            if record.status != "ready":
-                raise store_error("CAPABILITY_UNAVAILABLE", "the dataset is not ready")
-            compiled = compile_plan(plan, record.dataset, snapshot_id)
-            rows = [self._db.table(ROWS)[key] for key in sorted(key for key in self._db.table(ROWS)
-                                                                if key[0] == dataset_id)]
-            return result_of(compiled, evaluate_rows(compiled, rows), target.model_copy(update={"range": None}))

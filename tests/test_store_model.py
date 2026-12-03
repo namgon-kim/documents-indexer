@@ -2,8 +2,9 @@
 from datetime import timedelta
 
 import pytest
+from indexer.contract.datasets import DatasetGeneration, TableDataset
 from indexer.contract.enums import ElementType
-from indexer.contract.model import Dataset, DatasetRow, Element
+from indexer.contract.model import Element
 from indexer.contract.source_units import EvidenceKind
 from indexer.ingestion.model_build import BuildOptions, build_model, lineage_between
 from indexer.ingestion.parser_output import ParserOutput
@@ -196,59 +197,47 @@ def test_2_2_unknown_extension_versions_read_as_common_skeleton(stores):
     assert reader.list_elements("d1", generation, element_type=ElementType.TABLE).items[0].extension is None
 
 
-def dataset(generation, row_count=3):
-    return Dataset.model_validate({
-        "dataset_id": f"ds-{generation}", "document_id": "d1", "generation": generation,
+def dataset(generation, *, content="sha256:a", status="ready"):
+    return TableDataset.model_validate({
+        "dataset_id": f"ds_{generation}", "document_id": "d1", "generation": generation, "element_id": "el1",
+        "status": status, "rules_version": "r1", "content_hash": content if status == "ready" else None,
         "source_location": {"document_id": "d1", "source_unit_id": "su1", "unit_kind": "sheet",
                             "sheet_name": "S", "a1_range": "A1:B4"},
-        "columns": [{"ordinal": 0, "name": "코드", "inferred_type": "text", "is_identifier": True},
-                    {"ordinal": 1, "name": "금액", "inferred_type": "integer", "is_identifier": False}],
-        "row_count": row_count, "header_row_count": 1})
+        "row_count": 3, "column_count": 2,
+        "files": [{"layer": "records", "object_key": f"documents/d1/datasets/{generation}/ds/records.parquet",
+                   "sha256": "x", "bytes": 10, "rows": 3}],
+        "columns": [{"ordinal": 0, "physical_name": "c0", "name": "코드", "sql_type": "VARCHAR",
+                     "value_type": "text", "role": "attribute"},
+                    {"ordinal": 1, "physical_name": "c1", "name": "금액(천원)", "sql_type": "DECIMAL(38,0)",
+                     "value_type": "integer", "role": "attribute", "unit": "원", "scale": "1000",
+                     "unit_state": "confirmed"}]})
 
 
-def rows(*indexes, amount="1"):
-    return [DatasetRow(row_index=index, source_row=index + 2, row_kind="data", hidden=False,
-                       values={0: {"raw": f"C{index}", "value": f"C{index}", "value_type": "text"},
-                               1: {"raw": amount, "value": amount, "value_type": "integer"}})
-            for index in indexes]
-
-
-def test_p17_append_rows_is_idempotent_per_batch_key(stores):
+def test_table_dataset_register_is_idempotent_and_conflicts_are_rejected(stores):
     generation, token = prepared(stores)
     item = dataset(generation)
-    stores.datasets.prepare_dataset(item, token)
-    stores.datasets.prepare_dataset(item, token)  # same dataset again: no-op
-    assert code(lambda: stores.datasets.prepare_dataset(item.model_copy(update={"row_count": 9}),
-                                                        token)) == "INVALID_REQUEST"
-    assert stores.datasets.append_rows(item.dataset_id, "b0", rows(0, 1), token) is True
-    assert stores.datasets.append_rows(item.dataset_id, "b0", rows(0, 1), token) is False  # retry
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b0", rows(0, 1, amount="2"),
-                                                    token)) == "DATASET_BATCH_CONFLICT"
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b1", rows(1, 2),
-                                                    token)) == "DATASET_BATCH_CONFLICT"
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b2", rows(5), token)) == "INVALID_REQUEST"
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b3", rows(2), token + 1)) == "STALE_WORKER"
-    assert code(lambda: stores.datasets.mark_dataset_ready(item.dataset_id, token)) == "DATASET_INCOMPLETE"
-    assert stores.datasets.append_rows(item.dataset_id, "b1", rows(2), token) is True
-    stores.datasets.mark_dataset_ready(item.dataset_id, token)
-    record = stores.datasets.get_dataset(item.dataset_id)
-    assert (record.status, record.loaded_rows, record.dataset) == ("ready", 3, item)
-    assert stores.datasets.list_rows(item.dataset_id) == rows(0, 1, 2)
-    assert stores.datasets.list_rows(item.dataset_id, start_row=2, limit=5) == rows(2)
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b9", rows(2),
-                                                    token)) == "DATASET_NOT_PREPARING"
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b1", rows(2),
-                                                    token)) == "DATASET_NOT_PREPARING"
+    assert stores.datasets.register(item, token) is True
+    assert stores.datasets.register(item, token) is False  # the same content again: a no-op
+    assert code(lambda: stores.datasets.register(dataset(generation, content="sha256:b"), token)) \
+        == "DATASET_CONFLICT"
+    assert code(lambda: stores.datasets.register(item, token + 1)) == "STALE_WORKER"
+    stored = stores.datasets.get(item.dataset_id)
+    assert stored.content_hash == item.content_hash and stored.columns[1].scale == 1000
+    assert [found.dataset_id for found in stores.datasets.list_generation("d1", generation)] == [item.dataset_id]
+    assert stores.datasets.generation("d1", generation) is None
+    stores.datasets.record_generation(DatasetGeneration(document_id="d1", generation=generation, table_count=1,
+                                                        ready_count=1, failed_count=0), token)
+    assert stores.datasets.generation("d1", generation).complete
+    assert stores.datasets.delete_generation("d1", generation) == [item.files[0].object_key]
+    assert stores.datasets.list_generation("d1", generation) == []
+    assert code(lambda: stores.datasets.get(item.dataset_id)) == "RESOURCE_NOT_FOUND"
 
 
-def test_p17_dataset_writes_follow_generation_and_document(stores):
+def test_table_dataset_writes_follow_generation_and_document(stores):
     generation, token = prepared(stores)
-    item = dataset(generation, row_count=1)
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b0", rows(0), token)) == "RESOURCE_NOT_FOUND"
-    stores.datasets.prepare_dataset(item, token)
+    failed = dataset(generation, status="failed")
     stores.documents.mark_deleted("d1", USER)
-    assert code(lambda: stores.datasets.append_rows(item.dataset_id, "b0", rows(0), token)) == "DOCUMENT_NOT_FOUND"
-    assert stores.datasets.get_dataset(item.dataset_id).loaded_rows == 0
+    assert code(lambda: stores.datasets.register(failed, token)) == "DOCUMENT_NOT_FOUND"
 
 
 def test_coverage_survives_storage_by_kind(stores):

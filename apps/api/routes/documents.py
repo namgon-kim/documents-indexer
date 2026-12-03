@@ -27,12 +27,13 @@ from indexer.contract.documents import Document
 from indexer.contract.errors import make_error
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import Continuation, ElementRange, Page, SourceRange
+from indexer.ingestion.assembly import dataset_access
 from indexer.ingestion.errors import IngestionError
 from indexer.security import assessment_value, make_item
 from indexer.store.base import cursor_binding, decode_cursor, encode_cursor
 from indexer.tools.common import ToolFailure
 from indexer.tools.query import element_check_items
-from indexer.tools.read import element_view
+from indexer.tools.read import element_view, shown_cells_items
 from pydantic import Field, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -263,8 +264,11 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
     if stored is None:
         raise IngestionError(not_found_error("evidence"))
     try:
-        view = element_view(stores.models, stored, element_range)
-        items = element_check_items(stored, stores.datasets)
+        datasets = dataset_access(stores)
+        view = element_view(stores.models, stored, element_range, datasets=datasets)
+        items = element_check_items(stored, datasets)
+        if element_range is not None and view.element is not stored:
+            items += shown_cells_items(stored, view.element)
     except ToolFailure as failure:  # a range the view cannot apply, a dataset that is gone
         raise IngestionError(failure.error) from failure
     if path == "general":

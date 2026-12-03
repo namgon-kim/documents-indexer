@@ -236,3 +236,41 @@ def iter_function_names() -> Iterator[str]:
     """Names DuckDB knows, for the version check in tests."""
     rows = _parser().execute("SELECT DISTINCT function_name FROM duckdb_functions()").fetchall()
     yield from (row[0] for row in rows)
+
+
+def condition_literals(sql: str) -> list[str]:
+    """The literal values the SQL's conditions (WHERE, HAVING, QUALIFY, join conditions) compare with: what the
+    query was asked about, never a result value (claims bind them as conditions)."""
+    try:
+        tree = json.loads(_parser().execute("SELECT json_serialize_sql(?::VARCHAR)", [sql]).fetchone()[0])
+    except duckdb.Error:
+        return []
+    if tree.get("error"):
+        return []
+    found: list[str] = []
+
+    def constants(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                constants(item)
+        elif isinstance(node, dict):
+            if node.get("class") == "CONSTANT":
+                literal = node.get("literal") or {}
+                if literal.get("text") is not None and str(literal["text"]) not in found:
+                    found.append(str(literal["text"]))
+            for value in node.values():
+                constants(value)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            for key in ("where_clause", "having", "qualify", "condition"):
+                if node.get(key) is not None:
+                    constants(node[key])
+            for value in node.values():
+                walk(value)
+
+    walk(tree.get("statements") or [])
+    return found[:50]

@@ -44,7 +44,7 @@ from indexer.contract.agent import Stance
 from indexer.contract.answer import ClaimSupport
 from indexer.contract.common import DocumentId, EvidenceId, GoalId
 from indexer.contract.values import EvidenceRef
-from indexer.tools.query import UNCONFIRMED_RESULT_WARNINGS
+from indexer.tools.query import unconfirmed_warnings
 
 Content = Callable[[EvidenceId], dict[str, Any] | None]
 
@@ -140,7 +140,7 @@ def _unconfirmed(evidence_id: EvidenceId, ref: EvidenceRef, content: Content) ->
         return False
     if any(value.unit_state == "unconfirmed" for value in ref.values or ()):
         return True
-    return bool(set((content(evidence_id) or {}).get("warnings") or ()) & UNCONFIRMED_RESULT_WARNINGS)
+    return bool(unconfirmed_warnings(content(evidence_id)))
 
 
 def _dependencies(claim: Verified, ledger: Ledger, refs: list[EvidenceRef], deciding: dict) -> None:

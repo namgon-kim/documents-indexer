@@ -6,7 +6,7 @@ import logging
 import pytest
 from indexer.agent.settings import AgentSettings, default_limits
 
-from tests.support.agent import agent_world, ask, goal, ledger, stored_answer
+from tests.support.agent import agent_world, ask, goal, ledger, sql_proposal, stored_answer
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import OTHER, context, docx_bytes
@@ -121,17 +121,10 @@ def test_aggregation_runs_the_query_plan_the_model_resolves_and_completes_only_o
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
 
-    def plan(user, operation="sum", **extra):
-        [check] = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
-        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
-        return [{"check_id": check["check_id"], "tool": "query", "input": {
-            "target": table["element_ref"], "operation": operation, "column": {"column_name": "금액(원)"},
-            **extra}}]
-
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "supports"
-    world.llm.proposals = lambda user: plan(user) if any(
-        item["check_type"] == "structured_query" for item in user["open_checks"]) else []
+    # the query result answers; the table itself is context (its rows are given only in part, 9.2)
+    world.llm.stance = lambda requirement, text: "supports" if "합계 =" in text else "context"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
     run = ask(world, "예산 금액 합계는?")
     answer = stored_answer(world, run.run_id)
     data = ledger(world, run.run_id)
@@ -140,18 +133,20 @@ def test_aggregation_runs_the_query_plan_the_model_resolves_and_completes_only_o
     [query] = [action for action in data["actions"] if action["tool"] == "query"]
     assert query["selected_by"] == "model" and "rule_id" not in query  # the plan came from the assist (8.4)
     result = next(item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result")
-    assert result["assessments"][0]["judged_by"] == "code"  # case 22: the structured result is judged by code
+    # a query result is judged by the model, which sees its SQL and interpretation (design table-datasets §12)
+    assert result["assessments"][0]["judged_by"] == "model"
     assert answer["answer_status"] == "answered"
     assert any("520" in claim["text"] and claim["derived_from"] for claim in answer["claims"])
 
-    # Case 23: a query that did not cover all rows (offset) never completes the strict requirement.
+    # Case 23: a query whose result is cut (more rows than are returned) never completes the strict requirement.
     world.llm.calls.clear()
-    world.llm.proposals = lambda user: plan(user, "rows", offset=1) if any(
-        item["check_type"] == "structured_query" for item in user["open_checks"]) else []
+    world.llm.proposals = lambda user: sql_proposal(user, 'select a."부서" from t1 a, t1 b, t1 c order by 1')
     partial = ask(world, "예산 행 목록은?")
     data = ledger(world, partial.run_id)
     assert checks(data)["structured_query"] == ["exhausted"]
-    assert data["requirements"][0]["status"] == "partial" and data["goals"][0]["verdict"] == "insufficient"
+    assert data["requirements"][0]["status"] != "satisfied" and data["goals"][0]["verdict"] != "satisfied"
+    [cut] = [item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result"][:1]
+    assert "(일부)" in cut["evidence_ref"]["excerpt"]  # 125 rows, 100 returned: `truncated`
     assert stored_answer(world, partial.run_id)["answer_status"] != "answered"
 
 
@@ -161,19 +156,12 @@ def test_an_analysis_ambiguity_the_documents_do_not_bear_out_does_not_stop_the_a
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
 
-    def plan(user):
-        [check] = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
-        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
-        return [{"check_id": check["check_id"], "tool": "query", "input": {
-            "target": table["element_ref"], "operation": "sum", "column": {"column_name": "금액(원)"}}}]
-
     ambiguity = {"question": "예산과 금액을 모두 볼까요, 하나라도 볼까요?", "options": [
         {"label": "모두 해당", "condition_kind": "target_set"}, {"label": "하나라도 해당", "condition_kind": "target_set"}]}
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True,
                                          ambiguity=ambiguity)]}
-    world.llm.stance = lambda requirement, text: "supports"
-    world.llm.proposals = lambda user: plan(user) if any(
-        item["check_type"] == "structured_query" for item in user["open_checks"]) else []
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
     run = ask(world, "예산 및 금액 합계는?")
     answer = stored_answer(world, run.run_id)
     assert ledger(world, run.run_id)["goals"][0]["verdict"] == "satisfied"
@@ -189,80 +177,77 @@ def test_refused_proposals_are_given_back_for_correction(world, caplog):
     seen = []
 
     def proposals(user):
-        open_query = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
-        if not open_query:
+        found = sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
+        if not found:
             return []
         seen.append(user.get("rejected_proposals"))
-        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
-        plan = {"target": table["element_ref"], "operation": "sum", "column": {"column_name": "금액(원)"}}
-        if len(seen) == 1:
-            plan = {"query": {key: value for key, value in plan.items() if key != "operation"}}  # wrapped, no op
-        return [{"check_id": open_query[0]["check_id"], "tool": "query", "input": plan}]
+        if len(seen) == 1:  # wrapped in its tool name and without its interpretation
+            data = dict(found[0]["input"])
+            data.pop("interpretation")
+            found[0]["input"] = {"query": data}
+        return found
 
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "supports"
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
     world.llm.proposals = proposals
     with caplog.at_level(logging.INFO, logger="indexer.agent"):
         run = ask(world, "예산 금액 합계는?")
-    assert seen[0] is None and "operation: Field required" in seen[1][0]["reason"]
+    assert seen[0] is None and "interpretation: Field required" in seen[1][0]["reason"]
     assert stored_answer(world, run.run_id)["answer_status"] == "answered"
     logged = " ".join(record.getMessage() for record in caplog.records)
     assert "assist proposal dropped" in logged and "query for" in logged and "-> ok" in logged
 
 
-def test_a_condition_naming_no_stored_value_is_queried_as_its_only_containing_value(world):
-    """A text `eq` condition that no row holds ("영" where the column holds "영업") is not answered as 0: when one
-    value of the column contains it, the query runs with that value and says so (`resolved_conditions`)."""
-    world.upload(budget_xlsx(), name="budget.xlsx")
-    world.run()
-
-    def proposals(user):
-        open_query = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
-        if not open_query:
-            return []
-        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
-        return [{"check_id": open_query[0]["check_id"], "tool": "query", "input": {
-            "target": table["element_ref"], "operation": "count", "filters": [
-                {"column": {"column_name": "부서"}, "operator": "eq", "blanks": "exclude",
-                 "value": {"raw": "영", "value": "영", "value_type": "text"}}]}}]
-
-    world.llm.analysis = {"goals": [goal("영 부서 건수", "aggregation", terms="부서 건수", structured=True)]}
-    world.llm.stance = lambda requirement, text: "supports"
-    world.llm.proposals = proposals
-    run = ask(world, "영 부서 건수는?")
-    data = ledger(world, run.run_id)
-    result = next(item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result")
-    output = world.agent.runs.get_tool_result(run.run_id, result["tool_call_id"])["output"]
-    assert output["matched_count"] == 2 and not output["warnings"]
-    assert output["resolved_conditions"][0] | {"basis": None} == {
-        "column": {"column_name": "부서"}, "requested": "영", "matched_value": "영업", "basis": None}
-    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
-
-
-def test_a_correctable_query_error_reopens_the_check_for_the_model(world):
-    """A query the store refuses for a reason the model can fix (here `UNIT_MISMATCH`) opens its check again and
-    the next assist round gets the reason."""
+def test_a_condition_naming_no_stored_value_is_corrected_from_the_similar_stored_values(world):
+    """A text condition that no row holds ("영" where the column holds "영업") is not answered as 0: the empty
+    result names the column's similar stored values (`unmatched_values`, `filter_value_not_found`), the check opens
+    again and the model rewrites the condition with a stored value."""
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     seen = []
 
     def proposals(user):
-        open_query = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
-        if not open_query:
-            return []
-        seen.append(user.get("rejected_proposals"))
-        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
-        unit = {"unit": "%", "unit_state": "confirmed"} if len(seen) == 1 else {}
-        return [{"check_id": open_query[0]["check_id"], "tool": "query", "input": {
-            "target": table["element_ref"], "operation": "count", "filters": [
-                {"column": {"column_name": "금액(원)"}, "operator": "gte", "blanks": "exclude",
-                 "value": {"raw": "100", "value": "100", "value_type": "integer", **unit}}]}}]
+        rejected = user.get("rejected_proposals")
+        seen.append(rejected)
+        value = "영업" if rejected else "영"
+        return sql_proposal(user, f'select count(*) as "건수" from t1 where "부서" = \'{value}\'')
+
+    world.llm.analysis = {"goals": [goal("영 부서 건수", "aggregation", terms="부서 건수", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = proposals
+    run = ask(world, "영 부서 건수는?")
+    data = ledger(world, run.run_id)
+    outputs = [world.agent.runs.get_tool_result(run.run_id, item["tool_call_id"])["output"]
+               for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result"]
+    first, second = outputs[0], outputs[-1]
+    assert "filter_value_not_found" in first["warnings"]
+    assert first["unmatched_values"] == [{"column": "부서", "value": "영", "similar_values": ["영업"]}]
+    assert any(rejected and "unmatched_values" in rejected[0]["reason"] for rejected in seen)
+    assert second["rows"][0][0]["value"] == "2" and not set(second["warnings"]) & {"filter_value_not_found"}
+    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
+
+
+def test_a_correctable_query_error_reopens_the_check_for_the_model(world):
+    """A query refused for a reason the model can fix (here a column the table does not have, `SQL_INVALID`)
+    opens its check again and the next assist round gets the reason."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    seen = []
+
+    def proposals(user):
+        found = sql_proposal(user, 'select count(*) as "건수" from t1 where "금액" >= 100')
+        if found:
+            seen.append(user.get("rejected_proposals"))
+            if len(seen) > 1:
+                found = sql_proposal(user, 'select count(*) as "건수" from t1 where "금액(원)" >= 100')
+        return found
 
     world.llm.analysis = {"goals": [goal("금액 100 이상 건수", "aggregation", terms="금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "supports"
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
     world.llm.proposals = proposals
     run = ask(world, "금액 100원 이상 건수는?")
-    assert len(seen) >= 2 and seen[1][0]["reason"].startswith("UNIT_MISMATCH")
+    assert len(seen) >= 2 and seen[1][0]["reason"].startswith("SQL_INVALID")
+    assert "학과" not in seen[1][0]["reason"]
     queries = [action for action in ledger(world, run.run_id)["actions"] if action["tool"] == "query"]
     assert [action["status"] for action in queries][:2] == ["failed", "succeeded"]
 

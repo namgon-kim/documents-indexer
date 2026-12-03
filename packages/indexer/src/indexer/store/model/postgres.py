@@ -1,4 +1,4 @@
-"""PostgreSQL ModelStore and DatasetStore (schema `model`; reads `documents.documents` for `deleted_at`).
+"""PostgreSQL ModelStore (schema `model`; reads `documents.documents` for `deleted_at`).
 
 Lock order of every worker write: the document row (`FOR SHARE`, deletion check), then the generation row
 (`FOR UPDATE`, lease token and status), then the dataset row (`FOR UPDATE`) for dataset writes. Keyed rows
@@ -7,12 +7,9 @@ are inserted with `ON CONFLICT DO NOTHING` and compared with the stored row when
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
-from indexer.contract.base import canonical_hash
-from indexer.contract.common import DatasetId, DocumentId, ElementId, Generation, SourceUnitId
+from indexer.contract.common import DocumentId, ElementId, Generation, SourceUnitId
 from indexer.contract.enums import ElementType
 from indexer.contract.model import (
-    Dataset,
-    DatasetRow,
     DocumentOverview,
     Element,
     ModelVersion,
@@ -20,7 +17,6 @@ from indexer.contract.model import (
     read_relation,
 )
 from indexer.contract.publication import DocumentGenerationState, ElementLineage, LineageMapping
-from indexer.contract.query import QueryPlan, QueryResult
 from indexer.contract.regions import EvidenceCoverage, SourceUnit
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Continuation, Page
@@ -39,18 +35,14 @@ from indexer.store.lease import LeaseTable, PostgresLeases
 from indexer.store.model.interface import (
     LIST_ELEMENTS,
     UNSET,
-    DatasetRecord,
     GenerationRecord,
     ReadableExtension,
-    check_rows,
     check_write,
     coverage_key,
     coverage_order,
     readable,
     unit_without_coverage,
 )
-from indexer.store.model.query import check_visible, compile_plan, dataset_of, result_of
-from indexer.store.model.query_sql import summarize
 
 GENERATION_LEASES = LeaseTable("{model}.generations", ("document_id", "generation"))
 _UNIT_ORDER = [kind.value for kind in SourceUnitKind]
@@ -343,103 +335,3 @@ def _lineage(row: dict) -> ElementLineage:
                           mappings=[LineageMapping.model_validate(item) for item in row["mappings"]])
 
 
-class PostgresDatasetStore:
-    def __init__(self, db: Database, models: PostgresModelStore):
-        self._db, self._models = db, models
-
-    def _writable(self, conn, dataset_id: DatasetId, fencing_token: int) -> dict:
-        found = self._db.one(conn, "SELECT document_id, generation FROM {model}.datasets WHERE dataset_id = %s",
-                             (dataset_id,))
-        if found is None:
-            raise store_error("RESOURCE_NOT_FOUND", "dataset does not exist")
-        self._models._preparing(conn, found["document_id"], found["generation"], fencing_token)
-        row = self._db.one(conn, "SELECT * FROM {model}.datasets WHERE dataset_id = %s FOR UPDATE", (dataset_id,))
-        if row["status"] != "preparing":
-            raise store_error("DATASET_NOT_PREPARING", "the dataset is ready and does not change")
-        return row
-
-    def prepare_dataset(self, dataset: Dataset, fencing_token: int) -> None:
-        with self._db.transaction() as conn:
-            self._models._preparing(conn, dataset.document_id, dataset.generation, fencing_token)
-            inserted = self._db.run(conn, """INSERT INTO {model}.datasets (dataset_id, document_id, generation,
-                status, record, row_count) VALUES (%s, %s, %s, 'preparing', %s, %s) ON CONFLICT DO NOTHING""",
-                                    (dataset.dataset_id, dataset.document_id, dataset.generation,
-                                     jsonb(dataset.to_contract()), dataset.row_count))
-            if not inserted:
-                stored = self._db.one(conn, "SELECT record FROM {model}.datasets WHERE dataset_id = %s",
-                                      (dataset.dataset_id,))
-                same_or_conflict(Dataset.model_validate(stored["record"]), dataset, "dataset")
-
-    def append_rows(self, dataset_id: DatasetId, batch_key: str, rows: Sequence[DatasetRow],
-                    fencing_token: int) -> bool:
-        content_hash = canonical_hash([row.to_contract() for row in rows])
-        with self._db.transaction() as conn:
-            dataset_row = self._writable(conn, dataset_id, fencing_token)
-            existing = self._db.one(conn, """SELECT content_hash FROM {model}.dataset_batches
-                WHERE dataset_id = %s AND batch_key = %s""", (dataset_id, batch_key))
-            if existing is not None:
-                if existing["content_hash"] != content_hash:
-                    raise store_error("DATASET_BATCH_CONFLICT", "the batch key was loaded with other rows")
-                return False
-            check_rows(Dataset.model_validate(dataset_row["record"]), rows)
-            taken = self._db.one(conn, """SELECT 1 FROM {model}.dataset_rows WHERE dataset_id = %s
-                AND row_index = ANY(%s) LIMIT 1""", (dataset_id, [row.row_index for row in rows]))
-            if taken is not None:
-                raise store_error("DATASET_BATCH_CONFLICT", "a row index was loaded by another batch")
-            self._db.run(conn, """INSERT INTO {model}.dataset_batches (dataset_id, batch_key, content_hash, row_count)
-                VALUES (%s, %s, %s, %s)""", (dataset_id, batch_key, content_hash, len(rows)))
-            for row in rows:
-                data = row.to_contract()
-                self._db.run(conn, """INSERT INTO {model}.dataset_rows (dataset_id, row_index, batch_key,
-                    source_row, row_kind, hidden, "values") VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                             (dataset_id, row.row_index, batch_key, row.source_row, row.row_kind, row.hidden,
-                              jsonb(data["values"])))
-            return True
-
-    def mark_dataset_ready(self, dataset_id: DatasetId, fencing_token: int) -> None:
-        with self._db.transaction() as conn:
-            current = self._db.one(conn, "SELECT status FROM {model}.datasets WHERE dataset_id = %s", (dataset_id,))
-            if current is not None and current["status"] == "ready":
-                return
-            row = self._writable(conn, dataset_id, fencing_token)
-            loaded = self._db.one(conn, "SELECT count(*) AS n FROM {model}.dataset_rows WHERE dataset_id = %s",
-                                  (dataset_id,))["n"]
-            if loaded != row["row_count"]:
-                raise store_error("DATASET_INCOMPLETE", "not every dataset row is loaded")
-            self._db.run(conn, "UPDATE {model}.datasets SET status = 'ready' WHERE dataset_id = %s", (dataset_id,))
-
-    def get_dataset(self, dataset_id: DatasetId) -> DatasetRecord | None:
-        with self._db.transaction() as conn:
-            row = self._db.one(conn, """SELECT d.record, d.status, (SELECT count(*) FROM {model}.dataset_rows r
-                WHERE r.dataset_id = d.dataset_id) AS loaded FROM {model}.datasets d WHERE d.dataset_id = %s""",
-                               (dataset_id,))
-        return DatasetRecord(Dataset.model_validate(row["record"]), row["status"], row["loaded"]) if row else None
-
-    def list_rows(self, dataset_id: DatasetId, start_row: int = 0, limit: int = 1000) -> list[DatasetRow]:
-        with self._db.transaction() as conn:
-            rows = self._db.all(conn, """SELECT * FROM {model}.dataset_rows WHERE dataset_id = %s
-                AND row_index >= %s ORDER BY row_index LIMIT %s""", (dataset_id, start_row, limit))
-        return [DatasetRow(row_index=row["row_index"], values=row["values"], source_row=row["source_row"],
-                           row_kind=row["row_kind"], hidden=row["hidden"]) for row in rows]
-
-    def execute(self, snapshot_id: str, plan: QueryPlan) -> QueryResult:
-        """Contract 4.5/6.5: the plan becomes parameterized SQL over the dataset rows (`query_sql`)."""
-        from indexer.contract.publication import DocumentVisibility, ReadSnapshot
-
-        with self._db.transaction() as conn:
-            found = self._db.one(conn, "SELECT record FROM {publication}.snapshots WHERE snapshot_id = %s",
-                                 (snapshot_id,))
-            visible = self._db.one(conn, """SELECT record FROM {publication}.snapshot_documents
-                WHERE snapshot_id = %s AND document_id = %s""", (snapshot_id, plan.target.document_id))
-            check_visible(ReadSnapshot.model_validate(found["record"]) if found else None,
-                          DocumentVisibility.model_validate(visible["record"]).visible_generation if visible else None,
-                          plan, self._models._clock())
-            target = plan.target
-            dataset_id = dataset_of(self._models.get_element(target.document_id, target.generation,
-                                                             target.element_id), plan)
-            row = self._db.one(conn, "SELECT record, status FROM {model}.datasets WHERE dataset_id = %s",
-                               (dataset_id,))
-            if row is None or row["status"] != "ready":
-                raise store_error("CAPABILITY_UNAVAILABLE", "the dataset is not ready")
-            compiled = compile_plan(plan, Dataset.model_validate(row["record"]), snapshot_id)
-            return result_of(compiled, summarize(self._db, conn, compiled), target.model_copy(update={"range": None}))

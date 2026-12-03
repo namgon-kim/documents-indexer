@@ -243,9 +243,11 @@ def test_assist_responses_are_validated_by_code():
                        "reason": "invented"}],
         "proposed_actions": [
             {"check_id": query_check.check_id, "tool": "query",
-             "input": {"target": target, "operation": "sum", "column": {"column_name": "금액(원)"}}},
+             "input": {"tables": [{"alias": "t1", "target": target}], "sql": 'select sum("금액(원)") from t1',
+                       "interpretation": "금액 합계"}},
             {"check_id": query_check.check_id, "tool": "query",
-             "input": {"target": {**target, "element_id": "el_unknown"}, "operation": "count"}},
+             "input": {"tables": [{"alias": "t1", "target": {**target, "element_id": "el_unknown"}}],
+                       "sql": "select count(*) from t1", "interpretation": "건수"}},
             {"check_id": "C99", "tool": "search", "input": {"mode": "ranked", "query": "x", "limit": 3}},
             {"check_id": query_check.check_id, "tool": "read", "input": {"mode": "view", "element_ref": target}}],
         "proposed_requirements": [], "proposed_terms": [],
@@ -253,7 +255,7 @@ def test_assist_responses_are_validated_by_code():
                          "goals": [{"parent": None, "goal_type": "lookup", "statement": "unrelated"}]}},
         plan, ledger, {table.evidence_id})
     assert [item.evidence_id for item in response.judgments] == [table.evidence_id]
-    assert len(response.proposed_actions) == 1 and response.proposed_actions[0].input["operation"] == "sum"
+    assert len(response.proposed_actions) == 1 and "sum" in response.proposed_actions[0].input["sql"]
     assert response.plan_changes is None  # a goal not tied to the existing goals (case 20)
     assert assist.parse({"judgments": [], "plan_changes": {
         "reason": "x", "affected_goal_ids": [], "requirements": [{"goal_id": "G1", "status": "satisfied"}],

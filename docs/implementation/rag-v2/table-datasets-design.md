@@ -229,9 +229,9 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 
 | 이름 | 내용 |
 |---|---|
-| `t1` | 기본 데이터 뷰: `_kind='data'`와 `uncertain_total` 행, 숨김 행 포함(`_hidden` 열 노출, 계약 6.5 기본 `include_hidden_rows=true`). 숫자 열은 **기준 단위**로 노출(`unit_state=confirmed`이면 `value*scale`, 그 밖은 적힌 그대로). 열 이름은 표시 이름(큰따옴표 식별자). `_row`는 노출하지 않는다. |
+| `t1` | 기본 데이터 뷰: `_kind='data'`와 `uncertain_total` 행, 숨김 행 포함(`_hidden` 열 노출, 계약 6.5 기본 `include_hidden_rows=true`). 숫자 열은 **기준 단위**로 노출(`unit_state=confirmed`이면 `value*scale`, 그 밖은 적힌 그대로). 열 이름은 표시 이름(큰따옴표 식별자). `_row`는 **원본 격자 행 번호**로 노출한다(`ORDER BY _row` = 표 순서, 계보의 근거). 교차표(긴 형식)는 검증된 합계 열도 뺀다. |
 | `t1__all` | 합계 행 포함 전체(`_kind` 노출) |
-| `t1__cells` | cells 층(`r, c, text, num, dt, value_type, header, hidden`) |
+| `t1__cells` | cells 층(`_row, col, text, value_type, num, dt, unit, header, hidden, norm`). `norm`은 NFKC·소문자·글자와 숫자만 남긴 검색 키로, 정확 일치의 후보를 고르는 데 쓴다(후보는 기존 일치 규칙으로 확정). |
 
 - 카드(§7.4)에 각 열의 기준 단위, 역할, 결측·해석 실패 수를 적는다.
 
@@ -291,8 +291,9 @@ DuckDB 오류는 오류 종류, 열 이름, 위치만 남기고 따옴표 리터
 | 질의 형태 | 계보 |
 |---|---|
 | 단일 표 뷰 하나에서 집계 없는 SELECT | 반환 행마다 `_row`를 숨은 열로 덧붙임 → 행 계보 |
-| 단일 표 뷰 하나에서 GROUP BY 또는 전체 집계(HAVING 허용) | 그룹마다 `list(_row ORDER BY _row)`(상한 10,000)와 `count(*)`를 숨은 열로 덧붙임. 집계 대상 열이 NULL인 행은 `FILTER (WHERE 열 IS NOT NULL)`로 뺀 목록을 따로 계산 |
-| TOP-N(`ORDER BY … LIMIT`), `min/max` 단독, 윈도, `QUALIFY`, 조인, CTE·서브쿼리, 집합 연산 | **표 수준 계보**: 사용한 표와 열만. 답변에 "근거 범위: 표 전체(행 단위 근거 없음)"로 표시 |
+| 단일 표 뷰 하나에서 GROUP BY 또는 집계(HAVING, 윈도 허용) | 그룹마다 `array_slice(list(_row ORDER BY _row), 1, 2000)`과 `count(*)`를 숨은 열로 덧붙임. 계보는 "이 결과를 계산하려고 읽은 행"이다(min/max도 그룹 전체) |
+| 단일 표 뷰 하나에서 집계 없는 SELECT(윈도·QUALIFY·LIMIT 허용, DISTINCT 제외) | 행 계보 |
+| 조인, CTE·서브쿼리(FROM), 집합 연산, DISTINCT, `COLUMNS(...)` | **표 수준 계보**: 사용한 표만 |
 
 - 행 목록은 `_src_rows`를 거쳐 **원본 격자 행**으로 바꾸고 연속 구간으로 압축한다(구간 200개 상한, 넘으면 "범위 생략" 표시).
 - 결과 셀이 단순 열 참조이고 행 계보가 한 행이면 원본 셀 좌표(cells 층 `src`)까지 준다.
@@ -314,7 +315,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 
 | 경고 | 조건 |
 |---|---|
-| `filter_value_not_found` | 결과가 비었고, `col = 'lit'`, `col IN (...)`, `col LIKE/ILIKE`, `lower(col) = 'lit'` 형태의 리터럴이 해당 열 값에 없음 |
+| `filter_value_not_found` | 결과가 비었거나 **집계가 0행을 읽었고**(`count(*)`가 0 한 행인 경우 포함), `col = 'lit'`, `col IN (...)`, `col LIKE/ILIKE`, `contains(col, 'lit')`, `lower(col) = 'lit'` 형태의 리터럴이 해당 열 값에 없음. 결과에 `unmatched_values`(열, 값, 비슷한 저장값 최대 10개)를 담고 교정 사유가 된다 |
 | `empty_result_unverified` | 결과가 비었고 위 형태로 판정할 수 없는 조건이 있음 |
 | `degraded_cells_used` | 사용한 행에 `_quality=degraded`(파서 셀)가 있음(계약 6.5) |
 | `truncated` | 행 상한 초과(§7.6) |
@@ -323,7 +324,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | `values_excluded` | 사용한 숫자 열에 `unparsed_count > 0`(해석 실패 값이 집계에서 빠짐) |
 
 ### 9.4 정보 경고 (확정을 막지 않음)
-`unconfirmed_unit`(단위 미확인 열의 합계·평균, 2026-12-03 결정), `structure_inferred`(추론된 구조의 표 사용), `formula_cached`(수식 캐시값 사용), `approximate`(DOUBLE 결과). 수식 캐시값은 Excel이 저장한 값이고 재계산 수단이 없으므로 값으로 쓴다 — **계약 1.6을 "캐시값은 값으로 쓰되 결과에 표시"로 바꾼다(§11, 사용자 확인 필요 C1)**.
+`unconfirmed_unit`(단위 미확인 숫자 결과, 2026-12-03 결정. 질의 결과에서는 정보 경고이고, 계산(`calculate`)에서는 기존대로 확정을 막는다), `structure_inferred`(추론된 구조의 표 사용), `formula_cached`(수식 캐시값 사용), `approximate`(DOUBLE 결과). 수식 캐시값은 Excel이 저장한 값이고 재계산 수단이 없으므로 값으로 쓴다 — **계약 1.6을 "캐시값은 값으로 쓰되 결과에 표시"로 바꾼다(§11, 사용자 확인 필요 C1)**.
 
 ## 10. 게시·버전·동시성·장애 복구
 
@@ -367,10 +368,10 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 |---|---|
 | `agent/assist.py` | 질의 프롬프트를 SQL 생성으로 교체(카드·값 연결·방언 규칙), 제안 형식 `{tables, sql, interpretation}` |
 | `agent/runtime.py` | `_column_names`·`parse_plan` 제거, 교정 사유에 SQL 오류·§9.3 경고, 구조 질의 확인 완료 조건(§7.6) |
-| 판정 | **구조 질의 결과의 모델 지지 판정은 유지**한다(R05-1). 코드 확정(`_confirmed_result`)은 SQL에서 질문 조건과의 어휘 일치를 판정할 수 없으므로 제거하고, 모델 판정 입력에 SQL과 해석문을 함께 준다. |
+| 판정 | **구조 질의 결과의 모델 지지 판정은 유지**한다(R05-1). 코드 확정(`_confirmed_result`)은 질의에서 제거하고(계산만 남김), 모델 판정 입력에 SQL과 해석문을 함께 준다. 답변 대조에서 SQL 조건의 리터럴(`conditions`)은 조건으로 묶이고 결과 값으로 쓰이지 않는다. |
 | `agent/result_view.py`, `binding.py`, `answer.py`, `claims.py` | 결과 보기를 `TableQueryResult` 모양(열, 행, 계보)으로 바꾸고 숫자 대조는 결과 셀 기준 |
 | `tools/query.py` | 재작성(입력 검증, 접근 판정, 풀 실행, 판별 항목, 재노출 재구성 `query_check_items`) |
-| `tools/calculate.py` | 피연산자 `{query_result, row, column}`(결과 행·열 번호) |
+| `tools/calculate.py` | 피연산자 `{query_result, row, column}`(결과 행 번호, 결과 열 이름; 열을 생략하면 유일한 숫자 열). 확정 단위 열이면 그 기준 단위를 갖는다 |
 | `tools/read.py` | 데이터셋 표 view: 작은 표는 요소 셀, 큰 표는 cells 층에서 범위 제한 렌더링(최대 200행). scan의 값 조건: cells 층 DuckDB 검색 |
 | `tools/search.py`, `search/service.py` | 정확 일치: 문서 세대의 cells 층 파일들을 질의 프로세스 하나에서 `contains`로 검색(표마다 세션을 만들지 않음) |
 | `tools/relations.py`, `apps/api/routes/documents.py` | `element_check_items`: 작은 표는 요소 셀, 큰 표는 머리글 셀 |
@@ -479,3 +480,15 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | C1 | 수식 캐시값을 확정 값으로 쓸지(계약 1.6 변경) | 값으로 쓰고 `formula_cached` 정보 경고 |
 | C2 | 추론된 구조(`inferred`) 표의 결과를 확정 결과로 쓸지 | 쓰되 `structure_inferred` 정보 경고와 능력 `LIMITED` |
 | C3 | 작은 표 기준(200행·5,000셀) | 초안대로 |
+
+## 18. 구현 중 확정한 세부 (2026-12-04)
+
+| 항목 | 내용 |
+|---|---|
+| 카드 | `ToolExecutor.table_cards`: 열(이름·타입·역할·단위·빈 값·해석 실패 수·대표값 5개), 질문 어절과 일치하는 저장값(`matching_values`, cells 층 `norm` 검색). 값은 `table_value` 항목으로 제공 전 판별을 통과할 때만 주고, 아니면 `values_withheld`. 한 요청에 표 4개까지 |
+| 작은 표의 검색 표현 | 모든 셀을 가진 데이터셋 표는 격자 표처럼 `table_summary`와 `table_row`로 표현한다 |
+| 작은 표 근거 | 작은 표의 요소 근거는 행 값을 모두 담으므로, 일부만 보인 경우 엄격한 요구사항은 `answered`가 될 수 없다(9.2 기존 규칙) |
+| 질의 결과 판별 | 사용한 표의 머리글 셀과 결과 보기만 판별한다. 요소의 행 텍스트(작은 표)는 판별·제공하지 않으며, 근거 입력의 발췌도 머리글이다 |
+| read 값 조건 | 표 뷰에서 SQL로 실행(기준 단위 비교). 값의 확정 단위가 열의 확정 단위와 다르거나 백분율 값을 금액 열과 비교하면 `TOOL_INPUT_INVALID` |
+| 오류 코드 | `QUERY_AMBIGUOUS`, `UNIT_MISMATCH`, 저장소 오류 `DATASET_NOT_PREPARING`·`DATASET_BATCH_CONFLICT`·`DATASET_INCOMPLETE` 삭제, `DATASET_CONFLICT` 추가 |
+| 질의 프로세스 공유 | `datasets.access.shared_access(stores)`: 저장소 묶음마다 하나(검색·에이전트·API가 같은 풀을 쓴다) |

@@ -109,6 +109,9 @@ TOOL_CODES: dict[str, ErrorCategory] = {
     "CURSOR_INVALID": ErrorCategory.INVALID_REQUEST,
     "QUERY_AMBIGUOUS": ErrorCategory.INVALID_REQUEST,
     "QUERY_LIMIT": ErrorCategory.LIMIT_EXCEEDED,
+    "SQL_INVALID": ErrorCategory.INVALID_REQUEST,
+    "SQL_NOT_ALLOWED": ErrorCategory.INVALID_REQUEST,
+    "QUERY_TIMEOUT": ErrorCategory.TIMEOUT,
     "UNIT_MISMATCH": ErrorCategory.INVALID_REQUEST,
     "OPERAND_SOURCE_INVALID": ErrorCategory.INVALID_REQUEST,
 }

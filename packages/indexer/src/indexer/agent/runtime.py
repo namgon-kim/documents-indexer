@@ -22,7 +22,6 @@ without progress → `no_progress`. Goal verdicts and stop reasons are kept apar
 """
 import json
 import logging
-import re
 import unicodedata
 from collections import Counter
 from collections.abc import Callable
@@ -35,8 +34,6 @@ from langgraph.graph import END, START, StateGraph
 from indexer.agent import answer as assembly
 from indexer.agent import assist as assist_module
 from indexer.agent.answer_status import decide
-from indexer.agent.binding import label as value_text
-from indexer.agent.binding import sequence
 from indexer.agent.check_registry import PlannedGoal, checks_for, strictness
 from indexer.agent.coverage import (
     TABLE_KINDS,
@@ -100,11 +97,9 @@ from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopRea
 from indexer.contract.tools import ToolCall, ToolName, ToolOutcome
 from indexer.contract.values import Provenance, SourceRange
 from indexer.store.errors import StoreError
-from indexer.store.model.query import dataset_of
 from indexer.tools import Executed, RunScope, ToolExecutor
-from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, accessible, make_evidence
-from indexer.tools.query import FILTER_VALUE_NOT_FOUND, UNCONFIRMED_RESULT_WARNINGS
+from indexer.tools.query import unconfirmed_warnings
 
 LOG = logging.getLogger(__name__)
 SEARCHING = frozenset({CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION, CheckType.EXACT_MATCH_SCAN,
@@ -154,7 +149,16 @@ class Pending:
 
 
 MAX_INPUT_CORRECTIONS = 2  # assist rounds that may correct refused proposals (`_assist_need`)
-_CORRECTABLE_QUERY_ERRORS = frozenset({"QUERY_AMBIGUOUS", "UNIT_MISMATCH", "TOOL_INPUT_INVALID"})
+_CORRECTABLE_QUERY_ERRORS = frozenset({"TOOL_INPUT_INVALID", "SQL_INVALID", "SQL_NOT_ALLOWED", "QUERY_LIMIT",
+                                       "QUERY_TIMEOUT"})
+# Warnings of a query the model can remove by rewriting its SQL, with what to change (design table-datasets §7.4).
+_CORRECTABLE_WARNINGS = {
+    "filter_value_not_found": "the result is empty because a text condition names no value of its column; rewrite "
+                              "the condition with the column's stored values listed in unmatched_values",
+    "truncated": "the result has more rows than are returned; aggregate or narrow it so every row is returned",
+    "ambiguous_total_rows": "the rows read include rows that may be totals; read `<alias>__all` and keep "
+                            "`_kind = 'data'` rows, or state in the interpretation why they belong",
+}
 
 
 def _correctable(check, result) -> str | None:
@@ -163,10 +167,9 @@ def _correctable(check, result) -> str | None:
         return None
     if result.outcome == ToolOutcome.ERROR and result.error and result.error.code in _CORRECTABLE_QUERY_ERRORS:
         return f"{result.error.code}: {result.error.message}"
-    if FILTER_VALUE_NOT_FOUND in ((result.output or {}).get("warnings") or ()):
-        return ("the result is empty because a text condition names no value of its column; correct the condition "
-                "from the column's values listed in the query result's unmatched_filters")
-    return None
+    warnings = (result.output or {}).get("warnings") or ()
+    reasons = [reason for warning, reason in _CORRECTABLE_WARNINGS.items() if warning in warnings]
+    return "; ".join(reasons) or None
 
 
 class RunExecution:
@@ -610,20 +613,12 @@ class RunExecution:
         return self.call_evidence[call_id]
 
     def _keep_content(self, executed: Executed, tool_input: dict) -> None:
-        """The agent's reading of a derived result: the `ModelView` content with every group, bucket and row of the
-        saved output (the view caps them; `result_view`)."""
+        """The agent's reading of a derived result: the `ModelView` content with every row of the saved output
+        (the view caps them; `result_view`)."""
         output = executed.result.output if executed.result.tool == ToolName.QUERY else None
         for item in executed.items:
             if item.evidence is not None and item.evidence.kind in ("query_result", "calculation"):
-                names = self._column_names(tool_input) if output and output.get("rows") else {}
-                self.result_content[item.evidence.content_hash] = full_content(item.content, output, names)
-
-    def _column_names(self, tool_input: dict) -> dict[int, str]:
-        plan = query_tool.parse_plan(tool_input)
-        target = plan.target
-        element = self.deps.models.get_element(target.document_id, target.generation, target.element_id)
-        record = self.deps.datasets.get_dataset(dataset_of(element, plan)) if element is not None else None
-        return {column.ordinal: column.name for column in record.dataset.columns} if record else {}
+                self.result_content[item.evidence.content_hash] = full_content(item.content, output)
 
     def _content_of(self, evidence_id: EvidenceId) -> dict | None:
         """The content of a `query`/`calculate` result as the executor rebuilds it from the immutable saved tool
@@ -881,7 +876,9 @@ class RunExecution:
             return self._stop(StopReason.LIMIT_EXHAUSTED)
         plan = assist_module.build(self.ledger, reason, self.request.question, requirements, candidates, open_checks,
                                    self.valid, self.budget.remaining_limits(), self.deps.settings.view_budget_bytes,
-                                   self._content_of, rejected=self._assist_rejected)
+                                   self._content_of, rejected=self._assist_rejected,
+                                   cards=lambda refs: self.deps.executor.table_cards(self._scope(), refs,
+                                                                                    self.request.question))
         action_id = self.ledger.new_action_id()
         self.ledger.put_action(Action(
             action_id=action_id, check_ids=check_ids, tool="internal", internal_kind="model_judgment",
@@ -1221,10 +1218,10 @@ class RunExecution:
         elif check.check_type in EXHAUSTIVE_CHECK_TYPES or check.check_type == CheckType.CALCULATION:
             # A structured result with an unconfirming warning (a query's or a calculation's) is not a confirmed
             # complete result (6.5, 6.8, 7.3): the check is exhausted, so its result cannot satisfy a requirement.
-            warnings = set((result.output or {}).get("warnings") or ())
             whole = check.check_type == CheckType.CALCULATION or (performed.exhaustive
                                                                   and not performed.unprocessed_ranges)
-            state = CheckState.COMPLETED if whole and not warnings & UNCONFIRMED_RESULT_WARNINGS else CheckState.EXHAUSTED
+            state = CheckState.COMPLETED if whole and not unconfirmed_warnings(result.output) \
+                else CheckState.EXHAUSTED
         else:
             state = CheckState.COMPLETED
         if check.state != CheckState.RUNNING:
@@ -1269,49 +1266,19 @@ class RunExecution:
             LOG.info("run %s: %s reopened for correction: %s", self.run.run_id, check_id, reason[:300])
 
     def _confirmed_result(self, check_id: CheckId, state: CheckState, outcome: ToolOutcome, tool_input: dict) -> bool:
-        """Whether code alone may judge a `query`/`calculate` result as supporting its requirement (structure 7.8,
-        plan A-05/A-08: code settles only what it can match exactly; everything else goes to the model's judgment,
-        8.4):
-
-        - execution: the call succeeded and the check completed over its whole target (no continuation left, no
-          unconfirming warning, 6.5 · 7.6);
-        - `query`: the operation is the one the question or goal asks for (합계 → sum, 평균 → average, ...); the
-          aggregated and grouping columns are named in the question, goal or its conditions; every period/value
-          condition of the goal is an `eq` filter on a column named there with exactly the condition's value, and
-          every filter is such a condition; no join. Any other condition kind (section, validity, document, other)
-          or operator (a `gte` on 등록연도 for "2025년") is not settled by code;
-        - `calculate`: the operation is the goal's planned calculation and every operand taken from the ledger is
-          valid evidence already judged `supports`."""
+        """Whether code alone may judge a `calculate` result as supporting its requirement (structure 7.8, plan
+        A-05/A-08): the call succeeded over its whole target, the operation is the goal's planned calculation and
+        every operand taken from the ledger is valid evidence already judged `supports`. A `query` result is
+        never judged by code: whether its SQL states the question's conditions is the model's judgment (design
+        table-datasets §12, R05-1), which receives the SQL and its interpretation with the result."""
         if state != CheckState.COMPLETED or outcome != ToolOutcome.OK:
             return False
         check = self.ledger.checks[check_id]
-        goal = self.ledger.goals[self.ledger.requirements[check.requirement_id].goal_id]
-        if check.check_type == CheckType.CALCULATION:
-            operands = self._evidence_in_input(check)
-            return tool_input.get("operation") in (check.parameters.conditions or ()) and operands <= self.valid \
-                and all(self._supporting(evidence_id) for evidence_id in operands)
-        asked_text = f"{self.request.question} {goal.statement}"
-        asked = sequence(" ".join([asked_text, *(item.value for item in goal.conditions)]))
-        if tool_input.get("join") or tool_input.get("operation") not in _asked_operations(asked_text):
+        if check.check_type != CheckType.CALCULATION:
             return False
-        for key in ("column", "group_by"):
-            if tool_input.get(key) is not None and not _named(tool_input[key], asked):
-                return False
-        filters = [rule for rule in tool_input.get("filters") or () if isinstance(rule, dict)]
-        matched: set[int] = set()
-        for condition in goal.conditions:
-            if condition.condition_id.startswith(("scope-", "amb")) or condition.condition_id == "pdf-pages" \
-                    or condition.kind == "unit":
-                continue  # the scope, ambiguity options and display units are settled elsewhere
-            if condition.kind not in ("period", "value"):
-                return False
-            found = [index for index, rule in enumerate(filters) if rule.get("operator") == "eq"
-                     and _named(rule.get("column"), asked) and _same_value(value_text(rule.get("value")),
-                                                                            condition.value)]
-            if not found:
-                return False
-            matched |= set(found)
-        return len(matched) == len(filters)
+        operands = self._evidence_in_input(check)
+        return tool_input.get("operation") in (check.parameters.conditions or ()) and operands <= self.valid \
+            and all(self._supporting(evidence_id) for evidence_id in operands)
 
     def _chain_evidence(self, check_id: CheckId) -> bool:
         return any(self._evidence_of_call(call_id) for call_id in self.ledger.checks[check_id].tool_call_ids)
@@ -1577,33 +1544,6 @@ class RunExecution:
 
 def _fold(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
-
-
-_OPERATIONS = {"count": ("건수", "개수", "몇", "인원수", "횟수"), "sum": ("합계", "합산", "총액", "총합"),
-               "average": ("평균",), "max": ("최대", "최고", "가장 큰", "가장 많", "가장 높"),
-               "min": ("최소", "최저", "가장 작", "가장 적", "가장 낮"), "distribution": ("분포", "구성"),
-               "date_range": ("기간", "시작일", "종료일"), "rows": ("목록", "내역", "나열")}
-
-
-def _asked_operations(text: str) -> set[str]:
-    """The query operations a question or goal statement asks for by its wording."""
-    folded = _fold(text)
-    return {operation for operation, cues in _OPERATIONS.items() if any(cue in folded for cue in cues)}
-
-
-def _named(column: Any, asked: list[str]) -> bool:
-    """A column given by name whose name is a word (or the stem of a word) of the question, goal or conditions."""
-    name = column.get("column_name") if isinstance(column, dict) else None
-    names = sequence(name or "")
-    return bool(names) and all(any(word.startswith(part) for word in asked) for part in names)
-
-
-def _same_value(text: str, condition: str) -> bool:
-    """A filter value states exactly the condition's value (the same digits, or the same words)."""
-    digits = re.findall(r"\d+", _fold(condition))
-    if digits:
-        return re.findall(r"\d+", _fold(text)) == digits
-    return bool(sequence(text)) and sequence(text) == sequence(condition)
 
 
 def _documents_named(value: Any) -> set[DocumentId]:

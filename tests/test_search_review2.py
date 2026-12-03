@@ -3,13 +3,11 @@
 (adaptive split on a provider's length error), R12 (query parts in batches), R13 (concurrent space creation),
 R14 (access re-check before reranking), R15 (several models of one space in a snapshot)."""
 import threading
-from decimal import Decimal
 
 from indexer.contract.capabilities import SearchChannel
-from indexer.contract.model import Dataset, DatasetRow, Element
+from indexer.contract.model import Element
 from indexer.contract.publication import PublicationStatus
 from indexer.contract.search import ExactMatchCondition
-from indexer.contract.values import TypedValue
 from indexer.search.service import dataset_occurrences
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from qdrant_client import QdrantClient
@@ -58,17 +56,9 @@ def _dataset_table():
             "fragments": [{"source_unit_id": "u1", "row_range": {"start_row": 0, "end_row": 4}}],
             "cells": [_header(1, 0, "계약정보", 2), _header(2, 0, "계약번호"), _header(2, 1, "계약금액")],
             "axes": [], "sum_checks": [], "representation": "dataset", "dataset_id": "ds1"}}})
-    dataset = Dataset.model_validate({
-        "dataset_id": "ds1", "document_id": "d1", "generation": 1, "source_location": location,
-        "columns": [{"ordinal": 0, "name": "계약정보 > 계약번호", "source_column": "A", "inferred_type": "text",
-                     "is_identifier": True},
-                    {"ordinal": 1, "name": "계약정보 > 계약금액", "source_column": "B", "inferred_type": "integer",
-                     "is_identifier": False}], "row_count": 2, "header_row_count": 2})
-    rows = [DatasetRow(row_index=index, source_row=4 + index, row_kind="data", hidden=False, values={
-        0: TypedValue(raw=code, value=code, value_type="text"),
-        1: TypedValue(raw=str(amount), value=Decimal(amount), value_type="integer", unit_state="unconfirmed")})
-        for index, (code, amount) in enumerate([("CN-001", 100), ("CN-002", 200)])]
-    return element, dataset, rows
+    # the cells layer's cells of the data rows (table coordinates), as `DatasetAccess.candidates` gives them
+    cells = {(3, 0): "CN-001", (3, 1): "100", (4, 0): "CN-002", (4, 1): "200"}
+    return element, cells
 
 
 def _condition(value, target="name"):
@@ -76,11 +66,11 @@ def _condition(value, target="name"):
 
 
 def test_dataset_headers_are_the_source_cells_and_rows_their_source_rows():
-    element, dataset, rows = _dataset_table()
-    assert dataset_occurrences(element, dataset, rows, [_condition("계약정보 > 계약번호")]) == []  # generated name
-    [header] = dataset_occurrences(element, dataset, rows, [_condition("계약정보")])
+    element, cells = _dataset_table()
+    assert dataset_occurrences(element, cells, [_condition("계약정보 > 계약번호")]) == []  # generated name
+    [header] = dataset_occurrences(element, cells, [_condition("계약정보")])
     assert (header.element_range.cell_range.start_row, header.source_location.a1_range) == (1, "A2")
-    [value] = dataset_occurrences(element, dataset, rows, [_condition("CN-002", "identifier")])
+    [value] = dataset_occurrences(element, cells, [_condition("CN-002", "identifier")])
     assert (value.element_range.cell_range.start_row, value.element_range.cell_range.start_col) == (4, 0)
     assert value.source_location.a1_range == "A5"
 
@@ -498,12 +488,14 @@ def test_dataset_table_rerank_check_covers_its_header_cells(world):
     from indexer.search.service import header_check_item, rerank_check_items
     from indexer.tools.query import cells_item, header_cells
 
-    from tests.test_dataset_query import xlsx_bytes
-    document_id = world.upload(xlsx_bytes(), name="budget.xlsx").document_id
+    from tests.support.dataset_files import budget_xlsx
+    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
     world.run()
     tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
-    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"]
+    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"
+               and not any(not cell["is_header"] for cell in item.extension.data["cells"])][:1] or [
+        item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"][:1]
     items = rerank_check_items(table)
     assert len(items) == 2 and items[1] == header_check_item(table)
-    dataset = world.stores.datasets.get_dataset(table.extension.data["dataset_id"]).dataset
-    assert items[1].content_hash == cells_item(table, dataset, header_cells(table)).content_hash  # same as tools
+    location = table.source_locations[0]
+    assert items[1].content_hash == cells_item(table, location, header_cells(table)).content_hash  # same as tools

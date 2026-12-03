@@ -175,26 +175,34 @@ def test_entities_are_unsupported_and_relations_answer_from_the_structural_layer
     assert structural.performed.method.value == "relation_lookup"
 
 
-def test_query_runs_a_plan_on_a_dataset_and_reports_whole_range_execution(world):
+def test_query_runs_sql_on_a_dataset_and_reports_whole_range_execution(world):
     document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
     world.run()
     [table] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
                if item.extension and item.extension.data.get("representation") == "dataset"]
     runner = Runner(world)
     target = element_ref(table).to_contract()
-    total = runner.call("query", {"target": target, "operation": "sum", "column": {"column_name": "금액(원)"}})
+
+    def query(sql):
+        return runner.call("query", {"tables": [{"alias": "t1", "target": target}], "sql": sql,
+                                     "interpretation": "test"})
+
+    total = query('select sum("금액(원)") as total from t1')  # the declared total row is not in the view
     assert total.result.outcome == ToolOutcome.OK and total.result.performed.exhaustive
     [item] = total.items
     assert item.evidence.kind == "query_result" and item.evidence.values[0].value == Decimal(520)
-    assert item.evidence.query_plan_hash == total.result.output["plan_hash"]
-    assert {assess.evidence_kind.value for assess in item.assess} >= {"table_value"}  # the input rows are checked
-    page = runner.call("query", {"target": target, "operation": "rows", "limit": 2})
-    assert page.result.performed.continuation.has_more and not page.result.performed.exhaustive
-    ambiguous = runner.call("query", {"target": target, "operation": "sum", "column": {"column_name": "없음"}})
-    assert ambiguous.result.outcome == ToolOutcome.ERROR and ambiguous.result.error.code == "QUERY_AMBIGUOUS"
-    joined = runner.call("query", {"target": target, "operation": "count", "join": {
-        "target": target, "approved_pairs": [{"left_row": 2, "right_row": 2}]}})
-    assert joined.result.outcome == ToolOutcome.UNSUPPORTED
+    assert item.evidence.query_plan_hash == total.result.output["query_hash"]
+    assert total.result.output["columns"][0]["unit"] == "원"
+    assert {assess.evidence_kind.value for assess in item.assess} >= {"table_value"}  # the result view is checked
+    rows = query('select "부서", "품목", _hidden from t1 order by _row')
+    assert rows.result.output["row_count"] == 5 and rows.result.output["lineage"]["level"] == "row"
+    assert [row[2]["value"] for row in rows.result.output["rows"]] == [False, False, False, False, True]
+    missing = query('select sum("없음") from t1')
+    assert missing.result.outcome == ToolOutcome.ERROR and missing.result.error.code == "SQL_INVALID"
+    files = query("select * from read_csv('/etc/hosts')")
+    assert files.result.outcome == ToolOutcome.ERROR and files.result.error.code == "SQL_NOT_ALLOWED"
+    unordered = query('select "부서" from t1')
+    assert unordered.result.outcome == ToolOutcome.ERROR and unordered.result.error.code == "SQL_NOT_ALLOWED"
 
 
 def _evidence(runner, evidence_id, document_id, value: TypedValue) -> None:

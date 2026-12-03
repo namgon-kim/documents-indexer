@@ -7,6 +7,7 @@ from indexer.agent.llm import ModelCaller
 from indexer.agent.runtime import AgentDeps
 from indexer.agent.service import AgentService
 from indexer.agent.settings import AgentSettings
+from indexer.datasets.access import shared_access
 from indexer.store.base import MemoryDatabase, utc_now
 from indexer.tools import ToolExecutor
 
@@ -29,9 +30,9 @@ def assemble_agent(stores, search, security, gateway, *, runs=None, conversation
     settings = settings or AgentSettings()
     if runs is None or conversations is None:
         runs, conversations = run_stores(stores.db, clock)
-    executor = ToolExecutor(stores.documents, stores.publication, stores.models, stores.datasets, search, security,
-                            runs)
-    deps = AgentDeps(runs, conversations, stores.documents, stores.publication, stores.models, stores.datasets,
+    datasets = shared_access(stores)
+    executor = ToolExecutor(stores.documents, stores.publication, stores.models, datasets, search, security, runs)
+    deps = AgentDeps(runs, conversations, stores.documents, stores.publication, stores.models, datasets,
                      executor, ModelCaller(gateway, settings.model_timeout_seconds), settings, clock)
     service = AgentService(deps, search, security)
     deps.history = service.history

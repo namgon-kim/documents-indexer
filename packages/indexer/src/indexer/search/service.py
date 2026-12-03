@@ -29,7 +29,7 @@ cursor bound to the snapshot, the conditions, the result unit and the requester.
 """
 import json
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import pairwise
@@ -105,7 +105,7 @@ from indexer.security import assessment_value, make_item
 from indexer.store.base import decode_cursor, encode_cursor, utc_now
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
-from indexer.store.model.coordinates import sheet_cell, table_column, table_origin, table_row
+from indexer.store.model.coordinates import table_origin
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore, SnapshotDocument
 from openpyxl.utils import get_column_letter
@@ -151,7 +151,7 @@ class SearchService:
     gateway: Any = None  # model_gateway.ModelGateway
     security: Any = None  # security.SecurityService (pre-provision checks before reranking)
     clock: Callable[[], datetime] = utc_now
-    datasets: Any = None  # store.model DatasetStore: the rows of dataset tables (exact match reads them)
+    datasets: Any = None  # datasets.access.DatasetAccess: cells of dataset tables (exact match reads them)
 
     # --- snapshots ---------------------------------------------------------------------------------------------
 
@@ -665,26 +665,19 @@ class SearchService:
             extension = (_REGISTRY[ElementType.TABLE].extension(element)
                          if element.element_type == ElementType.TABLE else None)
             if extension is not None and extension.representation == "dataset":
-                record = self.datasets.get_dataset(extension.dataset_id) if self.datasets is not None else None
-                if record is None or record.status != "ready":
+                dataset = self.datasets.dataset(element) if self.datasets is not None else None
+                if dataset is None:
                     gaps.append(SourceRange(document_id=element.document_id,
                                             source_unit_ids=[element.source_locations[0].source_unit_id]))
                     continue
-                occurrences = dataset_occurrences(element, record.dataset, self._rows(record.dataset), conditions)
+                values = [value for condition in conditions for value in condition.values]
+                cells = self.datasets.candidates(element_ref(element), element, dataset, values)
+                occurrences = dataset_occurrences(element, cells, conditions)
             else:
                 occurrences = occurrences_in(element, conditions)
             if occurrences:
                 found.append((element, occurrences))
         return found, gaps + self._unextracted(target, scope)
-
-    def _rows(self, dataset) -> Iterator:
-        start = 0
-        while True:
-            rows = self.datasets.list_rows(dataset.dataset_id, start, 1000)
-            yield from rows
-            if len(rows) < 1000:
-                return
-            start += len(rows)
 
     def _unextracted(self, target: Target, scope: Scope) -> list[SourceRange]:
         """Source units that may hold text the scan could not read: an evidence kind that can carry a searched value
@@ -841,6 +834,11 @@ def _token_edge(text: str, index: int, step: int) -> bool:
     return not (char in _CONNECTORS and 0 <= beyond < len(text) and text[beyond].isalnum())
 
 
+def matched_spans(text: str, conditions: Sequence[ExactMatchCondition]) -> list[tuple[int, int]]:
+    """The spans of `text` an exact match finds (the search rule of 5.4), for callers outside the search."""
+    return _all_spans(text, conditions)
+
+
 def _all_spans(text: str, conditions: Sequence[ExactMatchCondition]) -> list[tuple[int, int]]:
     """Distinct source spans matching any value of any condition (not `expansion_values`, 5.3): one place in
     the source is one occurrence however many values or conditions match it."""
@@ -865,31 +863,28 @@ def occurrences_in(element: Element, conditions: Sequence[ExactMatchCondition]) 
             for start, end in _all_spans(element.text, conditions)]
 
 
-def dataset_occurrences(element: Element, dataset, rows: Iterable, conditions: Sequence[ExactMatchCondition]
-                        ) -> list[Occurrence]:
-    """Occurrences in a dataset table, on its source cells only: the header cells the element keeps (contract
-    2.5: `cells` of a dataset table hold the header) and every row value at its source row. Positions are table
-    coordinates (`CellRange`, row 0 = the table's first sheet row) and each occurrence's `source_location` names
-    the sheet cell. Generated texts — the column names joined across header rows, the element text — are not
-    source content."""
+def dataset_occurrences(element: Element, cells: dict[tuple[int, int], str],
+                        conditions: Sequence[ExactMatchCondition]) -> list[Occurrence]:
+    """Occurrences in a dataset table, on its source cells only: the header cells the element keeps and the
+    candidate cells of its cells layer (`DatasetAccess.candidates`), each confirmed by the exact-match rule.
+    Positions are table coordinates (`CellRange`, row 0 = the table's first row); in a sheet each occurrence's
+    `source_location` names the sheet cell. Generated texts (the column summary) are not source content."""
     location = element.source_locations[0]
-    origin = table_origin(location.a1_range or dataset.source_location.a1_range)
+    origin = table_origin(location.a1_range) if location.a1_range else None
     extension = _REGISTRY[ElementType.TABLE].extension(element)
-    found = [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
-                              cell.col + cell.col_span - 1,
-                              a1=f"{get_column_letter(origin[1] + cell.col)}{origin[0] + cell.row}")
-             for cell in (extension.cells if extension else ()) if cell.is_header
-             for _ in _all_spans(cell.value.raw or "", conditions)]
-    columns = {column.ordinal: column for column in dataset.columns}
-    for row in rows:
-        row_at = table_row(row, origin)
-        for ordinal, value in sorted(row.values.items()):
-            raw = value.raw if value.raw is not None else "" if value.value is None else str(value.value)
-            column = columns.get(ordinal)
-            col = table_column(column, origin) if column else ordinal
-            a1 = sheet_cell(row, column) if column else None
-            found += [_cell_occurrence(location, row_at, col, row_at, col, a1=a1)
-                      for _ in _all_spans(raw, conditions)]
+    found = []
+    for cell in (extension.cells if extension else ()):
+        if cell.is_header:
+            a1 = f"{get_column_letter(origin[1] + cell.col)}{origin[0] + cell.row}" if origin else None
+            found += [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
+                                       cell.col + cell.col_span - 1, a1=a1)
+                      for _ in _all_spans(cell.value.raw or "", conditions)]
+    headers = {(cell.row, cell.col) for cell in (extension.cells if extension else ()) if cell.is_header}
+    for (row, col), text in sorted(cells.items()):
+        if (row, col) in headers:
+            continue
+        a1 = f"{get_column_letter(origin[1] + col)}{origin[0] + row}" if origin else None
+        found += [_cell_occurrence(location, row, col, row, col, a1=a1) for _ in _all_spans(text, conditions)]
     return found
 
 

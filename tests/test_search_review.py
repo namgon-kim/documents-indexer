@@ -12,9 +12,9 @@ from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from qdrant_client import QdrantClient
 
 from tests.support.contract_suite import implementations
+from tests.support.dataset_files import budget_xlsx as xlsx_bytes
 from tests.support.ingestion import USER, context, docx_bytes
 from tests.support.search import exact, ranked, search_world
-from tests.test_dataset_query import xlsx_bytes
 
 world = implementations(memory=lambda request: search_world(request, "memory"),
                         postgres=lambda request: search_world(request, "postgres"))

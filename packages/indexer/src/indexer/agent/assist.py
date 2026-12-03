@@ -15,6 +15,7 @@ Code validation:
   `out_of_scope` sub-goals are rejected (structure 7.4). A plan change alone is never progress.
 """
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
@@ -47,6 +48,7 @@ from indexer.tools import parse_input
 from indexer.tools.common import ToolFailure
 
 LOG = logging.getLogger(__name__)
+Cards = Callable[[list[Any]], list[dict[str, Any]]]
 
 
 def _drop(plan: "AssistPlan", proposal, check, reason: str) -> None:
@@ -71,15 +73,19 @@ You help a document search agent with semantic decisions it cannot make by code.
 - judgments: for every listed candidate and requirement. supports = the evidence states what the requirement asks
   under its conditions; refutes = it states the opposite; context = related background; irrelevant = otherwise.
 - proposed_actions: only for the listed open checks. A structured_query check takes a `query` input
-  {"target": <the element_ref object of a listed table, copied as given>,
-   "operation": "count|distribution|date_range|rows|sum|average|min|max",
-   "column": {"column_name": "<column>"} (required except for count and rows),
-   "group_by"?: {"column_name": "<column>"}, "filters"?: [{"column": {"column_name": "<column>"}, "operator":
-   "eq|ne|lt|lte|gt|gte|contains|is_blank|not_blank", "value"?: {"raw": "...", "value": "...", "value_type":
-   "text|integer|decimal|date"}, "blanks": "exclude|include" (required in every filter)}]}. A calculation check takes a `calculate` input
-  {"operation": "...", "operands": [{"source": {"evidence_id": "E2", "value_index": 0}}]} using listed values only.
-- A query result with resolved_conditions queried a requested value that no row holds as the only stored value
-  of the column containing it: it answers the requested value (judge it as such).
+  {"tables": [{"alias": "t1", "target": <the element_ref of a card in `tables`, copied as given>}],
+   "sql": "<one DuckDB SELECT>", "interpretation": "<what the SQL computes, with every assumption>"}.
+  SQL rules: read only the views of the aliases — `t1` (data rows and rows that may be totals; numbers in the
+  column's base unit), `t1__all` (every row with `_kind` data/total/uncertain_total) and `t1__cells` (source cells:
+  _row, col, text, value_type, num, header). Name columns exactly as the card lists them, in double quotes. `_row`
+  is the source row (ORDER BY _row keeps the table's order) and `_hidden` marks hidden rows (kept unless the question
+  excludes them). Compare text with the stored values the card lists (`matching_values`, `examples`); a value that
+  only contains the asked words is a different value unless the interpretation says why it is meant. A query that
+  can return several rows needs ORDER BY. Round divisions and averages (round(x, 2)). No DDL, PRAGMA, files or
+  table functions. A calculation check takes a `calculate` input
+  {"operation": "...", "operands": [{"source": {"evidence_id": "E2", "value_index": 0}}]} using listed values only,
+  or {"source": {"query_result": {"run_id": ..., "tool_call_id": ...}, "row": 0, "column": "<result column>"}}.
+- A query result shows its SQL and interpretation: judge whether that SQL states the requirement's conditions.
 - rejected_proposals (when present): your earlier proposals the code refused, with the reason; correct the input
   and propose the action again.
 - proposed_terms: other search queries when the evidence found so far does not answer a requirement.
@@ -139,9 +145,10 @@ def _evidence_view(ledger: Ledger, evidence_id: EvidenceId, content: Content = l
 def build(ledger: Ledger, reason: str, question: str, requirement_ids: list[RequirementId],
           candidates: dict[EvidenceId, list[RequirementId]], open_checks: list[CheckId], valid: set[EvidenceId],
           remaining: ExecutionLimits, budget: int, content: Content = lambda evidence_id: None,
-          rejected: list[dict[str, str]] | None = None) -> AssistPlan:
+          rejected: list[dict[str, str]] | None = None, cards: Cards | None = None) -> AssistPlan:
     """`rejected`: proposals of the previous assist call the code refused, given back with the reason so the model
-    can correct them (no extra call is made for it)."""
+    can correct them (no extra call is made for it). `cards`: the table cards of element references, for an
+    open structured query (design table-datasets §7.4)."""
     goal_ids = list(dict.fromkeys(ledger.requirements[item].goal_id for item in requirement_ids))
     views, used = [], 0
     shown: dict[EvidenceId, list[RequirementId]] = {}
@@ -175,6 +182,13 @@ def build(ledger: Ledger, reason: str, question: str, requirement_ids: list[Requ
         "allowed_tools": [tool.value for tool in allowed]}
     if rejected:
         payload["rejected_proposals"] = rejected
+    if cards is not None and any(ledger.checks[check_id].check_type == CheckType.STRUCTURED_QUERY
+                                 for check_id in open_checks):
+        refs = [ledger.evidence[evidence_id].evidence_ref.element_ref for evidence_id in [*shown, *related]
+                if ledger.evidence[evidence_id].evidence_ref.element_ref is not None]
+        tables = cards(refs)
+        if tables:
+            payload["tables"] = tables
     documents = sorted({doc for evidence_id in [*shown, *related]
                         for doc in ledger.evidence[evidence_id].evidence_ref.document_ids})
     return AssistPlan(request, payload, documents, shown, list(open_checks))
@@ -199,8 +213,7 @@ def _element_known(ledger: Ledger, valid: set[EvidenceId], ref) -> bool:
 
 def _input_known(ledger: Ledger, valid: set[EvidenceId], tool: ToolName, data: Any) -> bool:
     if tool == ToolName.QUERY:
-        targets = [data.target, *([data.join.target] if data.join is not None else [])]
-        return all(_element_known(ledger, valid, target) for target in targets)
+        return all(_element_known(ledger, valid, table.target) for table in data.tables)
     if tool == ToolName.READ and isinstance(data, ReadInput):
         refs = [data.element_ref] if data.element_ref else []
         refs += [item for item in data.scan_scope or () if hasattr(item, "element_id")]

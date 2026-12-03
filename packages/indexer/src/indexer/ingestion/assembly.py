@@ -35,7 +35,7 @@ class Ingestion:
         """The internal search service (contract 5; used by the `search` tool, no endpoint of its own, 10.2)."""
         runtime, stores = self.runtime, self.runtime.stores
         return SearchService(stores.documents, stores.publication, stores.models, stores.indexes, runtime.gateway,
-                             runtime.security, runtime.clock, datasets=stores.datasets)
+                             runtime.security, runtime.clock, datasets=dataset_access(stores))
 
     def worker(self, *, owner: str | None = None, kinds: Collection[JobKind] | None = None) -> IngestWorker:
         if self.runtime.settings.quality is None:
@@ -66,12 +66,19 @@ def vector_index(qdrant_url: str | None = None, *, prefix: str = "rep_"):
     return QdrantVectorIndex(QdrantClient(url=qdrant_url) if qdrant_url else QdrantClient(":memory:"), prefix=prefix)
 
 
+def dataset_access(stores: IngestionStores):
+    """The table dataset access of these stores (`datasets.access.shared_access`)."""
+    from indexer.datasets.access import shared_access
+
+    return shared_access(stores)
+
+
 def memory_stores(objects_root: Path, *, clock: Clock = utc_now, vectors=None) -> IngestionStores:
     from indexer.search.lexical_index import MemoryLexicalIndex
     from indexer.store.datasets.memory import MemoryTableDatasetStore
     from indexer.store.documents.memory import MemoryDocumentStore
     from indexer.store.jobs.memory import MemoryJobStore
-    from indexer.store.model.memory import MemoryDatasetStore, MemoryModelStore
+    from indexer.store.model.memory import MemoryModelStore
     from indexer.store.publication.memory import MemoryPublicationStore
     from indexer.store.security.memory import MemorySecurityStore
 
@@ -79,7 +86,7 @@ def memory_stores(objects_root: Path, *, clock: Clock = utc_now, vectors=None) -
     models = MemoryModelStore(db, clock=clock)
     return IngestionStores(db, MemoryDocumentStore(db, clock=clock), MemorySecurityStore(db, clock=clock),
                            MemoryJobStore(db, clock=clock), models, MemoryPublicationStore(db, clock=clock),
-                           FileSystemObjectStore(objects_root), MemoryDatasetStore(db, models),
+                           FileSystemObjectStore(objects_root),
                            SearchIndexes(MemoryLexicalIndex(db), vectors if vectors is not None else vector_index()),
                            MemoryTableDatasetStore(db, models, clock=clock))
 
@@ -90,7 +97,7 @@ def postgres_stores(db, objects_root: Path, *, clock: Clock = utc_now, vectors=N
     from indexer.store.datasets.postgres import PostgresTableDatasetStore
     from indexer.store.documents.postgres import PostgresDocumentStore
     from indexer.store.jobs.postgres import PostgresJobStore
-    from indexer.store.model.postgres import PostgresDatasetStore, PostgresModelStore
+    from indexer.store.model.postgres import PostgresModelStore
     from indexer.store.publication.postgres import PostgresPublicationStore
     from indexer.store.security.postgres import PostgresSecurityStore
 
@@ -101,6 +108,6 @@ def postgres_stores(db, objects_root: Path, *, clock: Clock = utc_now, vectors=N
         vectors.use_membership_lock(postgres_membership_lock(db))
     return IngestionStores(db, PostgresDocumentStore(db, clock=clock), PostgresSecurityStore(db, clock=clock),
                            PostgresJobStore(db, clock=clock), models, PostgresPublicationStore(db, clock=clock),
-                           FileSystemObjectStore(objects_root), PostgresDatasetStore(db, models),
+                           FileSystemObjectStore(objects_root),
                            SearchIndexes(PostgresLexicalIndex(db), vectors),
                            PostgresTableDatasetStore(db, models, clock=clock))

@@ -45,6 +45,7 @@ from indexer.tables.layers import (
     Profiler,
     build_layers,
     convert,
+    search_key,
 )
 from indexer.tables.sources import xlsx_parsed
 from indexer.tables.structure import STRUCTURE_RULES_VERSION, TableStructure, Unit, analyze, label, unit_of
@@ -137,6 +138,7 @@ class DatasetBuilder:
             content_hash=_content_hash(files), grid_rows=grid.rows, grid_cols=grid.cols,
             hidden_rows=sorted(row for row in structure.data_rows if _hidden(grid, row)),
             uncertain_total_rows=[row for row, kind in enumerate(structure.row_kinds) if kind == "uncertain_total"],
+            formula_cells=sum(1 for cell in grid.cells if cell.formula_state == "cached"),
             files=[_file_info(layer, file) for layer, file in files.items()],
             columns=_column_infos(layers.content_columns))
         return BuiltTable(dataset, structure, small)
@@ -165,7 +167,7 @@ class DatasetBuilder:
                               [(spec.physical, spec.sql_type) for spec in (*SYSTEM_RECORD_COLUMNS, *specs)])
         cells_writer = LayerWriter(workdir / "cells.parquet", CELL_COLUMNS)
         cells_writer.write(_stream_header_cells(source, columns))
-        hidden_rows, last_row = [], 0
+        hidden_rows, last_row, formulas = [], 0, 0
         with source.rows() as rows:
             for index, (sheet_row, hidden, cells) in enumerate(rows):
                 grid_row = sheet_row - source.header_row
@@ -175,6 +177,8 @@ class DatasetBuilder:
                                                                                          strict=True)))])
                 cells_writer.write(_stream_cells(source, columns, grid_row, hidden, cells, specs, units))
                 last_row = max(last_row, grid_row)
+                formulas += sum(1 for record in cells.values() if record.get("formula") and
+                                record.get("cache_status") != "missing")
                 if hidden:
                     hidden_rows.append(grid_row)
                 if (index + 1) % 50_000 == 0 and self.checkpoint:
@@ -184,6 +188,7 @@ class DatasetBuilder:
             **base, status="ready", shape="records", layout="records", structure_state="source",
             header_source="source", caption=source.caption, row_count=count, column_count=len(specs),
             content_hash=_content_hash(files), grid_rows=last_row + 1, grid_cols=len(columns), hidden_rows=hidden_rows,
+            formula_cells=formulas,
             files=[_file_info(layer, file) for layer, file in files.items()], columns=_column_infos(specs))
         return BuiltTable(dataset, None, False)
 
@@ -269,7 +274,7 @@ def _stream_header_cells(source: StreamSource, columns: Sequence[int]) -> Iterat
         text = str(record.get("display_text") or "")
         yield (0, index, 1, 1, text, None, "text", None, None, None, None, None, "not_applicable", None, True,
                False, "accepted", json.dumps({"sheet": source.sheet, "a1": record.get("address")}, ensure_ascii=False),
-               None, None)
+               None, None, search_key(text))
 
 
 def _stream_cells(source: StreamSource, columns: Sequence[int], grid_row: int, hidden: bool,
@@ -285,7 +290,8 @@ def _stream_cells(source: StreamSource, columns: Sequence[int], grid_row: int, h
             number = number.quantize(Decimal(1).scaleb(-CELL_NUM_PLACES)) \
                 if abs(number) < Decimal(10) ** (38 - CELL_NUM_PLACES) else None
         unit = units[index] if value.is_number and value.kind == "number" else None
-        yield (grid_row, index, 1, 1, "" if state == "not_calculated" else str(record.get("display_text") or ""),
+        text = "" if state == "not_calculated" else str(record.get("display_text") or "")
+        yield (grid_row, index, 1, 1, text,
                None if record.get("value") is None else str(record.get("value")), value.kind, number,
                _moment(value), value.value if value.kind == "boolean" else None,
                "%" if value.kind == "percent" else (unit.unit if unit else None),
@@ -293,7 +299,8 @@ def _stream_cells(source: StreamSource, columns: Sequence[int], grid_row: int, h
                ("confirmed" if unit or value.kind == "percent" else "unconfirmed") if value.is_number
                else "not_applicable",
                state, False, hidden, "accepted",
-               json.dumps({"sheet": source.sheet, "a1": record.get("address")}, ensure_ascii=False), None, None)
+               json.dumps({"sheet": source.sheet, "a1": record.get("address")}, ensure_ascii=False), None, None,
+               search_key(text))
 
 
 def _moment(value: Parsed):

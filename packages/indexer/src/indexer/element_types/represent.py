@@ -141,7 +141,9 @@ def table_represent(element: Element, extension: TableExtension | None, context:
         return default_represent(element, context)
     prefix = _prefix(context)
     title = embedding_text(context.caption or "")
-    if extension.representation == "dataset":
+    if extension.representation == "dataset" and not any(not cell.is_header for cell in extension.cells):
+        # a large dataset table keeps its header only: its text is the column summary (design table-datasets §6.5);
+        # a small one keeps every cell and is represented like a grid table (summary and rows)
         lines = element.text.splitlines()
         summary = _join(title, lines[0] if lines else "")
         reps = [_make(element, RepresentationKind.TABLE_SUMMARY,

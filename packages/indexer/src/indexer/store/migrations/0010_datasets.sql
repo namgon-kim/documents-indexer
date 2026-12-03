@@ -50,3 +50,8 @@ CREATE TABLE {dataset}.generations (
     PRIMARY KEY (document_id, generation),
     FOREIGN KEY (document_id, generation) REFERENCES {model}.generations (document_id, generation)
 );
+
+-- The earlier JSONB rows of XLSX datasets are replaced by the Parquet datasets above (no data is carried over).
+DROP TABLE IF EXISTS {model}.dataset_rows;
+DROP TABLE IF EXISTS {model}.dataset_batches;
+DROP TABLE IF EXISTS {model}.datasets;

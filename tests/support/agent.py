@@ -122,3 +122,15 @@ def stored_answer(world, run_id: str) -> dict | None:
 
 def ledger(world, run_id: str) -> dict:
     return world.agent.runs.get_ledger(run_id)
+
+
+def sql_proposal(user: dict, sql: str, *, interpretation: str = "질문의 조건을 그대로 적용한 질의") -> list[dict]:
+    """The `query` proposal of the request's open structured-query check: SQL over the first table card (`tables`,
+    design table-datasets §7.4), aliased `t1`."""
+    checks = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
+    cards = user.get("tables") or []
+    if not checks or not cards:
+        return []
+    return [{"check_id": checks[0]["check_id"], "tool": "query", "input": {
+        "tables": [{"alias": "t1", "target": cards[0]["element_ref"]}], "sql": sql,
+        "interpretation": interpretation}}]

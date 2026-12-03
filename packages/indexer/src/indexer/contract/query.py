@@ -1,184 +1,99 @@
-"""Contract 6.5 structured query plans and results (the `query` tool's input and output; `DatasetStore.execute`
-runs them on the storage side, 4.5)."""
-from decimal import Decimal
-from enum import StrEnum
+"""Contract 6.5 structured queries over table datasets (design table-datasets §7): the `query` tool takes SQL a
+model wrote over named tables and returns a typed result with its lineage.
+
+Input `TableQuery`: the tables (each an element reference under an alias), one SELECT over the aliases' views and
+the interpretation the SQL implements (assumptions included). Every alias `t` gives three views: `t` (data rows and
+rows that may be totals, numbers in their base unit, `_row` is the source grid row, `_hidden` marks hidden rows),
+`t__all` (every row with its `_kind`) and `t__cells` (the source cells).
+
+Result `TableQueryResult`: columns, at most `limit` rows, the total row count, whether it is exhaustive, the
+lineage (source grid rows behind each result row, or the whole tables) and warnings (`UNCONFIRMING_WARNINGS` keep
+it from being a confirmed result).
+"""
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field
 
 from indexer.contract.base import ContractModel
-from indexer.contract.model import DatasetRow
-from indexer.contract.values import Continuation, ElementRef, TypedValue
+from indexer.contract.values import ElementRef, RowRange, TypedValue, ValueType
 
-Side = Literal["left", "right"]
-MAX_OFFSET = 5000
-MAX_LIMIT = 100
-MAX_FILTERS = 20
-NUMERIC_OPERATIONS = frozenset({"sum", "average", "min", "max"})
+ALIAS_PATTERN = r"^[a-z][a-z0-9_]{0,30}$"
+MAX_TABLES = 4
+MAX_SQL_CHARS = 20_000
+MAX_ROWS = 100
 
-
-class ColumnRef(ContractModel):
-    side: Side | None = None
-    column_index: Annotated[int, Field(ge=0)] | None = None
-    source_column: Annotated[str, Field(pattern=r"^[A-Z]{1,3}$")] | None = None
-    axis_path: Annotated[list[str], Field(min_length=1)] | None = None
-    column_name: Annotated[str, Field(min_length=1)] | None = None
-
-    @model_validator(mode="after")
-    def _names_a_column(self):
-        if (self.column_index is None and self.source_column is None and self.axis_path is None
-                and self.column_name is None):
-            raise ValueError("a column reference sets at least one column field")
-        return self
-
-
-class FilterOperator(StrEnum):
-    EQ = "eq"
-    NE = "ne"
-    LT = "lt"
-    LTE = "lte"
-    GT = "gt"
-    GTE = "gte"
-    CONTAINS = "contains"
-    IS_BLANK = "is_blank"
-    NOT_BLANK = "not_blank"
+# Warnings after which a successful query is still not a confirmed complete result (6.5, 7.3, 7.6).
+FILTER_VALUE_NOT_FOUND = "filter_value_not_found"
+EMPTY_RESULT_UNVERIFIED = "empty_result_unverified"
+DEGRADED_CELLS_USED = "degraded_cells_used"
+TRUNCATED = "truncated"
+MIXED_UNITS = "mixed_units"
+AMBIGUOUS_TOTAL_ROWS = "ambiguous_total_rows"
+VALUES_EXCLUDED = "values_excluded"
+UNCONFIRMING_WARNINGS = frozenset({FILTER_VALUE_NOT_FOUND, EMPTY_RESULT_UNVERIFIED, DEGRADED_CELLS_USED, TRUNCATED,
+                                   MIXED_UNITS, AMBIGUOUS_TOTAL_ROWS, VALUES_EXCLUDED})
+# Warnings shown with the result that do not keep it from being confirmed (design §9.4).
+UNCONFIRMED_UNIT = "unconfirmed_unit"
+STRUCTURE_INFERRED = "structure_inferred"
+FORMULA_CACHED = "formula_cached"
+APPROXIMATE = "approximate"
+INFO_WARNINGS = frozenset({UNCONFIRMED_UNIT, STRUCTURE_INFERRED, FORMULA_CACHED, APPROXIMATE})
 
 
-class TableFilter(ContractModel):
-    column: ColumnRef
-    operator: FilterOperator
-    value: TypedValue | None = None
-    blanks: Literal["include", "exclude"]
-
-    @model_validator(mode="after")
-    def _value_for_operator(self):
-        if (self.operator in (FilterOperator.IS_BLANK, FilterOperator.NOT_BLANK)) != (self.value is None):
-            raise ValueError("is_blank/not_blank take no value; the other operators need one")
-        return self
-
-
-class TargetUnit(ContractModel):
-    unit: str
-    scale: Annotated[Decimal, Field(gt=0)]
-
-
-class SortKey(ContractModel):
-    column: ColumnRef
-    direction: Literal["asc", "desc"]
-
-
-class RowPair(ContractModel):
-    left_row: Annotated[int, Field(ge=1)]
-    right_row: Annotated[int, Field(ge=1)]
-
-
-class ApprovedJoin(ContractModel):
+class QueryTable(ContractModel):
+    alias: Annotated[str, Field(pattern=ALIAS_PATTERN)]
     target: ElementRef
-    approved_pairs: Annotated[list[RowPair], Field(min_length=1, max_length=5000)]
 
 
-class JoinKey(ContractModel):
-    left: ColumnRef
-    right: ColumnRef
-    type: Literal["text", "number", "date", "datetime", "boolean"]
+class TableQuery(ContractModel):
+    tables: Annotated[list[QueryTable], Field(min_length=1, max_length=MAX_TABLES)]
+    sql: Annotated[str, Field(min_length=1, max_length=MAX_SQL_CHARS)]
+    interpretation: Annotated[str, Field(min_length=1, max_length=2000)]
 
 
-class MappedJoin(ContractModel):
+class TableUse(ContractModel):
+    alias: str
     target: ElementRef
-    cardinality: Literal["one_to_one", "one_to_many", "many_to_one"]
-    keys: Annotated[list[JoinKey], Field(min_length=1, max_length=4)]
+    dataset_id: str
+    content_hash: str
+    columns: list[str]                  # columns of the table the SQL names
 
 
-class QueryPlan(ContractModel):
-    target: ElementRef
-    operation: Literal["count", "distribution", "date_range", "rows", "sum", "average", "min", "max"]
-    column: ColumnRef | None = None
-    group_by: ColumnRef | None = None
-    filters: Annotated[list[TableFilter], Field(max_length=MAX_FILTERS)] | None = None
-    include_hidden_rows: bool | None = None
-    aggregate_unit: Literal["auto", "pairs", "left_rows", "right_rows"] | None = None
-    target_unit: TargetUnit | None = None
-    sort: list[SortKey] | None = None
-    offset: Annotated[int, Field(ge=0, le=MAX_OFFSET)] | None = None
-    cursor: str | None = None
-    limit: Annotated[int, Field(ge=1, le=MAX_LIMIT)] | None = None
-    join: Annotated[ApprovedJoin | MappedJoin, Field(union_mode="left_to_right")] | None = None
-
-    @model_validator(mode="after")
-    def _check(self):
-        if self.operation not in ("count", "rows") and self.column is None:
-            raise ValueError(f"{self.operation} needs a column (6.5)")
-        if self.group_by is not None and self.operation not in NUMERIC_OPERATIONS | {"count"}:
-            raise ValueError("group_by applies to count and numeric aggregates (6.5)")
-        if self.cursor is not None and self.offset:
-            raise ValueError("a cursor continues the issuing plan; offset cannot change with it (6.5)")
-        return self
+class ResultColumn(ContractModel):
+    name: str
+    sql_type: str
+    value_type: ValueType
+    approximate: bool = False           # a floating point result (an average, a division)
+    unit: str | None = None             # base unit, when the column is a column of one table or an aggregate of it
+    unit_state: Literal["confirmed", "unconfirmed", "not_applicable"] | None = None
+    source: str | None = None           # `alias.column` it comes from, when it is that column or an aggregate of it
 
 
-class QueryWarning(StrEnum):
-    MIXED_UNITS = "mixed_units"
-    UNCONFIRMED_UNIT = "unconfirmed_unit"
-    FORMULA_NOT_CALCULATED = "formula_not_calculated"
-    DEGRADED_CELLS_USED = "degraded_cells_used"
-    AMBIGUOUS_TOTAL_ROWS = "ambiguous_total_rows"
-    DUPLICATED_JOIN_VALUES = "duplicated_join_values"
-
-
-class ValueRange(ContractModel):
-    min: TypedValue
-    max: TypedValue
-
-
-class Bucket(ContractModel):
-    value: TypedValue
-    count: Annotated[int, Field(ge=0)]
-
-
-class Group(ContractModel):
-    key: TypedValue
-    value: TypedValue
+class RowLineage(ContractModel):
+    alias: str
+    ranges: list[RowRange]              # source grid rows (0-based, header rows included in the numbering)
     row_count: Annotated[int, Field(ge=0)]
+    complete: bool                      # False when the ranges were cut (too many rows or ranges)
 
 
-class JoinedRows(ContractModel):
-    left: DatasetRow
-    right: DatasetRow
+class Lineage(ContractModel):
+    level: Literal["row", "group", "table"]
+    rows: list[list[RowLineage]] | None = None   # aligned with the result rows (row and group levels)
 
 
-class PairBased(ContractModel):
-    value: TypedValue | None = None
-    buckets: list[Bucket] | None = None
-
-
-class ResultUnit(ContractModel):
-    unit: str | None
-    scale: Decimal | None
-    unit_state: Literal["confirmed", "unconfirmed", "not_applicable"] | None
-
-
-ExcludedReason = Literal["total_row", "hidden_row", "filter"]
-
-
-class QueryResult(ContractModel):
-    plan_hash: str
-    matched_count: Annotated[int, Field(ge=0)]
-    value: TypedValue | None = None
-    range: ValueRange | None = None
-    buckets: list[Bucket] | None = None
-    groups: list[Group] | None = None
-    omitted_count: Annotated[int, Field(ge=0)] | None = None
-    continuation: Continuation
-    rows: list[Annotated[DatasetRow | JoinedRows, Field(union_mode="left_to_right")]] | None = None
-    aggregate_unit: Literal["pairs", "left_rows", "right_rows"] | None = None
-    pair_based: PairBased | None = None
-    included_count: Annotated[int, Field(ge=0)]
-    excluded_counts: dict[ExcludedReason, Annotated[int, Field(ge=0)]]
-    missing_count: Annotated[int, Field(ge=0)]
-    unit: ResultUnit
+class TableQueryResult(ContractModel):
+    query_hash: str
+    sql: str
+    interpretation: str
+    tables: list[TableUse]
+    columns: list[ResultColumn]
+    rows: list[list[TypedValue]]
+    row_count: Annotated[int, Field(ge=0)]
+    truncated: bool
+    exhaustive: bool
+    lineage: Lineage
+    warnings: list[str]
+    unmatched_values: list[dict] | None = None   # literals of an empty result that no row of their column holds
+    # Element ranges the result depends on (lineage rows, or whole tables) and the tables it read (1.2).
     source_ranges: list[ElementRef]
-    # Beyond the 6.5 table: the cells the conditions and the operation read (`CheckedRange` as an `ElementRef`
-    # with a `CellRange`, or a `row_range` for whole rows, 1.2), rows checked without a match included;
-    # `source_ranges` keeps the cells the result depends on. The pre-provision check (plan P-17) assesses exactly
-    # this input range: an empty match still read its filter columns, unrelated columns are not named.
     checked_ranges: list[ElementRef]
-    warnings: list[QueryWarning | str]

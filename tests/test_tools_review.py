@@ -103,26 +103,29 @@ def test_partial_exact_channel_keeps_confirmed_hits(world):
 # --- R02: query checks its input ranges and records them ---------------------------------------------------
 
 
+def _sql(table, sql: str) -> dict:
+    return {"tables": [{"alias": "t1", "target": element_ref(table).to_contract()}], "sql": sql,
+            "interpretation": "test"}
+
+
 def test_query_checks_what_it_provides_and_records_the_cells_it_read(world):
     document_id = _budget(world)
     table = _dataset_table(world, document_id)
     runner = Runner(world)
-    executed = runner.call("query", {"target": element_ref(table).to_contract(), "operation": "sum",
-                                     "column": {"column_name": "금액(원)"}, "filters": [
-                                         {"column": {"column_name": "부서"}, "operator": "eq", "blanks": "exclude",
-                                          "value": {"raw": "영업", "value": "영업", "value_type": "text"}}]})
+    executed = runner.call("query", _sql(table, 'select sum("금액(원)") as total from t1 where "부서" = \'영업\''))
     result = executed.result
     assert result.outcome == ToolOutcome.OK
     output = result.output
     assert [ref.to_contract() for ref in result.performed.completed_ranges] == output["checked_ranges"]
     [item] = executed.items
     cells = [value for assess in item.assess for _, value in (assess.content or {}).get("cells") or ()]
-    assert set(cells) == {"부서", "금액(원)"}  # the headers of the columns the plan used, no row values
+    assert set(cells) == {"부서", "품목", "금액(원)", "수량", "일자"}  # the table's header cells, no row values
     texts = " ".join((assess.content or {}).get("text") or "" for assess in item.assess)
-    assert '"value": "150"' in texts or "150" in texts  # the result view the answer receives is checked
+    assert "150" in texts  # the result view the answer receives is checked
     assert "개발" not in texts and "소모품" not in texts  # rows behind the aggregate are not read or provided
     inputs = [ref.element_ref.to_contract() for ref in item.evidence.inputs]
-    assert inputs == output["source_ranges"]  # the result's evidence is the cells it depends on
+    assert inputs == output["source_ranges"]  # the evidence names the rows the result depends on
+    assert output["lineage"]["level"] == "group" and output["source_ranges"][0]["range"]["kind"] == "row_range"
 
 
 # --- R09: a scan covers exactly the requested range ----------------------------------------------------------
@@ -168,23 +171,20 @@ def test_scan_of_an_unsupported_range_is_not_recorded_as_completed(world):
 # --- R10: a value scan follows the query unit rules ------------------------------------------------------------
 
 
-def test_value_scan_rejects_a_unit_the_query_rejects(world):
+def test_value_scan_rejects_a_value_of_another_unit(world):
     document_id = _budget(world)
     table = _dataset_table(world, document_id)
     runner = Runner(world)
     percent = {"raw": "50%", "value": "0.5", "value_type": "percent", "unit": "%", "unit_state": "confirmed"}
-    query = runner.call("query", {"target": element_ref(table).to_contract(), "operation": "count", "filters": [
-        {"column": {"column_name": "금액(원)"}, "operator": "gt", "value": percent, "blanks": "exclude"}]}).result
-    assert query.outcome == ToolOutcome.ERROR and query.error.code == "UNIT_MISMATCH"
     scan = runner.call("read", {"mode": "scan", "scan_scope": [element_ref(table).to_contract()],
                                 "scan_conditions": [{"field": "금액(원)", "operator": "gt", "value": percent}]}).result
-    assert scan.outcome == ToolOutcome.ERROR and scan.error.code == "UNIT_MISMATCH"
+    assert scan.outcome == ToolOutcome.ERROR and scan.error.code == "TOOL_INPUT_INVALID"
     won = {"raw": "60", "value": "60", "value_type": "integer", "unit": "원", "unit_state": "confirmed"}
     matched = runner.call("read", {"mode": "scan", "scan_scope": [element_ref(table).to_contract()],
                                    "scan_conditions": [{"field": "금액(원)", "operator": "gt", "value": won}]})
     assert matched.result.outcome == ToolOutcome.OK
     [item] = matched.items
-    assert "100" in _assessed(item) and "300" in _assessed(item)  # the filter column was checked
+    assert "100" in _assessed(item) and "300" in _assessed(item)  # the matched cells were checked
 
 
 # --- R11: question constants are whole tokens with their unit ------------------------------------------------
@@ -328,16 +328,13 @@ def test_a_rehydrated_result_whose_items_cannot_be_rebuilt_is_partial(world, mon
 
 
 def test_a_rehydrated_query_whose_dataset_is_gone_is_partial(world, monkeypatch):  # R13-1 for query
-    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
-    world.run()
-    table = next(item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
-                 if item.extension and item.extension.data.get("representation") == "dataset")
+    table = _dataset_table(world, _budget(world))
     runner = Runner(world)
-    data = {"target": element_ref(table).to_contract(), "operation": "count"}
+    data = _sql(table, "select count(*) from t1")
     executed = runner.call("query", data)
     stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
     executor = world.agent.deps.executor
-    monkeypatch.setattr(executor.datasets, "get_dataset", lambda *args: None)
+    monkeypatch.setattr(executor.datasets, "dataset", lambda *args: None)
     again = executor.rehydrate("query", data, stored, runner.scope())
     assert again.items == [] and again.result.outcome == ToolOutcome.PARTIAL
 
@@ -369,17 +366,15 @@ def test_the_deadline_stops_the_tool_while_it_runs(world, monkeypatch):  # R14-1
 
 
 def test_stored_query_check_items_are_the_first_runs(world):  # R12-1
-    from indexer.contract.query import QueryPlan
+    from indexer.contract.query import TableQuery
+    from indexer.datasets.access import shared_access
     from indexer.tools.query import query_check_items
 
-    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
-    world.run()
-    table = next(item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
-                 if item.extension and item.extension.data.get("representation") == "dataset")
+    table = _dataset_table(world, _budget(world))
     runner = Runner(world)
-    data = {"target": element_ref(table).to_contract(), "operation": "sum", "column": {"column_name": "금액(원)"}}
+    data = _sql(table, 'select "부서", sum("금액(원)") as total from t1 group by 1 order by 1')
     executed = runner.call("query", data)
-    rebuilt = query_check_items(world.stores.models, world.stores.datasets, QueryPlan.model_validate(data),
+    rebuilt = query_check_items(world.stores.models, shared_access(world.stores), TableQuery.model_validate(data),
                                 executed.result.output)
     assert [item.content_hash for item in rebuilt] == [item.content_hash for item in executed.items[0].assess]
 
@@ -520,17 +515,19 @@ def test_a_read_view_of_a_dataset_table_checks_the_cells_it_returns(world):
 
 
 def test_a_query_summary_states_the_amount_its_value_means():  # R04-1
-    from types import SimpleNamespace
+    from indexer.contract.query import TableQueryResult
+    from indexer.tools.query import summary
 
-    from indexer.tools.query import _summary
-    unit = SimpleNamespace(unit="원", scale=Decimal(1000))
-    value = TypedValue(raw="100", value=Decimal(100), value_type="decimal")
-    result = SimpleNamespace(unit=unit, value=value, range=None, matched_count=3)
-    assert _summary(result, SimpleNamespace(operation="sum")) == "sum = 100000 원 (matched 3)"
-    ranged = SimpleNamespace(unit=unit, value=None, matched_count=3,
-                             range=SimpleNamespace(min=value, max=TypedValue(raw="0.5", value=Decimal("0.5"),
-                                                                             value_type="decimal")))
-    assert _summary(ranged, SimpleNamespace(operation="min")) == "range 100000 원 – 500 원 (matched 3)"
+    result = TableQueryResult.model_validate({
+        "query_hash": "h", "sql": "select 1", "interpretation": "i", "tables": [],
+        "columns": [{"name": "total", "sql_type": "DECIMAL(38,0)", "value_type": "integer", "unit": "원",
+                     "unit_state": "confirmed"},
+                    {"name": "n", "sql_type": "BIGINT", "value_type": "integer", "unit_state": "unconfirmed"}],
+        "rows": [[{"raw": "100000", "value": "100000", "value_type": "integer"},
+                  {"raw": "3", "value": "3", "value_type": "integer"}]],
+        "row_count": 1, "truncated": False, "exhaustive": True, "lineage": {"level": "table"}, "warnings": [],
+        "source_ranges": [], "checked_ranges": []})
+    assert summary(result) == "1행: total = 100000 원, n = 3"
 
 
 def test_a_calculation_expression_states_the_amounts_it_used(world):  # R04-1
@@ -623,16 +620,22 @@ def test_a_calculation_over_an_unconfirmed_query_result_is_unconfirmed(world):  
     from indexer.contract.agent import EvidenceItem
     table = _dataset_table(world, _budget(world))
     runner = Runner(world)
-    total = runner.call("query", {"target": element_ref(table).to_contract(), "operation": "sum",
-                                  "column": {"column_name": "금액(원)"}})
+    total = runner.call("query", _sql(table, 'select sum("금액(원)") as total from t1'))
     [item] = total.items
     runner.evidence["E1"] = EvidenceItem(evidence_id="E1", evidence_ref=item.evidence, assessments=[])
     stored = world.agent.runs.get_tool_result(runner.run.run_id, total.result.tool_call_id)
-    warned = {**stored, "output": {**stored["output"], "warnings": ["formula_not_calculated"]}}
+    warned = {**stored, "output": {**stored["output"], "warnings": ["truncated"]}}
     result = runner.call("calculate", {"operation": "round", "rounding": {"mode": "half_up", "digits": 0},
                                        "operands": [{"source": {"evidence_id": "E1"}}]},
                          tool_result=lambda call_id: warned if call_id == total.result.tool_call_id else None).result
-    assert result.outcome == ToolOutcome.OK and result.output["warnings"] == ["formula_not_calculated"]
+    assert result.outcome == ToolOutcome.OK and result.output["warnings"] == ["truncated"]
+    by_cell = runner.call("calculate", {"operation": "round", "rounding": {"mode": "half_up", "digits": 0},
+                                        "operands": [{"source": {"query_result": {
+                                            "run_id": runner.run.run_id, "tool_call_id": total.result.tool_call_id},
+                                            "row": 0, "column": "total"}}]},
+                         evidence_of_call=lambda call_id: runner.evidence["E1"]).result
+    assert by_cell.outcome == ToolOutcome.OK, by_cell.error
+    assert by_cell.output["result"]["unit"] == "원"
 
 
 def test_a_percent_result_stays_a_percent(world):  # R21-2

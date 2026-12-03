@@ -1,0 +1,124 @@
+"""What tools, search and the agent use of table datasets (design §12).
+
+- `dataset(element)`: the ready dataset of a dataset table element, else None.
+- `query(...)`: a model's SQL over resolved tables (`QueryService`).
+- `cells(element, ...)`: source cells of a range — from the element when it keeps every cell (a small table),
+  otherwise from the cells layer, at most `limit`.
+- `candidates(element, values)`: cells whose normalized text contains one of the values (`search_key`): a superset
+  of what an exact match finds there; the caller confirms each with its own matching rule.
+
+Internal SQL is built from fixed text and quoted literals and goes through the same validation as model SQL.
+"""
+from collections.abc import Sequence
+
+from indexer.contract.datasets import TableDataset
+from indexer.contract.enums import ElementType
+from indexer.contract.model import Element, TableExtension
+from indexer.contract.query import TableQueryResult
+from indexer.contract.values import ElementRef
+from indexer.datasets.pool import QueryPool
+from indexer.datasets.query import QueryService, QueryTarget
+from indexer.datasets.sandbox import QueryLimits
+from indexer.store.datasets.interface import TableDatasetStore
+from indexer.store.errors import StoreError
+from indexer.store.objects.interface import ObjectStore
+from indexer.tables.layers import search_key
+
+Cells = dict[tuple[int, int], str]
+MAX_CELLS = 5000
+
+
+def dataset_id_of(element: Element | None) -> str | None:
+    if element is None or element.element_type != ElementType.TABLE or element.extension is None:
+        return None
+    data = element.extension.data
+    return data.get("dataset_id") if data.get("representation") == "dataset" else None
+
+
+def keeps_all_cells(element: Element, dataset: TableDataset) -> bool:
+    """The element holds every source cell (a small table, design §6.5)."""
+    extension = TableExtension.model_validate(element.extension.data)
+    return any(not cell.is_header for cell in extension.cells) or dataset.row_count == 0
+
+
+def _literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
+
+
+class DatasetAccess:
+    def __init__(self, catalog: TableDatasetStore, objects: ObjectStore, pool: QueryPool | None = None,
+                 limits: QueryLimits | None = None):
+        self.catalog, self.objects = catalog, objects
+        self.pool = pool or QueryPool()
+        self.service = QueryService(objects, self.pool, limits)
+        self._internal = QueryLimits(max_rows=MAX_CELLS, max_bytes=16 * 1024 * 1024)
+
+    def close(self) -> None:
+        self.pool.close()
+
+    def dataset(self, element: Element | None) -> TableDataset | None:
+        dataset_id = dataset_id_of(element)
+        if dataset_id is None:
+            return None
+        try:
+            dataset = self.catalog.get(dataset_id)
+        except StoreError:
+            return None
+        return dataset if dataset.status == "ready" else None
+
+    def query(self, targets: Sequence[QueryTarget], sql: str, interpretation: str) -> TableQueryResult:
+        return self.service.run(targets, sql, interpretation)
+
+    def _internal_rows(self, ref: ElementRef, element: Element, dataset: TableDataset, sql: str) -> list[tuple]:
+        service = QueryService(self.objects, self.pool, self._internal)
+        result = service.run([QueryTarget("t", ref, element, dataset)], sql, "internal read")
+        return [tuple(value.raw if value.raw is not None else "" for value in row) for row in result.rows]
+
+    def cells(self, ref: ElementRef, element: Element, dataset: TableDataset, *,
+              rows: tuple[int, int] | None = None, columns: tuple[int, int] | None = None,
+              limit: int = MAX_CELLS) -> Cells:
+        """Source cells in table coordinates; header cells always come from the element."""
+        found: Cells = {}
+        extension = TableExtension.model_validate(element.extension.data)
+
+        def inside(row: int, col: int) -> bool:
+            return (rows is None or rows[0] <= row <= rows[1]) and (columns is None or columns[0] <= col <= columns[1])
+
+        for cell in extension.cells:
+            if inside(cell.row, cell.col):
+                found[(cell.row, cell.col)] = cell.value.raw or ""
+        if keeps_all_cells(element, dataset):
+            return dict(sorted(found.items())[:limit])
+        conditions = ["NOT header"]
+        if rows is not None:
+            conditions.append(f"_row BETWEEN {int(rows[0])} AND {int(rows[1])}")
+        if columns is not None:
+            conditions.append(f"col BETWEEN {int(columns[0])} AND {int(columns[1])}")
+        sql = (f"SELECT _row, col, text FROM t__cells WHERE {' AND '.join(conditions)} "
+               f"ORDER BY _row, col LIMIT {int(limit)}")
+        for row, col, text in self._internal_rows(ref, element, dataset, sql):
+            found[(int(row), int(col))] = text
+        return dict(sorted(found.items())[:limit])
+
+    def candidates(self, ref: ElementRef, element: Element, dataset: TableDataset, values: Sequence[str],
+                   limit: int = MAX_CELLS) -> Cells:
+        keys = [key for key in {search_key(value) for value in values} if key]
+        if not keys:
+            return {}
+        if keeps_all_cells(element, dataset):
+            extension = TableExtension.model_validate(element.extension.data)
+            return {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
+                    if any(key in search_key(cell.value.raw or "") for key in keys)}
+        predicate = " OR ".join(f"contains(norm, {_literal(key)})" for key in keys)
+        sql = f"SELECT _row, col, text FROM t__cells WHERE {predicate} ORDER BY _row, col LIMIT {int(limit)}"
+        return {(int(row), int(col)): text for row, col, text in self._internal_rows(ref, element, dataset, sql)}
+
+
+def shared_access(stores) -> DatasetAccess | None:
+    """The dataset access of a store set (`IngestionStores`: `table_datasets`, `objects`), one per set: its query
+    processes start on first use and serve every caller of the process."""
+    found = getattr(stores, "_dataset_access", None)
+    if found is None and getattr(stores, "table_datasets", None) is not None:
+        found = DatasetAccess(stores.table_datasets, stores.objects)
+        stores._dataset_access = found
+    return found

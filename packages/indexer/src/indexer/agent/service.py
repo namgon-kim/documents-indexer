@@ -254,8 +254,8 @@ class AgentService:
         stored = self.runs.get_tool_result(ref.run_id, ref.tool_call_id) if action else None
         if stored is None or not stored.get("output"):
             return False
-        plan = query_tool.parse_plan(action["input"])
-        items = query_tool.query_check_items(self.deps.models, self.deps.datasets, plan, stored["output"])
+        query = query_tool.parse_query(action["input"])
+        items = query_tool.query_check_items(self.deps.models, self.deps.datasets, query, stored["output"])
         if items is None:
             return False
         if self.security is None:
@@ -263,9 +263,10 @@ class AgentService:
         by_document: dict[str, list] = {}
         for item in items:
             by_document.setdefault(item.source_range.document_id, []).append(item)
+        generations = {table.target.document_id: table.target.generation for table in query.tables}
         return all(status == "provisionable" for document_id, found in by_document.items()
                    for status in self.security.ensure_assessed(document_id, found, "direct_read", context,
-                                                               generation=plan.target.generation).statuses)
+                                                               generation=generations.get(document_id)).statuses)
 
     def _element_provisionable(self, context: RequestContext, ref) -> bool:
         element = self.deps.models.get_element(ref.document_id, ref.generation, ref.element_id)
@@ -283,18 +284,24 @@ class AgentService:
     def _element_items(self, element, ref) -> list | None:
         """The check items of an element citation, as its first provision checked them: an ordinary element by
         its content (`assessment_item`; a citation of part of it is checked as the whole element, a superset); a
-        dataset table never by its schema summary alone but by the cells depended on — those of the cited range,
-        or its header and every row (`tools.query.dataset_cells`/`cells_item`). None: the dataset is gone."""
+        dataset table by its header cells and, for a cited range, the cells of that range (design table-datasets
+        §12: a citation without a range is checked by the header and summary, never by reading every row). None:
+        the dataset is gone."""
         extension = element.extension.data if element.extension and element.element_type == ElementType.TABLE \
             else {}
         if extension.get("representation") != "dataset":
             return [assessment_item(element)]
-        record = self.deps.datasets.get_dataset(extension["dataset_id"])
-        if record is None:
+        dataset = self.deps.datasets.dataset(element)
+        if dataset is None:
             return None
-        cells = query_tool.dataset_cells(element, record.dataset, self.deps.datasets,
-                                         [ref] if getattr(ref, "range", None) is not None else None)
-        return [assessment_item(element), query_tool.cells_item(element, record.dataset, cells)]
+        cells = query_tool.header_cells(element)
+        cited = getattr(ref, "range", None)
+        if cited is not None and cited.kind in ("cell_range", "row_range"):
+            span = cited.cell_range if cited.kind == "cell_range" else cited.row_range
+            columns = (cited.cell_range.start_col, cited.cell_range.end_col) if cited.kind == "cell_range" else None
+            cells |= self.deps.datasets.cells(ref.model_copy(update={"range": None}), element, dataset,
+                                              rows=(span.start_row, span.end_row), columns=columns)
+        return [assessment_item(element), query_tool.cells_item(element, dataset.source_location, cells)]
 
     def _evidence_lookup(self, run_id: RunId):
         ledger = self.runs.get_ledger(run_id) or {}

@@ -9,6 +9,8 @@ Stored numbers are exact decimals as written; a unit's scale (천원 = 1000) is 
 view (design §7.2). A percent is a ratio (contract 1.6).
 """
 import json
+import re
+import unicodedata
 from collections import Counter
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
@@ -21,6 +23,7 @@ from indexer.tables.structure import Column, TableStructure, Unit, parsed
 from indexer.tables.values import EMPTY, Parsed
 
 LAYERS_RULES_VERSION = "tables-layers-1"
+_NOT_WORD = re.compile(r"[\W_]+")
 MAX_PLACES = 18
 MAX_INTEGER_DIGITS = 20
 CELL_NUM_PLACES = 12
@@ -225,8 +228,14 @@ CELL_COLUMNS = (
     ("raw", "VARCHAR"), ("value_type", "VARCHAR"), ("num", f"DECIMAL(38,{CELL_NUM_PLACES})"), ("dt", "TIMESTAMP"),
     ("flag", "BOOLEAN"), ("unit", "VARCHAR"), ("scale", "DECIMAL(38,0)"), ("unit_state", "VARCHAR"),
     ("formula_state", "VARCHAR"), ("header", "BOOLEAN"), ("hidden", "BOOLEAN"), ("quality", "VARCHAR"),
-    ("src", "VARCHAR"), ("note", "VARCHAR"), ("fragment", "INTEGER"),
+    ("src", "VARCHAR"), ("note", "VARCHAR"), ("fragment", "INTEGER"), ("norm", "VARCHAR"),
 )
+
+
+def search_key(text: str) -> str:
+    """The cells layer's `norm`: NFKC, case folded, letters and digits only. Any exact-match normalization removes
+    at most this much, so `contains(norm, search_key(value))` finds every cell an exact match can match."""
+    return _NOT_WORD.sub("", unicodedata.normalize("NFKC", text or "").casefold())
 
 
 @dataclass(frozen=True)
@@ -417,7 +426,7 @@ def cell_rows(grid: TableGrid, structure: TableStructure, anchors=None) -> Itera
                cell.formula_state, bool(cell.header) or cell.row in header_rows,
                cell.hidden or cell.row in grid.signals.hidden_rows or cell.col in grid.signals.hidden_cols,
                cell.quality, json.dumps(dict(cell.source), ensure_ascii=False, sort_keys=True),
-               value.note or cell.note, fragment)
+               value.note or cell.note, fragment, search_key(cell.text))
 
 
 def iter_profile_rows(rows: Iterable[Sequence[tuple[Parsed, str]]], count: int) -> Profiler:

@@ -24,9 +24,6 @@ STORE_CODES: dict[str, ErrorCategory] = {
     # writes to a finished generation or a ready dataset, a batch key reused with other rows is a load
     # conflict) without naming codes; the publication step maps them when it reports a failed preparation.
     "GENERATION_NOT_PREPARING": ErrorCategory.CONFLICT,
-    "DATASET_NOT_PREPARING": ErrorCategory.CONFLICT,
-    "DATASET_BATCH_CONFLICT": ErrorCategory.CONFLICT,
-    "DATASET_INCOMPLETE": ErrorCategory.CONFLICT,
     "DATASET_CONFLICT": ErrorCategory.CONFLICT,  # table datasets: other content under the same dataset id
     # Contract codes the ingestion and publication stores enforce (3.15, 4.8).
     "SECURITY_APPROVAL_REQUIRED": ErrorCategory.CONFLICT,
@@ -39,9 +36,6 @@ STORE_CODES: dict[str, ErrorCategory] = {
     # Internal signal of the publication store, never returned to API callers: representations, memberships,
     # embedding spaces and channels are recorded only while the publication is `preparing` (4.2).
     "PUBLICATION_NOT_PREPARING": ErrorCategory.CONFLICT,
-    # Contract 6.9 codes `DatasetStore.execute` raises for a plan it cannot run as given.
-    "QUERY_AMBIGUOUS": ErrorCategory.INVALID_REQUEST,
-    "UNIT_MISMATCH": ErrorCategory.INVALID_REQUEST,
 }
 
 

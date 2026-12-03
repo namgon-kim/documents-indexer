@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from decimal import ROUND_DOWN, ROUND_HALF_EVEN, ROUND_HALF_UP, Decimal, DivisionByZero, InvalidOperation
 
 from indexer.contract.enums import CheckType
-from indexer.contract.query import QueryResult
+from indexer.contract.query import TableQueryResult
 from indexer.contract.tools import (
     CalculatedOperand,
     CalculateInput,
@@ -41,7 +41,6 @@ from indexer.contract.values import (
     ValueType,
     as_percent,
 )
-from indexer.store.model.query import is_blank, key_of
 from indexer.tools.common import (
     NUMBER_TOKEN,
     Item,
@@ -69,6 +68,11 @@ class Number:
     percent: bool
     unconfirmed_formula: bool
 
+
+
+def is_blank(value: TypedValue | None) -> bool:
+    return (value is None or value.value_type == ValueType.EMPTY or value.value is None
+            or (value.value_type == ValueType.TEXT and not str(value.value).strip()))
 
 def _number(value: TypedValue) -> Number:
     value = as_percent(value)  # a number given with the unit % is a percent ratio (1.6)
@@ -134,6 +138,8 @@ def _stated(literal: str, text: str) -> bool:
 
 
 def _from_query(scope: RunScope, source: QueryResultSource) -> tuple[TypedValue, EvidenceRef]:
+    """The value of one cell of a query result of this run (`row`, column by name), with the result column's
+    base unit when it is confirmed."""
     ref = source.query_result
     if ref.run_id != scope.run_id:
         raise fail("OPERAND_SOURCE_INVALID", "query results come from the same run")
@@ -142,21 +148,26 @@ def _from_query(scope: RunScope, source: QueryResultSource) -> tuple[TypedValue,
     if not stored or stored.get("tool") != "query" or stored.get("outcome") not in ("ok", "empty") \
             or evidence is None:
         raise fail("OPERAND_SOURCE_INVALID", "the query result is not a valid result of this run")
-    result = QueryResult.model_validate(stored["output"])
-    if source.group_key is not None:
-        wanted = key_of(source.group_key)
-        found = [group.value for group in result.groups or () if key_of(group.key) == wanted]
-    elif source.row_index is not None:
-        column = source.column.column_index if source.column else None
-        if column is None:
-            raise fail("TOOL_INPUT_INVALID", "a row operand names its column by column_index")
-        rows = [row for row in result.rows or () if getattr(row, "row_index", None) == source.row_index]
-        found = [rows[0].values[column]] if rows and column in rows[0].values else []
+    result = TableQueryResult.model_validate(stored["output"])
+    if source.column is None:
+        numeric = [index for index, column in enumerate(result.columns)
+                   if not column.name.startswith("_") and column.value_type in NUMERIC]
+        if len(numeric) != 1:
+            raise fail("TOOL_INPUT_INVALID", "name the result column of the operand (`column`)")
+        index = numeric[0]
     else:
-        found = [result.value] if result.value is not None else []
-    if not found:
-        raise fail("OPERAND_SOURCE_INVALID", "the query result has no such value")
-    return found[0], evidence.evidence_ref
+        index = next((i for i, column in enumerate(result.columns) if column.name == source.column), None)
+        if index is None:
+            raise fail("OPERAND_SOURCE_INVALID", "the query result has no such column")
+    if source.row >= len(result.rows):
+        raise fail("OPERAND_SOURCE_INVALID", "the query result has no such row")
+    value = result.rows[source.row][index]
+    column = result.columns[index]
+    if column.unit_state == "confirmed" and column.unit and value.value_type in NUMERIC:
+        value = value.model_copy(update={"unit": column.unit, "unit_state": "confirmed"})
+    elif value.value_type in NUMERIC and value.unit_state is None:
+        value = value.model_copy(update={"unit_state": column.unit_state or "unconfirmed"})
+    return value, evidence.evidence_ref
 
 
 def resolve(scope: RunScope, operand: Operand) -> tuple[TypedValue, EvidenceRef | None]:

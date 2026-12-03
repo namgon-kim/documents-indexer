@@ -18,7 +18,7 @@ from indexer.contract.values import Continuation
 from indexer.tools import Executed
 from indexer.tools.common import make_evidence
 
-from tests.support.agent import agent_world, ask, goal, ledger, stored_answer
+from tests.support.agent import agent_world, ask, goal, ledger, sql_proposal, stored_answer
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import context, docx_bytes
 
@@ -43,16 +43,8 @@ def checks(data: dict) -> dict[str, list[str]]:
     return found
 
 
-def query_plan(user, **fields):
-    [check] = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
-    table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
-    return [{"check_id": check["check_id"], "tool": "query", "input": {
-        "target": table["element_ref"], "operation": "sum", "column": {"column_name": "금액(원)"}, **fields}}]
-
-
-def proposals(**fields):
-    return lambda user: query_plan(user, **fields) if any(
-        item["check_type"] == "structured_query" for item in user["open_checks"]) else []
+def proposals(sql: str = 'select sum("금액(원)") as "합계" from t1'):
+    return lambda user: sql_proposal(user, sql)
 
 
 def evidence_ref(document_id="d1", text="", kind="element"):
@@ -112,8 +104,8 @@ def test_r03_group_keys_of_a_query_result_reach_the_answer_and_bind_the_claimed_
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("부서별 금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "supports"
-    world.llm.proposals = proposals(group_by={"column_name": "부서"})
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = proposals('select "부서", sum("금액(원)") as "합계" from t1 group by 1 order by 1')
     seen = []
 
     def answer(user):
@@ -153,14 +145,16 @@ def test_r04_claim_numbers_are_bound_to_their_unit_target_and_polarity():
 # --- R05: a structured result supports a requirement by code only when its plan matches the goal --------------
 
 
-def test_r05_a_query_missing_the_goal_condition_is_not_supporting_by_code(world):
+def test_r05_a_query_result_is_judged_by_the_model_never_by_code(world):
+    """Whether the SQL states the goal's conditions is the model's judgment (design table-datasets §12, R05-1):
+    code never confirms a query result, with or without the condition."""
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     conditions = [{"kind": "value", "value": "개발", "origin": "user_explicit"}]
     world.llm.analysis = {"goals": [goal("개발 부서 금액 합계", "aggregation", terms="예산 금액", structured=True,
                                          conditions=conditions)]}
-    world.llm.stance = lambda requirement, text: "irrelevant"  # the model judges only what code cannot
-    world.llm.proposals = proposals()  # no filter on 부서
+    world.llm.stance = lambda requirement, text: "irrelevant"  # the model finds the condition missing
+    world.llm.proposals = proposals()  # no condition on 부서
     run = ask(world, "개발 부서 예산 금액 합계는?")
     data = ledger(world, run.run_id)
     result = next(item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result")
@@ -168,12 +162,12 @@ def test_r05_a_query_missing_the_goal_condition_is_not_supporting_by_code(world)
     assert data["requirements"][0]["status"] != "satisfied"
     assert stored_answer(world, run.run_id)["answer_status"] != "answered"
 
-    world.llm.proposals = proposals(filters=[{"column": {"column_name": "부서"}, "operator": "eq", "value": {
-        "raw": "개발", "value": "개발", "value_type": "text"}, "blanks": "exclude"}])
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = proposals('select sum("금액(원)") as "합계" from t1 where "부서" = \'개발\'')
     matched = ask(world, "개발 부서 예산 금액 합계는?")
     data = ledger(world, matched.run_id)
     result = next(item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result")
-    assert [entry["judged_by"] for entry in result["assessments"]] == ["code"]
+    assert [entry["judged_by"] for entry in result["assessments"]] == ["model"]
     assert data["requirements"][0]["status"] == "satisfied"
 
 
@@ -298,7 +292,7 @@ def test_r12_a_query_citation_is_withheld_when_its_input_content_is_gone(world):
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "supports"
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
     world.llm.proposals = proposals()
     answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
                                              if item["kind"] == "query_result"))
@@ -436,33 +430,34 @@ def many_groups_xlsx(count: int) -> bytes:
     return buffer.getvalue()
 
 
-@pytest.mark.parametrize("budget", [48_000, 2_500])
-def test_r03_1_the_answer_model_gets_every_group_or_a_truncation_record(request, budget):
+@pytest.mark.parametrize("budget", [48_000, 1_200])
+def test_r03_1_the_answer_model_gets_every_row_or_a_truncation_record(request, budget):
     world = agent_world(request, "memory", settings=AgentSettings(answer_budget_bytes=budget))
     world.upload(many_groups_xlsx(30), name="groups.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("부서별 금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "irrelevant"
-    world.llm.proposals = proposals(group_by={"column_name": "부서"})
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = proposals('select "부서", sum("금액(원)") as "합계" from t1 group by 1 order by 1')
     seen = []
 
     def answer(user):
         seen.append(user)
         [item] = [item for item in user["evidence"] if item["kind"] == "query_result"]
-        groups = item["result"]["groups"]
-        return "\n".join(f"{group['key']['raw']}의 금액 합계는 {group['value']['value']}원이다.[{item['n']}]"
-                         for group in groups)
+        return "\n".join(f"{row[0]}의 금액 합계는 {row[1].split()[0]}원이다.[{item['n']}]"
+                         for row in item["result"]["rows"])
 
     answering(world, answer)
     run = ask(world, "부서별 예산 금액 합계는?")
     [item] = [item for item in seen[0]["evidence"] if item["kind"] == "query_result"]
-    shown = len(item["result"]["groups"])
+    shown = len(item["result"]["rows"])
     status = stored_answer(world, run.run_id)["answer_status"]
     if budget == 48_000:
         assert shown == 30 and "truncated" not in item and status == "answered"
     else:
-        assert shown < 30 and item["truncated"] == {"groups": {"shown": shown, "total": 30}}
-        assert status != "answered"  # the model did not see the whole result
+        assert shown < 30 and item["truncated"] == {"rows": {"shown": shown, "total": 30}}
+        assert status != "answered"
+
+
 
 
 def test_r04_1_one_normalized_quantity_per_value():
@@ -496,30 +491,7 @@ def test_r04_2_word_overlap_decides_nothing_the_meaning_goes_to_the_model():
         assert supports(ledger, mapping, f"{wrong}[1]\n{right}[1]") == [MODEL, CODE], evidence
 
 
-def test_r05_1_code_confirms_only_equality_conditions_on_a_named_column_and_the_asked_operation(world):
-    world.upload(budget_xlsx(), name="budget.xlsx")
-    world.run()
-    world.llm.stance = lambda requirement, text: "irrelevant"
-    conditions = [{"kind": "period", "value": "2026년", "origin": "user_explicit"}]
-    world.llm.analysis = {"goals": [goal("2026년 금액 합계", "aggregation", terms="예산 금액", structured=True,
-                                         conditions=conditions)]}
-    world.llm.proposals = proposals(filters=[{"column": {"column_name": "일자"}, "operator": "gte", "value": {
-        "raw": "2026-01-01", "value": "2026-01-01", "value_type": "date"}, "blanks": "exclude"}])
-    run = ask(world, "2026년 예산 금액 합계는?")
-    result = next(item for item in ledger(world, run.run_id)["evidence"]
-                  if item["evidence_ref"]["kind"] == "query_result")
-    assert [entry["judged_by"] for entry in result["assessments"]] in ([], ["model"])
 
-    conditions = [{"kind": "value", "value": "개발", "origin": "user_explicit"}]
-    world.llm.analysis = {"goals": [goal("개발 부서 금액 합계", "aggregation", terms="예산 금액", structured=True,
-                                         conditions=conditions)]}
-    world.llm.proposals = proposals(operation="average", filters=[{"column": {"column_name": "부서"}, "operator": "eq",
-                                    "value": {"raw": "개발", "value": "개발", "value_type": "text"},
-                                    "blanks": "exclude"}])
-    run = ask(world, "개발 부서 예산 금액 합계는?")
-    result = next(item for item in ledger(world, run.run_id)["evidence"]
-                  if item["evidence_ref"]["kind"] == "query_result")
-    assert [entry["judged_by"] for entry in result["assessments"]] in ([], ["model"])  # average ≠ 합계
 
 
 def test_r06_1_a_document_inaccessible_at_scope_resolution_stays_out_when_restored(world):
@@ -549,7 +521,7 @@ def test_r12_1_re_exposure_checks_the_cells_the_query_read(world):
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "irrelevant"
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
     world.llm.proposals = proposals()
     answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
                                              if item["kind"] == "query_result"))
@@ -576,7 +548,7 @@ def test_r19_an_aggregation_is_satisfied_only_by_its_query_result(world):
     world.llm.analysis = {"goals": [goal("금액 평균", "aggregation", terms="예산 금액", structured=True)]}
     # The model judges the table found by search as supporting; the query result (sum, not the asked average)
     # is not confirmed by code and judged irrelevant.
-    world.llm.stance = lambda requirement, text: "irrelevant" if "matched" in text else "supports"
+    world.llm.stance = lambda requirement, text: "irrelevant" if "행:" in text else "supports"
     world.llm.proposals = proposals()
     run = ask(world, "예산 금액 평균은?")
     data = ledger(world, run.run_id)
@@ -588,7 +560,7 @@ def test_r12_1_the_first_run_checks_its_evidence_again_right_before_answering(wo
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "irrelevant"
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
     world.llm.proposals = proposals()
     answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
                                              if item["kind"] == "query_result"))
@@ -745,21 +717,20 @@ def test_r04_1_a_derived_summary_is_not_a_number_source_of_its_own():
     goal_ = ledger.add_goal(parent=None, goal_type=GoalType.AGGREGATION, required=True, statement="합계",
                             conditions=[], depends_on=[], change="registered")
     requirement = ledger.add_requirement(goal_.goal_id, "합계", "standard")
-    value = TypedValue(raw="100", value=Decimal(100), value_type="decimal", unit="원", scale=Decimal(1000),
-                       unit_state="confirmed")
+    value = TypedValue(raw="100000", value=Decimal(100000), value_type="integer", unit="원", unit_state="confirmed")
     ref = derived_evidence("query_result", run_id="r1", tool_call_id="T1", snapshot_id="s1", inputs=[],
-                           excerpt="sum = 100 원 (matched 3)", values=[value],
+                           excerpt="1행: 합계 = 100000 원", values=[value],
                            provenance={"origin": "source", "confidence": None}, quality_status="accepted",
                            query_plan_hash="h", document_ids=["d1"])
     item, _ = ledger.add_evidence(ref, "T1")
-    ledger.assess(item.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "code")
+    ledger.assess(item.evidence_id, requirement.requirement_id, Stance.SUPPORTS, "model")
     mapping = {1: item.evidence_id}
-    # The excerpt's display number (an old summary without the scale) never binds: only the amount does.
-    assert supports(ledger, mapping, "합계는 100원이다.[1]\n합계는 100,000원이다.[1]") == [NO, MODEL]
-    content = {"operation": "sum", "matched_count": 3, "value": value.to_contract(),
-               "unit": {"unit": "원", "scale": "1000", "unit_state": "confirmed"}}
+    content = {"sql": 'select sum("금액(천원)") as "합계" from t1', "interpretation": "합계",
+               "columns": [{"name": "합계", "type": "integer", "unit": "원", "unit_state": "confirmed"}],
+               "rows": [["100000 원"]], "row_count": 1, "warnings": [], "conditions": []}
     outcomes = [item.support for item in verify_text("합계는 100원이다.[1]\n합계는 100,000원이다.[1]", mapping, ledger,
                                                       set(ledger.evidence), lambda evidence_id: content).verified]
+    # the base unit amount binds; the stored number of a 천원 column (100) is not a value of the result
     assert outcomes[0] == ClaimSupport.UNSUPPORTED and outcomes[1] != ClaimSupport.UNSUPPORTED
 
 
@@ -927,12 +898,11 @@ def _derived(kind, values, content):
 
 
 def test_r22_query_conditions_are_told_apart_from_result_values():
-    count = {"raw": None, "value": "30", "value_type": "integer", "unit_state": "not_applicable"}
-    year = {"raw": "2025", "value": "2025", "value_type": "integer", "unit_state": "not_applicable"}
+    count = {"raw": "30", "value": "30", "value_type": "integer", "unit_state": "not_applicable"}
     outcomes = _derived("query_result", [count], {
-        "operation": "count", "matched_count": 30, "value": count,
-        "unit": {"unit": None, "scale": None, "unit_state": "not_applicable"},
-        "filters": [{"column": {"column_name": "계약연도"}, "operator": "eq", "value": year, "blanks": "exclude"}]})
+        "sql": 'select count(*) as "건수" from t1 where "계약연도" = 2025', "interpretation": "계약 건수",
+        "columns": [{"name": "건수", "type": "integer", "unit_state": "not_applicable"}], "rows": [["30"]],
+        "row_count": 1, "warnings": [], "conditions": ["2025"]})
     unsupported = (ClaimSupport.UNSUPPORTED, False)
     assert outcomes("2025년 계약 건수는 30건이다.[1]")[0] != unsupported  # the condition is stated, not bound
     assert outcomes("계약 건수는 2025건이다.[1]") == [unsupported]  # a condition is never a result value

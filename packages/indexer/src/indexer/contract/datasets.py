@@ -79,6 +79,7 @@ class TableDataset(ContractModel):
     grid_cols: NonNegative = 0
     hidden_rows: list[NonNegative] = Field(default_factory=list)
     uncertain_total_rows: list[NonNegative] = Field(default_factory=list)
+    formula_cells: NonNegative = 0      # cells whose value is a formula's stored result
     files: list[DatasetFile] = Field(default_factory=list)
     columns: list[DatasetColumnInfo] = Field(default_factory=list)
     created_at: datetime | None = None

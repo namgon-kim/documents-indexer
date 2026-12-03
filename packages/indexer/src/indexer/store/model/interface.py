@@ -1,4 +1,4 @@
-"""ModelStore and DatasetStore (contract 4.5, 11.1 `store.model`; plan P-03, P-05, P-17).
+"""ModelStore (contract 4.5, 11.1 `store.model`; plan P-03, P-05, P-17).
 
 Generations (plan P-05 구현 결정)
 - `issue_generation` allocates the next generation of a document under the document's counter row: 1, 2, ...
@@ -37,11 +37,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Literal, Protocol
 
-from indexer.contract.common import DatasetId, DocumentId, ElementId, Generation, SourceUnitId
+from indexer.contract.common import DocumentId, ElementId, Generation, SourceUnitId
 from indexer.contract.enums import ElementType
-from indexer.contract.model import Dataset, DatasetRow, DocumentOverview, Element, ModelVersion, Relation
+from indexer.contract.model import DocumentOverview, Element, ModelVersion, Relation
 from indexer.contract.publication import DocumentGenerationState, ElementLineage
-from indexer.contract.query import QueryPlan, QueryResult
 from indexer.contract.regions import EvidenceCoverage, SourceUnit
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import Page
@@ -62,13 +61,6 @@ class GenerationRecord:
     model_version: ModelVersion | None
     created_at: datetime
     sealed_at: datetime | None
-
-
-@dataclass(frozen=True)
-class DatasetRecord:
-    dataset: Dataset
-    status: Literal["preparing", "ready"]
-    loaded_rows: int
 
 
 @dataclass(frozen=True)
@@ -153,17 +145,6 @@ def element_sort_key(element: Element) -> tuple[str, int, str]:
     return element.parent_element_id or "", element.order, element.element_id
 
 
-def check_rows(dataset: Dataset, rows: Sequence[DatasetRow]) -> None:
-    indexes = [row.row_index for row in rows]
-    if len(set(indexes)) != len(indexes):
-        raise store_error("INVALID_REQUEST", "a row index appears twice in the batch")
-    if any(index >= dataset.row_count for index in indexes):
-        raise store_error("INVALID_REQUEST", "row index outside the dataset")
-    ordinals = {column.ordinal for column in dataset.columns}
-    if any(set(row.values) - ordinals for row in rows):
-        raise store_error("INVALID_REQUEST", "row values must be keyed by dataset column ordinals")
-
-
 class ModelStore(Protocol):
     generation_leases: Leases
 
@@ -209,24 +190,6 @@ class ModelStore(Protocol):
 
     def get_lineage(self, document_id: DocumentId, from_generation: Generation, to_generation: Generation
                     ) -> ElementLineage | None: ...
-
-
-class DatasetStore(Protocol):
-    def prepare_dataset(self, dataset: Dataset, fencing_token: int) -> None: ...
-
-    def append_rows(self, dataset_id: DatasetId, batch_key: str, rows: Sequence[DatasetRow],
-                    fencing_token: int) -> bool:
-        """True when the batch was applied now, False when the same batch was already applied."""
-
-    def mark_dataset_ready(self, dataset_id: DatasetId, fencing_token: int) -> None: ...
-
-    def get_dataset(self, dataset_id: DatasetId) -> DatasetRecord | None: ...
-
-    def list_rows(self, dataset_id: DatasetId, start_row: int = 0, limit: int = 1000) -> list[DatasetRow]: ...
-
-    def execute(self, snapshot_id: str, plan: QueryPlan) -> QueryResult:
-        """Contract 4.5/6.5 (`store.model.query`). The caller (`access`, tool executor) has judged the target's
-        document; the store checks the snapshot shows the target generation and runs the plan."""
 
 
 UNSET = _UNSET

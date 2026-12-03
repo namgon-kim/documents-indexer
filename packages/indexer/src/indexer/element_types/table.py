@@ -223,7 +223,7 @@ class TableBundle:
         operations on grid tables need the table row/column execution (plan P-17), not provided yet."""
         extension = self.extension(element)
         if extension is not None and extension.representation == "dataset":
-            # Structured queries run on the dataset (`DatasetStore.execute`, 6.5).
+            # Structured queries run on the dataset (SQL over its views, 6.5; design table-datasets §7).
             state = (CapabilityState.AVAILABLE if element.quality_status in CONFIRMED
                      else (CapabilityState.LIMITED, ["dataset_unverified"]))
             return capabilities_of(element, operations(
