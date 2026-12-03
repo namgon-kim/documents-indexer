@@ -173,6 +173,7 @@ def _show_info_logs() -> None:
     root = logging.getLogger()
     if not root.handlers:
         logging.basicConfig(level=logging.INFO)
+        logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per HTTP request
 
 
 def create_app(config: Config | None = None, *, ingestion: Ingestion | None = None, agent: AgentService | None = None,

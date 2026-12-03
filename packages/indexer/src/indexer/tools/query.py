@@ -53,7 +53,14 @@ def parse_plan(data: dict) -> QueryPlan:
     try:
         return QueryPlan.model_validate(data)
     except ValidationError as error:
-        raise fail("TOOL_INPUT_INVALID", "the query input does not satisfy QueryPlan (6.5)") from error
+        raise fail("TOOL_INPUT_INVALID", "the query input does not satisfy QueryPlan (6.5): "
+                   + validation_reasons(error)) from error
+
+
+def validation_reasons(error: ValidationError) -> str:
+    """Field paths and the schema's reasons, never the input values: what the caller (or a model) must fix."""
+    return "; ".join(f"{'.'.join(str(part) for part in item['loc']) or '(root)'}: {item['msg']}"
+                     for item in error.errors()[:5])[:500]
 
 
 def direct_refs(plan: QueryPlan) -> list[ElementRef]:
@@ -164,7 +171,11 @@ def _summary(result: QueryResult, plan: QueryPlan) -> str:
 
 def _view(result: QueryResult, plan: QueryPlan, dataset: Dataset) -> dict:
     names = {column.ordinal: column.name for column in dataset.columns}
-    content: dict = {"operation": plan.operation, "matched_count": result.matched_count,
+    content: dict = {"operation": plan.operation,
+                     # what the value and the groups are of: without them a reader cannot tell what was counted
+                     **({"column": plan.column.to_contract()} if plan.column is not None else {}),
+                     **({"group_by": plan.group_by.to_contract()} if plan.group_by is not None else {}),
+                     "matched_count": result.matched_count,
                      "unit": result.unit.to_contract(), "filters": [rule.to_contract() for rule in plan.filters or ()],
                      "excluded_counts": dict(result.excluded_counts), "missing_count": result.missing_count,
                      "warnings": [str(warning) for warning in result.warnings]}

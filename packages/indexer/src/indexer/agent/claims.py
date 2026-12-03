@@ -103,7 +103,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         base.requirement_ids = list(deciding)
     statements = [statement for evidence_id, ref in zip(evidence_ids, refs, strict=True)
                   for statement in evidence_statements(ref, content(evidence_id))]
-    binding = bind(unit.text, statements)
+    binding = bind(unit.statement, statements)  # a table row is read with its column labels
     if binding.support == ClaimSupport.UNSUPPORTED:
         base.reason = binding.reason
         return base
@@ -124,7 +124,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         # What the value is, not what the claim means: no entailment judgment makes it a confirmed value.
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value is not confirmed"
         return base
-    if binding.support is None and restates(unit.text, refs):
+    if binding.support is None and restates(unit.statement, refs):
         base.support = ClaimSupport.SUPPORTED
         return base
     base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True

@@ -162,7 +162,7 @@ def verify_text(text: str, mapping: dict[int, EvidenceId], ledger: Ledger, valid
 def claim_key(item: Verified) -> tuple[str, tuple[str, ...]]:
     """A claim's normalized expression (citation markers, case, width and spacing aside) and its cited evidence:
     the same key is the same entailment question."""
-    text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", strip_citations(item.unit.text)).casefold()).strip()
+    text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", strip_citations(item.unit.statement)).casefold()).strip()
     return text, tuple(sorted(item.evidence_ids))
 
 
@@ -192,7 +192,7 @@ def entailment_input(ledger: Ledger, claims: list[Verified], content: Content) -
                 view = fit({**view, "result": result}, size(view) + RESULT_BYTES) or view
             evidence.append(view)
         requirements = [ledger.requirements[requirement_id] for requirement_id in item.requirement_ids]
-        items.append({"id": index, "claim": strip_citations(item.unit.text),
+        items.append({"id": index, "claim": strip_citations(item.unit.statement),
                       "evidence": [numbers[evidence_id] for evidence_id in item.evidence_ids],
                       "requirements": [{"statement": requirement.statement, "conditions": [
                           condition.value for condition in ledger.goals[requirement.goal_id].conditions

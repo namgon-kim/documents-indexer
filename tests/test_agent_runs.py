@@ -181,6 +181,35 @@ def test_an_analysis_ambiguity_the_documents_do_not_bear_out_does_not_stop_the_a
     assert any("520" in claim["text"] for claim in answer["claims"])
 
 
+def test_refused_proposals_are_given_back_for_correction(world, caplog):
+    """A proposal whose input fails the tool contract is logged with the reason and given back to the next assist
+    call, which may correct it (an input wrapped in its tool name is unwrapped, not refused)."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    seen = []
+
+    def proposals(user):
+        open_query = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
+        if not open_query:
+            return []
+        seen.append(user.get("rejected_proposals"))
+        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
+        plan = {"target": table["element_ref"], "operation": "sum", "column": {"column_name": "금액(원)"}}
+        if len(seen) == 1:
+            plan = {"query": {key: value for key, value in plan.items() if key != "operation"}}  # wrapped, no op
+        return [{"check_id": open_query[0]["check_id"], "tool": "query", "input": plan}]
+
+    world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports"
+    world.llm.proposals = proposals
+    with caplog.at_level(logging.INFO, logger="indexer.agent"):
+        run = ask(world, "예산 금액 합계는?")
+    assert seen[0] is None and "operation: Field required" in seen[1][0]["reason"]
+    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "assist proposal dropped" in logged and "query for" in logged and "-> ok" in logged
+
+
 def test_access_lost_during_the_run_removes_its_evidence_and_rejudges(world):
     keep = publish(world, BUDGET)
     lost = publish(world, BUDGET, "두 번째 사본입니다.", name="b.docx", allow_duplicate=True)

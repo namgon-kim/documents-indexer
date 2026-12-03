@@ -101,7 +101,8 @@ def parse_input(tool: ToolName | str, data: dict[str, Any]) -> Any:
     try:
         return _INPUTS[tool].model_validate(data)
     except ValidationError as error:
-        raise fail("TOOL_INPUT_INVALID", f"the {tool.value} input does not satisfy its contract") from error
+        raise fail("TOOL_INPUT_INVALID", f"the {tool.value} input does not satisfy its contract: "
+                   + query_tool.validation_reasons(error)) from error
 
 
 def default_method(tool: ToolName, data: Any) -> CheckType:

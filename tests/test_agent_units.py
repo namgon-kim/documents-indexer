@@ -87,7 +87,8 @@ def test_answer_text_splits_into_claims_whose_spans_cover_every_fact():
     units = split_units(text)
     assert [unit.text for unit in units] == ["가 사업 예산은 1,000원이다.[1]", "나 사업은 2024년에 시작했다.[2]",
                                              "- 목록 항목[1]", "|구분|값|", "|---|---|", "|가|1,000|[1]"]
-    assert [unit.formatting for unit in units] == [False, False, False, False, True, False]
+    assert [unit.formatting for unit in units] == [False, False, False, True, True, False]  # header = labels
+    assert units[-1].statement == "구분: 가, 값: 1,000 [1]"  # the row is read with them
     for unit in units:
         assert text[unit.start:unit.end] == unit.text
 
@@ -314,6 +315,15 @@ def test_physical_pdf_page_references_are_ported():
     assert physical_pdf_pages("PDF 3쪽과 5쪽 내용") == [3, 5]
     assert physical_pdf_pages("PDF 문서의 page 7") == [7]
     assert physical_pdf_pages("인쇄된 PDF 3쪽") == []
+
+
+def test_a_table_row_is_a_statement_with_its_column_labels():
+    from indexer.agent.citation_text import split_units
+
+    units = split_units("합계는 3명이다. [1]\n\n| 분위 | 인원 |\n|---|---:|\n| 0 | 2명 [1] |\n| 1 | 1명 [1] |\n\n끝.")
+    assert [unit.formatting for unit in units] == [False, True, True, False, False, False]
+    assert [unit.statement for unit in units if unit.header] == ["분위: 0, 인원: 2명 [1]", "분위: 1, 인원: 1명 [1]"]
+    assert units[-1].statement == "끝."  # a line after the table is no longer a row of it
 
 
 # --- re-exposure (9.5) -----------------------------------------------------------------------------------------

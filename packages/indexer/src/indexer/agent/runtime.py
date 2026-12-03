@@ -24,6 +24,7 @@ import json
 import logging
 import re
 import unicodedata
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -152,6 +153,9 @@ class Pending:
     assist_candidates: dict = field(default_factory=dict)
 
 
+MAX_INPUT_CORRECTIONS = 2  # assist rounds that may correct refused proposals (`_assist_need`)
+
+
 class RunExecution:
     def __init__(self, deps: AgentDeps, run: Run, fencing_token: int):
         self.deps, self.run, self.token = deps, run, fencing_token
@@ -166,6 +170,8 @@ class RunExecution:
         self.status = run.status
         self.stop_reason: StopReason | None = None
         self.answer: Answer | None = None
+        self._assist_rejected: list[dict[str, str]] = []  # proposals the last assist call refused (in memory)
+        self._corrections = 0
         self.pending = Pending()
         self.settled = False
         self.no_progress = 0
@@ -826,8 +832,12 @@ class RunExecution:
                               | set(self.pending.assist_requirements if reason in ("new_search_terms",
                                                                                    "no_applicable_rule") else ()),
                               key=lambda item: int(item[1:]))
+        # Proposals the last assist call had refused are given back for correction (`assist.build`): each round
+        # with refusals is a new attempt, up to `MAX_INPUT_CORRECTIONS`, inside the run's model-call limits.
+        correction = self._corrections if self._assist_rejected and self._corrections <= MAX_INPUT_CORRECTIONS else 0
         mark = canonical_hash({"reason": reason, "candidates": sorted(candidates), "checks": open_checks,
-                               "requirements": requirements, "excluded": sorted(self.excluded)})
+                               "requirements": requirements, "excluded": sorted(self.excluded),
+                               "correction": correction})
         tried = [action for action in self.ledger.actions.values() if action.fingerprint == mark]
         if any(action.status == "succeeded" for action in tried) or len(tried) > \
                 self.run.limits.max_retries_per_action:
@@ -858,7 +868,7 @@ class RunExecution:
             return self._stop(StopReason.LIMIT_EXHAUSTED)
         plan = assist_module.build(self.ledger, reason, self.request.question, requirements, candidates, open_checks,
                                    self.valid, self.budget.remaining_limits(), self.deps.settings.view_budget_bytes,
-                                   self._content_of)
+                                   self._content_of, rejected=self._assist_rejected)
         action_id = self.ledger.new_action_id()
         self.ledger.put_action(Action(
             action_id=action_id, check_ids=check_ids, tool="internal", internal_kind="model_judgment",
@@ -886,6 +896,13 @@ class RunExecution:
                 return self._stop(StopReason.LIMIT_EXHAUSTED)
             return "judge"  # 8.7: the code continues with what it can do
         response = assist_module.parse(reply.value, plan, self.ledger, self.valid)
+        self._assist_rejected = plan.rejected  # given back to the next assist call to correct
+        if plan.rejected:
+            self._corrections += 1
+        proposed = reply.value.get("proposed_actions") if isinstance(reply.value, dict) else None
+        LOG.info("run %s: assist %s (%s) -> %s judgments, %s of %s proposed actions accepted", self.run.run_id,
+                 action_id, reason, len(response.judgments) if response else 0,
+                 len(response.proposed_actions) if response else 0, len(proposed) if isinstance(proposed, list) else 0)
         if response is not None:
             self._apply_assist(response, plan)
         waiting = {item for values in self._candidates().values() for item in values}
@@ -1147,6 +1164,12 @@ class RunExecution:
 
     def _apply(self, action_id: str, executed: Executed) -> None:
         action = self.ledger.actions[action_id]
+        result = executed.result
+        error = getattr(result, "error", None)
+        # The operator's trace of each tool call: which tool for which checks, its outcome and, on failure, the
+        # contract error (code and system message; never the question or document content).
+        LOG.info("run %s: %s %s for %s -> %s%s", self.run.run_id, action_id, action.tool, ",".join(action.check_ids),
+                 result.outcome.value, f" ({error.code}: {error.message})" if error else "")
         for check_id in action.check_ids:
             if check_id in self.ledger.checks:
                 self._apply_to_check(check_id, executed, action.input)
@@ -1413,9 +1436,17 @@ class RunExecution:
                         self.model_usages.append(second.usage)
                         draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of)
                         self._judge_claims(draft)
+                kept = Counter(item.support.value for item in draft.verified)
+                LOG.info("run %s: answer draft of %s chars, %s statements by verification: %s", self.run.run_id,
+                         len(reply.value or ""), len(draft.verified), dict(kept))
                 body, claims, numbered = assembly.build_body(draft)
+            else:
+                LOG.warning("run %s: no answer model reply (limit reached or call failed)", self.run.run_id)
         clarifications = assembly.clarifications(self.ledger, self.valid, self._goal_evidence)
         status = decide(self.ledger, claims, incomplete=self.incomplete)
+        LOG.info("run %s: answer %s from %s evidence, %s claims (%s supported), %s clarifications", self.run.run_id,
+                 status.value, len(evidence_ids), len(claims),
+                 sum(1 for claim in claims if claim.support == ClaimSupport.SUPPORTED), len(clarifications))
         if not claims:
             body = assembly.status_body(status, clarifications)
         elif clarifications:
