@@ -147,3 +147,31 @@ def test_pool_reports_a_memory_budget_overrun(source):
         assert rows(pool.run(job(source, "select count(*) as n from t1"))) == [{"n": 150}]
     finally:
         pool.close()
+
+
+
+def test_errors_raised_while_running_never_carry_cell_text(source):
+    with pytest.raises(DatasetQueryError) as caught:
+        run_job(job(source, 'select regexp_matches(\'x\', "비고" || \'(\') as v from t1 order by 1'))
+    assert caught.value.code == SQL_INVALID and SECRET not in caught.value.message
+    assert "비밀값" not in caught.value.message
+
+
+def test_cte_names_are_scoped_and_cannot_name_internal_tables(source):
+    for sql in ["select * from (with _s0 as (select 1 as x) select x from _s0) q, _s0 order by 1",
+                "with x as (select * from x) select * from x order by 1",
+                "select * from (with x as (select 1 as a) select * from x) q, x order by 1"]:
+        with pytest.raises(DatasetQueryError) as caught:
+            run_job(job(source, sql))
+        assert caught.value.code == SQL_NOT_ALLOWED
+
+
+def test_the_parent_kills_a_process_past_its_memory_budget(source):
+    pool = QueryPool(size=1)
+    try:
+        big = 'select max(length(string_agg(a."비고", \',\'))) from t1 a, t1 b, t1 c order by 1'
+        with pytest.raises(DatasetQueryError) as caught:
+            pool.run(job(source, big, rss_limit_bytes=1, timeout_s=20))
+        assert caught.value.code == QUERY_LIMIT
+    finally:
+        pool.close()

@@ -212,7 +212,7 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 |---|---|
 | 데이터 적재 | 부모가 허용한 Parquet 파일만 자식이 pyarrow로 읽어 DuckDB 인메모리 테이블로 등록한다. SQL은 파일 경로를 볼 수 없다. |
 | 세션 잠금 | 등록 후 `enable_external_access=false`(허용 경로 없음), `autoinstall/autoload_known_extensions=false`, `threads=1`(결정성), `memory_limit`, `lock_configuration=true` |
-| 자원 | DuckDB `memory_limit`(기본 1GB) + 자식 안의 감시 스레드가 프로세스 최대 RSS(기본 3GB)를 넘으면 질의를 중단하고 그 프로세스를 은퇴시킨다(`RLIMIT_AS`는 DuckDB 할당기가 예약하는 주소 공간 때문에 쓰지 않는다). 자식 타이머가 기한에 `interrupt()`하고, 부모는 기한 + 3초에도 답이 없으면 자식을 죽인다. 결과는 Arrow 배치로 받으며 행(기본 100)·바이트(기본 4MB)·셀 길이(기본 10,000자) 상한 |
+| 자원 | DuckDB `memory_limit`(기본 1GB) + 자식 안의 감시 스레드가 프로세스 최대 RSS(기본 3GB)를 넘으면 질의를 중단하고 그 프로세스를 은퇴시키며, 함수 호출 하나 안에서 커지는 경우를 위해 부모도 0.2초마다 자식의 RSS를 읽어 넘으면 죽인다(`QUERY_LIMIT`)(`RLIMIT_AS`는 DuckDB 할당기가 예약하는 주소 공간 때문에 쓰지 않는다). 자식 타이머가 기한에 `interrupt()`하고, 부모는 기한 + 3초에도 답이 없으면 자식을 죽인다. 결과는 Arrow 배치로 받으며 행(기본 100)·바이트(기본 4MB)·셀 길이(기본 10,000자) 상한 |
 | 장애 | 자식 크래시·OOM은 `QUERY_LIMIT`, 시간 초과는 `QUERY_TIMEOUT`. API·작업자 프로세스는 영향 없음 |
 | 동시성 | 프로세스 풀 크기(기본 2, 설정) |
 
@@ -338,9 +338,10 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 값 범위 초과, 메모리, 구조 오류로 표 하나를 만들 수 없으면 `status=failed`, `failure={code, message}`. 요소는 §6.5의 대체 표현을 쓰고 문서 처리는 계속한다. 품질 경고에 `table_dataset_failed`를 남긴다.
 
 ### 10.4 정리
-정리 작업(`cleanup_datasets`, ingest-worker가 주기 실행, 기본 1시간):
-- 대상 세대: 임대가 만료됐고, 활성·준비 중 게시가 아니며, 보존 중인 스냅샷과 실행 기록의 인용이 참조하지 않는 세대(계약 4.6 보존 정책 유지).
-- 객체는 `documents/<doc>/datasets/<gen>/` 접두어를 나열해 지우고, 카탈로그 행을 지운다.
+정리 작업(`cleanup_datasets`, ingest-worker가 유휴 시 1시간마다):
+- 대상 세대: 봉인되지 않은(`preparing`) 채 버려진 추출 시도 — 문서에 더 새 세대가 발급됐고 생성 후 임대 시간의 2배가 지난 세대. 게시·스냅샷·인용이 참조할 수 없다. 카탈로그에 있는 세대와, 카탈로그에 행이 없어도 `documents/<doc>/datasets/<gen>/`에 파일이 남은 세대를 모두 찾는다.
+- 카탈로그 행을 지우고 그 세대 접두어의 객체를 모두 지운다.
+- 봉인된 이전 세대(활성 게시가 바뀐 뒤)는 계약 4.6 보존 규칙에 따라 남긴다. 스냅샷·인용 참조 판정이 생기면 정리 대상에 넣는다(후속).
 - 정리된 파일을 오래된 인용이 요구하면 `EVIDENCE_NOT_FOUND`.
 - 현재 질문 스냅샷이 만료되지 않는 문제(분석 결과 C)는 이 작업의 범위 밖이며, 그 결과 이전 세대가 더 오래 남는다(저장량 증가로 기록).
 
@@ -373,7 +374,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | `tools/query.py` | 재작성(입력 검증, 접근 판정, 풀 실행, 판별 항목, 재노출 재구성 `query_check_items`) |
 | `tools/calculate.py` | 피연산자 `{query_result, row, column}`(결과 행 번호, 결과 열 이름; 열을 생략하면 유일한 숫자 열). 확정 단위 열이면 그 기준 단위를 갖는다 |
 | `tools/read.py` | 데이터셋 표 view: 작은 표는 요소 셀, 큰 표는 cells 층에서 범위 제한 렌더링(최대 200행). scan의 값 조건: cells 층 DuckDB 검색 |
-| `tools/search.py`, `search/service.py` | 정확 일치: 문서 세대의 cells 층 파일들을 질의 프로세스 하나에서 `contains`로 검색(표마다 세션을 만들지 않음) |
+| `tools/search.py`, `search/service.py` | 정확 일치: 표마다 cells 층 `norm`에서 후보를 고르고(질의 프로세스 재사용) 기존 일치 규칙으로 확정. 후보가 상한(5,000)을 넘거나 질의가 실패하면 그 표는 확인하지 못한 범위(gap)로 남긴다 |
 | `tools/relations.py`, `apps/api/routes/documents.py` | `element_check_items`: 작은 표는 요소 셀, 큰 표는 머리글 셀 |
 | `tools/executor.py` | 재개 시 결과 재구성을 새 결과 모양으로 |
 | `agent/service.py` | 재노출: 질의 결과는 저장 출력의 `tables[]`로 판별 항목 재구성. 범위 없는 데이터셋 인용은 머리글·요약만 판별(전체 행 읽기 제거) |
@@ -517,3 +518,25 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | 9.4·9.5 | 결과 행 대조, SQL 조건 리터럴은 조건으로만 | |
 
 남은 일(이번 범위 밖): 01·02 계약 문서 본문 갱신(`docs/rag-implementation-plan` 브랜치), HWPX 캡션·중첩 표 분리, 레이아웃 파서 표의 `ColumnarGrid`(현재 HTML 격자 상한 내 처리), 활성 세대가 바뀐 뒤 이전 봉인 세대의 데이터셋 정리(스냅샷·인용 참조 판정 필요).
+
+## 20. 독립 검토(구현) 대응 (2026-12-04)
+
+| 지적 | 확인 | 대응 |
+|---|---|---|
+| 정규식 오류로 셀 값 누출 | 재현 | 실행 중 오류는 원문 대신 종류별 안내문만(`masking.runtime_message`) |
+| CTE 이름 범위 우회(`_s0_r`, `pg_settings`, 자기 참조) | 재현 | CTE 이름을 범위별로 보이게 하고 `_`로 시작하거나 뷰 이름과 같은 CTE 거부 |
+| 판별 범위(앞 20행) < 제공 범위(100행) | 코드 확인 | 결과 보기가 반환 행 전체를 담고 그대로 판별 |
+| 함수 하나로 메모리 상한 초과(`format` 패딩) | 재현(검토자) | `format`·`printf` 제외, 부모의 RSS 감시로 강제 종료 |
+| 같은 이름 결과 열의 값 밀림 | 재현 | 결과를 열 위치로 읽음 |
+| HAVING·JOIN·QUALIFY로 빈 결과 무경고 | 재현(검토자) | `empty_result_unverified` |
+| `t__cells`의 숫자·단위 불일치 | 재현(검토자) | `num`을 기준 단위로 노출 |
+| 정확 일치 후보 5,000개 절단·오류 | 코드 확인 | 절단·실패는 gap(검색), 미처리 범위(read scan) |
+| `_hidden` 제곱 비용 | 재현(검토자) | 한 번 계산 |
+| `lower(col)` 조건 재조회 오류 | 코드 확인 | 대소문자 무시 비교로 재조회 |
+| 서브쿼리 표의 계보 누락 | 코드 확인 | 다른 표는 표 전체로 근거에 추가 |
+| 정리 대상이 카탈로그 기준 | 코드 확인 | 객체 경로로도 찾음(§10.4) |
+| 게시 검증이 항상 참 | 코드 확인 | 카탈로그 행 수와 표 수를 대조 |
+| `table_dataset_failed` 경고 없음 | 코드 확인 | 품질 경고 추가 |
+| 깊은 식의 RecursionError | 코드 확인 | `SQL_NOT_ALLOWED` |
+| 격자 변환·병합 실패가 문서 실패 | 코드 확인 | 표를 만들 때 변환해 그 표의 실패로 |
+| 위쪽 합계 행은 검증 안 됨 | — | 안전 쪽(`uncertain_total`)이라 유지, 후속 |

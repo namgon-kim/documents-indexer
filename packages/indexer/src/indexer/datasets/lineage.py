@@ -52,6 +52,7 @@ class LineagePlan:
     level: str                 # row / group / table
     sql: str                   # the SQL to run (rewritten for row and group)
     main: str | None           # the view the rows come from
+    added: tuple[str, ...] = ()  # the result columns the rewrite appended
 
 
 def plan(sql: str, views: dict[str, str]) -> LineagePlan:
@@ -69,12 +70,12 @@ def plan(sql: str, views: dict[str, str]) -> LineagePlan:
     grouped = bool(node.get("group_expressions") or node.get("group_sets")) or _aggregates(node.get("select_list"))
     if grouped:
         node["select_list"] = list(node["select_list"]) + [template[1], template[2]]
-        level = "group"
+        level, added = "group", (ROWS, COUNT)
     else:
         node["select_list"] = list(node["select_list"]) + [template[0]]
-        level = "row"
+        level, added = "row", (ROW,)
     rewritten = _con().execute("SELECT json_deserialize_sql(?::VARCHAR)", [json.dumps(tree)]).fetchone()[0]
-    return LineagePlan(level, rewritten, main)
+    return LineagePlan(level, rewritten, main, added)
 
 
 def _star_columns(item: dict) -> bool:

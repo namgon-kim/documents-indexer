@@ -22,7 +22,14 @@ def abandoned(runtime: IngestionRuntime, now: datetime) -> list[tuple[str, int]]
         return []
     found = []
     margin = runtime.settings.lease_ttl * 2
-    for document_id, generation in stores.table_datasets.generations():
+    known = set(stores.table_datasets.generations())
+    for document_id in {document_id for document_id, _ in known}:
+        # generations that left files but no catalog row (a crash between upload and registration)
+        for key in stores.objects.list_keys(f"documents/{document_id}/datasets"):
+            part = key.split("/")[3] if key.count("/") >= 4 else ""
+            if part.isdigit():
+                known.add((document_id, int(part)))
+    for document_id, generation in sorted(known):
         record = stores.models.get_generation(document_id, generation)
         state = stores.models.generation_state(document_id)
         if record is None or record.status != "preparing" or state is None:

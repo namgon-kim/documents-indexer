@@ -433,7 +433,7 @@ class ToolExecutor:
             return {}
         try:
             cells = self.datasets.candidates(ref, element, dataset, terms, limit=500)
-        except Exception:  # noqa: BLE001 - value linking is a help; the query still runs without it
+        except Exception:  # noqa: BLE001 - value linking is a help (too many candidates, a failed query)
             return {}
         by_col = {col: column.name for column in dataset.columns for col in column.src_cols}
         headers = {(cell["row"], cell["col"]) for cell in element.extension.data.get("cells") or ()

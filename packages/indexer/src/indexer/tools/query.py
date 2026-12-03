@@ -160,8 +160,9 @@ def view(result: TableQueryResult) -> dict:
                      **({"unit": column.unit} if column.unit else {}),
                      **({"unit_state": column.unit_state} if column.unit_state else {})}
                     for column in result.columns],
+        # every returned row (at most 100): what the answer model and calculations can use is what is checked
         "rows": [[amount_text(value, column) for column, value in zip(result.columns, row, strict=False)]
-                 for row in result.rows[:VIEW_ROWS]],
+                 for row in result.rows],
         "row_count": result.row_count, "truncated": result.truncated, "lineage": result.lineage.level,
         "warnings": list(result.warnings), "conditions": condition_literals(result.sql)}
     if result.unmatched_values:
@@ -183,7 +184,7 @@ def query_item(targets: Sequence[QueryTarget], scope: RunScope, tool_call_id: st
             excerpt=_headers_text(target.element)[:EXCERPT_CHARS], values=[],
             provenance=target.element.provenance, quality_status=target.element.quality_status))
     first = targets[0].element
-    values = [value for row in result.rows[:VIEW_ROWS] for value in row if value.value is not None][:50]
+    values = [value for row in result.rows for value in row if value.value is not None][:50]
     evidence = derived_evidence(
         "query_result", run_id=scope.run_id, tool_call_id=tool_call_id, snapshot_id=scope.snapshot_id,
         inputs=inputs, excerpt=summary(result), values=values, provenance=first.provenance,

@@ -2,6 +2,7 @@
 writes are no-ops, other content conflicts, a table that cannot be built is recorded failed, and the
 publication of a generation needs every table's dataset."""
 from decimal import Decimal
+from functools import partial
 from pathlib import Path
 
 import duckdb
@@ -123,9 +124,10 @@ def test_continuation_chains_merge_into_their_first_table():
 
     build = SimpleNamespace(relations=[link("b", "a"), link("c", "b")])
     assert _continuation_chains(build) == [["a", "b", "c"]]
-    part = grid_from_html("<table><tr><th>학과</th></tr><tr><td>토목</td></tr></table>", origin="parser")
+    part = partial(grid_from_html, "<table><tr><th>학과</th></tr><tr><td>토목</td></tr></table>", origin="parser")
     sources = _merge_continuations(build, {"a": part, "b": part, "c": part, "d": part})
-    assert set(sources) == {"a", "d"} and sources["a"].rows == 4 and len(sources["a"].fragments) == 3
+    merged = sources["a"]()
+    assert set(sources) == {"a", "d"} and merged.rows == 4 and len(merged.fragments) == 3
 
 
 def test_datasets_of_abandoned_generations_are_cleaned(builder, tmp_path):
@@ -139,14 +141,17 @@ def test_datasets_of_abandoned_generations_are_cleaned(builder, tmp_path):
     now = datetime(2026, 12, 4, tzinfo=UTC)
     old, newer = builder.build("doc1", 1, "el1", LOCATION, grid_from_html(HTML, origin="parser"), 1), None
     builder.objects.put("documents/doc1/datasets/1/ds_orphan/cells.parquet", BytesIO(b"x"))  # uploaded, never cataloged
+    builder.objects.put("documents/doc1/datasets/3/ds_lost/cells.parquet", BytesIO(b"x"))  # a crash before any row
     newer = builder.build("doc1", 2, "el1", LOCATION, grid_from_html(HTML, origin="parser"), 1)
     records = {1: SimpleNamespace(status="preparing", created_at=now - timedelta(hours=2)),
-               2: SimpleNamespace(status="sealed", created_at=now)}
+               2: SimpleNamespace(status="sealed", created_at=now),
+               3: SimpleNamespace(status="preparing", created_at=now - timedelta(hours=2))}
     models = SimpleNamespace(get_generation=lambda document_id, generation: records[generation],
-                             generation_state=lambda document_id: SimpleNamespace(latest_generation=2))
+                             generation_state=lambda document_id: SimpleNamespace(latest_generation=4))
     runtime = SimpleNamespace(stores=SimpleNamespace(table_datasets=store, models=models, objects=builder.objects),
                               settings=SimpleNamespace(lease_ttl=timedelta(minutes=10)), clock=lambda: now)
-    assert cleanup_datasets(runtime) == 1
+    assert cleanup_datasets(runtime) == 2
     assert store.list_generation("doc1", 1) == [] and builder.objects.list_keys("documents/doc1/datasets/1") == []
+    assert builder.objects.list_keys("documents/doc1/datasets/3") == []
     assert store.get(newer.dataset.dataset_id).status == "ready" and old.dataset.dataset_id != newer.dataset.dataset_id
     assert cleanup_datasets(runtime) == 0  # nothing left; a sealed generation is kept

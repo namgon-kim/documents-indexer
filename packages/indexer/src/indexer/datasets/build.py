@@ -94,13 +94,17 @@ class DatasetBuilder:
         self.objects, self.store, self.checkpoint = objects, store, checkpoint
 
     def build(self, document_id: DocumentId, generation: Generation, element_id: ElementId,
-              location: SourceLocation, source: TableGrid | StreamSource, fencing_token: int) -> BuiltTable:
+              location: SourceLocation, source: TableGrid | StreamSource | Callable[[], TableGrid],
+              fencing_token: int) -> BuiltTable:
+        """`source`: the grid, a streamed sheet, or a function that makes the grid (its failure is this table's)."""
         dataset_id = dataset_id_for(document_id, generation, element_id)
         base = {"dataset_id": dataset_id, "document_id": document_id, "generation": generation,
                 "element_id": element_id, "rules_version": RULES_VERSION, "source_location": location}
         workdir = Path(tempfile.mkdtemp(prefix="dataset-"))
         try:
             try:
+                if not isinstance(source, (TableGrid, StreamSource)):
+                    source = source()
                 if isinstance(source, StreamSource):
                     built = self._stream(base, source, workdir)
                 else:
@@ -139,7 +143,7 @@ class DatasetBuilder:
             header_source=structure.header_source, caption=structure.caption,
             row_count=len(layers.records), column_count=len(layers.content_columns),
             content_hash=_content_hash(files), grid_rows=grid.rows, grid_cols=grid.cols,
-            hidden_rows=sorted(row for row in structure.data_rows if _hidden(grid, row)),
+            hidden_rows=sorted(set(structure.data_rows) & _hidden_rows(grid)),
             uncertain_total_rows=[row for row, kind in enumerate(structure.row_kinds) if kind == "uncertain_total"],
             formula_cells=sum(1 for cell in grid.cells if cell.formula_state == "cached"),
             files=[_file_info(layer, file) for layer, file in files.items()],
@@ -228,8 +232,8 @@ def _content_hash(files: Mapping[str, LayerFile]) -> str:
     return canonical_hash({"rules": RULES_VERSION, **{layer: file.content_hash for layer, file in files.items()}})
 
 
-def _hidden(grid: TableGrid, row: int) -> bool:
-    return row in grid.signals.hidden_rows or any(cell.hidden and cell.row == row for cell in grid.cells)
+def _hidden_rows(grid: TableGrid) -> set[int]:
+    return set(grid.signals.hidden_rows) | {cell.row for cell in grid.cells if cell.hidden}
 
 
 def _column_infos(specs: Sequence[ColumnSpec]) -> list[DatasetColumnInfo]:

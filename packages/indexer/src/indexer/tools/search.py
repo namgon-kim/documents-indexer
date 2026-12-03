@@ -136,7 +136,11 @@ def _dataset_item(datasets: DatasetAccess, element: Element, values: list[str]) 
     dataset = datasets.dataset(element)
     if dataset is None:
         return None
-    cells = header_cells(element) | datasets.candidates(element_ref(element), element, dataset, values)
+    try:
+        found = datasets.candidates(element_ref(element), element, dataset, values)
+    except Exception:  # noqa: BLE001 - the search left this table unconfirmed; only the header is provided
+        found = {}
+    cells = header_cells(element) | found
     return cells_item(element, dataset.source_location, cells)
 
 

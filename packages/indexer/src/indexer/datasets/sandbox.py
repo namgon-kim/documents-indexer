@@ -26,7 +26,7 @@ from indexer.datasets.errors import (
     SQL_NOT_ALLOWED,
     DatasetQueryError,
 )
-from indexer.datasets.masking import mask_message
+from indexer.datasets.masking import mask_message, runtime_message
 from indexer.datasets.sql_check import check_sql, require_order
 
 
@@ -152,7 +152,7 @@ def run_job(job: QueryJob) -> QueryOutput:
                     duckdb.NotImplementedException) as error:
                 raise DatasetQueryError(SQL_INVALID, mask_message(str(error), names=names, runtime=False)) from None
             except duckdb.Error as error:
-                raise DatasetQueryError(SQL_INVALID, mask_message(str(error), names=names, runtime=True)) from None
+                raise DatasetQueryError(SQL_INVALID, runtime_message(error)) from None
     finally:
         con.close()
     elapsed = int((time.monotonic() - started) * 1000)

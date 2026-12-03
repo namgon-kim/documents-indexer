@@ -85,10 +85,10 @@ def check_sql(sql: str, relations: Collection[str]) -> CheckedSql:
         raise DatasetQueryError(SQL_NOT_ALLOWED, "SELECT 문 하나만 실행할 수 있습니다.")
     root = tree["statements"][0]["node"]
     walker = _Walker({name.lower() for name in relations})
-    walker.visit(root)
-    for name in walker.base_tables:
-        if name not in walker.allowed and name not in walker.ctes:
-            raise DatasetQueryError(SQL_NOT_ALLOWED, f"알 수 없는 표입니다: {name}")
+    try:
+        walker.visit(root)
+    except RecursionError:
+        raise DatasetQueryError(SQL_NOT_ALLOWED, "식이 너무 깊습니다. 질의를 나눠 쓰세요.") from None
     normalized = json.dumps(_strip_locations(root), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return CheckedSql(sql=sql, normalized=normalized, tables=frozenset(walker.base_tables - walker.ctes),
                       functions=frozenset(walker.functions), ordered=_ordered(root),
@@ -105,6 +105,7 @@ class _Walker:
         self.base_tables: set[str] = set()
         self.ctes: set[str] = set()
         self.functions: set[str] = set()
+        self._scopes: list[set[str]] = []  # CTE names visible where the walk is (innermost last)
 
     def visit(self, node: Any) -> None:
         if isinstance(node, list):
@@ -121,16 +122,25 @@ class _Walker:
             self._expression(node)
         elif isinstance(node.get("type"), str):
             self._typed(node)
-        for key, value in node.items():
-            if key == "cte_map":
-                self._ctes(value)
-            else:
-                self.visit(value)
+        entries = (node.get("cte_map") or {}).get("map") or () if isinstance(node.get("cte_map"), dict) else ()
+        scope: set[str] = set()
+        self._scopes.append(scope)
+        try:
+            for entry in entries:  # a CTE sees the CTEs defined before it, never itself
+                name = str(entry["key"]).lower()
+                if name.startswith("_") or name in self.allowed:
+                    raise DatasetQueryError(SQL_NOT_ALLOWED, f"CTE 이름으로 쓸 수 없습니다: {name}")
+                self.visit(entry["value"])
+                scope.add(name)
+                self.ctes.add(name)
+            for key, value in node.items():
+                if key != "cte_map":
+                    self.visit(value)
+        finally:
+            self._scopes.pop()
 
-    def _ctes(self, cte_map: dict) -> None:
-        for entry in (cte_map or {}).get("map") or ():
-            self.ctes.add(str(entry["key"]).lower())
-            self.visit(entry["value"])
+    def _visible(self, name: str) -> bool:
+        return name in self.allowed or any(name in scope for scope in self._scopes)
 
     def _expression(self, node: dict) -> None:
         kind = node["class"]
@@ -155,7 +165,10 @@ class _Walker:
             path = (node.get("qualified_name") or {}).get("path") or [node.get("table_name")]
             if node.get("schema_name") or node.get("catalog_name") or len(path) != 1:
                 raise DatasetQueryError(SQL_NOT_ALLOWED, "스키마로 한정한 표는 허용되지 않습니다.")
-            self.base_tables.add(str(node.get("table_name", "")).lower())
+            name = str(node.get("table_name", "")).lower()
+            if not self._visible(name):
+                raise DatasetQueryError(SQL_NOT_ALLOWED, f"알 수 없는 표입니다: {name}")
+            self.base_tables.add(name)
         elif kind == "TABLE_FUNCTION":
             function = node.get("function") or {}
             if str(function.get("function_name", "")).lower() not in TABLE_FUNCTIONS:

@@ -116,8 +116,9 @@ class QueryService:
         tree = json.loads(checked.normalized)
         where = tree.get("where_clause")
         source = tree.get("from_table") or {}
+        other = tree.get("having") is not None or tree.get("qualify") is not None or source.get("type") == "JOIN"
         if where is None:
-            return [], True
+            return [], not other  # an empty result of HAVING, QUALIFY or a join condition cannot be checked here
         if source.get("type") != "BASE_TABLE":
             return [], False
         view = str(source.get("table_name", "")).lower()
@@ -125,15 +126,18 @@ class QueryService:
         if table is None:
             return [], False
         literals, complete = _literals(where)
+        complete = complete and not other
         unmatched = []
-        for column, value, pattern in literals:
+        for column, value, mode in literals:
             if column not in {name.lower() for name in table.columns}:
                 complete = False
                 continue
             name = next(name for name in table.columns if name.lower() == column)
-            operator = "ILIKE" if pattern else "="
-            found = self._probe(sources, tables, f"SELECT count(*) FROM {view} WHERE {quote(name)} {operator} "
-                                                 f"{_literal(value)}")
+            pattern = mode == "like"
+            condition = {"like": f"{quote(name)} ILIKE {_literal(value)}",
+                         "folded": f"lower(CAST({quote(name)} AS VARCHAR)) = lower({_literal(value)})",
+                         "equal": f"{quote(name)} = {_literal(value)}"}[mode]
+            found = self._probe(sources, tables, f"SELECT count(*) FROM {view} WHERE {condition}")
             if found and found[0][0]:
                 continue
             core = value.strip("%_") if pattern else value
@@ -151,12 +155,16 @@ class QueryService:
     def _result(self, targets, tables, checked: CheckedSql, plan, output: QueryOutput, frame: pa.Table,
                 interpretation: str, empty_check) -> TableQueryResult:
         names = frame.column_names
-        user = [index for index, name in enumerate(names) if name not in lineage_module.INTERNAL]
+        internal = len(names) - (len(plan.added) if plan.level != "table" else 0)
+        user = list(range(internal))
         tree = json.loads(checked.normalized)
         columns = [self._column(frame.schema.field(index), index, tree, tables) for index in user]
-        records = frame.to_pylist()
-        rows = [[_typed(record_values(record, names)[index], frame.schema.field(index).type) for index in user]
-                for record in records]
+        # by position: a result may name two columns alike (`SELECT a, a`)
+        values = [frame.column(index).to_pylist() for index in range(len(names))]
+        records = [{name: values[index][row] for index, name in enumerate(names) if index >= internal}
+                   for row in range(frame.num_rows)]
+        rows = [[_typed(values[index][row], frame.schema.field(index).type) for index in user]
+                for row in range(frame.num_rows)]
         by_alias = {target.alias: target for target in targets}
         main = next((table.alias for table in tables if plan.main in table.names), None)
         lineage = self._lineage(plan, records, main)
@@ -283,10 +291,6 @@ def _no_input_rows(plan, frame: pa.Table) -> bool:
     return all(not count for count in frame.column(lineage_module.COUNT).to_pylist())
 
 
-def record_values(record: dict, names: list[str]) -> list:
-    return [record[name] for name in names] if len(set(names)) == len(names) else list(record.values())
-
-
 def by_view_alias(tables: Sequence[TableViews], view: str) -> str | None:
     return next((table.alias for table in tables if view in table.names), None)
 
@@ -317,6 +321,8 @@ def _ranges(by_alias, read, lineage: Lineage) -> tuple[list[ElementRef], list[El
     checked = [by_alias[alias].ref for alias in read]
     if lineage.level == "table" or not lineage.rows:
         return checked, checked
+    lineage_aliases = {item.alias for result_row in lineage.rows for item in result_row}
+    others = [by_alias[alias].ref for alias in read if alias not in lineage_aliases]  # read in a subquery
     found: dict[str, list[RowRange]] = {}
     for result_row in lineage.rows:
         for item in result_row:
@@ -328,7 +334,7 @@ def _ranges(by_alias, read, lineage: Lineage) -> tuple[list[ElementRef], list[El
         for item in merged[:MAX_RANGES]:
             sources.append(by_alias[alias].ref.model_copy(update={"range": ElementRange(kind="row_range",
                                                                                        row_range=item)}))
-    return sources or checked, checked
+    return (sources + others) or checked, checked
 
 
 def _arrow_kind(kind: pa.DataType) -> tuple[ValueType, str, bool]:
@@ -450,7 +456,8 @@ def _mixed(tree: Any, columns: dict[str, ViewColumn]) -> bool:
 
 
 def _literals(where: dict) -> tuple[list[tuple[str, str, bool]], bool]:
-    """(column, text literal, is a LIKE pattern) of the conditions that compare a column with a text value, and
+    """(column, text literal, mode: equal / folded / like) of the conditions that compare a column with a text
+    value, and
     whether every condition is of that kind (AND/OR of them)."""
     found: list[tuple[str, str, bool]] = []
     complete = True
@@ -465,14 +472,20 @@ def _literals(where: dict) -> tuple[list[tuple[str, str, bool]], bool]:
                 return str(value.get("value"))
         return None
 
+    folded: set[int] = set()
+
     def column(node) -> str | None:
         if isinstance(node, dict) and node.get("class") == "FUNCTION" and \
                 str(node.get("function_name", "")).lower() in {"lower", "upper", "trim", "lcase", "ucase"} and \
                 len(_args(node)) == 1:
+            folded.add(id(node))
             node = _args(node)[0]
         if isinstance(node, dict) and node.get("class") == "COLUMN_REF":
             return str(node["column_names"][-1]).lower()
         return None
+
+    def mode(*nodes) -> str:
+        return "folded" if any(id(node) in folded for node in nodes) else "equal"
 
     def walk(node) -> None:
         nonlocal complete
@@ -485,21 +498,21 @@ def _literals(where: dict) -> tuple[list[tuple[str, str, bool]], bool]:
             left, right = node.get("left"), node.get("right")
             name, value = column(left) or column(right), text(right) or text(left)
             if name and value is not None:
-                found.append((name, value, False))
+                found.append((name, value, mode(left, right)))
                 return
         if kind == "OPERATOR" and node.get("type") == "COMPARE_IN":
             children = node.get("children") or []
             name = column(children[0]) if children else None
             values = [text(child) for child in children[1:]]
             if name and values and all(value is not None for value in values):
-                found.extend((name, value, False) for value in values)
+                found.extend((name, value, mode(children[0])) for value in values)
                 return
         if kind == "FUNCTION" and str(node.get("function_name", "")).lower() in {"~~", "~~*", "contains"}:
             children = _args(node)
             if len(children) == 2 and column(children[0]) and text(children[1]) is not None:
                 value = text(children[1])
                 pattern = node["function_name"] != "contains"
-                found.append((column(children[0]), value if pattern else f"%{value}%", True))
+                found.append((column(children[0]), value if pattern else f"%{value}%", "like"))
                 return
         complete = False
 

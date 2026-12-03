@@ -5,7 +5,8 @@ Left out on purpose: anything that reads session or environment state (`current_
 `list_aggregate`, `aggregate`, `apply`), is not deterministic (`random`, `uuid`, `now`, `today`, `age` of one
 argument), raises or sleeps on purpose (`error`, `assert_true`, `sleep_ms`, `pg_sleep`), writes logs
 (`write_log`), or can allocate without bound from a small input (`repeat`, `range`, `generate_series`, `lpad`,
-`rpad`, `list_resize`, `array_resize`, `factorial`, `bar`). Every name here must exist in the pinned version
+`rpad`, `format`, `printf`, `list_resize`, `array_resize`, `factorial`, `bar`; the query process's memory
+watch still bounds whatever else can grow). Every name here must exist in the pinned version
 (`tests/test_dataset_sql_check.py`).
 """
 
@@ -32,7 +33,7 @@ TEXT = frozenset({
     "replace", "reverse", "split_part", "string_split", "str_split", "string_split_regex", "str_split_regex",
     "string_to_array", "regexp_extract", "regexp_extract_all", "regexp_full_match", "regexp_matches",
     "regexp_replace", "regexp_split_to_array", "regexp_escape", "substr", "substring", "strip_accents",
-    "nfc_normalize", "translate", "format", "printf", "like_escape", "ilike_escape", "not_like_escape",
+    "nfc_normalize", "translate", "like_escape", "ilike_escape", "not_like_escape",
     "not_ilike_escape", "levenshtein", "damerau_levenshtein", "editdist3", "hamming", "jaccard",
     "jaro_similarity", "jaro_winkler_similarity", "mismatches", "length_grapheme", "left_grapheme",
     "right_grapheme", "substring_grapheme", "unicode", "ord", "array_to_string",

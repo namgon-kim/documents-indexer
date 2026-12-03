@@ -26,6 +26,7 @@ import json
 import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
+from functools import partial
 from io import BytesIO
 from typing import Any
 
@@ -60,7 +61,7 @@ from indexer.ingestion.workers.inspect import specs_of
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
-from indexer.tables.grid import TableGrid, merge_grids
+from indexer.tables.grid import merge_grids
 from indexer.tables.sources import a1, grid_from_element, grid_from_xlsx_region
 
 LOG = logging.getLogger("indexer.ingestion.extract")
@@ -71,6 +72,7 @@ _WHOLE_PAGE = [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 1.0, "y": 1.0},
 
 
 _RAW_PROGRESS = "layout_raw_key"
+TABLE_DATASET_FAILED = "table_dataset_failed"  # quality warning: a table's dataset could not be built
 
 
 def _attempt_raw_key(ctx: JobContext) -> str:
@@ -196,11 +198,12 @@ def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput
         region = regions.get((location.sheet_name, location.a1_range)) if location is not None else None
         if region is not None and isinstance(region.get("stream"), Mapping):
             sources[element.element_id] = _stream_source(ctx, record, region)
-        elif region is not None:
-            sources[element.element_id] = grid_from_xlsx_region(region, header_confirmed=region_confirmed(region))
+        elif region is not None:  # made when the table is built, so a failure is that table's alone
+            sources[element.element_id] = partial(grid_from_xlsx_region, region,
+                                                  header_confirmed=region_confirmed(region))
         else:
-            sources[element.element_id] = grid_from_element(
-                extension, origin=origin, route="native" if origin == "source" else "layout",
+            sources[element.element_id] = partial(
+                grid_from_element, extension, origin=origin, route="native" if origin == "source" else "layout",
                 provider=output.provider, page=location.page_number if location else None)
     return _merge_continuations(build, sources)
 
@@ -225,11 +228,15 @@ def _merge_continuations(build, sources: dict) -> dict:
     """A table split across pages becomes one dataset on its first part (design table-datasets §4); the other
     parts keep their grid elements."""
     for chain in _continuation_chains(build):
-        if not all(isinstance(sources.get(element_id), TableGrid) for element_id in chain):
+        if not all(isinstance(sources.get(element_id), partial) for element_id in chain):
             continue
-        parts = [(sources[element_id], (sources[element_id].cells[0].source.get("page")
-                                         if sources[element_id].cells else None)) for element_id in chain]
-        sources[chain[0]] = merge_grids(parts)
+        parts = [sources[element_id] for element_id in chain]
+
+        def merged(parts=parts):
+            grids = [part() for part in parts]
+            return merge_grids([(grid, grid.cells[0].source.get("page") if grid.cells else None) for grid in grids])
+
+        sources[chain[0]] = merged
         for element_id in chain[1:]:
             sources.pop(element_id)
     return sources
@@ -285,6 +292,8 @@ def _build_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutpu
                  dataset.structure_state)
         ctx.checkpoint()
     ready = sum(1 for item in built.values() if item.dataset.status == "ready")
+    if ready < len(built):
+        LOG.warning("document %s: %s of %s table datasets failed", ctx.document_id, len(built) - ready, len(built))
     store.record_generation(DatasetGeneration(document_id=ctx.document_id, generation=generation,
                                               table_count=len(built), ready_count=ready,
                                               failed_count=len(built) - ready), fencing_token)
@@ -326,6 +335,8 @@ def run(ctx: JobContext) -> None:
     models.generation_leases.release((ctx.document_id, generation), lease.fencing_token)
     report = evaluate(build, ctx.runtime.settings.quality)
     warnings = ([PARSER_UNAVAILABLE_WARNING] if no_parser else []) + list(report.warnings)
+    if any(item.dataset.status == "failed" for item in datasets.values()):
+        warnings.append(TABLE_DATASET_FAILED)  # those tables keep their grid; structured queries are unavailable
     result = {"generation": generation, "element_count": len(build.elements),
               "quality_warnings": warnings, "missing_unit_ratio": report.missing_unit_ratio,
               "failed_region_ratio": report.failed_region_ratio, "source_text_recall": report.source_text_recall}

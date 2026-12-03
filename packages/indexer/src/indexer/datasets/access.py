@@ -5,7 +5,8 @@
 - `cells(element, ...)`: source cells of a range — from the element when it keeps every cell (a small table),
   otherwise from the cells layer, at most `limit`.
 - `candidates(element, values)`: cells whose normalized text contains one of the values (`search_key`): a superset
-  of what an exact match finds there; the caller confirms each with its own matching rule.
+  of what an exact match finds there; the caller confirms each with its own matching rule. More than `limit`
+  candidates is `CandidatesCut`: the caller cannot conclude about that table (an unconfirmed range).
 
 Internal SQL is built from fixed text and quoted literals and goes through the same validation as model SQL.
 """
@@ -26,6 +27,10 @@ from indexer.tables.layers import search_key
 
 Cells = dict[tuple[int, int], str]
 MAX_CELLS = 5000
+
+
+class CandidatesCut(Exception):
+    """More candidate cells than the limit: the matches of the table cannot all be confirmed."""
 
 
 def dataset_id_of(element: Element | None) -> str | None:
@@ -110,8 +115,11 @@ class DatasetAccess:
             return {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
                     if any(key in search_key(cell.value.raw or "") for key in keys)}
         predicate = " OR ".join(f"contains(norm, {_literal(key)})" for key in keys)
-        sql = f"SELECT _row, col, text FROM t__cells WHERE {predicate} ORDER BY _row, col LIMIT {int(limit)}"
-        return {(int(row), int(col)): text for row, col, text in self._internal_rows(ref, element, dataset, sql)}
+        sql = f"SELECT _row, col, text FROM t__cells WHERE {predicate} ORDER BY _row, col LIMIT {int(limit) + 1}"
+        rows = self._internal_rows(ref, element, dataset, sql)
+        if len(rows) > limit:
+            raise CandidatesCut(f"more than {limit} candidate cells")
+        return {(int(row), int(col)): text for row, col, text in rows}
 
 
 def shared_access(stores) -> DatasetAccess | None:

@@ -6,8 +6,11 @@ reaches the API or worker process that asked.
 """
 import logging
 import multiprocessing
+import os
 import queue
+import subprocess
 import threading
+import time
 from multiprocessing.connection import Connection
 
 from indexer.datasets.errors import QUERY_LIMIT, QUERY_TIMEOUT, DatasetQueryError
@@ -16,6 +19,24 @@ from indexer.datasets.sandbox import QueryJob, QueryOutput, worker_main
 log = logging.getLogger(__name__)
 
 _GRACE_S = 3.0  # the child interrupts itself at the deadline; the parent waits this much longer before a kill
+_WATCH_S = 0.2  # how often the parent checks a running query process
+
+
+def resident_bytes(pid: int | None) -> int | None:
+    """The resident memory of a process (Linux `/proc`, otherwise `ps`); None when it cannot be read."""
+    if pid is None:
+        return None
+    try:
+        with open(f"/proc/{pid}/statm") as stream:
+            return int(stream.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        found = subprocess.run(["ps", "-o", "rss=", "-p", str(pid)], capture_output=True, text=True, timeout=2,
+                               check=False)
+        return int(found.stdout.strip()) * 1024 if found.stdout.strip() else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 class _Worker:
@@ -84,10 +105,17 @@ class QueryPool:
     def _ask(self, worker: _Worker, job: QueryJob) -> tuple[tuple, bool]:
         try:
             worker.conn.send(job)
-            if not worker.conn.poll(job.limits.timeout_s + _GRACE_S):
-                log.warning("dataset query process missed its deadline; killing pid %s", worker.process.pid)
-                worker.stop(kill=True)
-                return ("error", (QUERY_TIMEOUT, "질의 시간이 제한을 넘었습니다.")), False
+            deadline = time.monotonic() + job.limits.timeout_s + _GRACE_S
+            while not worker.conn.poll(_WATCH_S):
+                # the parent watches the process too: one function call can allocate past the child's own watch
+                if (resident_bytes(worker.process.pid) or 0) > job.limits.rss_limit_bytes:
+                    log.warning("dataset query process %s went past its memory budget; killing it", worker.process.pid)
+                    worker.stop(kill=True)
+                    return ("error", (QUERY_LIMIT, "질의가 메모리 제한을 넘었습니다. 질의를 줄여 주세요.")), False
+                if time.monotonic() >= deadline:
+                    log.warning("dataset query process missed its deadline; killing pid %s", worker.process.pid)
+                    worker.stop(kill=True)
+                    return ("error", (QUERY_TIMEOUT, "질의 시간이 제한을 넘었습니다.")), False
             status, payload, retire = worker.conn.recv()
         except (EOFError, OSError):
             log.warning("dataset query process %s ended during a query (exit code %s)",

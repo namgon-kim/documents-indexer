@@ -30,7 +30,7 @@ from indexer.contract.model import Element
 from indexer.contract.search import ExactMatchCondition
 from indexer.contract.tools import ReadInput, ReadView, ScanMatch, ToolOutcome, ValueCondition
 from indexer.contract.values import CheckedRange, Continuation, ElementRange, ElementRef, SourceRange
-from indexer.datasets.access import DatasetAccess, keeps_all_cells
+from indexer.datasets.access import CandidatesCut, DatasetAccess, keeps_all_cells
 from indexer.datasets.errors import DatasetQueryError
 from indexer.datasets.query import QueryTarget
 from indexer.datasets.views import quote
@@ -361,6 +361,8 @@ def _exact(datasets: DatasetAccess, scope: RunScope, target: _Target, condition:
     if dataset is not None:
         try:
             candidates = datasets.candidates(element_ref(element), element, dataset, list(condition.values))
+        except CandidatesCut:
+            raise _NotInRange from None  # the table cannot be scanned exactly: an unprocessed range
         except DatasetQueryError as error:
             raise ToolFailure(tool_error(error.code, error.message)) from error
         matched = {key: text for key, text in (header_cells(element) | candidates).items()

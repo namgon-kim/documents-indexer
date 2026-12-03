@@ -28,6 +28,7 @@ counted on the document model (element text, or table cells for grid tables, nev
 cursor bound to the snapshot, the conditions, the result unit and the requester.
 """
 import json
+import logging
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -110,6 +111,7 @@ from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore, SnapshotDocument
 from openpyxl.utils import get_column_letter
 
+LOG = logging.getLogger("indexer.search")
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
 EXCERPT_CHARS = 600
 EXACT_MATCH = "search.exact_match"
@@ -671,7 +673,13 @@ class SearchService:
                                             source_unit_ids=[element.source_locations[0].source_unit_id]))
                     continue
                 values = [value for condition in conditions for value in condition.values]
-                cells = self.datasets.candidates(element_ref(element), element, dataset, values)
+                try:
+                    cells = self.datasets.candidates(element_ref(element), element, dataset, values)
+                except Exception:  # noqa: BLE001 - too many candidates or a failed query: not concluded
+                    LOG.warning("exact match on dataset %s not concluded", dataset.dataset_id)
+                    gaps.append(SourceRange(document_id=element.document_id,
+                                            source_unit_ids=[element.source_locations[0].source_unit_id]))
+                    continue
                 occurrences = dataset_occurrences(element, cells, conditions)
             else:
                 occurrences = occurrences_in(element, conditions)
