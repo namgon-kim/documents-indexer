@@ -61,6 +61,13 @@
 
 [웹 화면](http://127.0.0.1:8000/)을 열면 `INDEXER_ACCESS_KEY`가 비어 있을 때 loopback 접속은 자동으로 로그인한다. 처음에는 **설정**에서 모델을 등록한다([첫 모델 설정](#7-첫-모델-설정)). 검사는 `make check`로 실행한다.
 
+로컬 로그는 각 프로세스를 실행한 터미널의 표준 출력에 나온다. 문서 처리 기록은 `make ingest-worker` 터미널에서 본다. 작업(`inspect`, `assess_security`, `extract`, `publish`)마다 `job <id> started`와 결과 요약(원본 단위 수, 승인 상태, 요소 수, 세대 등)이 붙은 `finished`가 찍힌다. 큰 엑셀 시트의 스트리밍 판별과 데이터셋 적재 진행도 함께 찍힌다. 실패·재시도는 `WARNING` 줄에 `reason`·`code`·`message`가 찍힌다. 문서 본문은 로그에 남기지 않는다. 파일로 남기려면 `make ingest-worker 2>&1 | tee -a data/ingest-worker.log`처럼 실행한다. 지난 실패는 데이터베이스에서도 확인한다.
+
+```sh
+docker compose -f docker-compose.dev.yml exec postgres psql -U indexer -d indexer \
+  -c "select job_kind, status, error->>'code', error->>'message', updated_at from jobs.jobs where status in ('failed','retry_wait') order by updated_at desc limit 20"
+```
+
 `INDEXER_DATABASE_URL`을 비우면 API가 메모리 저장소로 실행된다. 재시작하면 모두 사라지고, 워커는 시작을 거부하므로 업로드한 문서는 처리되지 않는다. 질문 실행은 API가 직접 처리한다. 화면 개발용으로만 사용한다.
 
 ## 운영 배포

@@ -45,6 +45,14 @@ HANDLERS: dict[JobKind, Handler] = {
 }
 
 
+def _brief(result) -> dict | None:
+    """A job result for the log: counts, states and ids as they are, each list as its length (the results hold
+    no document content)."""
+    if not isinstance(result, Mapping):
+        return None
+    return {key: (f"[{len(value)}]" if isinstance(value, (list, tuple)) else value) for key, value in result.items()}
+
+
 def _internal(error: BaseException) -> Error:
     return make_error("INTERNAL_ERROR", "처리 중 오류가 발생했습니다.", category=ErrorCategory.INTERNAL,
                       details={"exception": type(error).__name__})
@@ -66,10 +74,18 @@ class IngestWorker:
         record, fence = claimed
         ctx = JobContext(self.runtime, record, fence, self.owner)
         self._report_reprocess(record)
+        job = record.job
+        LOG.info("job %s started: kind=%s document=%s attempt=%s", record.job_id, job.job_kind.value,
+                 job.document_id, job.attempt_count)
         try:
             with ctx.keep_alive():  # the lease is renewed for as long as the handler runs
-                self.handlers[record.job.job_kind](ctx)
+                self.handlers[job.job_kind](ctx)
+            done = self.runtime.stores.jobs.get(record.job_id)
+            LOG.info("job %s finished: kind=%s document=%s status=%s result=%s", record.job_id, job.job_kind.value,
+                     job.document_id, done.status.value if done else None, _brief(done.result if done else None))
         except JobStopped as stop:
+            LOG.info("job %s stopped: kind=%s document=%s status=%s", record.job_id, job.job_kind.value,
+                     job.document_id, stop.status.value)
             status = stop.status
             self._quietly(lambda: self._park(ctx, status))
         except DocumentFailed as failed:
@@ -158,6 +174,11 @@ class IngestWorker:
         if exhausted and failure is None:
             action = UserAction.CONTACT_OPERATOR
             failure = DocumentFailure(reason=reason, error=error, user_action=action)
+        # Only the contract error is logged (code, category and its system message), never document content.
+        LOG.warning("job %s %s: kind=%s document=%s attempt=%s reason=%s code=%s category=%s message=%s",
+                    ctx.record.job_id, "failed" if exhausted else "will retry", job.job_kind.value, job.document_id,
+                    job.attempt_count, (failure.reason if failure else reason).value, error.code,
+                    error.category.value, error.message)
         processing = stores.documents.get_processing_state(ctx.document_id)
 
         def record() -> None:
