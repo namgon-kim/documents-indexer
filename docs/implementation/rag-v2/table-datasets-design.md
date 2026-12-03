@@ -209,11 +209,11 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 |---|---|
 | 데이터 적재 | 부모가 허용한 Parquet 파일만 자식이 pyarrow로 읽어 DuckDB 인메모리 테이블로 등록한다. SQL은 파일 경로를 볼 수 없다. |
 | 세션 잠금 | 등록 후 `enable_external_access=false`(허용 경로 없음), `autoinstall/autoload_known_extensions=false`, `threads=1`(결정성), `memory_limit`, `lock_configuration=true` |
-| 자원 | 자식에 `RLIMIT_AS`(Linux; macOS는 메모리 감시로 대체), 부모가 벽시계 제한(기본 15초) 초과 시 자식 종료, 결과는 Arrow 배치로 받으며 행(기본 100+1)·바이트(기본 4MB)·셀 길이(기본 10,000자) 상한 |
+| 자원 | DuckDB `memory_limit`(기본 1GB) + 자식 안의 감시 스레드가 프로세스 최대 RSS(기본 3GB)를 넘으면 질의를 중단하고 그 프로세스를 은퇴시킨다(`RLIMIT_AS`는 DuckDB 할당기가 예약하는 주소 공간 때문에 쓰지 않는다). 자식 타이머가 기한에 `interrupt()`하고, 부모는 기한 + 3초에도 답이 없으면 자식을 죽인다. 결과는 Arrow 배치로 받으며 행(기본 100)·바이트(기본 4MB)·셀 길이(기본 10,000자) 상한 |
 | 장애 | 자식 크래시·OOM은 `QUERY_LIMIT`, 시간 초과는 `QUERY_TIMEOUT`. API·작업자 프로세스는 영향 없음 |
 | 동시성 | 프로세스 풀 크기(기본 2, 설정) |
 
-검증(§7.3)이 1차 방어다. 세션 잠금은 파일 읽기·확장 설치를 막는 보조 방어이며, 데이터 파일 경로 자체가 SQL 세션에 없어서 쓰기·덮어쓰기 경로가 없다.
+검증(§7.3)이 1차 방어이며 질의 프로세스도 뷰 이름만 허용해 다시 검증한다. 세션 잠금은 파일 읽기·확장 설치를 막는 보조 방어이며, 데이터 파일 경로 자체가 SQL 세션에 없어서 쓰기·덮어쓰기 경로가 없다.
 
 ### 7.2 질의 입력과 뷰
 
@@ -243,7 +243,7 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 | 쿼리 노드 | `SELECT_NODE`, `SET_OPERATION_NODE`(UNION/INTERSECT/EXCEPT), CTE(비재귀만). `SUMMARIZE`·`DESCRIBE`·`SHOW`·`FROM '<파일>'`·동적 PIVOT 거부, `IN` 목록 있는 PIVOT/UNPIVOT 허용 |
 | 테이블 참조 | `BASE_TABLE` 중 세션 이름(`t1`, `t1__all`, `t1__cells`)과 CTE 이름, 스키마 한정 없음. `TABLE_FUNCTION`은 `unnest`만, `SUBQUERY`, `JOIN` 허용 |
 | 함수 | `duckdb_functions()`에서 고른 고정 허용 목록(산술, 문자열, 날짜, 집계, 윈도, 조건, `jaro_winkler_similarity` 등 유사도). `query`, `query_table`, `read_*`, `glob`, `error`, `getvariable`, `current_setting`, `getenv`, `repeat`, `range`, `generate_series`, `duckdb_*`, `pragma_*`, `parquet_*` 등은 목록에 없다 |
-| 그 밖 | `USING SAMPLE` 거부, `QUALIFY` 허용, SQL 길이 ≤ 20,000자, 행을 반환하는 질의(집계 없음)는 `ORDER BY` 필수 |
+| 그 밖 | `USING SAMPLE`·`TABLESAMPLE`·`AT` 절·매개변수(`?`, `$x`)·재귀 CTE 거부, `QUALIFY` 허용, SQL 길이 ≤ 20,000자. 바깥 질의가 GROUP BY 없는 집계(한 행)가 아니면 `ORDER BY` 필수(`GROUP BY`, `DISTINCT`, `LIMIT 1`도 순서가 정해지지 않으므로 포함) |
 
 DuckDB 버전을 고정하고(`duckdb==` 고정), 허용 목록과 거부 사례를 회귀 테스트로 묶는다.
 
@@ -274,7 +274,7 @@ class TableQueryResult(ContractModel):
 - 기준 단위 뷰이므로 결과 단위는 계보에 의존하지 않는다: 단순 열 참조나 단위가 같은 열의 집계는 그 기준 단위, 그 밖은 `unit_state=unconfirmed`로 표시하고 카드의 단위 설명을 해석문에 쓰게 한다.
 
 ### 7.6 행 반환과 전수 확인
-- 행을 반환하는 질의는 `ORDER BY` 필수(§7.3), 결과가 상한을 넘으면 `truncated=true`, `exhaustive=false`. 이 결과는 전수 확인이 아니므로 확인 상태는 `exhausted`이고, 교정 사유로 "집계로 다시 쓰거나 범위를 좁힐 것"을 준다.
+- 한 행으로 보장되지 않는 질의는 `ORDER BY` 필수(§7.3), 결과가 상한을 넘으면 `truncated=true`, `exhaustive=false`. 이 결과는 전수 확인이 아니므로 확인 상태는 `exhausted`이고, 교정 사유로 "집계로 다시 쓰거나 범위를 좁힐 것"을 준다.
 - 키셋 커서는 이번 범위에서 만들지 않는다(계약 6.1의 연속 조회는 데이터셋 질의에서 지원하지 않음으로 명시).
 
 ## 8. 계보와 좌표

@@ -49,6 +49,10 @@ ALLOWED = {
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
                  "indexer.store.lease"),
     "element_types": ("indexer.contract", "indexer.embedding_input"),
+    # Table datasets (design table-datasets §2): `tables` holds pure functions over the contract; `datasets`
+    # builds, catalogs and queries them.
+    "tables": ("indexer.contract",),
+    "datasets": ("indexer.contract", "indexer.tables", "indexer.store", "indexer.deadline"),
     # Contract 11.2 ingestion.scheduler → workers → element_types, routes → model_gateway, security (upload
     # assessment), store.*; plus access (change requests and duplicate candidates, plan F-05) and the existing
     # local readers reused as logic pieces (inspection, office_inspection, native extraction, parse request).
