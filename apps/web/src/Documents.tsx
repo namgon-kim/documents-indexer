@@ -45,15 +45,19 @@ const REPROCESS_RESULTS: Partial<Record<string, string>> = {
 export function ModelChoice({ task, label, options, value, onChange }: {
   task: string; label: string; options?: ModelOptions; value: string[]; onChange: (value: string[]) => void;
 }) {
-  const fallback = `기본 모델${options?.default_model_id ? ` (${options.default_model_id})` : ""}`;
+  const defaultModel = options?.models.find(item => item.model_id === options.default_model_id);
+  const fallback = defaultModel ? `기본 모델 (${defaultModel.display_name})` : "기본 설정 사용";
+  const missing = value.filter(id => !options?.models.some(item => item.model_id === id));
   if (!MULTI_MODEL_TASKS.has(task)) return <label>{label}
     <select value={value[0] ?? ""} onChange={event => onChange(event.target.value ? [event.target.value] : [])}>
       <option value="">{fallback}</option>
+      {missing.map(id => <option key={id} value={id}>{id} (현재 선택 불가)</option>)}
       {options?.models.map(item => <option key={item.model_id} value={item.model_id}>{item.display_name}</option>)}
     </select></label>;
   return <fieldset className="model-multi"><legend>{label} <small>{value.length ? `${value.length}개 선택` : fallback}</small></legend>
     {options?.models.map(item => <label key={item.model_id} className="check"><input type="checkbox" checked={value.includes(item.model_id)}
       onChange={event => onChange(event.target.checked ? [...value, item.model_id] : value.filter(id => id !== item.model_id))}/> {item.display_name}</label>)}
+    {missing.map(id => <label key={id} className="check"><input type="checkbox" checked onChange={() => onChange(value.filter(item => item !== id))}/> {id} (현재 선택 불가 · 해제 가능)</label>)}
     {options && !options.models.length && <p className="hint">고를 수 있는 모델이 없습니다.</p>}
   </fieldset>;
 }
@@ -205,10 +209,12 @@ function UploadCard({ session, requester, onUploaded, onError }: {
   const [duplicate, setDuplicate] = useState(false);
 
   useEffect(() => {
-    for (const task of UPLOAD_TASKS) {
-      void get<ModelOptions>(`/v1/model-options?task_type=${task}`, session)
-        .then(value => setOptions(current => ({ ...current, [task]: value }))).catch(onError);
-    }
+    let current = true;
+    setOptions({});
+    void get<Record<string, ModelOptions>>("/v1/model-options/catalog?purpose=upload", session)
+      .then(value => { if (current) setOptions(value); })
+      .catch(reason => { if (current) onError(reason); });
+    return () => { current = false; };
   }, [session]);
 
   async function submit(event: FormEvent, allowDuplicate = false) {
@@ -243,7 +249,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
       </label>
       <label>태그 <input value={tags} onChange={event => setTags(event.target.value)} placeholder="쉼표로 구분 (예: 계약, 2024)"/></label>
       <details className="settings"><summary>처리 옵션 <span>모델 · 외부 전송</span></summary>
-        {UPLOAD_TASKS.map(task => <ModelChoice key={task} task={task} label={TASK_LABELS[task]} options={options[task]}
+        {UPLOAD_TASKS.filter(task => options[task] || selection[task]?.length).map(task => <ModelChoice key={task} task={task} label={TASK_LABELS[task]} options={options[task]}
           value={selection[task] ?? []} onChange={value => setSelection(current => ({ ...current, [task]: value }))}/>)}
         <label><input type="checkbox" checked={deny} onChange={event => setDeny(event.target.checked)}/> 이 문서의 내용을 외부 모델로 보내지 않음</label>
       </details>

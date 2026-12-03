@@ -16,7 +16,7 @@
   for unleased query-time writes, so omitting it never skips the check.
 """
 from collections.abc import Callable, Iterable, Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any, Protocol
 
 from indexer.contract.base import canonical_hash
@@ -140,10 +140,13 @@ def assessed(candidates: Iterable[SecurityAssessment], approved_ids: set[str]) -
                or candidate.assessment_id in approved_ids for candidate in candidates)
 
 
-def settings_revision(settings: SecurityAssessmentSettings, revision: int, now: datetime
+def settings_revision(settings: SecurityAssessmentSettings, revision: int, now: datetime,
+                      previous: SecurityAssessmentSettings | None = None
                       ) -> SecurityAssessmentSettings:
     """Every save changes `additional_instructions_version` (null when there are no additional instructions)."""
     version = str(revision) if settings.additional_instructions is not None else None
+    if previous is not None:
+        now = max(now, previous.updated_at + timedelta(microseconds=1))
     return settings.model_copy(update={"additional_instructions_version": version, "updated_at": now})
 
 
@@ -186,4 +189,5 @@ class SecurityStore(Protocol):
 
     def get_settings(self) -> SecurityAssessmentSettings | None: ...
 
-    def put_settings(self, settings: SecurityAssessmentSettings) -> SecurityAssessmentSettings: ...
+    def put_settings(self, settings: SecurityAssessmentSettings, *, check_revision: bool = False,
+                     expected_updated_at: datetime | None = None) -> SecurityAssessmentSettings: ...

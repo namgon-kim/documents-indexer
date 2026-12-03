@@ -122,6 +122,7 @@ export interface ModelAvailability { state: "ready" | "disabled" | "misconfigure
 export interface RegisteredModel {
   model_id: string;
   model_version: number;
+  settings_hash: string;
   provider_id: string;
   model_type: string;
   provider_model_name: string;

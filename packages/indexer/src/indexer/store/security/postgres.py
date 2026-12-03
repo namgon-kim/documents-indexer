@@ -1,5 +1,6 @@
 """PostgreSQL SecurityStore (schema `security`; reads `documents.documents.deleted_at`)."""
 from collections.abc import Sequence
+from datetime import datetime
 from typing import Any
 
 from indexer.contract.common import DocumentId, SecurityAssessmentId
@@ -203,12 +204,17 @@ class PostgresSecurityStore:
             row = self._db.one(conn, "SELECT record FROM {security}.settings_revisions ORDER BY revision DESC LIMIT 1")
             return SecurityAssessmentSettings.model_validate(row["record"]) if row else None
 
-    def put_settings(self, settings: SecurityAssessmentSettings) -> SecurityAssessmentSettings:
+    def put_settings(self, settings: SecurityAssessmentSettings, *, check_revision: bool = False,
+                     expected_updated_at: datetime | None = None) -> SecurityAssessmentSettings:
         with self._db.transaction() as conn:
             self._db.run(conn, "LOCK TABLE {security}.settings_revisions IN SHARE ROW EXCLUSIVE MODE")
-            row = self._db.one(conn, "SELECT COALESCE(MAX(revision), 0) + 1 AS revision "
-                                     "FROM {security}.settings_revisions")
-            saved = settings_revision(settings, row["revision"], self._clock())
+            row = self._db.one(conn, "SELECT revision, record FROM {security}.settings_revisions "
+                                     "ORDER BY revision DESC LIMIT 1")
+            previous = SecurityAssessmentSettings.model_validate(row["record"]) if row else None
+            if check_revision and (previous.updated_at if previous else None) != expected_updated_at:
+                raise store_error("STATE_VERSION_MISMATCH", "assessment settings changed; read them again")
+            revision = row["revision"] + 1 if row else 1
+            saved = settings_revision(settings, revision, self._clock(), previous)
             self._db.run(conn, """INSERT INTO {security}.settings_revisions (revision, record, updated_at)
-                VALUES (%s, %s, %s)""", (row["revision"], jsonb(saved.to_contract()), saved.updated_at))
+                VALUES (%s, %s, %s)""", (revision, jsonb(saved.to_contract()), saved.updated_at))
             return saved

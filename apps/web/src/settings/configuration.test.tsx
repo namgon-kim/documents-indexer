@@ -1,0 +1,252 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  activeUses, apiNameOf, categories, serviceGroups, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
+  moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel, withProvider, statusTone,
+} from "./configuration";
+import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
+import type { ModelProvider, RegisteredModel } from "../api";
+
+const embedding: TypeSpec = {
+  model_type: "embedding", capabilities: ["document_embedding", "query_embedding"],
+  settings: [
+    { key: "document_model", types: ["str"], required: true },
+    { key: "query_model", types: ["str"], required: true },
+    { key: "dimension_count", types: ["int"], required: true },
+    { key: "batch_size", types: ["int"], required: false },
+  ],
+};
+const task: TaskSpec = { task_type: "embedding", active: true, model_types: ["embedding"],
+  capabilities: embedding.capabilities, fallback_supported: false };
+const model: RegisteredModel = { model_id: "e1", provider_id: "local", model_version: 1, settings_hash: "hash", model_type: "embedding",
+  provider_model_name: "encoder", display_name: "Embedding A", settings: {}, enabled: true,
+  capabilities: embedding.capabilities, availability: { state: "ready", checked_at: null } };
+const data: Configuration = { adapters: [], providers: [], models: [model], tasks: [task],
+  defaults: [{ task_type: "embedding", model_id: "e1", fallback_model_ids: [], updated_at: "2026-12-02T00:00:00Z" }] };
+
+test("adapter settings are typed and required settings cannot be omitted", () => {
+  const fields = { document_model: "doc", query_model: "query", dimension_count: "768" };
+  assert.deepEqual(parseSettings(embedding, fields), { ...fields, dimension_count: 768 });
+  assert.deepEqual(parseSettings(embedding, { ...fields, batch_size: "24" }), {
+    ...fields, dimension_count: 768, batch_size: 24,
+  });
+  assert.throws(() => parseSettings(embedding, { ...fields, dimension_count: "0" }));
+  assert.throws(() => parseSettings(embedding, { ...fields, dimension_count: "1.5" }));
+  assert.throws(() => parseSettings(embedding, { ...fields, document_model: "" }));
+});
+
+test("model requirements and reverse references preserve the stored identity", () => {
+  assert.equal(compatible(model, task), true);
+  assert.equal(compatible({ ...model, capabilities: ["document_embedding"] }, task), false);
+  assert.deepEqual(usage(data, ["e1"]).map(item => [item.task, item.page, item.primary]), [
+    ["embedding", "embedding", true],
+  ]);
+  assert.equal(idValid("example:model-1"), true);
+  assert.equal(idValid("bad/id"), false);
+  assert.equal(endpoint("/v1/models", "example:model-1", true), "/v1/models/example%3Amodel-1?create_only=true");
+  assert.equal(modelEditEndpoint("e1", 2, false), "/v1/models/e1?expected_model_version=2&expected_enabled=false");
+  assert.equal(serviceEditEndpoint("local", "2026-12-02T00:00:00Z"), "/v1/model-providers/local?expected_updated_at=2026-12-02T00%3A00%3A00Z");
+});
+
+test("fallback priority changes do not mutate the saved list", () => {
+  const values = ["a", "b", "c"];
+  assert.deepEqual(moveFallback(values, 1, -1), ["b", "a", "c"]);
+  assert.deepEqual(moveFallback(values, 1, 1), ["a", "c", "b"]);
+  assert.deepEqual(moveFallback(values, 0, -1), values);
+  assert.deepEqual(values, ["a", "b", "c"]);
+});
+
+test("the embedding screen displays the default but not fallback controls or reserved tasks", async () => {
+  // api.ts uses the browser base URL at module initialization; no network or DOM interaction occurs in SSR.
+  Object.assign(globalThis, { document: { baseURI: "https://test.example/" }, location: { pathname: "/" } });
+  const { FunctionSettings } = await import("./FunctionSettings");
+  const markup = renderToStaticMarkup(<FunctionSettings data={{ ...data, tasks: [task,
+    { ...task, task_type: "query_rewrite", active: false }] }} session={{ csrf: "test" }} busy={false}
+    page="embedding" refresh={0} perform={async () => true} patch={() => {}} navigate={() => {}} openModel={() => {}} onError={() => {}}/>);
+  assert.match(markup, /Embedding A/);
+  assert.match(markup, /기본 모델/);
+  assert.doesNotMatch(markup, /대체 모델 추가|질의 재작성/);
+});
+
+
+const llm: TypeSpec = { model_type: "llm", capabilities: ["text_generation", "structured_output"],
+  settings: [{ key: "context_tokens", types: ["int"], required: false }] };
+const parser: TypeSpec = { model_type: "document_parser", capabilities: ["layout_analysis"], settings: [
+  { key: "mode", types: ["str"], required: false },
+] };
+const reranker: TypeSpec = { model_type: "reranker", capabilities: ["reranking"], settings: [] };
+const service = (id: string, kind: string): ModelProvider => ({ provider_id: id, provider_kind: kind, display_name: id,
+  enabled: true, base_url: "https://test.example/v1", data_location: "external", credential_ref: null,
+  connection_version: 1, updated_at: "2026-12-02T00:00:00Z" });
+const modelA = { ...model, provider_id: "OpenAI-local", display_name: "Existing Embedding A" };
+const modelB = { ...model, model_id: "llm1", provider_id: "OpenAI-other", model_type: "llm",
+  capabilities: llm.capabilities, display_name: "Existing LLM B" };
+const fixture: Configuration = { ...data,
+  adapters: [
+    { provider_kind: "openai_compatible", requires_credential: false, validation_kind: "connection", model_types: [llm, embedding] },
+    { provider_kind: "upstage", requires_credential: true, validation_kind: "configuration", model_types: [parser] },
+    { provider_kind: "paddle_vl", requires_credential: false, validation_kind: "configuration", model_types: [parser] },
+    { provider_kind: "cohere", requires_credential: true, validation_kind: "configuration", model_types: [reranker] },
+  ],
+  providers: [service("OpenAI-local", "openai_compatible"), service("OpenAI-other", "openai_compatible"),
+    service("Upstage-doc", "upstage"), service("Paddle-doc", "paddle_vl"), service("Cohere-rank", "cohere")],
+  models: [modelA, modelB],
+  tasks: [task, { task_type: "agent_reasoning", active: true, model_types: ["llm"], capabilities: llm.capabilities, fallback_supported: true },
+    { task_type: "answer_generation", active: true, model_types: ["llm"], capabilities: ["text_generation"], fallback_supported: true },
+    { task_type: "query_rewrite", active: false, model_types: ["llm"], capabilities: ["text_generation"], fallback_supported: true }],
+};
+const allFilters = { providerId: "", state: "" };
+const category = (key: string) => categories(fixture).find(item => item.key === key)!;
+
+test("categories follow the adapter declarations, one per document parser adapter", () => {
+  assert.deepEqual(categories(fixture).map(item => item.key),
+    ["llm", "embedding", "document_parser:upstage", "document_parser:paddle_vl", "reranker"]);
+  assert.deepEqual(servicesFor(fixture, category("embedding")).map(item => item.provider_id), ["OpenAI-local", "OpenAI-other"]);
+  assert.deepEqual(servicesFor(fixture, category("document_parser:upstage")).map(item => item.provider_id), ["Upstage-doc"]);
+  assert.deepEqual(servicesFor(fixture, category("document_parser:paddle_vl")).map(item => item.provider_id), ["Paddle-doc"]);
+  assert.deepEqual(servicesFor(fixture, category("reranker")).map(item => item.provider_id), ["Cohere-rank"]);
+  assert.deepEqual(categoriesOf(fixture, fixture.providers[0]).map(item => item.key), ["llm", "embedding"]);
+  assert.deepEqual(categoriesOf(fixture, fixture.providers[2]).map(item => item.key), ["document_parser:upstage"]);
+  assert.equal(categoryOf(fixture, { model_type: "document_parser", provider_id: "Paddle-doc" }), "document_parser:paddle_vl");
+  assert.deepEqual(fieldsFor(parser, "paddle_vl").map(item => item.key), []);
+  assert.deepEqual(fieldsFor(parser, "upstage").map(item => item.key), ["mode"]);
+  assert.deepEqual(activeUses(fixture, modelB), ["Agent 추론 모델", "답변 생성 모델"]);
+});
+
+test("services are grouped by the model categories their API type serves", () => {
+  assert.deepEqual(serviceGroups(fixture).map(group => [group.label, group.kinds]), [
+    ["언어·임베딩 API", ["openai_compatible"]],
+    ["문서 분석 API", ["upstage", "paddle_vl"]],
+    ["재순위 API", ["cohere"]],
+  ]);
+});
+
+test("only an API that can be reached without data counts as verified; checks live on models", () => {
+  const checked = { state: "ready" as const, checked_at: "2026-12-02T00:00:00Z" };
+  assert.equal(statusLabel(fixture, { ...modelA, availability: checked }), "연결 확인됨");
+  assert.equal(statusLabel(fixture, { ...modelA, provider_id: "Upstage-doc", model_type: "document_parser", availability: checked }), "설정 확인됨");
+  assert.equal(statusLabel(fixture, modelA), "미검증");
+});
+
+test("a connection saved without a full read afterwards marks its models unconfirmed, not their old state (R03-1)", () => {
+  const checked = { ...fixture, models: fixture.models.map(item => ({ ...item, availability: { state: "ready" as const, checked_at: "2026-12-02T00:00:00Z" } })) };
+  const provider = checked.providers.find(item => item.provider_id === "OpenAI-local")!;
+  const shown = withProvider(checked, { ...provider, enabled: false });
+  assert.equal(shown.providers.find(item => item.provider_id === "OpenAI-local")!.enabled, false);
+  const [affected, other] = [shown.models.find(item => item.provider_id === "OpenAI-local")!, shown.models.find(item => item.provider_id !== "OpenAI-local")!];
+  assert.equal(statusLabel(shown, affected), "최신 상태 미확인");
+  assert.equal(statusTone(shown, affected), "partial");
+  assert.notEqual(statusLabel(shown, other), "최신 상태 미확인");
+  // The state filter does not place them by their old state.
+  assert.deepEqual(filterModels(shown.models, { providerId: "", state: "ready" }, shown).map(item => item.model_id), [other.model_id]);
+  assert.deepEqual(filterModels(shown.models, { providerId: "", state: "unconfirmed" }, shown).map(item => item.model_id), [affected.model_id]);
+  // A new connection is added; marking twice keeps one entry.
+  const added = withProvider(withProvider(shown, { ...provider, provider_id: "new" }), { ...provider, provider_id: "new" });
+  assert.deepEqual(added.unconfirmed, ["OpenAI-local", "new"]);
+  assert.equal(added.providers.length, checked.providers.length + 1);
+  // A full read is the server's configuration, which never carries the mark.
+  assert.equal(statusLabel(checked, affected), "연결 확인됨");
+});
+
+test("a saved model is added to the shown list at once, and filters are only the ones set", () => {
+  const added = { ...modelA, model_id: "e2", display_name: "New Embedding C" };
+  const shown = withModel(fixture, added);
+  assert.deepEqual(shown.models.map(item => item.model_id), ["e1", "llm1", "e2"]);
+  assert.deepEqual(withModel(shown, { ...added, display_name: "Renamed" }).models.map(item => item.display_name),
+    ["Existing Embedding A", "Existing LLM B", "Renamed"]);
+  assert.deepEqual(filterModels(shown.models, allFilters).map(item => item.model_id), ["e1", "llm1", "e2"]);
+  assert.deepEqual(filterModels(shown.models, { ...allFilters, providerId: "OpenAI-local" }).map(item => item.model_id), ["e1", "e2"]);
+});
+
+test("one dialog per category, the same from the model list and from a service", async () => {
+  Object.assign(globalThis, { document: { baseURI: "https://test.example/" }, location: { pathname: "/" } });
+  const { ModelEditor } = await import("./ModelEditor");
+  const { ModelServices, ModelList } = await import("./ModelManagement");
+  const props = { data: fixture, session: { csrf: "test" }, busy: false,
+    perform: async () => true, patch: () => {}, navigate: () => {}, openModel: () => {} };
+  const dialog = { ...props, saving: false, onClose: () => {}, onSaved: () => {} };
+  const render = (request: object) => renderToStaticMarkup(<ModelEditor {...dialog} request={request}/>);
+  // No purpose choice: the category is fixed and only its services are offered.
+  const embeddingFromList = render({ category: "embedding" });
+  const embeddingFromService = render({ category: "embedding", providerId: "OpenAI-local" });
+  for (const markup of [embeddingFromList, embeddingFromService]) {
+    assert.match(markup, /임베딩 모델 추가/);
+    assert.doesNotMatch(markup, /모델 용도|Upstage-doc|Paddle-doc|Cohere-rank/);
+    assert.doesNotMatch(markup, /문서 인코더/);
+    // One API model name for documents and queries; a different query model only under the advanced settings.
+    assert.ok(markup.indexOf("API 모델 이름") < markup.indexOf("고급 설정"));
+    assert.ok(markup.indexOf("질의용 모델 이름") > markup.indexOf("고급 설정"));
+  }
+  assert.equal(embeddingFromList.replace(/ selected=""/g, ""), embeddingFromService.replace(/ selected=""/g, ""));
+  const upstage = render({ category: "document_parser:upstage" });
+  assert.match(upstage, /Upstage Document Parse 추가/);
+  assert.match(upstage, /처리 모드/);
+  assert.doesNotMatch(upstage, /Paddle-doc|OpenAI-local/);
+  const paddle = render({ category: "document_parser:paddle_vl" });
+  assert.match(paddle, /PaddleOCR-VL 추가/);
+  assert.doesNotMatch(paddle, /처리 모드|Upstage-doc/);
+  // Only what identifies the model is asked up front; unused settings are not asked; optional ones are advanced.
+  const llmDialog = render({ category: "llm" });
+  assert.doesNotMatch(llmDialog, /컨텍스트 토큰/);
+  assert.ok(llmDialog.indexOf("API 모델 이름") < llmDialog.indexOf("고급 설정"));
+  assert.ok(llmDialog.indexOf("모델 ID") > llmDialog.indexOf("고급 설정"));
+  assert.ok(embeddingFromList.indexOf("배치 크기") > embeddingFromList.indexOf("고급 설정"));
+  assert.ok(embeddingFromList.indexOf("벡터 차원 수") < embeddingFromList.indexOf("고급 설정"));
+  assert.ok(upstage.indexOf("처리 모드") > upstage.indexOf("고급 설정"));
+  // An existing model whose query model equals its document model shows no separate query model.
+  const stored = { ...modelA, provider_id: "OpenAI-local", settings: { document_model: "m", query_model: "m", dimension_count: 8 } };
+  const editSame = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, models: [stored] }} request={{ model: stored }}/>);
+  assert.doesNotMatch(editSame, /<details class="advanced" open/);
+  const pair = { ...stored, settings: { ...stored.settings, query_model: "q" } };
+  const editPair = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, models: [pair] }} request={{ model: pair }}/>);
+  assert.match(editPair, /<details class="advanced" open/);
+  assert.match(editPair, /value="q"/);
+  const { suggestedId, modelBody } = await import("./ModelEditor");
+  // R01: an embedding model whose stored name differs from its document encoder keeps that name (and so its
+  // settings hash) when only the display name changes. R04: a stored setting the dialog does not show is kept.
+  const solar = { ...modelA, provider_model_name: "solar-embedding",
+    settings: { document_model: "solar-embedding-passage", query_model: "solar-embedding-query", dimension_count: 4096 } };
+  const visible = embedding.settings.filter(field => field.key !== "batch_size");
+  assert.deepEqual(modelBody({ spec: embedding, fields: visible, embedding: true, original: solar, apiName: "solar-embedding-passage",
+    values: { document_model: "solar-embedding-passage", query_model: "solar-embedding-query", dimension_count: "4096" } }),
+  { provider_model_name: "solar-embedding", settings: solar.settings });
+  // The list shows the name a model is called with, not a stale stored name.
+  assert.equal(apiNameOf(solar), "solar-embedding-passage");
+  assert.equal(apiNameOf(modelB), modelB.provider_model_name);
+  const paddleModel = { ...modelA, model_type: "document_parser", provider_model_name: "vl", settings: { mode: "standard", sync_timeout: 60 } };
+  assert.deepEqual(modelBody({ spec: parser, fields: [], embedding: false, original: paddleModel, apiName: "vl", values: {} }),
+    { provider_model_name: "vl", settings: { mode: "standard", sync_timeout: 60 } });
+  // A new embedding model stores one name for both encoders.
+  assert.deepEqual(modelBody({ spec: embedding, fields: embedding.settings, embedding: true, apiName: "e5",
+    values: { document_model: "e5", dimension_count: "8" } }),
+  { provider_model_name: "e5", settings: { document_model: "e5", query_model: "e5", dimension_count: 8 } });
+  // R02: a saved model left out by the filters is shown on its own, with the filters kept.
+  const hiddenList = renderToStaticMarkup(<ModelList {...props} initialService="OpenAI-other" saved="e1"/>);
+  assert.match(hiddenList, /방금 저장한 <strong>Existing Embedding A<\/strong>/);
+  assert.match(hiddenList, /<option value="OpenAI-other" selected="">/);
+  assert.doesNotMatch(renderToStaticMarkup(<ModelList {...props} saved="e1"/>), /방금 저장한/);
+  const { suggestedConnectionId } = await import("./ModelManagement");
+  assert.equal(suggestedConnectionId("AI Hub OpenAI", "https://aihub.example.net/v1", []), "ai-hub-openai");
+  assert.equal(suggestedConnectionId("사내 AI 허브", "https://aihub.example.net/v1", []), "aihub-example-net");
+  assert.equal(suggestedConnectionId("사내 허브", "https://aihub.example.net/v1", ["aihub-example-net"]), "aihub-example-net-2");
+  assert.equal(suggestedConnectionId("", "", []), "connection");
+  assert.equal(suggestedId(" gpt-4o mini/2024 "), "gpt-4o-mini-2024");
+  const none = renderToStaticMarkup(<ModelEditor {...dialog} data={{ ...fixture, providers: [] }} request={{ category: "reranker" }}/>);
+  assert.match(none, /지원하는 API 연결이 없습니다/);
+  const list = renderToStaticMarkup(<ModelList {...props} initialModel="e1"/>);
+  for (const text of ["Existing Embedding A", "Existing LLM B", "언어 모델 \\(LLM\\) 추가", "임베딩 모델 추가",
+    "Upstage Document Parse 추가", "PaddleOCR-VL 추가", "재순위 모델 추가"]) assert.match(list, new RegExp(text));
+  assert.doesNotMatch(list, /모델 용도/);
+  const services = renderToStaticMarkup(<ModelServices {...props} initialService="OpenAI-local"/>);
+  assert.match(services, /Existing Embedding A/);
+  assert.match(services, /언어 모델 \(LLM\)/);
+  assert.doesNotMatch(services.slice(services.indexOf("OpenAI-local"), services.indexOf("OpenAI-other")), /재순위 모델|Upstage Document Parse/);
+  // The same categories as the model list: the reranking service sits under 재순위 모델, not in one flat list.
+  const rerank = services.indexOf("재순위 API<");
+  assert.ok(rerank > services.indexOf("문서 분석 API<") && services.indexOf("Cohere-rank") > rerank);
+  assert.match(services, /등록 모델 없음/);
+  assert.doesNotMatch(services, /연결 확인|모델 서비스|서비스 식별자/);
+  assert.match(services, /API 연결/);
+  assert.match(services, /외부 처리/);
+});

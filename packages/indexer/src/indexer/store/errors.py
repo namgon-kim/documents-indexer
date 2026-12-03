@@ -12,8 +12,9 @@ STORE_CODES: dict[str, ErrorCategory] = {
     "PROVIDER_NOT_FOUND": ErrorCategory.NOT_FOUND,  # 1.10
     "MODEL_IN_USE": ErrorCategory.CONFLICT,  # 1.10
     "CURSOR_INVALID": ErrorCategory.INVALID_REQUEST,  # 1.9, defined in 6.9
-    # Internal signals, never returned to API callers. Contract 4.5/8.6 define compare-and-swap on
-    # `state_version` but name no code for a mismatch; the caller re-reads and recomputes.
+    # Raw store signals stay internal. Contract 4.5/8.6 define compare-and-swap on state_version;
+    # ordinary callers re-read and recompute. Explicit settings edits translate a revision mismatch
+    # at the service boundary into a public conflict (issue #45).
     "STATE_VERSION_MISMATCH": ErrorCategory.CONFLICT,
     # Internal signal, never returned to API callers: finish_run(completed) after a confirmed cancel request.
     # Contract 8.6 says completion must not overwrite the cancel but names no code; the runtime then finishes

@@ -106,3 +106,18 @@ def test_assessment_settings_keep_versions(api, world):
     # Settings access check of 10.1: an embed token is refused.
     embedded = api.client.get("/v1/security-assessment-settings", headers={"Authorization": "Bearer x"})
     error_of(embedded, 403, "SETTINGS_FORBIDDEN")
+
+
+def test_assessment_settings_stale_edits_do_not_replace_current_instructions(api, world):
+    path = "/v1/security-assessment-settings"
+    first = api.send("PUT", path, ADMIN, additional_instructions="첫 번째", expected_updated_at=None)
+    assert first.status_code == 200, first.text
+    error_of(api.send("PUT", path, ADMIN, additional_instructions="중복 신규 저장", expected_updated_at=None),
+             409, "STATE_VERSION_MISMATCH")
+    revision = first.json()["updated_at"]
+    second = api.send("PUT", path, ADMIN, additional_instructions=None, expected_updated_at=revision)
+    assert second.status_code == 200, second.text
+    assert second.json()["updated_at"] != revision
+    error_of(api.send("PUT", path, ADMIN, additional_instructions="이전 편집", expected_updated_at=revision),
+             409, "STATE_VERSION_MISMATCH")
+    assert api.client.get(path, headers=api.headers()).json()["additional_instructions"] is None

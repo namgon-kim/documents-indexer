@@ -217,10 +217,12 @@ export function Chat({ session, documents, collections, onError }: {
   const knownTags = [...new Set(documents.flatMap(item => item.document?.tags ?? []))].sort();
 
   useEffect(() => {
-    for (const task of QUESTION_TASKS) {
-      void get<ModelOptions>(`/v1/model-options?task_type=${task}`, session)
-        .then(value => setOptions(current => ({ ...current, [task]: value }))).catch(onError);
-    }
+    let current = true;
+    setOptions({});
+    void get<Record<string, ModelOptions>>("/v1/model-options/catalog?purpose=question", session)
+      .then(value => { if (current) setOptions(value); })
+      .catch(reason => { if (current) onError(reason); });
+    return () => { current = false; };
   }, [session]);
 
   const both = (first: () => boolean, second: () => boolean) => () => first() && second();
@@ -446,7 +448,7 @@ export function Chat({ session, documents, collections, onError }: {
             {knownTags.map(tag => <label key={tag} className="check"><input type="checkbox" checked={tags.includes(tag)}
               onChange={event => setTags(current => event.target.checked ? [...current, tag] : current.filter(item => item !== tag))}/> {tag}</label>)}
           </fieldset>}
-          {QUESTION_TASKS.map(task => <ModelChoice key={task} task={task} label={QUESTION_LABELS[task] ?? TASK_LABELS[task]} options={options[task]}
+          {QUESTION_TASKS.filter(task => options[task] || selection[task]?.length).map(task => <ModelChoice key={task} task={task} label={QUESTION_LABELS[task] ?? TASK_LABELS[task]} options={options[task]}
             value={selection[task] ?? []} onChange={value => setSelection(current => ({ ...current, [task]: value }))}/>)}
         </div>
       </details>

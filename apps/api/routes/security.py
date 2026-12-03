@@ -4,6 +4,7 @@ Review endpoints need `document_approval` (`PERMISSION_DENIED` otherwise) and ju
 document (`can_review_approval`); their results are management-path data and never search evidence. The
 settings endpoints use the settings access check of 10.1.
 """
+from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -41,6 +42,7 @@ class DecisionBody(Body):
 
 class SettingsBody(Body):
     additional_instructions: Annotated[str, Field(max_length=20000)] | None
+    expected_updated_at: datetime | None = None
 
 
 @router.get("/v1/security-reviews", dependencies=[Depends(signed_in)])
@@ -96,7 +98,7 @@ def decide(context: RequestContextDep, s: ServicesDep, doc: UUID, body: Decision
 def _settings_view(s) -> dict:
     saved = s.ingestion.security.settings()
     if saved is not None:
-        return saved.to_contract()
+        return saved.model_copy(update={"base_instructions_version": s.ingestion.security.criteria()[0].base_version}).to_contract()
     # Nothing saved yet: the base version only (no updater, no time — there was no save).
     return {"base_instructions_version": s.ingestion.security.criteria()[0].base_version,
             "additional_instructions": None, "additional_instructions_version": None, "updated_by": None,
@@ -115,4 +117,6 @@ def put_settings(context: RequestContextDep, s: ServicesDep, body: SettingsBody)
         raise SecurityServiceError(make_error(
             "DEPENDENCY_UNAVAILABLE", "기본 판별 지침이 설정되지 않아 판별 설정을 저장할 수 없습니다."))
     text = body.additional_instructions.strip() if body.additional_instructions else None
-    return s.ingestion.security.save_settings(text or None, context.actor).to_contract()
+    return s.ingestion.security.save_settings(
+        text or None, context.actor, check_revision="expected_updated_at" in body.model_fields_set,
+        expected_updated_at=body.expected_updated_at).to_contract()
