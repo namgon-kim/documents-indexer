@@ -51,8 +51,8 @@ point_in_time, version_comparison, procedure, location, fact_check, extraction, 
 Rules:
 - One top-level goal per result the user asked for; sub-goals (parent set) only when a result needs another
   result first (depends_on). A simple question has one goal and no sub-goals.
-- statement and condition values restate the question in its own terms ("A 및 B", not "A와 B 각각"); never settle
-  in them an ambiguity you raise — the evidence or the user settles it.
+- statement and condition values keep the question's own terms; do not reword how they are joined or add an
+  interpretation, and never settle in them an ambiguity you raise — the evidence or the user settles it.
 - conditions: user_explicit only when the user wrote it; your own interpretation is inferred.
 - search_terms: a standalone search query for the goal. Keep the targets, numbers, units, conditions, time and
   comparison direction of the question; do not add facts or conditions; previous turns only resolve what a
