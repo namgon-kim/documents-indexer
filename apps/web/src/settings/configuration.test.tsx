@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   activeUses, apiNameOf, categories, serviceGroups, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
-  moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel,
+  moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel, withProvider, statusTone,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
 import type { ModelProvider, RegisteredModel } from "../api";
@@ -127,6 +127,26 @@ test("only an API that can be reached without data counts as verified; checks li
   assert.equal(statusLabel(fixture, { ...modelA, availability: checked }), "연결 확인됨");
   assert.equal(statusLabel(fixture, { ...modelA, provider_id: "Upstage-doc", model_type: "document_parser", availability: checked }), "설정 확인됨");
   assert.equal(statusLabel(fixture, modelA), "미검증");
+});
+
+test("a connection saved without a full read afterwards marks its models unconfirmed, not their old state (R03-1)", () => {
+  const checked = { ...fixture, models: fixture.models.map(item => ({ ...item, availability: { state: "ready" as const, checked_at: "2026-12-02T00:00:00Z" } })) };
+  const provider = checked.providers.find(item => item.provider_id === "OpenAI-local")!;
+  const shown = withProvider(checked, { ...provider, enabled: false });
+  assert.equal(shown.providers.find(item => item.provider_id === "OpenAI-local")!.enabled, false);
+  const [affected, other] = [shown.models.find(item => item.provider_id === "OpenAI-local")!, shown.models.find(item => item.provider_id !== "OpenAI-local")!];
+  assert.equal(statusLabel(shown, affected), "최신 상태 미확인");
+  assert.equal(statusTone(shown, affected), "partial");
+  assert.notEqual(statusLabel(shown, other), "최신 상태 미확인");
+  // The state filter does not place them by their old state.
+  assert.deepEqual(filterModels(shown.models, { providerId: "", state: "ready" }, shown).map(item => item.model_id), [other.model_id]);
+  assert.deepEqual(filterModels(shown.models, { providerId: "", state: "unconfirmed" }, shown).map(item => item.model_id), [affected.model_id]);
+  // A new connection is added; marking twice keeps one entry.
+  const added = withProvider(withProvider(shown, { ...provider, provider_id: "new" }), { ...provider, provider_id: "new" });
+  assert.deepEqual(added.unconfirmed, ["OpenAI-local", "new"]);
+  assert.equal(added.providers.length, checked.providers.length + 1);
+  // A full read is the server's configuration, which never carries the mark.
+  assert.equal(statusLabel(checked, affected), "연결 확인됨");
 });
 
 test("a saved model is added to the shown list at once, and filters are only the ones set", () => {

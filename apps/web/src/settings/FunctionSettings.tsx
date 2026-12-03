@@ -1,8 +1,8 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { get, put, remove } from "../api";
 import type { SecurityAssessmentSettings, Session, TaskModelDefault } from "../api";
-import { CAPABILITY_LABELS, TASKS, categories, compatible, moveFallback, serviceName, servicesFor, statusLabel } from "./configuration";
+import { CAPABILITY_LABELS, TASKS, categories, compatible, isUnconfirmed, moveFallback, serviceName, servicesFor, statusLabel } from "./configuration";
 import type { Page, ScreenProps, TaskSpec } from "./configuration";
 
 function TaskModelSelector({ task, data, session, busy, perform, patch, navigate, openModel }: ScreenProps & { task: TaskSpec }) {
@@ -55,7 +55,9 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
         {model && !valid(model) && <option value={model}>{optionName(model)} · 작업 요건 불충족</option>}
         {candidates.map(item => <option key={item.model_id} value={item.model_id}>{optionName(item.model_id)}</option>)}
       </select><small>필요한 지원 기능: {task.capabilities.map(cap => CAPABILITY_LABELS[cap] ?? cap).join(", ")}</small></label>
-      {model && !ready(model) && <p className="settings-alert">현재 기본 모델을 실행에 사용할 수 없습니다. 모델 설정과 연결 상태를 확인하세요.</p>}
+      {model && data.models.some(item => item.model_id === model && isUnconfirmed(data, item)) ?
+        <p className="settings-alert">기본 모델의 API 연결을 바꾼 뒤 최신 상태를 불러오지 못했습니다. 새로 고침으로 사용 가능 여부를 확인하세요.</p> :
+        model && !ready(model) && <p className="settings-alert">현재 기본 모델을 실행에 사용할 수 없습니다. 모델 설정과 연결 상태를 확인하세요.</p>}
       {!candidates.length && <p className="settings-alert">이 기능에 지정할 수 있는 모델이 없습니다. 먼저 모델을 등록하세요.</p>}
       {task.fallback_supported && model && <div className="settings-fallbacks">
         <span className="field-label">대체 모델 <small>기본 모델을 쓸 수 없을 때 위에서부터 순서대로 검토합니다.</small></span>
@@ -97,24 +99,31 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
 function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<ScreenProps, "session" | "busy" | "perform"> & {
   onError: (reason: unknown) => void; refresh: number;
 }) {
-  const [held, setHeld] = useState<{ session: Session; refresh: number; attempt: number; value: SecurityAssessmentSettings }>();
+  const [held, setHeld] = useState<{ session: Session; value: SecurityAssessmentSettings }>();
   const [draft, setDraft] = useState<{ text: string; revision: string | null }>();
   const [notice, setNotice] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
-  const settings = held?.session === session && held.refresh === refresh && held.attempt === attempt ? held.value : undefined;
+  // The last instructions this session read or saved stay shown when a later read fails (R03-2); another session's never do.
+  const settings = held?.session === session ? held.value : undefined;
+  // A save supersedes reads started before it, so a slower earlier read never replaces the saved value.
+  const generation = useRef(0);
+  const latestSession = useRef(session);
+  latestSession.current = session;
   const text = draft?.text ?? settings?.additional_instructions ?? "";
   const conflict = !!draft && !!settings && draft.revision !== settings.updated_at;
   useEffect(() => {
     let alive = true;
+    const started = generation.current;
     setFailed(false);
     void get<SecurityAssessmentSettings>("/v1/security-assessment-settings", session).then(value => {
-      if (alive) setHeld({ session, refresh, attempt, value });
-    }).catch(reason => { if (alive) { setFailed(true); onError(reason); } });
+      if (alive && started === generation.current) setHeld({ session, value });
+    }).catch(reason => { if (alive && started === generation.current) { setFailed(true); onError(reason); } });
     return () => { alive = false; };
   }, [session, refresh, attempt]);
   // Never keep an edit across a change of session.
   useEffect(() => { setDraft(undefined); setNotice(""); }, [session]);
+  function retry() { setFailed(false); setAttempt(value => value + 1); }
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!draft || !settings || busy || conflict) return;
@@ -123,7 +132,8 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
         additional_instructions: draft.text.trim() || null, expected_updated_at: draft.revision,
       });
       // Shown at once; a successful full read afterwards reads the instructions again (R03).
-      if (value) setHeld({ session, refresh, attempt, value });
+      generation.current++;
+      if (value && latestSession.current === session) setHeld({ session, value });
     });
     if (saved) { setDraft(undefined); setNotice("판별 지침을 저장했습니다."); }
   }
@@ -141,9 +151,11 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
         onChange={event => { setDraft({ text: event.target.value, revision: draft ? draft.revision : settings.updated_at }); setNotice(""); }}/>
         <small>저장해도 기존 문서를 다시 판별하지 않습니다.</small></label>
       {notice && <p role="status" className="settings-ok">{notice}</p>}
+      {failed && <div className="settings-alert" role="alert">최신 판별 지침을 다시 불러오지 못했습니다. 마지막으로 받은 내용을 표시합니다.
+        <button type="button" className="text-button" disabled={busy} onClick={retry}>다시 시도</button></div>}
       {conflict && <p className="settings-alert" role="alert">다른 변경이 반영되었습니다. 취소 후 최신 지침에서 다시 편집하세요.</p>}
     </> : failed ? <div role="alert"><p className="hint">판별 지침 조회에 실패했습니다.</p>
-      <button type="button" className="secondary" disabled={busy} onClick={() => { setFailed(false); setAttempt(value => value + 1); }}>다시 시도</button></div> :
+      <button type="button" className="secondary" disabled={busy} onClick={retry}>다시 시도</button></div> :
       <p className="hint">판별 지침을 불러오는 중입니다.</p>}
     </div>
     {settings && draft && <footer className="settings-panel-foot"><button type="button" className="secondary" disabled={busy} onClick={() => setDraft(undefined)}>취소</button>

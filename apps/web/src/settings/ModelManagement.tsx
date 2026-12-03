@@ -4,7 +4,7 @@ import { post, put, remove } from "../api";
 import type { ModelProvider, RegisteredModel, Validation } from "../api";
 import {
   ADAPTER_LABELS, CAPABILITY_LABELS, FIELD_LABELS, ID_PATTERN,
-  activeUses, apiNameOf, categories, categoriesOf, categoryOf, withModel, endpoint, filterModels, idValid, serviceEditEndpoint, serviceName,
+  activeUses, apiNameOf, categories, categoriesOf, categoryOf, withModel, withProvider, endpoint, filterModels, isUnconfirmed, idValid, serviceEditEndpoint, serviceName,
   serviceGroups, servicesFor, statusLabel, statusTone, usage, CATEGORY_DESCRIPTIONS,
 } from "./configuration";
 import type { Category, Configuration, ScreenProps } from "./configuration";
@@ -27,7 +27,7 @@ export function askChange(data: ScreenProps["data"], ids: string[], action: stri
 function StatusBadge({ data, model }: { data: Configuration; model: RegisteredModel }) {
   return <span className={"badge " + statusTone(data, model)}>{statusLabel(data, model)}</span>;
 }
-const STATE_LABELS: Record<string, string> = { ready: "사용 가능", disabled: "비활성", misconfigured: "설정 오류" };
+const STATE_LABELS: Record<string, string> = { ready: "사용 가능", disabled: "비활성", misconfigured: "설정 오류", unconfirmed: "최신 상태 미확인" };
 const location = (item: ModelProvider) => item.data_location === "local" ? "내부 처리" : "외부 처리";
 const address = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/+$/, "");
 const when = (value: string | null | undefined) => value ? new Date(value).toLocaleString("ko-KR") : "";
@@ -99,9 +99,8 @@ export function ModelServices({ data, session, busy, perform, patch, navigate, o
     if (await perform(async () => {
       const stored = await put<ModelProvider>(editing === null ? endpoint("/v1/model-providers", id, true) : serviceEditEndpoint(id, revision!), session,
         { provider: serviceFields(form), ...(form.credential ? { credential: form.credential } : {}) });
-      // Shown at once; kept even if the full read that follows fails (R03).
-      if (stored?.provider_id) patch(current => ({ ...current, providers: current.providers.some(item => item.provider_id === stored.provider_id) ?
-        current.providers.map(item => item.provider_id === stored.provider_id ? stored : item) : [...current.providers, stored] }));
+      // Shown at once; kept even if the full read that follows fails, with its models marked unconfirmed (R03).
+      if (stored?.provider_id) patch(current => withProvider(current, stored));
     })) {
       setEditing(undefined); setForm(emptyService); setOpened(id);
     }
@@ -111,7 +110,7 @@ export function ModelServices({ data, session, busy, perform, patch, navigate, o
       item.enabled ? "API 연결을 비활성화합니다." : "API 연결을 활성화합니다.")) return;
     await perform(async () => {
       const stored = await put<ModelProvider>(endpoint("/v1/model-providers", item.provider_id) + "/enabled", session, { enabled: !item.enabled });
-      if (stored?.provider_id) patch(current => ({ ...current, providers: current.providers.map(value => value.provider_id === stored.provider_id ? stored : value) }));
+      if (stored?.provider_id) patch(current => withProvider(current, stored));
     });
   }
   const form_ = editing !== undefined && <form className="settings-panel settings-form" data-dirty="true" onSubmit={save}>
@@ -236,7 +235,7 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
   const [stateFilter, setStateFilter] = useState("");
   const [opened, setOpened] = useState<string | undefined>(initialModel);
   const [checks, setChecks] = useState<Record<string, { version: number; enabled: boolean; checkedAt: string | null; message: string }>>({});
-  const visibleModels = filterModels(data.models, { providerId: filter, state: stateFilter });
+  const visibleModels = filterModels(data.models, { providerId: filter, state: stateFilter }, data);
   // A model just saved that the filters leave out is shown on its own, without changing the filters (R02).
   const hiddenSave = data.models.find(item => item.model_id === saved && !visibleModels.includes(item));
   const all = categories(data);
@@ -276,6 +275,7 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
         <svg className="chevron" viewBox="0 0 20 20" aria-hidden="true"><path d="m6 8 4 4 4-4"/></svg>
       </button>
       {expanded && <div className="resource-body">
+        {isUnconfirmed(data, item) && <p className="settings-alert">API 연결을 바꾼 뒤 최신 상태를 불러오지 못했습니다. 아래 지원 기능, 버전, 설정 해시는 변경 전 값입니다. 새로 고침으로 확인하세요.</p>}
         <dl className="facts">
           <div><dt>API 연결</dt><dd><button type="button" className="text-button" onClick={() => navigate("services", item.provider_id)}>{serviceName(data, item.provider_id)}</button></dd></div>
           <div><dt>지정 가능한 기능</dt><dd>{activeUses(data, item).join(", ") || "없음"}</dd></div>
@@ -284,7 +284,7 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
           {Object.entries(item.settings).map(([key, value]) => <div key={key}><dt>{FIELD_LABELS[key] ?? key}</dt><dd className="mono">{String(value)}</dd></div>)}
           <div><dt>설정 해시</dt><dd className="mono">{item.settings_hash}</dd></div>
         </dl>
-        {item.availability.error && <p className="settings-alert">{item.availability.error.message}</p>}
+        {item.availability.error && !isUnconfirmed(data, item) && <p className="settings-alert">{item.availability.error.message}</p>}
         {check?.version === item.model_version && check.enabled === item.enabled && check.checkedAt === item.availability.checked_at &&
           <p className="settings-ok" role="status">모델 검증: {check.message}</p>}
         <Uses data={data} ids={[item.model_id]} navigate={navigate}/>
@@ -327,7 +327,7 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
       <label>API 연결<select value={filter} onChange={event => setFilter(event.target.value)}><option value="">전체</option>
         {data.providers.map(item => <option key={item.provider_id} value={item.provider_id}>{item.display_name}</option>)}</select></label>
       <label>상태<select value={stateFilter} onChange={event => setStateFilter(event.target.value)}><option value="">전체</option>
-        {Object.entries(STATE_LABELS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
+        {Object.entries(STATE_LABELS).filter(([value]) => value !== "unconfirmed" || data.unconfirmed?.length || stateFilter === value).map(([value, label]) => <option key={value} value={value}>{label}</option>)}</select></label>
       <span className="filter-summary">모델 {data.models.length}개{filter || stateFilter ? " 중 " + visibleModels.length + "개 표시" : ""}
         {(filter || stateFilter) && <button type="button" className="text-button" onClick={() => { setFilter(""); setStateFilter(""); }}>필터 해제</button>}</span>
     </div>

@@ -13,6 +13,9 @@ export interface TaskSpec {
 export interface Configuration {
   adapters: AdapterSpec[]; tasks: TaskSpec[]; providers: ModelProvider[];
   models: RegisteredModel[]; defaults: TaskModelDefault[];
+  /** Screen only, never sent by the server: connections changed here whose models' state was not read again since.
+   * The server updates those models with the connection (disabled, validation reset); a full read replaces this. */
+  unconfirmed?: string[];
 }
 export type Page = "services" | "models" | "ingestion" | "embedding" | "search" | "agent" | "security";
 /** Opens the model dialog for one category (new model) or for an existing model (its category follows from it). */
@@ -87,7 +90,13 @@ export const checksConnection = (data: Configuration, model: Pick<RegisteredMode
   const kind = data.providers.find(item => item.provider_id === model.provider_id)?.provider_kind;
   return data.adapters.find(item => item.provider_kind === kind)?.validation_kind === "connection";
 };
-export const statusLabel = (data: Configuration, model: RegisteredModel) => model.availability.state === "disabled" ? "비활성" :
+/** The model's connection changed here and its state was not read again: its availability, capabilities, version and hash
+ * are the values from before the change (R03-1). */
+export const isUnconfirmed = (data: Pick<Configuration, "unconfirmed">, model: Pick<RegisteredModel, "provider_id">) =>
+  !!data.unconfirmed?.includes(model.provider_id);
+const unconfirmed = isUnconfirmed;
+export const statusLabel = (data: Configuration, model: RegisteredModel) => unconfirmed(data, model) ? "최신 상태 미확인" :
+  model.availability.state === "disabled" ? "비활성" :
   model.availability.state === "misconfigured" ? "설정 오류" : !model.availability.checked_at ? "미검증" :
     checksConnection(data, model) ? "연결 확인됨" : "설정 확인됨";
 export function parseSettings(spec: TypeSpec, values: Record<string, string>): Record<string, SettingValue> {
@@ -197,9 +206,11 @@ export const supportedPurposeNames = (data: Configuration, model: Pick<Registere
   data.tasks.filter(task => task.active && task.model_types.includes(model.model_type) &&
     task.capabilities.every(cap => model.capabilities.includes(cap))).map(task => taskName(task.task_type));
 export const activeUses = supportedPurposeNames;
-export function filterModels(models: RegisteredModel[], filters: { providerId: string; state: string }) {
+/** `state` "unconfirmed" selects the models whose state is not known since a connection change; they match no other state. */
+export function filterModels(models: RegisteredModel[], filters: { providerId: string; state: string }, data: Pick<Configuration, "unconfirmed"> = {}) {
+  const stateOf = (model: RegisteredModel) => isUnconfirmed(data, model) ? "unconfirmed" : model.availability.state;
   return models.filter(model => (!filters.providerId || model.provider_id === filters.providerId) &&
-    (!filters.state || model.availability.state === filters.state));
+    (!filters.state || stateOf(model) === filters.state));
 }
 /** The name a model is called with: an embedding model's document encoder, otherwise its API model name. */
 export const apiNameOf = (model: RegisteredModel) =>
@@ -210,7 +221,14 @@ export function withModel(data: Configuration, model: RegisteredModel): Configur
   const exists = data.models.some(item => item.model_id === model.model_id);
   return { ...data, models: exists ? data.models.map(item => item.model_id === model.model_id ? model : item) : [...data.models, model] };
 }
+/** The configuration with one connection inserted or replaced from a save response. Its models' state changed on the
+ * server too and is not in that response, so it is shown as unconfirmed until the next full read (R03-1). */
+export function withProvider(data: Configuration, provider: ModelProvider): Configuration {
+  const exists = data.providers.some(item => item.provider_id === provider.provider_id);
+  return { ...data, providers: exists ? data.providers.map(item => item.provider_id === provider.provider_id ? provider : item) : [...data.providers, provider],
+    unconfirmed: [...new Set([...(data.unconfirmed ?? []), provider.provider_id])] };
+}
 export type StatusTone = "completed" | "partial" | "failed" | "";
-export const statusTone = (data: Configuration, model: RegisteredModel): StatusTone =>
+export const statusTone = (data: Configuration, model: RegisteredModel): StatusTone => unconfirmed(data, model) ? "partial" :
   model.availability.state === "misconfigured" ? "failed" : model.availability.state === "disabled" ? "" :
     !model.availability.checked_at ? "partial" : checksConnection(data, model) ? "completed" : "";
