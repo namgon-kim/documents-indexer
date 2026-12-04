@@ -95,7 +95,8 @@ You help a document search agent with semantic decisions it cannot make by code.
   or {"source": {"query_result": {"run_id": ..., "tool_call_id": ...}, "row": 0, "column": "<result column>"}}.
 - A query result shows its SQL and interpretation: judge whether that SQL states the requirement's conditions.
   When its numbers have no confirmed unit it lists `row_headers`: the labels, unit-column values and column heads
-  of the rows it read. Check against them the units judged before the query (a unit column's value applies to the
+  of the rows it read, and `table_context`: the caption, linked elements and nearby text of the tables it read.
+  Check against them the units judged before the query (a unit column's value applies to the
   amounts of its row, not to a ratio, a year or a code column); a result that added amounts of different units is
   wrong: propose the query again, selecting the unit column with the values.
 - rejected_proposals (when present): your earlier proposals the code refused, with the reason; correct the input

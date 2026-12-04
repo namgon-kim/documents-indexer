@@ -126,9 +126,7 @@ class QueryService:
         the column heads of a cross table) of the source rows the result read, so the model can tell what the
         numbers are and in which unit. The parser decides nothing about them (design §9.4: judgment is the
         model's)."""
-        if result.lineage.level == "table" or not result.lineage.rows or not any(
-                column.unit_state == "unconfirmed" and column.value_type in (ValueType.INTEGER, ValueType.DECIMAL)
-                for column in result.columns):
+        if result.lineage.level == "table" or not result.lineage.rows or not result.unitless:
             return None
         alias = next((item.alias for result_row in result.lineage.rows for item in result_row), None)
         table = next((table for table in tables if table.alias == alias), None)

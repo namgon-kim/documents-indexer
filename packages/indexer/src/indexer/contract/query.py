@@ -100,6 +100,24 @@ class RowHeaderValues(ContractModel):
     complete: bool                      # False when rows, combinations or values were cut
 
 
+class ContextText(ContractModel):
+    """A text found with a table without a search: linked to it by a structural relation (`relation`, such as
+    `caption_of`), or just before or after it among its siblings (`position`: reference context whose relation to
+    the table is not established)."""
+    text: str
+    relation: str | None = None
+    position: Literal["before", "after"] | None = None
+
+
+class TableContext(ContractModel):
+    """What a table states around its cells, kept as written for the model to judge units and conditions from: its
+    caption, linked elements and nearby text (design §9.4)."""
+    alias: str
+    caption: str | None = None
+    linked: list[ContextText] = Field(default_factory=list)
+    nearby: list[ContextText] = Field(default_factory=list)
+
+
 class TableQueryResult(ContractModel):
     query_hash: str
     sql: str
@@ -114,6 +132,13 @@ class TableQueryResult(ContractModel):
     warnings: list[str]
     unmatched_values: list[dict] | None = None   # literals of an empty result that no row of their column holds
     row_headers: list[RowHeaderValues] | None = None  # row-header values of the rows read (numbers of no unit)
+    table_context: list[TableContext] | None = None  # caption and text around the tables (numbers of no unit)
     # Element ranges the result depends on (lineage rows, or whole tables) and the tables it read (1.2).
     source_ranges: list[ElementRef]
     checked_ranges: list[ElementRef]
+
+    @property
+    def unitless(self) -> bool:
+        """A number of the result has no confirmed unit: the model judges it from the context the result keeps."""
+        return any(column.unit_state == "unconfirmed" and column.value_type in (ValueType.INTEGER, ValueType.DECIMAL)
+                   for column in self.columns)

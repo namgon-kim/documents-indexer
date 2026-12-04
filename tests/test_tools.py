@@ -193,6 +193,7 @@ def test_query_runs_sql_on_a_dataset_and_reports_whole_range_execution(world):
     assert item.evidence.kind == "query_result" and item.evidence.values[0].value == Decimal(520)
     assert item.evidence.query_plan_hash == total.result.output["query_hash"]
     assert total.result.output["columns"][0]["unit"] == "원"
+    assert "table_context" not in item.content  # a confirmed unit needs no context
     assert {assess.evidence_kind.value for assess in item.assess} >= {"table_value"}  # the result view is checked
     rows = query('select "부서", "품목", _hidden from t1 order by _row')
     assert rows.result.output["row_count"] == 5 and rows.result.output["lineage"]["level"] == "row"
@@ -275,3 +276,16 @@ def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world
                                           {"position": "before", "text": "(단위: 억원)"}]}
     amounts = {column["name"]: column.get("unit_state") for column in card["columns"]}
     assert amounts["금액"] == "unconfirmed" and amounts["비중"] == "unconfirmed"
+
+    # the result of numbers of no unit keeps that text as its source for the answer, checked with the result view
+    target = element_ref(element).to_contract()
+    total = runner.call("query", {"tables": [{"alias": "t1", "target": target}],
+                                  "sql": 'select sum("금액") as total from t1', "interpretation": "금액 합계"})
+    assert total.result.outcome == ToolOutcome.OK
+    [item] = total.items
+    assert item.content["table_context"] == [{
+        "alias": "t1", "caption": None, "linked": [],
+        "nearby": [{"text": "사업별 매출 현황", "position": "before"},
+                   {"text": "(단위: 억원)", "position": "before"}]}]
+    shown = [assess.content for assess in item.assess if assess.evidence_kind.value == "table_value"]
+    assert any("(단위: 억원)" in str(value) for value in shown)

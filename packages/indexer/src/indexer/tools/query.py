@@ -9,6 +9,10 @@ read, and the result view the answer receives (values, rows, similar values of a
 table-value items of each table's source unit. The rows behind an aggregate are not read for the check (user
 decision 2026-12-03): only the result reaches the answer. The evidence names the rows the result depends on
 (`source_ranges`, from the lineage) or the whole tables.
+
+When a number of the result has no confirmed unit, the result keeps what each table read states around its cells
+(`table_context`: caption, linked elements, nearby text) so the answer can name a unit from the source rather than
+from the model's interpretation. That text is part of the result view, so it is checked with it.
 """
 import json
 from collections.abc import Sequence
@@ -17,7 +21,13 @@ from pydantic import ValidationError
 
 from indexer.contract.enums import CheckType, ElementType
 from indexer.contract.model import Element
-from indexer.contract.query import UNCONFIRMING_WARNINGS, TableQuery, TableQueryResult
+from indexer.contract.query import (
+    UNCONFIRMING_WARNINGS,
+    ContextText,
+    TableContext,
+    TableQuery,
+    TableQueryResult,
+)
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.tools import ToolOutcome
 from indexer.contract.values import ElementRef, SourceRange
@@ -131,11 +141,56 @@ def run_query(models: ModelStore, datasets: DatasetAccess, publication: Publicat
         result = datasets.query(targets, query.sql, query.interpretation)
     except DatasetQueryError as error:
         raise ToolFailure(tool_error(error.code, error.message)) from error
+    if result.unitless:
+        read = {use.alias for use in result.tables} or {target.alias for target in targets}
+        found = [context for target in targets if target.alias in read
+                 for context in [_table_context(models, target)] if context is not None]
+        if found:
+            result = result.model_copy(update={"table_context": found})
     done = performed(CheckType.STRUCTURED_QUERY, conditions=[query.sql], target=[t.ref for t in targets],
                      completed=list(result.checked_ranges), exhaustive=result.exhaustive)
     item = query_item(targets, scope, tool_call_id, result)
     outcome = ToolOutcome.EMPTY if result.row_count == 0 else ToolOutcome.OK
     return ToolRun(outcome, done, result.to_contract(), [item])
+
+
+CONTEXT_SIBLINGS = 2  # text elements before and after a table given as reference context
+CONTEXT_CHARS = 300  # of each context text
+
+
+def context_elements(models: ModelStore, element: Element, caption: str | None
+                     ) -> list[tuple[str, ContextText, Element]]:
+    """Text around a table found without a search, as (`linked` or `nearby`, text, element): the elements linked
+    to it (its caption element, `caption_of`) unless the caption already says it, then the text elements just
+    before and after it among its siblings. Access and the pre-provision check belong to the caller."""
+    def shown(text: str) -> str:
+        text = text.strip()
+        return text if len(text) <= CONTEXT_CHARS else text[:CONTEXT_CHARS] + "…"
+
+    caption_id = element.extension.data.get("caption_element_id") if element.extension else None
+    found: list[tuple[str, ContextText, Element]] = []
+    linked = models.get_element(element.document_id, element.generation, caption_id) if caption_id else None
+    if linked is not None and linked.text.strip() and linked.text.strip() != (caption or "").strip():
+        found.append(("linked", ContextText(text=shown(linked.text), relation="caption_of"), linked))
+    siblings = models.list_elements(element.document_id, element.generation,
+                                    parent_element_id=element.parent_element_id, limit=10_000).items
+    index = next((i for i, item in enumerate(siblings) if item.element_id == element.element_id), None)
+    if index is not None:
+        around = [("before", item) for item in siblings[max(0, index - CONTEXT_SIBLINGS):index]] + \
+            [("after", item) for item in siblings[index + 1:index + 1 + CONTEXT_SIBLINGS]]
+        found += [("nearby", ContextText(text=shown(item.text), position=position), item)
+                  for position, item in around
+                  if item.element_type == ElementType.TEXT and item.element_id != caption_id and item.text.strip()]
+    return found
+
+
+def _table_context(models: ModelStore, target: QueryTarget) -> TableContext | None:
+    found = context_elements(models, target.element, target.dataset.caption)
+    if not found and not target.dataset.caption:
+        return None
+    return TableContext(alias=target.alias, caption=target.dataset.caption,
+                        linked=[text for group, text, _ in found if group == "linked"],
+                        nearby=[text for group, text, _ in found if group == "nearby"])
 
 
 def amount_text(value, column) -> str:
@@ -177,6 +232,8 @@ def view(result: TableQueryResult) -> dict:
         content["unmatched_values"] = result.unmatched_values
     if result.row_headers:
         content["row_headers"] = [item.to_contract() for item in result.row_headers]
+    if result.table_context:
+        content["table_context"] = [item.to_contract() for item in result.table_context]
     return content
 
 

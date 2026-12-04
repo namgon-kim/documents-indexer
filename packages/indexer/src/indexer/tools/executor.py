@@ -42,7 +42,7 @@ from typing import Any
 from pydantic import ValidationError
 
 from indexer.contract.common import access_fingerprint
-from indexer.contract.enums import CheckType, ElementType
+from indexer.contract.enums import CheckType
 from indexer.contract.errors import make_error
 from indexer.contract.model import read_relation
 from indexer.contract.search import SearchResponse
@@ -90,8 +90,6 @@ from indexer.tools.search import exact_inputs, run_search, search_items
 
 LOG = logging.getLogger(__name__)
 MAX_CARDS = 4  # tables one assist request describes for SQL (`table_cards`)
-CONTEXT_SIBLINGS = 2  # text elements before and after a table its card shows as reference context
-CONTEXT_CHARS = 300  # of each context text a card shows
 ASSESS_PARALLEL = 4  # documents whose pre-provision checks run at the same time (`_assessed`)
 
 METHOD = {ToolName.SEARCH: CheckType.RANKED_SEARCH, ToolName.READ: CheckType.CONTENT_READ,
@@ -445,34 +443,17 @@ class ToolExecutor:
         return cards
 
     def _card_context(self, scope: RunScope, element, caption: str | None) -> dict[str, list[dict]]:
-        """Text around a table that may state its units or conditions, found without a search: `linked`, the
-        elements structurally linked to it (its caption element, `caption_of`), and `nearby`, the text elements
-        just before and after it among its siblings, whose relation to the table is not established (reference
+        """`query_tool.context_elements` of a table: `linked` (structurally linked) and `nearby` (reference
         context). Each passes the pre-provision check as a whole element; one that does not is left out."""
-        caption_id = element.extension.data.get("caption_element_id") if element.extension else None
-        found: list[tuple[str, dict, Any]] = []
-        linked = self.models.get_element(element.document_id, element.generation, caption_id) if caption_id else None
-        if linked is not None and linked.text.strip() and linked.text.strip() != (caption or "").strip():
-            found.append(("linked", {"relation": "caption_of"}, linked))
-        siblings = self.models.list_elements(element.document_id, element.generation,
-                                             parent_element_id=element.parent_element_id, limit=10_000).items
-        index = next((i for i, item in enumerate(siblings) if item.element_id == element.element_id), None)
-        if index is not None:
-            around = [("before", item) for item in siblings[max(0, index - CONTEXT_SIBLINGS):index]] + \
-                [("after", item) for item in siblings[index + 1:index + 1 + CONTEXT_SIBLINGS]]
-            found += [("nearby", {"position": position}, item) for position, item in around
-                      if item.element_type == ElementType.TEXT and item.element_id != caption_id and item.text.strip()]
+        found = query_tool.context_elements(self.models, element, caption)
         if not found:
             return {}
         withheld = self._assessed(scope, [(query_tool.element_check_items(item), item.generation)
                                           for _, _, item in found])
         context: dict[str, list[dict]] = {}
-        for position, (group, fields, item) in enumerate(found):
-            if position in withheld:
-                continue
-            text = item.text.strip()
-            text = text if len(text) <= CONTEXT_CHARS else text[:CONTEXT_CHARS] + "…"
-            context.setdefault(group, []).append({**fields, "text": text})
+        for position, (group, text, _) in enumerate(found):
+            if position not in withheld:
+                context.setdefault(group, []).append(text.to_contract())
         return context
 
     def _matching_values(self, ref: ElementRef, element, dataset, question: str) -> dict[str, list[str]]:
