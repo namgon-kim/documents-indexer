@@ -656,3 +656,19 @@ def test_a_percent_result_stays_a_percent(world):  # R21-2
     scaled = runner.call("calculate", {"operation": "convert_unit", "operands": [base],
                                        "target_unit": {"unit": "%", "scale": "1000"}}).result
     assert scaled.outcome == ToolOutcome.ERROR and scaled.error.code == "UNIT_MISMATCH"
+
+
+def test_a_long_hit_excerpt_shows_where_the_search_matched():
+    from indexer.tools.search import focused_excerpt
+
+    header = "No. | Feature | 설정 방법"
+    rows = [f"{index} | 기능{index} | 설정 {'x' * 40}" for index in range(1, 80)]
+    rows[40] = "41 | Health-aware Routing | enable_health_routing: true"
+    text = "\n".join([header, *rows])
+    representation = "No.: 41 | Feature: Health-aware Routing | 설정 방법: enable_health_routing: true"
+    ranked = focused_excerpt(text, representation=representation, limit=300)
+    assert ranked.startswith(header) and "Health-aware Routing" in ranked and "기능1 " not in ranked
+    exact = focused_excerpt(text, values=["health-aware routing"], limit=300)
+    assert "enable_health_routing" in exact
+    assert focused_excerpt(text, representation="nothing here", limit=300) == text[:300]  # unlocated: the start
+    assert focused_excerpt("short text", representation=representation) == "short text"

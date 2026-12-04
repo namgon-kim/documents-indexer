@@ -17,6 +17,10 @@ its document from being a completed range.
 Channels (6.1): a `partial` channel keeps its results and completed ranges; the rest of its targets are
 unprocessed. Only when no channel worked at all is the call an `error`.
 """
+import re
+import unicodedata
+from collections.abc import Sequence
+
 from pydantic import ValidationError
 
 from indexer.contract.enums import CheckType
@@ -154,7 +158,10 @@ def search_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, s
         element = models.get_element(ref.document_id, ref.generation, ref.element_id)
         if element is None:
             continue
-        excerpt = rerank_text(element)[:EXCERPT_CHARS]  # exactly the values of `assessment_item(element)`
+        values = [value for condition in search.exact_conditions or () for value in condition.values] if exact else []
+        # lines of the element's checked content (`assessment_item`), chosen where the search matched
+        excerpt = focused_excerpt(rerank_text(element), representation=None if exact else hit.excerpt,
+                                  values=values)
         content = {"excerpt": excerpt}
         assess = element_check_items(element, datasets)  # a dataset table: plus the header cells
         if hit.rank is not None:
@@ -164,7 +171,6 @@ def search_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, s
                                              for condition in search.exact_conditions or ()]
             if hit.occurrence_count is not None:
                 content["occurrence_count"] = hit.occurrence_count
-            values = [value for condition in search.exact_conditions or () for value in condition.values]
             cells = _dataset_item(datasets, element, values)
             if cells is not None:  # the header and the matched cells it points at
                 assess = [assessment_item(element), cells]
@@ -196,3 +202,53 @@ def exact_inputs(models: ModelStore, datasets: DatasetAccess, publication: Publi
             cursor = page.continuation.next_cursor
         inputs.append(Input([range_], assess, generation))
     return inputs
+
+
+_SPACE = re.compile(r"\s+")
+
+
+def _fold(text: str) -> str:
+    return _SPACE.sub(" ", unicodedata.normalize("NFKC", text or "")).strip().casefold()
+
+
+def focused_excerpt(text: str, *, representation: str | None = None, values: Sequence[str] = (),
+                    limit: int = EXCERPT_CHARS) -> str:
+    """The excerpt of a hit: the element's own checked text, cut to the part the search matched.
+
+    A text within `limit` is given whole. Otherwise its lines are chosen where the match is: the lines whose every
+    cell (` | ` parts of a table row) appears in the matched representation (a ranked hit's row group or chunk),
+    or the lines holding a searched value (an exact match). A table keeps its first line (the header) ahead of
+    them; parts left out are marked `…`. Without a located match the excerpt is the text's beginning, as before.
+    The excerpt is never other text than the element's: what is checked is still all of it."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    matched = _fold(representation or "")
+    wanted = [_fold(value) for value in values if _fold(value)]
+
+    def located(line: str) -> bool:
+        folded = _fold(line)
+        if not folded:
+            return False
+        if wanted and any(value in folded for value in wanted):
+            return True
+        if matched:
+            cells = [_fold(cell) for cell in line.split(" | ")]
+            cells = [cell for cell in cells if cell]
+            return bool(cells) and all(cell in matched for cell in cells)
+        return False
+
+    chosen = [index for index, line in enumerate(lines) if index and located(line)]
+    if not chosen:
+        return text[:limit]
+    keep = [0, *chosen] if " | " in lines[0] else chosen
+    parts, used, last = [], 0, None
+    for index in keep:
+        line = lines[index]
+        piece = (line if last is None or index == last + 1 else "…\n" + line)
+        if used + len(piece) + 1 > limit:
+            break
+        parts.append(piece)
+        used += len(piece) + 1
+        last = index
+    return "\n".join(parts) or text[:limit]
