@@ -70,6 +70,24 @@ const UNIT_KINDS: Record<string, string> = {
   whole_file: "파일 전체",
 };
 
+// Where the unit's content was read from, in words the user can act on (3.2 SourceLayer).
+const SOURCE_LAYERS: Record<string, { label: string; detail: string; warn?: boolean }> = {
+  native_structure: { label: "원본 구조", detail: "문서 형식이 가진 구조(문단·표·셀)를 그대로 읽었습니다." },
+  text_layer: { label: "텍스트 층", detail: "PDF 등에 들어 있는 글자 층을 읽었습니다." },
+  broken_text_layer: { label: "깨진 텍스트 층", detail: "글자 층이 깨져 있어 이미지처럼 다시 읽어야 할 수 있습니다.", warn: true },
+  image: { label: "이미지", detail: "스캔·사진처럼 이미지로만 된 내용이라 OCR과 이미지 인식으로 읽습니다." },
+  embedded_object: { label: "포함 개체", detail: "문서 안에 넣은 다른 파일이나 개체입니다." },
+  converted: { label: "변환 결과", detail: "다른 형식으로 바꾼 뒤 읽었습니다." },
+  markup: { label: "마크업", detail: "HTML·메일·텍스트 같은 표시 언어에서 글자와 구조를 바로 읽었습니다." },
+  container: { label: "묶음", detail: "여러 파일을 담은 묶음입니다. 안의 파일은 하위 문서로 처리됩니다." },
+};
+
+const EVIDENCE_KINDS: Record<string, string> = {
+  body_text: "본문 글자", table_value: "표 값", table_structure: "표 구조", chart_value: "차트 값", diagram_connection: "도식 연결",
+  image_text: "이미지 속 글자", image_content: "이미지 내용", form_value: "서식 값", formula: "수식", dataset_row: "데이터 행",
+  entity_mention: "개체 언급", attachment_content: "첨부 내용",
+};
+
 interface SourceUnit {
   source_unit_id: string; unit_kind: string; ordinal: number; label?: string | null; source_layer: string; category?: string | null;
   classification_state: string; child_document_id?: string | null;
@@ -111,18 +129,62 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
   if (failure) return <p className="hint">{failure}</p>;
   if (!units) return <Pending compact title="원본 구조를 불러오는 중"/>;
   if (!units.length) return <p className="hint">원본 단위 정보가 없습니다.</p>;
-  return <div>
-    <p className="hint">원본 단위 {total ?? units.length}개</p>
-    {units.map(unit => <div key={unit.source_unit_id} className="list-row"><div>
-      <strong>{unit.label || `${UNIT_KINDS[unit.unit_kind] ?? unit.unit_kind} ${unit.ordinal}`}</strong>
-      <p className="hint">{UNIT_KINDS[unit.unit_kind] ?? unit.unit_kind} · 층 {unit.source_layer}{unit.category ? ` · 유형 ${unit.category}` : ""}
-        {unit.classification_state !== "classified" ? ` · ${unit.classification_state === "skipped_by_category" ? "분류 생략" : "분류 안 됨"}` : ""}
-        {unit.child_document_id ? " · 하위 문서" : ""}</p>
-      {unit.evidence_coverage.filter(item => item.may_contain !== "no").map((item, index) => <p key={index} className="hint">
-        {item.evidence_kind}{item.may_contain === "unknown" ? " (포함 여부 모름)" : ""} · 추출 {completeness(item.extracted)} · 검증 {completeness(item.validated)}
-        {item.generation ? ` · 세대 ${item.generation}` : ""}</p>)}
-    </div></div>)}
+  const coverages = units.flatMap(unit => unit.evidence_coverage.filter(item => item.may_contain !== "no"));
+  const kinds = Object.entries(units.reduce<Record<string, number>>((counts, unit) =>
+    ({ ...counts, [unit.unit_kind]: (counts[unit.unit_kind] ?? 0) + 1 }), {}));
+  return <div className="units">
+    <div className="units-summary">
+      <div><strong>{total ?? units.length}</strong><span>원본 단위</span>
+        <small>{kinds.map(([kind, count]) => `${UNIT_KINDS[kind] ?? kind} ${count}`).join(" · ")}{total && total > units.length ? ` · ${units.length}개 표시` : ""}</small></div>
+      {coverages.length ? <>
+        <CoverageMeter label="추출" values={coverages.map(item => item.extracted)}/>
+        <CoverageMeter label="검증" values={coverages.map(item => item.validated)}/>
+      </> : <p className="unit-note units-none">단위별 추출·검증 기록이 아직 없습니다. 기록이 생기면 내용 종류별 진행이 여기에 나옵니다.</p>}
+    </div>
+    <ol className="unit-list">
+      {units.map(unit => {
+        const layer = SOURCE_LAYERS[unit.source_layer];
+        const evidence = unit.evidence_coverage.filter(item => item.may_contain !== "no");
+        return <li key={unit.source_unit_id} className="unit-card">
+          <span className="unit-badge" aria-hidden="true"><small>{UNIT_KINDS[unit.unit_kind] ?? unit.unit_kind}</small>
+            <b>{unit.unit_kind === "whole_file" ? "전체" : unit.ordinal}</b></span>
+          <div className="unit-body">
+            <div className="unit-head">
+              <strong>{unit.label || `${UNIT_KINDS[unit.unit_kind] ?? unit.unit_kind} ${unit.ordinal}`}</strong>
+              <span className={"unit-chip" + (layer?.warn ? " is-warn" : "")} title={layer?.detail}>{layer?.label ?? unit.source_layer}</span>
+              {unit.category && <span className="unit-chip">유형 {unit.category}</span>}
+              {unit.classification_state !== "classified" && <span className="unit-chip is-muted"
+                title="쪽 유형 분류 결과입니다. 분류되지 않아도 내용 추출에는 영향이 없습니다.">
+                {unit.classification_state === "skipped_by_category" ? "분류 생략" : "유형 분류 전"}</span>}
+              {unit.child_document_id && <span className="unit-chip is-go">하위 문서 있음</span>}
+            </div>
+            {layer && <p className="unit-note">{layer.detail}</p>}
+            {evidence.length ? <ul className="evidence-list">{evidence.map((item, index) => <li key={index}>
+              <span className="evidence-kind">{EVIDENCE_KINDS[item.evidence_kind] ?? item.evidence_kind}
+                {item.may_contain === "unknown" && <small> · 포함 여부 모름</small>}</span>
+              <span className={"state-dot is-" + item.extracted.state} title={completeness(item.extracted)}>추출 {COMPLETENESS_LABELS[item.extracted.state]}</span>
+              <span className={"state-dot is-" + item.validated.state} title={completeness(item.validated)}>검증 {COMPLETENESS_LABELS[item.validated.state]}</span>
+              {item.generation ? <small className="evidence-gen">세대 {item.generation}</small> : null}
+              {[...item.extracted.reasons, ...item.validated.reasons].length > 0 && <small className="evidence-reason">
+                {[...new Set([...item.extracted.reasons, ...item.validated.reasons])].join(", ")}</small>}
+            </li>)}</ul> : <p className="unit-note">이 단위에서 추출 범위를 기록한 내용이 아직 없습니다.</p>}
+          </div>
+        </li>;
+      })}
+    </ol>
     {cursor && <button className="secondary" onClick={() => void load(cursor)}>더 보기</button>}
+  </div>;
+}
+
+// How many of the evidence kinds expected in the shown units are complete, partly done or unknown.
+function CoverageMeter({ label, values }: { label: string; values: Completeness[] }) {
+  const count = (state: Completeness["state"]) => values.filter(value => value.state === state).length;
+  const complete = count("complete"), partial = count("partial");
+  const share = (value: number) => values.length ? `${(value / values.length) * 100}%` : "0%";
+  return <div className="coverage-meter">
+    <span>{label} <b>{values.length ? `${complete}/${values.length}` : "기록 없음"}</b></span>
+    <span className="coverage-bar" role="img" aria-label={`${label} 완전 ${complete}, 일부 ${partial}, 알 수 없음 ${values.length - complete - partial}`}>
+      <i className="is-complete" style={{ width: share(complete) }}/><i className="is-partial" style={{ width: share(partial) }}/></span>
   </div>;
 }
 
@@ -366,7 +428,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
   const attributes = item.document;
   return <article className="doc-row">
     <div className="document-card-head">
-      <span className="document-format" aria-hidden="true">{(attributes?.format ?? view.file_name.split(".").pop() ?? "").slice(0, 4).toUpperCase()}</span>
+      <span className="document-format" aria-hidden="true">{(view.file_name.includes(".") ? view.file_name.split(".").pop()! : attributes?.format ?? "").slice(0, 4).toUpperCase()}</span>
       <div className="document-name"><strong>{view.file_name.normalize("NFC")}</strong>
         <small>{attributes ? `${attributes.collection_id} · ${formatBytes(attributes.size_bytes)}` : "진행 상태만 볼 수 있습니다"}
           {attributes?.tags.map(tag => <span key={tag} className="tag-chip">#{tag}</span>)}</small></div>
@@ -410,7 +472,16 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
         {live && <p className="hint">처리 중에는 접근 태그를 바꿀 수 없습니다.</p>}
       </details>}
       {attributes && <details className="row-more" onToggle={event => setStructure((event.target as HTMLDetailsElement).open)}>
-        <summary>원본 구조</summary>
+        <summary>문서 정보 · 원본 구조</summary>
+        <dl className="facts doc-facts">
+          <div><dt>형식</dt><dd>{attributes.format.toUpperCase()} · {formatBytes(attributes.size_bytes)}</dd></div>
+          <div><dt>등록</dt><dd>{new Date(attributes.created_at).toLocaleString("ko-KR")}</dd></div>
+          <div><dt>제목</dt><dd>{attributes.title || "추출된 제목 없음"}</dd></div>
+          <div><dt>컬렉션</dt><dd>{attributes.collection_id}</dd></div>
+          <div><dt>접근 태그</dt><dd>{attributes.access_tags.length ? attributes.access_tags.join(", ") : "없음 (컬렉션 권한만 적용)"}</dd></div>
+          <div><dt>마지막 상태 변경</dt><dd>{new Date(view.updated_at).toLocaleString("ko-KR")}</dd></div>
+          <div className="wide"><dt>문서 ID</dt><dd className="mono">{id}</dd></div>
+        </dl>
         {structure && <SourceUnits key={`${contentAccessKey(view)}|${reload}`} id={id} session={session} onError={onError}/>}
       </details>}
     </div>

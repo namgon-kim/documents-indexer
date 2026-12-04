@@ -189,6 +189,34 @@ function Sources({ turn, session, begin, onAnswer, onError }: {
   </div>}</div>;
 }
 
+// One document to ask about, found by typing part of its name; "모든 문서" asks about every document in the scope.
+function DocumentPicker({ documents, value, onChange }: {
+  documents: { id: string; name: string; detail: string }[]; value: string; onChange: (id: string) => void;
+}) {
+  const box = useRef<HTMLDetailsElement>(null);
+  const [filter, setFilter] = useState("");
+  const chosen = documents.find(item => item.id === value);
+  const shown = documents.filter(item => item.name.toLowerCase().includes(filter.trim().toLowerCase()));
+  const choose = (id: string) => { onChange(id); setFilter(""); if (box.current) box.current.open = false; };
+  return <div className={"doc-picker" + (value ? " has-value" : "")}><details ref={box}>
+    <summary aria-label="검색할 문서 고르기">
+      <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M6 3h6l3 3v11H6z"/><path d="M12 3v3h3"/></svg>
+      <span>{chosen ? chosen.name : value ? "선택한 문서" : "모든 문서"}</span>
+    </summary>
+    <div className="doc-picker-panel">
+      <input type="search" value={filter} onChange={event => setFilter(event.target.value)} placeholder="문서 이름으로 찾기" aria-label="문서 이름으로 찾기"/>
+      <ul>
+        <li><button type="button" aria-pressed={!value} onClick={() => choose("")}><strong>모든 문서</strong><small>범위 안의 모든 검색 가능 문서</small></button></li>
+        {shown.map(item => <li key={item.id}><button type="button" aria-pressed={item.id === value} onClick={() => choose(item.id)}>
+          <strong>{item.name}</strong>{item.detail && <small>{item.detail}</small>}</button></li>)}
+        {!shown.length && <li className="doc-picker-empty">{documents.length ? "이름이 맞는 문서가 없습니다." : "검색할 수 있는 문서가 없습니다."}</li>}
+      </ul>
+    </div>
+  </details>
+    {value && <button type="button" className="doc-picker-clear" aria-label="문서 선택 해제" onClick={() => onChange("")}>×</button>}
+  </div>;
+}
+
 export function Chat({ session, documents, collections, onError }: {
   session: Session; documents: DocumentListItem[]; collections: string[]; onError: (reason: unknown) => void;
 }) {
@@ -403,7 +431,14 @@ export function Chat({ session, documents, collections, onError }: {
     }
   }
 
-  const scopeSummary = [scope ? names.get(scope) ?? "문서 1개" : "", collection, ...tags.map(tag => `#${tag}`)].filter(Boolean).join(" · ") || "모든 문서";
+  // Documents that can be asked about, in the chosen collection; a document outside it is let go with the change.
+  const pickable = documents.filter(item => item.status.searchable && (!collection || item.document?.collection_id === collection))
+    .map(item => ({ id: item.status.document_id, name: names.get(item.status.document_id) ?? item.status.file_name,
+      detail: item.document ? `${item.document.collection_id} · ${item.document.format.toUpperCase()}` : "" }));
+  function chooseCollection(next: string) {
+    setCollection(next);
+    if (scope && next && documents.find(item => item.status.document_id === scope)?.document?.collection_id !== next) setScope("");
+  }
   const chosenModels = Object.values(selectedModels(selection)).length;
 
   return <section className="chat" aria-label="문서 대화">
@@ -449,16 +484,18 @@ export function Chat({ session, documents, collections, onError }: {
       </div>)}
     </div>
     <form className="chat-composer" onSubmit={event => void ask(event)}>
-      <details className="chat-scope"><summary>질문 범위 <b>{scopeSummary}</b>{chosenModels ? ` · 모델 ${chosenModels}개 지정` : ""}</summary>
+      <div className="chat-target" role="group" aria-label="검색 대상">
+        <span className="chat-target-label">검색 대상</span>
+        <div className="chat-collections">
+          {["", ...collections].map(item => <button key={item || "all"} type="button" className="scope-pill" aria-pressed={collection === item}
+            onClick={() => chooseCollection(item)}>{item || "모든 컬렉션"}</button>)}
+        </div>
+        <DocumentPicker documents={pickable} value={scope} onChange={setScope}/>
+      </div>
+      <details className="chat-scope"><summary>
+        <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8M15 6h1M4 14h3M10 14h6"/><circle cx="13.5" cy="6" r="1.7"/><circle cx="8.5" cy="14" r="1.7"/></svg>
+        태그 · 모델 <b>{[tags.length ? tags.map(tag => `#${tag}`).join(" ") : "", chosenModels ? `모델 ${chosenModels}개 지정` : ""].filter(Boolean).join(" · ") || "기본값"}</b></summary>
         <div className="chat-scope-panel">
-          <label>컬렉션<select value={collection} onChange={event => setCollection(event.target.value)}>
-            <option value="">모든 컬렉션</option>
-            {collections.map(item => <option key={item} value={item}>{item}</option>)}</select></label>
-          <label>문서<select value={scope} onChange={event => setScope(event.target.value)}>
-            <option value="">모든 문서</option>
-            {documents.filter(item => item.status.searchable).map(item =>
-              <option key={item.status.document_id} value={item.status.document_id}>{item.status.file_name.normalize("NFC")}</option>)}
-          </select></label>
           {knownTags.length > 0 && <fieldset className="model-multi wide"><legend>태그 <small>{tags.length ? `${tags.length}개 선택` : "제한 없음"}</small></legend>
             {knownTags.map(tag => <label key={tag} className="check"><input type="checkbox" checked={tags.includes(tag)}
               onChange={event => setTags(current => event.target.checked ? [...current, tag] : current.filter(item => item !== tag))}/> {tag}</label>)}
