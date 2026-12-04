@@ -29,7 +29,12 @@ from indexer.contract.enums import ElementType
 from indexer.contract.model import Element
 from indexer.contract.model_refs import TaskType
 from indexer.contract.search import Representation
-from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES, page_numbers, representation
+from indexer.element_types.represent import (
+    NOT_FACT_ROLES,
+    NOT_REPRESENTED_ROLES,
+    page_numbers,
+    representation,
+)
 
 LOG = logging.getLogger(__name__)
 

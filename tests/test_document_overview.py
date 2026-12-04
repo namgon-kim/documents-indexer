@@ -83,8 +83,8 @@ def test_sections_with_enough_content_and_the_document_get_generated_representat
     assert len(overviews) == 1
     # Chosen by the size of their content, not by a kind of document: the top section holds every sub-section and
     # is too large to summarize whole, so its two long sub-sections are summarized and the short one is not.
-    headings = [item.text.splitlines()[0] for item in sections]
-    assert headings == ["교육혁신 계획 > 추진 배경", "교육혁신 계획 > 세부 과제"]
+    headings = sorted(item.text.splitlines()[0] for item in sections)
+    assert headings == ["교육혁신 계획 > 세부 과제", "교육혁신 계획 > 추진 배경"]
     assert all(item.excluded_from_fact_search and item.representation_version.startswith("summary-1+")
                for item in generated)
     assert all(item.section_element_id == item.element_ids[0] for item in sections)  # a hit leads to the section

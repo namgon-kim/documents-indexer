@@ -97,12 +97,12 @@ from indexer.search.fusion import (
     reciprocal_rank_fusion,
 )
 from indexer.search.indexing import SearchIndexes
-from indexer.search.overview import GENERATED_KINDS
 from indexer.search.lexical_rules import (
     identifiers,
     lexical_search,
     prioritize_identifiers,
 )
+from indexer.search.overview import GENERATED_KINDS
 from indexer.search.scope import Scope
 from indexer.security import assessment_value, make_item
 from indexer.store.base import decode_cursor, encode_cursor, utc_now

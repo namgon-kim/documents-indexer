@@ -28,16 +28,23 @@ from indexer.contract.base import canonical_hash
 from indexer.contract.enums import CheckType, ElementType
 from indexer.contract.model import Element
 from indexer.contract.search import ExactMatchCondition
+from indexer.contract.source_units import EvidenceKind
 from indexer.contract.tools import ReadInput, ReadView, ScanMatch, ToolOutcome, ValueCondition
-from indexer.contract.values import CheckedRange, Continuation, ElementRange, ElementRef, SourceRange
+from indexer.contract.values import (
+    CheckedRange,
+    Continuation,
+    ElementRange,
+    ElementRef,
+    Origin,
+    Provenance,
+    SourceRange,
+)
 from indexer.datasets.access import CandidatesCut, DatasetAccess, keeps_all_cells
 from indexer.datasets.errors import DatasetQueryError
 from indexer.datasets.query import QueryTarget
 from indexer.datasets.views import quote
 from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
-from indexer.contract.source_units import EvidenceKind
-from indexer.contract.values import Origin, Provenance
 from indexer.search.service import assessment_item, matched_spans, occurrences_in, rerank_text
 from indexer.security import AssessmentItem, assessment_value, make_item
 from indexer.store.base import decode_cursor, encode_cursor
