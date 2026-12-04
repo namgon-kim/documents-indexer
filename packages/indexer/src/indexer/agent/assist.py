@@ -86,6 +86,10 @@ You help a document search agent with semantic decisions it cannot make by code.
   {"operation": "...", "operands": [{"source": {"evidence_id": "E2", "value_index": 0}}]} using listed values only,
   or {"source": {"query_result": {"run_id": ..., "tool_call_id": ...}, "row": 0, "column": "<result column>"}}.
 - A query result shows its SQL and interpretation: judge whether that SQL states the requirement's conditions.
+  When its numbers have no confirmed unit it lists `row_headers`: the labels, unit-column values and column heads
+  of the rows it read. Judge from them what the numbers are and in which unit (a unit column's value applies to
+  the amounts of its row, not to a ratio, a year or a code column); select the unit column with the values when
+  rows of several units are read, and never add amounts of different units.
 - rejected_proposals (when present): your earlier proposals the code refused, with the reason; correct the input
   and propose the action again.
 - proposed_terms: other search queries when the evidence found so far does not answer a requirement.

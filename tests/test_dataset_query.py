@@ -128,3 +128,43 @@ def test_a_cross_tab_row_header_named_unit_keeps_the_unit_column(tmp_path):
         pool.close()
     assert [column.name for column in result.columns] == ["단위 #2", "단위", "값"]
     assert raw(result)[0][0] == "억원" and raw(result)[0][1] != "억원"
+
+
+def _cross_tab(tmp_path, html):
+    objects = FileSystemObjectStore(tmp_path)
+    builder = DatasetBuilder(objects, MemoryTableDatasetStore(MemoryDatabase(), Models()))
+    built = builder.build("d", 1, "e8", LOCATION, grid_from_html(html, origin="source"), 1)
+    ref = ElementRef.model_validate({"document_id": "d", "generation": 1, "element_id": "e8", "element_type": "table"})
+    return objects, QueryTarget("t", ref, SimpleNamespace(quality_status=QualityStatus.ACCEPTED), built.dataset)
+
+
+def test_numbers_of_no_unit_carry_the_row_headers_of_the_rows_read(tmp_path):
+    """The parser applies no unit from a unit column; a result whose numbers have none lists the row headers of the
+    rows it read (the unit column's value among them) for the model to judge."""
+    objects, target = _cross_tab(tmp_path / "a", '<table><tr><th>구분</th><th>단위</th><th>2022</th><th>2023</th>'
+                                                 '</tr><tr><td>매출</td><td>억원</td><td>10</td><td>20</td></tr>'
+                                                 '<tr><td>인원</td><td>명</td><td>5</td><td>6</td></tr></table>')
+    _, records = _cross_tab(tmp_path / "b", '<table><tr><th>구분</th><th>단위</th><th>2022</th><th>2023</th>'
+                                            '<th>증감률</th></tr><tr><td>매출</td><td>억원</td><td>10</td><td>20</td>'
+                                            '<td>100</td></tr><tr><td>인원</td><td>명</td><td>5</td><td>6</td>'
+                                            '<td>20</td></tr></table>')
+    pool = QueryPool(1)
+    try:
+        result = QueryService(objects, pool).run([target], 'select sum("값") as s from t where "구분" = \'매출\'',
+                                                 "test")
+        rows = QueryService(objects, pool).run([target], 'select "구분", "값" from t order by _row, "열 머리"', "test")
+        ratio = QueryService(FileSystemObjectStore(tmp_path / "b"), pool).run(
+            [records], 'select "증감률" from t where "구분" = \'매출\' order by _row', "test")
+    finally:
+        pool.close()
+    assert raw(result) == [["30"]] and result.columns[0].unit_state == "unconfirmed"
+    assert [(item.column, item.values, item.complete) for item in result.row_headers] == [
+        ("구분", ["매출"], True), ("단위 #2", ["억원"], True), ("열 머리", ["2022", "2023"], True)]
+    assert {item.column: item.values for item in rows.row_headers}["단위 #2"] == ["억원", "명"]
+    assert raw(ratio) == [["100"]]  # as written: whether 억원 applies to a ratio is the model's judgment
+    assert [(item.column, item.values) for item in ratio.row_headers] == [("구분", ["매출"]), ("단위", ["억원"])]
+
+
+def test_numbers_of_a_confirmed_unit_carry_no_row_headers(run):
+    result = run('select "학과", sum("장학금(천원)") as m from t1 group by 1 order by 1')
+    assert result.columns[1].unit_state == "confirmed" and result.row_headers is None

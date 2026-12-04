@@ -92,6 +92,14 @@ class Lineage(ContractModel):
     rows: list[list[RowLineage]] | None = None   # aligned with the result rows (row and group levels)
 
 
+class RowHeaderValues(ContractModel):
+    """The values one row-header column (a label, a unit column, a cross table's column heads) has on the rows a
+    result read; given when a number of the result has no confirmed unit, for the model to judge (design §9.4)."""
+    column: str
+    values: list[str]
+    complete: bool                      # False when rows, combinations or values were cut
+
+
 class TableQueryResult(ContractModel):
     query_hash: str
     sql: str
@@ -105,6 +113,7 @@ class TableQueryResult(ContractModel):
     lineage: Lineage
     warnings: list[str]
     unmatched_values: list[dict] | None = None   # literals of an empty result that no row of their column holds
+    row_headers: list[RowHeaderValues] | None = None  # row-header values of the rows read (numbers of no unit)
     # Element ranges the result depends on (lineage rows, or whole tables) and the tables it read (1.2).
     source_ranges: list[ElementRef]
     checked_ranges: list[ElementRef]

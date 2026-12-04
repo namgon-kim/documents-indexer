@@ -5,7 +5,8 @@ the tool's: `tools.query`), validates the SQL, adds lineage, runs it in a query 
 derives its warnings. An empty result (or an aggregate over no row) whose conditions name text values is checked once more: each literal the
 SQL compares a text column with is looked up, and literals no row holds come back with similar stored values
 (`unmatched_values`, `filter_value_not_found`); conditions that cannot be checked this way leave the empty result
-unverified (`empty_result_unverified`).
+unverified (`empty_result_unverified`). A result whose numbers have no confirmed unit carries the row-header values of
+the rows it read (`row_headers`): what the numbers are and the unit a row states are the model's judgment.
 """
 import json
 import re
@@ -36,6 +37,7 @@ from indexer.contract.query import (
     VALUES_EXCLUDED,
     Lineage,
     ResultColumn,
+    RowHeaderValues,
     RowLineage,
     TableQueryResult,
     TableUse,
@@ -52,6 +54,10 @@ from indexer.tables.layers import SYSTEM_NAMES
 
 MAX_RANGES = 200
 SIMILAR_VALUES = 10
+HEADER_ROLES = frozenset({"row_header", "header_level", "key"})  # columns whose values name what a row's numbers are
+MAX_HEADER_ROWS = 2000         # source rows whose row headers are read for one result
+MAX_HEADER_COMBINATIONS = 200  # distinct row-header combinations read
+MAX_HEADER_VALUES = 20         # values kept per row-header column
 _UNIT_KEEPING = frozenset({"sum", "min", "max", "avg", "mean", "median", "any_value", "arbitrary", "first", "last",
                            "mode", "quantile", "quantile_cont", "quantile_disc", "fsum", "sumkahan", "kahan_sum",
                            "round", "abs", "ceil", "floor", "trunc", "coalesce", "max_by", "min_by"})
@@ -85,7 +91,9 @@ class QueryService:
             empty_check = None
             if output.row_count == 0 or _no_input_rows(plan, frame):
                 empty_check = self._empty_result(stack, sources, tables, checked)
-        return self._result(targets, tables, checked, plan, output, frame, interpretation, empty_check)
+            result = self._result(targets, tables, checked, plan, output, frame, interpretation, empty_check)
+            headers = self._row_headers(sources, tables, result)
+        return result.model_copy(update={"row_headers": headers}) if headers else result
 
     # --- execution ------------------------------------------------------------------------------------------
 
@@ -110,6 +118,47 @@ class QueryService:
                        sql=sql, limits=self.limits, require_order=False)
         frame = ipc.open_stream(self.pool.run(job).arrow_ipc).read_all()
         return [tuple(row.values()) for row in frame.to_pylist()]
+
+    # --- row headers of the rows read ---------------------------------------------------------------------
+
+    def _row_headers(self, sources, tables, result: TableQueryResult) -> list[RowHeaderValues] | None:
+        """Only when a number of the result has no confirmed unit: the row-header values (labels, a unit column,
+        the column heads of a cross table) of the source rows the result read, so the model can tell what the
+        numbers are and in which unit. The parser decides nothing about them (design §9.4: judgment is the
+        model's)."""
+        if result.lineage.level == "table" or not result.lineage.rows or not any(
+                column.unit_state == "unconfirmed" and column.value_type in (ValueType.INTEGER, ValueType.DECIMAL)
+                for column in result.columns):
+            return None
+        alias = next((item.alias for result_row in result.lineage.rows for item in result_row), None)
+        table = next((table for table in tables if table.alias == alias), None)
+        view = f"{alias}__all"
+        if table is None or view not in table.names:
+            return None
+        heads = [name for name, column in table.columns.items()
+                 if column.info is not None and column.info.role in HEADER_ROLES]
+        rows: set[int] = set()
+        for result_row in result.lineage.rows:
+            for item in result_row:
+                for span in item.ranges:
+                    rows.update(range(span.start_row, min(span.end_row, span.start_row + MAX_HEADER_ROWS) + 1))
+        if not heads or not rows:
+            return None
+        chosen = sorted(rows)[:MAX_HEADER_ROWS]
+        found = self._probe(sources, tables, (
+            f"SELECT DISTINCT {', '.join(quote(name) for name in heads)} FROM {view} "
+            f"WHERE _row IN ({', '.join(str(row) for row in chosen)}) "
+            f"ORDER BY {', '.join(str(index + 1) for index in range(len(heads)))} LIMIT {MAX_HEADER_COMBINATIONS + 1}"))
+        cut = len(found) > MAX_HEADER_COMBINATIONS or len(chosen) < len(rows) or not all(
+            item.complete for result_row in result.lineage.rows for item in result_row)
+        values = []
+        for index, name in enumerate(heads):
+            seen = list(dict.fromkeys(str(row[index]) for row in found[:MAX_HEADER_COMBINATIONS]
+                                      if row[index] is not None and str(row[index]).strip()))
+            if seen:
+                values.append(RowHeaderValues(column=name, values=seen[:MAX_HEADER_VALUES],
+                                              complete=not cut and len(seen) <= MAX_HEADER_VALUES))
+        return values or None
 
     # --- empty results --------------------------------------------------------------------------------------
 

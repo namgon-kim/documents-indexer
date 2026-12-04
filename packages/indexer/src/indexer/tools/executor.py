@@ -414,7 +414,8 @@ class ToolExecutor:
                         **({"column_kind": column.kind} if column.kind != "data" else {}),
                         **({"empty": column.null_count} if column.null_count else {}),
                         **({"unparsed": column.unparsed_count} if column.unparsed_count else {}),
-                        "examples": column.top_values[:5]} for column in dataset.columns]
+                        "examples": column.top_values[:5]} for column in dataset.columns
+                       if column.role != "unit_scale"]  # a cross table's scale is applied in its view, not a column
             matching = self._matching_values(whole, element, dataset, question)
             card = {"element_ref": whole.to_contract(), "alias": f"t{len(cards) + 1}", "caption": dataset.caption,
                     "shape": dataset.shape, "layout": dataset.layout, "structure": dataset.structure_state,

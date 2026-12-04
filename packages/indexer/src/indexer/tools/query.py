@@ -175,6 +175,8 @@ def view(result: TableQueryResult) -> dict:
         "warnings": list(result.warnings), "conditions": condition_literals(result.sql)}
     if result.unmatched_values:
         content["unmatched_values"] = result.unmatched_values
+    if result.row_headers:
+        content["row_headers"] = [item.to_contract() for item in result.row_headers]
     return content
 
 
