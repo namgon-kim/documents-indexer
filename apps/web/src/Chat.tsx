@@ -10,6 +10,7 @@ import type {
 } from "./api";
 import { ElementView, ModelChoice, selectedModels } from "./Documents";
 import { createGeneration, createTargetOrder } from "./ordering";
+import { Pending } from "./Pending";
 
 interface Turn {
   question: string; runId?: string; status?: RunStatus; actions: string[]; answer?: Answer | null; error?: string;
@@ -414,7 +415,7 @@ export function Chat({ session, documents, collections, onError }: {
       }}>새 대화</button>
     </div>
     <div className="chat-thread" ref={thread}>
-      {restoring && <p className="hint" role="status">대화 기록을 불러오는 중입니다.</p>}
+      {restoring && <Pending compact title="대화 기록을 불러오는 중"/>}
       {historyFailed && <div className="settings-notice" role="alert"><p>대화 기록을 불러오지 못했습니다. 이전 답변은 다시 불러온 뒤에 표시됩니다.</p>
         <button type="button" className="secondary" onClick={() => setHistoryLoad(value => value + 1)}>다시 불러오기</button></div>}
       {!turns.length && !restoring && !historyFailed && <div className="chat-empty"><strong>무엇을 확인할까요?</strong><p>답변은 근거를 확인한 내용만 담고, 확인하지 못한 범위를 함께 알려 줍니다.</p></div>}
@@ -423,8 +424,8 @@ export function Chat({ session, documents, collections, onError }: {
         <div className="chat-row assistant"><div className="chat-stack">
           {turn.error && <div className="chat-bubble">{turn.error}</div>}
           {turn.status && !FINISHED.has(turn.status) && <div className="chat-typing"><span className="chat-dots"><i/><i/><i/></span>
-            {turn.reconnecting ? "연결이 끊겨 다시 연결하는 중" : RUN_STATUS_LABELS[turn.status]}
-            {turn.actions.length ? ` · ${turn.actions[turn.actions.length - 1]}` : ""}
+            <span className="chat-typing-text">{turn.reconnecting ? "연결이 끊겨 다시 연결하는 중" : RUN_STATUS_LABELS[turn.status]}
+              {turn.actions.length ? ` · ${turn.actions[turn.actions.length - 1]}` : ""}</span>
             {turn.runId && <button className="link-button" onClick={() => void cancel(turn.runId!)}>검색 중단</button>}</div>}
           {turn.status === "queued" && !turn.reconnecting && <QueuedTooLong key={turn.runId} />}
           {turn.status && !FINISHED.has(turn.status) && Object.keys(turn.coverage).length > 0 &&

@@ -3,6 +3,7 @@
 import { Fragment } from "react";
 import type { ReactNode } from "react";
 import type { RequesterView } from "./api";
+import { Pending } from "./Pending";
 
 // Who the screens' data was read for: the same across token renewals of one user, another after a change of user.
 export function identityOf(requester: RequesterView): string {
@@ -18,7 +19,7 @@ export function AccessGate({ confirmed, identity, children }: {
   confirmed: boolean; identity: string; children: ReactNode;
 }) {
   return <>
-    {!confirmed && <section className="card"><p className="hint" role="status">요청 문맥을 확인하는 중입니다.</p></section>}
+    {!confirmed && <section className="card"><Pending title="요청 문맥을 확인하는 중입니다" detail="이 사용자에게 보여 줄 수 있는 내용인지 확인한 뒤 화면을 엽니다."/></section>}
     <div hidden={!confirmed} data-access={confirmed ? "confirmed" : "pending"}>
       <Fragment key={identity}>{children}</Fragment>
     </div>

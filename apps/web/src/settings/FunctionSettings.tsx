@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { get, put, remove } from "../api";
+import { Pending } from "../Pending";
 import type { SecurityAssessmentSettings, Session, TaskModelDefault } from "../api";
 import { CAPABILITY_LABELS, TASKS, categories, compatible, isUnconfirmed, moveFallback, serviceName, servicesFor, statusLabel } from "./configuration";
 import type { Page, ScreenProps, TaskSpec } from "./configuration";
@@ -156,7 +157,7 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
       {conflict && <p className="settings-alert" role="alert">다른 변경이 반영되었습니다. 취소 후 최신 지침에서 다시 편집하세요.</p>}
     </> : failed ? <div role="alert"><p className="hint">판별 지침 조회에 실패했습니다.</p>
       <button type="button" className="secondary" disabled={busy} onClick={retry}>다시 시도</button></div> :
-      <p className="hint">판별 지침을 불러오는 중입니다.</p>}
+      <Pending compact title="판별 지침을 불러오는 중"/>}
     </div>
     {settings && draft && <footer className="settings-panel-foot"><button type="button" className="secondary" disabled={busy} onClick={() => setDraft(undefined)}>취소</button>
       <button className="primary" disabled={busy || conflict}>저장</button></footer>}

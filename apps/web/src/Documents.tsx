@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
+import { Pending } from "./Pending";
+import { ProcessProgress } from "./ProcessProgress";
 import {
-  APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, PHASE_LABELS, REPROCESS_ACTIVE, REPROCESS_LABELS,
+  APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, REPROCESS_ACTIVE,
   TASK_LABELS, UPLOAD_TASKS, WARNING_LABELS, FAILURE_REASON_LABELS, failureActionLabel, backoff, download, formatBytes, get, locationLabel, post, put,
   streamEvents, upload,
 } from "./api";
@@ -21,23 +23,13 @@ function isLive(view: DocumentStatusView) {
   return (ACTIVE.has(view.phase) && !view.paused) || (!!view.reprocess && REPROCESS_ACTIVE.has(view.reprocess.state));
 }
 
-function reprocessBadge(view: DocumentStatusView) {
-  const state = view.reprocess?.state;
-  if (!state) return "";
-  if (state === "failed" || state === "rejected") return "badge failed";
-  if (state === "held_for_review" || state === "approval_required" || state === "paused") return "badge partial";
-  if (REPROCESS_ACTIVE.has(state)) return "badge processing";
-  return state === "completed" ? "badge completed" : "badge";
-}
-
-// What happened to the reprocess; searchability is shown separately from `searchable` (never inferred from here).
+// What happened to a finished reprocess (an unfinished one is told by the progress line); searchability is shown
+// separately from `searchable` (never inferred from here).
 const REPROCESS_RESULTS: Partial<Record<string, string>> = {
   completed: "재처리 결과가 반영되었습니다.",
   failed: "재처리에 실패했습니다. 다시 재처리할 수 있습니다.",
   held_for_review: "재처리 결과가 품질 검토를 기다립니다.",
-  approval_required: "재처리 결과가 보안 승인을 기다립니다.",
   cancelled: "재처리가 취소되었습니다.",
-  paused: "재처리가 일시 중단되었습니다.",
   rejected: "재처리 결과의 보안 승인이 거부되어 남은 재처리 작업이 취소되었습니다.",
 };
 
@@ -114,7 +106,7 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
   useEffect(() => { void load(); }, [id, session]);
 
   if (failure) return <p className="hint">{failure}</p>;
-  if (!units) return <p className="hint">불러오는 중…</p>;
+  if (!units) return <Pending compact title="원본 구조를 불러오는 중"/>;
   if (!units.length) return <p className="hint">원본 단위 정보가 없습니다.</p>;
   return <div>
     <p className="hint">원본 단위 {total ?? units.length}개</p>
@@ -157,7 +149,7 @@ export function ElementView({ reference, session }: { reference: ElementRef; ses
     return () => { current = false; };
   }, [reference.document_id, reference.element_id, reference.generation, range, session]);
   if (failure) return <p className="hint">{failure}</p>;
-  if (!view) return <p className="hint">불러오는 중…</p>;
+  if (!view) return <Pending compact title="요소를 불러오는 중"/>;
   const element = view.element;
   return <div className="evidence element-view">
     <p className="hint">{element.element_type}{element.text_role ? ` (${element.text_role})` : ""} · 세대 {element.generation} · {QUALITY[element.quality_status] ?? element.quality_status}
@@ -175,24 +167,23 @@ export function ElementView({ reference, session }: { reference: ElementRef; ses
 // the one whose response is shown (a slower, older response never reverts a newer status).
 const nextRequest = createCounter();
 
-function badgeClass(view: DocumentStatusView) {
-  if (view.phase === "failed" || view.approval_state === "rejected") return "badge failed";
-  if (view.approval_state === "pending" || view.phase === "held_for_review" || view.warnings.length) return "badge partial";
-  if (ACTIVE.has(view.phase)) return "badge processing";
-  return view.searchable ? "badge completed" : "badge";
-}
-
-function statusLabel(view: DocumentStatusView) {
-  if (view.paused) return "일시 중단";
-  if (view.approval_state === "pending") return "보안 승인 대기";
-  if (view.approval_state === "rejected") return "보안 승인 거부";
-  const progress = view.phase === "refining" && view.refinement_progress !== null
-    ? ` · 정밀 처리 ${Math.round(view.refinement_progress * 100)}%` : "";
-  return PHASE_LABELS[view.phase] + progress;
-}
-
 function parseTags(text: string) {
   return [...new Set(text.split(",").map(item => item.trim()).filter(Boolean))];
+}
+
+// Model choices of the upload, grouped by what they do to the document. Every upload task type is in one group.
+const MODEL_GROUPS: { label: string; hint: string; tasks: readonly (typeof UPLOAD_TASKS)[number][] }[] = [
+  { label: "문서 읽기", hint: "쪽 배치를 나누고 글자를 읽습니다", tasks: ["layout_analysis", "ocr"] },
+  { label: "요소 인식", hint: "표·차트·도식·수식·서식과 이미지를 이해합니다",
+    tasks: ["table_recognition", "chart_recognition", "diagram_recognition", "formula_recognition", "form_recognition", "image_description"] },
+  { label: "검색 준비", hint: "검색에 쓸 임베딩을 만듭니다", tasks: ["embedding"] },
+];
+
+// The upload's applied values in words: what the server will use when nothing is chosen is its default model.
+export function uploadSummary(selection: Record<string, string[]>, denyExternalTransfer: boolean) {
+  const chosen = Object.keys(selectedModels(selection)).length;
+  return { models: chosen ? `${chosen}개 기능 모델 지정 · 나머지 기본 모델` : "기본 모델 사용",
+    transfer: denyExternalTransfer ? "외부 전송 금지" : "외부 전송 허용" };
 }
 
 function UploadCard({ session, requester, onUploaded, onError }: {
@@ -203,17 +194,17 @@ function UploadCard({ session, requester, onUploaded, onError }: {
   const [collection, setCollection] = useState(collections[0] ?? "");
   const [tags, setTags] = useState("");
   const [deny, setDeny] = useState(false);
-  const [options, setOptions] = useState<Record<string, ModelOptions>>({});
+  const [options, setOptions] = useState<Record<string, ModelOptions>>();
   const [selection, setSelection] = useState<Record<string, string[]>>({});
   const [progress, setProgress] = useState<number | null>();
   const [duplicate, setDuplicate] = useState(false);
 
   useEffect(() => {
     let current = true;
-    setOptions({});
+    setOptions(undefined);
     void get<Record<string, ModelOptions>>("/v1/model-options/catalog?purpose=upload", session)
       .then(value => { if (current) setOptions(value); })
-      .catch(reason => { if (current) onError(reason); });
+      .catch(reason => { if (current) { setOptions({}); onError(reason); } });
     return () => { current = false; };
   }, [session]);
 
@@ -234,25 +225,53 @@ function UploadCard({ session, requester, onUploaded, onError }: {
     } finally { setProgress(undefined); }
   }
 
+  const summary = uploadSummary(selection, deny);
+  const tagList = parseTags(tags);
+  const groups = MODEL_GROUPS.map(group => ({ ...group, tasks: group.tasks.filter(task => options?.[task] || selection[task]?.length) }))
+    .filter(group => group.tasks.length);
+  const chosen = Object.keys(selectedModels(selection)).length;
   return <section className="card upload-card" aria-labelledby="upload-title">
     <div className="section-heading"><div><span className="section-kicker">UPLOAD</span><h2 id="upload-title">문서 등록</h2></div></div>
     <form onSubmit={event => void submit(event)}>
-      <label className="file-drop">
+      <label className={"file-drop" + (file ? " has-file" : "")}>
         <input type="file" onChange={event => setFile(event.target.files?.[0])} aria-label="업로드할 파일"/>
+        <span className="upload-symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path className="open" d="M14 3v4h4M12 17v-6M9.5 13.5 12 11l2.5 2.5"/></svg></span>
         <strong>{file ? file.name : "파일을 선택하거나 끌어다 놓으세요"}</strong>
         <span>{file ? formatBytes(file.size) : "PDF · DOCX · HWP(X) · XLSX · PPTX · 이미지 · 텍스트, 200MB 이하"}</span>
       </label>
-      <label>컬렉션
-        {collections.length ? <select value={collection} onChange={event => setCollection(event.target.value)}>
-          {collections.map(item => <option key={item} value={item}>{item}</option>)}
-        </select> : <input value={collection} onChange={event => setCollection(event.target.value)} placeholder="컬렉션 ID"/>}
-      </label>
-      <label>태그 <input value={tags} onChange={event => setTags(event.target.value)} placeholder="쉼표로 구분 (예: 계약, 2024)"/></label>
-      <details className="settings"><summary>처리 옵션 <span>모델 · 외부 전송</span></summary>
-        {UPLOAD_TASKS.filter(task => options[task] || selection[task]?.length).map(task => <ModelChoice key={task} task={task} label={TASK_LABELS[task]} options={options[task]}
-          value={selection[task] ?? []} onChange={value => setSelection(current => ({ ...current, [task]: value }))}/>)}
-        <label><input type="checkbox" checked={deny} onChange={event => setDeny(event.target.checked)}/> 이 문서의 내용을 외부 모델로 보내지 않음</label>
+      <fieldset className="form-section">
+        <legend>문서 정보</legend>
+        <div className="field-pair">
+          <label className="field">컬렉션
+            {collections.length ? <select value={collection} onChange={event => setCollection(event.target.value)}>
+              {collections.map(item => <option key={item} value={item}>{item}</option>)}
+            </select> : <input value={collection} onChange={event => setCollection(event.target.value)} placeholder="컬렉션 ID"/>}
+          </label>
+          <label className="field">태그 <input value={tags} onChange={event => setTags(event.target.value)} placeholder="쉼표로 구분 (예: 계약, 2024)"/></label>
+        </div>
+      </fieldset>
+      <details className="form-section is-collapsible">
+        <summary><span className="form-section-title">처리 모델</span><span className="form-section-value">{summary.models}</span></summary>
+        <p className="form-section-hint">고르지 않은 기능은 설정 화면의 기본 모델로 처리합니다.</p>
+        {groups.map(group => <div key={group.label} className="model-group">
+          <h4>{group.label}<small>{group.hint}</small></h4>
+          <div className="model-group-fields">
+            {group.tasks.map(task => <ModelChoice key={task} task={task} label={TASK_LABELS[task]} options={options?.[task]}
+              value={selection[task] ?? []} onChange={value => setSelection(current => ({ ...current, [task]: value }))}/>)}
+          </div>
+        </div>)}
+        {!options ? <p className="hint">고를 수 있는 모델을 불러오고 있어요.</p>
+          : !groups.length && <p className="hint">고를 수 있는 모델이 없습니다. 기본 모델로 처리합니다.</p>}
+        {chosen > 0 && <button type="button" className="text-button" onClick={() => setSelection({})}>모두 기본 모델로 되돌리기</button>}
       </details>
+      <fieldset className="form-section">
+        <legend>보안</legend>
+        <label className="switch-row"><input type="checkbox" role="switch" className="switch" checked={deny} onChange={event => setDeny(event.target.checked)}/>
+          <span><strong>외부 모델 전송 금지</strong><small>켜면 데이터 위치가 내부(local)인 모델만 사용합니다.</small></span></label>
+      </fieldset>
+      <p className="apply-summary" aria-live="polite"><span className="apply-label">적용값</span>
+        <span>{collection || "컬렉션 미지정"}</span><span>{tagList.length ? `태그 ${tagList.length}개` : "태그 없음"}</span>
+        <span>{summary.models}</span><span className={deny ? "is-guarded" : undefined}>{summary.transfer}</span></p>
       {duplicate && <div className="settings-notice" role="status"><p>같은 파일이 이미 등록되어 있습니다.</p>
         <button type="button" className="secondary" onClick={event => void submit(event as unknown as FormEvent, true)}>그래도 새 문서로 등록</button></div>}
       <button className="primary" disabled={!file || !collection || progress !== undefined}>
@@ -341,23 +360,23 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
     if ("phase" in result) apply(request, result);
   });
 
-  return <article className="hit">
+  const attributes = item.document;
+  return <article className="doc-row">
     <div className="document-card-head">
+      <span className="document-format" aria-hidden="true">{(attributes?.format ?? view.file_name.split(".").pop() ?? "").slice(0, 4).toUpperCase()}</span>
       <div className="document-name"><strong>{view.file_name.normalize("NFC")}</strong>
-        <small>{item.document ? `${item.document.collection_id} · ${item.document.format.toUpperCase()} · ${formatBytes(item.document.size_bytes)}` : "진행 상태만 볼 수 있습니다"}</small></div>
-      <div className="actions">
-        <span className={badgeClass(view)}>{statusLabel(view)}</span>
-        {view.reprocess && <span className={reprocessBadge(view)}>{REPROCESS_LABELS[view.reprocess.state]}</span>}
-      </div>
+        <small>{attributes ? `${attributes.collection_id} · ${formatBytes(attributes.size_bytes)}` : "진행 상태만 볼 수 있습니다"}
+          {attributes?.tags.map(tag => <span key={tag} className="tag-chip">#{tag}</span>)}</small></div>
+      <span className={"search-state" + (view.searchable ? " is-on" : "")}>{view.searchable ? "검색 가능" : "검색 안 됨"}</span>
     </div>
+    <ProcessProgress status={view}/>
     <div className="document-details">
       {view.warnings.map(warning => <div key={warning} className="settings-inline-notice" role="note">⚠ {WARNING_LABELS[warning] ?? warning}</div>)}
       {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {FAILURE_REASON_LABELS[view.failure.reason] ?? ""} {failureActionLabel(view.failure)}</p>}
-      <p className="hint">현재 결과: {view.searchable ? "검색 가능" : "검색되지 않음"}
-        {view.reprocess && ` · 재처리: ${REPROCESS_LABELS[view.reprocess.state]} (${new Date(view.reprocess.updated_at).toLocaleString("ko-KR")})`}</p>
       {view.reprocess && REPROCESS_RESULTS[view.reprocess.state] && <p className={view.reprocess.state === "failed"
-        || view.reprocess.state === "rejected" ? "settings-inline-notice" : "hint"}>{REPROCESS_RESULTS[view.reprocess.state]}</p>}
-      {view.approval_state && <p className="hint">보안: {APPROVAL_LABELS[view.approval_state]}
+        || view.reprocess.state === "rejected" ? "settings-inline-notice" : "hint"}>{REPROCESS_RESULTS[view.reprocess.state]}
+        <span className="hint-time"> {new Date(view.reprocess.updated_at).toLocaleString("ko-KR")}</span></p>}
+      {view.approval_state && view.approval_state !== "not_evaluated" && <p className="hint">보안: {APPROVAL_LABELS[view.approval_state]}
         {view.approval_state === "pending" && (approver ? " · 보안 승인 화면에서 검토할 수 있습니다." : " · 승인되기 전에는 검색되지 않습니다.")}</p>}
       <div className="actions">
         {PAUSABLE.has(view.phase) && !view.paused && !blocked && <button className="secondary" disabled={busy} onClick={() => void control("pause")}>일시 중단</button>}
@@ -365,26 +384,29 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
         {view.phase === "failed" && !blocked && <button className="secondary" disabled={busy} onClick={() => void control("retry")}>다시 시도</button>}
         {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy}
           onClick={() => void act(() => post(`/v1/documents/${id}/reprocess`, session, { reason: "user_request" }))}>재처리</button>}
-        {item.document && <button className="secondary" disabled={busy}
+        {attributes && <button className="secondary" disabled={busy}
           onClick={() => void download(`/v1/ingest/${id}/source`, session, view.file_name).catch(onError)}>원본</button>}
-        {view.phase !== "deleting" && view.phase !== "deleted" && <button className="secondary" disabled={busy}
+        {view.phase !== "deleting" && view.phase !== "deleted" && <button className="secondary danger" disabled={busy}
           onClick={() => { if (confirm("문서를 삭제할까요? 되돌릴 수 없습니다.")) void control("cancel"); }}>삭제</button>}
       </div>
-      {item.document && <form className="search-bar" onSubmit={event => {
-        event.preventDefault();
-        void act(() => put(`/v1/documents/${id}/tags`, session, { tags: parseTags(tags) }));
-      }}><label className="sr-only" htmlFor={`tags-${id}`}>태그</label>
-        <input id={`tags-${id}`} value={tags} onChange={event => setTags(event.target.value)} placeholder="태그 (쉼표로 구분)"/>
-        <button className="secondary" disabled={busy}>태그 저장</button></form>}
-      {item.document && <form className="search-bar" onSubmit={event => {
-        event.preventDefault();
-        if (!confirm("접근 태그를 바꾸면 이 문서를 볼 수 있는 사용자가 바로 달라집니다. 저장할까요?")) return;
-        void act(() => put(`/v1/documents/${id}/access-tags`, session, { access_tags: parseTags(accessTags) }));
-      }}><label className="sr-only" htmlFor={`access-tags-${id}`}>접근 태그</label>
-        <input id={`access-tags-${id}`} value={accessTags} onChange={event => setAccessTags(event.target.value)} placeholder="접근 태그 (쉼표로 구분)"/>
-        <button className="secondary" disabled={busy || live}>접근 태그 저장</button></form>}
-      {item.document && live && <p className="hint">처리 중에는 접근 태그를 바꿀 수 없습니다.</p>}
-      {item.document && <details onToggle={event => setStructure((event.target as HTMLDetailsElement).open)}>
+      {attributes && <details className="row-more">
+        <summary>태그 · 접근 태그</summary>
+        <form className="inline-form" onSubmit={event => {
+          event.preventDefault();
+          void act(() => put(`/v1/documents/${id}/tags`, session, { tags: parseTags(tags) }));
+        }}><label htmlFor={`tags-${id}`}>태그</label>
+          <input id={`tags-${id}`} value={tags} onChange={event => setTags(event.target.value)} placeholder="쉼표로 구분"/>
+          <button className="secondary" disabled={busy}>저장</button></form>
+        <form className="inline-form" onSubmit={event => {
+          event.preventDefault();
+          if (!confirm("접근 태그를 바꾸면 이 문서를 볼 수 있는 사용자가 바로 달라집니다. 저장할까요?")) return;
+          void act(() => put(`/v1/documents/${id}/access-tags`, session, { access_tags: parseTags(accessTags) }));
+        }}><label htmlFor={`access-tags-${id}`}>접근 태그</label>
+          <input id={`access-tags-${id}`} value={accessTags} onChange={event => setAccessTags(event.target.value)} placeholder="쉼표로 구분"/>
+          <button className="secondary" disabled={busy || live}>저장</button></form>
+        {live && <p className="hint">처리 중에는 접근 태그를 바꿀 수 없습니다.</p>}
+      </details>}
+      {attributes && <details className="row-more" onToggle={event => setStructure((event.target as HTMLDetailsElement).open)}>
         <summary>원본 구조</summary>
         {structure && <SourceUnits key={`${contentAccessKey(view)}|${reload}`} id={id} session={session} onError={onError}/>}
       </details>}

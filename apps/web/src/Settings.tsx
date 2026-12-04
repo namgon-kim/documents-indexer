@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { get } from "./api";
+import { Pending } from "./Pending";
 import type { Session } from "./api";
 import { FunctionSettings } from "./settings/FunctionSettings";
 import { ModelEditor } from "./settings/ModelEditor";
@@ -93,7 +94,7 @@ export function Settings({ session, onError }: { session: Session; onError: (rea
     {failure && <div className="settings-alert" role="alert">{stale ?
       <><strong>변경은 저장했지만 최신 설정을 다시 불러오지 못했습니다.</strong> 화면에는 저장 응답을 반영했으나 다른 항목은 최신이 아닐 수 있습니다. 새로 고침으로 다시 불러온 뒤 편집할 수 있습니다.</> :
       <><strong>설정을 불러오지 못했습니다.</strong> 새로 고침으로 최신 설정을 다시 불러온 뒤 편집할 수 있습니다.</>}</div>}
-    {!data ? <section className="settings-page"><p className="hint">{failure ? "새로 고침을 눌러 다시 시도하세요." : "설정을 불러오는 중입니다."}</p></section> :
+    {!data ? <section className="settings-page">{failure ? <p className="hint">새로 고침을 눌러 다시 시도하세요.</p> : <Pending title="설정을 불러오는 중" detail="등록된 모델과 기능별 연결을 읽고 있어요."/>}</section> :
       <div className="settings-layout">
         <nav className="settings-navigation" aria-label="설정 메뉴">
           {GROUPS.map(group => {

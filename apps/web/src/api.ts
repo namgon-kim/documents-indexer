@@ -352,12 +352,6 @@ export function backoff(attempt: number, signal?: AbortSignal) {
 
 // --- labels --------------------------------------------------------------------------------------------------
 
-export const PHASE_LABELS: Record<Phase, string> = {
-  uploaded: "업로드됨", inspecting: "검사 중", assessing_security: "보안 판별", extracting: "추출 중",
-  held_for_review: "품질 검토 대기", basic_published: "검색 가능", refining: "정밀 처리 중", completed: "완료",
-  failed: "실패", deleting: "삭제 중", deleted: "삭제됨",
-};
-
 export const APPROVAL_LABELS: Record<ApprovalState, string> = {
   not_evaluated: "판별 전", not_required: "승인 불필요", pending: "승인 대기", approved: "승인됨", rejected: "거부됨",
 };
