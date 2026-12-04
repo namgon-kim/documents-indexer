@@ -425,7 +425,7 @@
 - 중단(8.5, A-09): 노드 진입·도구 호출 전후에 확인, 중단 뒤 도착한 결과는 반영하지 않는다. `allow_partial`이고 검증된 `supported` 주장이 있으면 모델 호출 없이 그 주장만(접근 재판정 후)으로 답변, 아니면 답변 없음. 완료와 경합하면 `finish_run`의 `RUN_CANCEL_REQUESTED`가 중단 규칙으로 보낸다. 아무도 실행을 잡고 있지 않으면(대기 중) API가 임대를 얻어 바로 중단으로 끝낸다.
 - 재노출(9.5, A-11): `redaction.redact` 하나를 실행 조회·대화 조회·중단 응답·이벤트 재전송·다음 실행의 대화 문맥이 같이 쓴다. 분리 불가 조건 4종이면 `null`, 무엇이 빠졌는지 표시하지 않음, 저장 답변 불변. 인용 하나 열기는 재노출된 번호로 찾고 새 요청 문맥의 접근·제공 전 판별(`direct_read`)을 적용하며, 없음·만료·접근 불가가 같은 `EVIDENCE_NOT_FOUND`(`details` 없음). `latest`는 항상 `null`(최신 탐색 요청 없음).
 - 대화(7.8, A-10): 끝난 실행에서 `build_turn`으로 멱등 추가. 이전 턴은 새 실행 문맥으로 재노출한 본문·확인 사항·과거 인용 요소만 목표 분석 입력으로 쓰고, 그 답변들이 의존한 문서를 목표 분석 호출의 원본 문서로 넘겨 외부 전송 정책을 적용한다. 대화 조회의 `focus.entity_ids`는 개체 접근을 판정할 수 없으므로 비운다.
-- 이벤트(10.3, A-12): 실행 중 `run.status`·`run.action`(원문 없는 요약)·`run.coverage`, 종료 후 `run.status`·`answer.completed`는 저장소의 종료 복구 경로로 멱등 추가. `answer.delta`는 보내지 않는다(조각 전송 없음).
+- 이벤트(10.3, A-12): 실행 중 `run.status`·`run.action`(원문 없는 요약: 도구·상태와 함께 그 동작이 맡은 확인 유형 `check_types`, 질문에서 만든 검색어 `terms` 최대 3개 — 화면이 사용자 말로 바꿔 보인다)·`run.coverage`, 종료 후 `run.status`·`answer.completed`는 저장소의 종료 복구 경로로 멱등 추가. `answer.delta`는 보내지 않는다(조각 전송 없음).
 
 ### 진입점·API
 - `run-worker`(`indexer.agent.cli`): `claim_next`로 새 실행과 장애로 남은 실행을 임대해 실행. 질문 중 보안 판별 때문에 `ingest-worker`와 같은 기본 판별 지침을 받는다.

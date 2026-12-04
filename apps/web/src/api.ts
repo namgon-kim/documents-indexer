@@ -400,27 +400,7 @@ export const REPROCESS_LABELS: Record<ReprocessState, string> = {
 // Reprocess states that are still moving (the event stream stays open); held_for_review waits for a person.
 export const REPROCESS_ACTIVE = new Set<ReprocessState>(["waiting", "running", "publishing", "approval_required", "paused"]);
 
-export const STOP_REASON_LABELS: Record<string, string> = {
-  goals_resolved: "확인할 목표를 모두 판단함", no_executable_action: "더 실행할 확인 방법이 없음", no_progress: "더 진전이 없어 멈춤",
-  cycle_detected: "같은 확인이 반복되어 멈춤", limit_exhausted: "실행 한도에 도달함", cancelled: "사용자가 중단함",
-  internal_error: "내부 오류",
-};
-
-export const COVERAGE_GAP_LABELS: Record<CoverageGapReason, string> = {
-  unprocessed: "처리되지 않은 부분", deferred: "처리가 미뤄진 부분", failed: "처리에 실패한 부분", degraded_property: "품질이 낮은 속성",
-  not_classified: "분류되지 않은 부분", not_published: "아직 검색에 반영되지 않음", attachment_pending: "첨부 처리 대기",
-  index_pending: "색인 반영 대기", method_incomplete: "확인 방법이 끝나지 않음", method_failed: "확인 방법이 실패함",
-  capability_missing: "필요한 처리 능력이 없음", limit_exhausted: "실행 한도에 도달함", ambiguous_scope: "범위가 모호함",
-  unknown: "알 수 없음",
-};
-
 export const COMPLETENESS_LABELS: Record<Completeness["state"], string> = { complete: "완전", partial: "일부", unknown: "알 수 없음" };
-
-export const CHECK_TYPE_LABELS: Record<string, string> = {
-  scope_resolution: "범위 확인", target_identification: "대상 식별", ranked_search: "검색", exact_match_scan: "정확 일치 확인",
-  entity_occurrence_scan: "개체 출현 확인", structured_query: "구조 질의", range_scan: "범위 훑기", content_read: "내용 읽기",
-  relation_lookup: "관계 조회", calculation: "계산", candidate_judgment: "후보 판단",
-};
 
 export function locationLabel(location: SourceLocation) {
   if (location.page_number) return `${location.printed_page_label ?? location.page_number}쪽`;

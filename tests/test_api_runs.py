@@ -113,6 +113,11 @@ def test_a_run_without_wait_is_accepted_and_its_events_stream_in_order(api, worl
     assert ids == sorted(ids) and len(set(ids)) == len(ids)
     assert names[-2:] == ["run.status", "answer.completed"] and "run.action" in names
     assert "answer.delta" not in names
+    # An action names what it checks, so the screen can say it in words: the check types and the question's terms.
+    actions = [json.loads(block.split("\n")[2][len("data: "):]) for block, name in zip(events, names) if name == "run.action"]
+    searches = [data for data in actions if data["tool"] == "search"]
+    assert searches and all(data["check_types"] for data in actions)
+    assert "ranked_search" in searches[0]["check_types"] and searches[0]["terms"] == ["교육혁신 사업 예산"]
     resumed = api.get(f"/v1/runs/{run_id}/events", **{"Last-Event-ID": str(ids[-2])})
     assert [block.split("\n")[1] for block in resumed.text.split("\n\n") if block.strip()] == [
         "event: answer.completed"]

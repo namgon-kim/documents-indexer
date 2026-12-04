@@ -1109,8 +1109,15 @@ class RunExecution:
         summary = f"{action.tool if action.tool == 'internal' else action.tool.value} {action.status}"
         if action.internal_kind:
             summary += f" ({action.internal_kind})"
+        # What the action checks, so a screen can say it in the user's words: the check types and the search terms
+        # (written from the question by goal analysis, never document text), at most three.
+        checks = [self.ledger.checks[check_id] for check_id in action.check_ids if check_id in self.ledger.checks]
+        terms = list(dict.fromkeys(term for check in checks for term in (check.parameters.terms or [])))[:3]
         data = {"action_id": action_id, "tool": action.tool if action.tool == "internal" else action.tool.value,
                 "status": action.status, "summary": summary,
+                "check_types": sorted({check.check_type.value for check in checks}),
+                **({"internal_kind": action.internal_kind} if action.internal_kind else {}),
+                **({"terms": terms} if terms else {}),
                 **({"rule_id": action.rule_id} if action.rule_id else {})}
         self._event("run.action", data, f"action:{action_id}:{action.attempt_count}:{action.status}")
 
