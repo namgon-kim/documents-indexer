@@ -496,6 +496,7 @@ export function Chat({ session, documents, collections, onError }: {
         <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8M15 6h1M4 14h3M10 14h6"/><circle cx="13.5" cy="6" r="1.7"/><circle cx="8.5" cy="14" r="1.7"/></svg>
         태그 · 모델 <b>{[tags.length ? tags.map(tag => `#${tag}`).join(" ") : "", chosenModels ? `모델 ${chosenModels}개 지정` : ""].filter(Boolean).join(" · ") || "기본값"}</b></summary>
         <div className="chat-scope-panel">
+          <p className="hint wide">고르지 않은 기능은 설정의 기본 모델과 대체 모델을 따릅니다. 직접 고른 모델은 그 모델만 씁니다.</p>
           {knownTags.length > 0 && <fieldset className="model-multi wide"><legend>태그 <small>{tags.length ? `${tags.length}개 선택` : "제한 없음"}</small></legend>
             {knownTags.map(tag => <label key={tag} className="check"><input type="checkbox" checked={tags.includes(tag)}
               onChange={event => setTags(current => event.target.checked ? [...current, tag] : current.filter(item => item !== tag))}/> {tag}</label>)}

@@ -12,7 +12,9 @@ export type Tone = "run" | "done" | "warn" | "danger" | "neutral";
 export interface ProgressView {
   layout: "steps" | "compact";
   steps: { state: StepState; detail: string }[];
-  percent: number | null;  // null: no measure to show (a reprocess, a failure, a deletion)
+  // Measured progress from the server (refinement); null where the server reports none, which is every other phase.
+  percent: number | null;
+  stage: number | null;    // the step in progress, 1-based; null when no step is current (compact views)
   tone: Tone;
   running: boolean;        // work is being done right now (not waiting, paused or finished)
   label: string;           // the state in a few words
@@ -28,10 +30,6 @@ const STEP_OF: Partial<Record<Phase, number>> = {
   uploaded: 1, inspecting: 1, assessing_security: 2, extracting: 3, held_for_review: 4, basic_published: 4, refining: 4,
   completed: 4,
 };
-// The server reports no page-level progress while extracting, so the percentage is the share of the phases passed.
-const PERCENT: Partial<Record<Phase, number>> = {
-  uploaded: 4, inspecting: 14, assessing_security: 30, extracting: 55, held_for_review: 90, basic_published: 100, completed: 100,
-};
 const RUNNING: Partial<Record<Phase, [string, string]>> = {
   inspecting: ["구조 검사 중", "쪽·시트·첨부 구성을 살펴보고 처리 방법을 정하고 있어요."],
   assessing_security: ["보안 판별 중", "외부 모델에 보내도 되는 내용인지 민감 정보를 확인하고 있어요."],
@@ -46,8 +44,8 @@ const REPROCESS_ACTIVITY: Record<string, string> = {
 export function describeProgress(status: DocumentStatusView): ProgressView {
   const steps: ProgressView["steps"] = STEPS.map(() => ({ state: "upcoming", detail: "" }));
   const doneBefore = (end: number) => { for (let index = 0; index < end; index++) steps[index] = { state: "done", detail: "완료" }; };
-  const compact = (view: Omit<ProgressView, "layout" | "steps" | "running"> & { running?: boolean }): ProgressView =>
-    ({ layout: "compact", steps, running: false, ...view });
+  const compact = (view: Omit<ProgressView, "layout" | "steps" | "running" | "stage"> & { running?: boolean }): ProgressView =>
+    ({ layout: "compact", steps, running: false, stage: null, ...view });
   const { phase } = status;
 
   if (phase === "deleting" || phase === "deleted") return compact({ percent: null, tone: "neutral", running: phase === "deleting",
@@ -72,20 +70,22 @@ export function describeProgress(status: DocumentStatusView): ProgressView {
     doneBefore(2);
     steps[2] = { state: "failed", detail: "승인 거부" };
     for (let index = 3; index < STEPS.length; index++) steps[index] = { state: "upcoming", detail: "" };
-    return { layout: "steps", steps, percent: PERCENT.assessing_security!, tone: "danger", running: false, label: "보안 승인 거부",
+    return { layout: "steps", steps, percent: null, stage: 3, tone: "danger", running: false, label: "보안 승인 거부",
       activity: "보안 승인이 거부되어 검색에 반영하지 않습니다." };
   }
 
   if ((phase === "basic_published" || phase === "completed") && status.searchable && status.approval_state !== "pending") {
     doneBefore(STEPS.length);
     const warned = status.warnings.length > 0;
-    return compact({ percent: 100, tone: warned ? "warn" : "done",
+    return compact({ percent: null, tone: warned ? "warn" : "done",
       label: warned ? "일부 처리 완료" : phase === "completed" ? "처리 완료" : "검색 가능",
       activity: warned ? "처리하지 못한 부분이 있어요. 아래 안내를 확인해 주세요." : `${STEPS.length}단계를 모두 마쳤습니다.` });
   }
 
   const working = phase === "inspecting" || phase === "assessing_security" || phase === "extracting" || phase === "refining";
-  let view: ProgressView = { layout: "steps", steps, percent: PERCENT[phase] ?? 0, tone: "run", running: working, label: "", activity: "" };
+  // The server reports no page-level progress while extracting: the steps tell where it is, not a made-up percent.
+  let view: ProgressView = { layout: "steps", steps, percent: null, stage: Math.min(current, STEPS.length - 1) + 1, tone: "run",
+    running: working, label: "", activity: "" };
   if (phase === "uploaded") {
     steps[1] = { state: "waiting", detail: "대기" };
     view = { ...view, label: "처리 대기 중", activity: "파일을 보관했어요. 처리 작업자가 이어받기를 기다리고 있어요." };
@@ -101,7 +101,7 @@ export function describeProgress(status: DocumentStatusView): ProgressView {
   } else if (phase === "basic_published" || phase === "completed") {
     // Published but not searchable: the approval below decides, or the server says so.
     steps[4] = { state: "waiting", detail: "반영 대기" };
-    view = { ...view, percent: 90, label: "검색 반영 대기", activity: "처리를 마쳤어요. 아직 검색되지 않습니다." };
+    view = { ...view, label: "검색 반영 대기", activity: "처리를 마쳤어요. 아직 검색되지 않습니다." };
   } else {
     const [label, activity] = RUNNING[phase] ?? [phase, ""];
     steps[current] = { state: "active", detail: "진행 중" };
@@ -112,7 +112,7 @@ export function describeProgress(status: DocumentStatusView): ProgressView {
   if (status.approval_state === "pending") {
     steps[2] = { state: "waiting", detail: "승인 대기" };
     if (current >= 4) steps[4] = { state: "waiting", detail: "승인 후 반영" };
-    view = { ...view, percent: Math.min(view.percent ?? 0, 90), tone: "warn", label: "보안 승인 대기",
+    view = { ...view, tone: "warn", label: "보안 승인 대기",
       activity: working ? "처리는 계속하고 있어요. 보안 승인을 받기 전에는 검색되지 않습니다."
         : "보안 담당자의 승인을 기다리고 있어요. 승인되기 전에는 검색되지 않습니다." };
   }
@@ -178,17 +178,18 @@ const ART: ReactNode[] = [
 
 const CIRCUMFERENCE = 2 * Math.PI * 15.5;
 
-// A ring that fills with the percentage and turns while the work moves; with no measure it only turns.
-export function ProgressDial({ percent, running, done = false, size = "md" }: {
-  percent: number | null; running: boolean; done?: boolean; size?: "sm" | "md";
+// A ring filled by the measured percent, or else by the steps done; it turns while the work moves. The text in it is
+// the percent when measured, or the step in progress ("3/5").
+export function ProgressDial({ fraction, text, running, done = false, size = "md" }: {
+  fraction: number | null; text?: ReactNode; running: boolean; done?: boolean; size?: "sm" | "md";
 }) {
   return <span className={`pp-dial is-${size}` + (running ? " is-running" : "")} aria-hidden="true">
     <svg viewBox="0 0 36 36"><circle className="pp-dial-track" cx="18" cy="18" r="15.5"/>
-      {percent !== null && <circle className="pp-dial-value" cx="18" cy="18" r="15.5" strokeDasharray={CIRCUMFERENCE}
-        strokeDashoffset={CIRCUMFERENCE * (1 - percent / 100)}/>}
+      {fraction !== null && <circle className="pp-dial-value" cx="18" cy="18" r="15.5" strokeDasharray={CIRCUMFERENCE}
+        strokeDashoffset={CIRCUMFERENCE * (1 - fraction)}/>}
       {running && <circle className="pp-dial-spin" cx="18" cy="18" r="15.5" strokeDasharray={`${CIRCUMFERENCE * .2} ${CIRCUMFERENCE}`}/>}
     </svg>
-    {size === "md" && percent !== null && <b>{percent}<small>%</small></b>}
+    {size === "md" && text !== undefined && <b>{text}</b>}
     {size === "sm" && done && <svg className="pp-dial-check" viewBox="0 0 12 12"><path d="M3 6.2l2 2 4-4.4"/></svg>}
   </span>;
 }
@@ -198,15 +199,18 @@ export function ProcessProgress({ status, children }: { status: DocumentStatusVi
   const moving = view.running || view.tone === "run";
   const elapsed = useElapsed(status.updated_at, moving);
   if (view.layout === "compact") return <div className="pp is-compact" data-tone={view.tone}>
-    <ProgressDial percent={view.percent} running={view.running} done={view.tone === "done"} size="sm"/>
+    <ProgressDial fraction={view.tone === "done" ? 1 : null} running={view.running} done={view.tone === "done"} size="sm"/>
     <div className="pp-say"><span className="pp-stage" role="status">{view.label}</span><span className="pp-activity">{view.activity}</span></div>
-    {view.percent !== null && <span className="pp-pct">{view.percent}%</span>}
     {children}
   </div>;
   const reached = view.steps.reduce((last, step, index) => step.state === "upcoming" ? last : index, 0);
+  const doneShare = view.steps.filter(step => step.state === "done").length / STEPS.length;
+  const fraction = view.percent !== null ? view.percent / 100 : doneShare;
+  const stageText = view.stage !== null ? `${STEPS.length}단계 중 ${view.stage}단계` : "";
   return <div className={"pp" + (view.running ? " is-running" : "")} data-tone={view.tone}>
     <div className="pp-head">
-      <ProgressDial percent={view.percent} running={view.running}/>
+      <ProgressDial fraction={fraction} running={view.running}
+        text={view.percent !== null ? <>{view.percent}<small>%</small></> : view.stage !== null ? <>{view.stage}<small>/{STEPS.length}</small></> : undefined}/>
       <div className="pp-say"><span className="pp-stage" role="status">{view.label}</span><span className="pp-activity">{view.activity}</span></div>
       {elapsed && moving && <span className="pp-elapsed" title="지금 상태가 된 뒤 지난 시간">{elapsed}째</span>}
     </div>
@@ -218,9 +222,11 @@ export function ProcessProgress({ status, children }: { status: DocumentStatusVi
           <span className="pp-label">{STEPS[index].label}</span><span className="pp-state">{step.detail}</span>
         </li>)}
       </ol></div>
-    <div className="pp-meter" role="progressbar" aria-label="처리 진행률" aria-valuemin={0} aria-valuemax={100}
-      aria-valuenow={view.percent ?? undefined} aria-valuetext={`${view.label}${view.percent !== null ? `, ${view.percent}%` : ""}`}>
-      <div className="pp-fill" style={{ width: `${view.percent ?? 0}%` }}/>
+    {/* With a measured percent the bar is that amount; without one it is the share of the steps done, said in words. */}
+    <div className="pp-meter" role="progressbar" aria-label={view.percent !== null ? "처리 진행률" : "처리 단계"} aria-valuemin={0}
+      aria-valuemax={100} aria-valuenow={view.percent ?? undefined}
+      aria-valuetext={`${view.label}, ${view.percent !== null ? `${view.percent}%` : stageText}`}>
+      <div className="pp-fill" style={{ width: `${fraction * 100}%` }}/>
     </div>
     {children}
   </div>;

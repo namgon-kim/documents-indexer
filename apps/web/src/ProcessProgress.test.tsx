@@ -12,22 +12,23 @@ const status = (change: Partial<DocumentStatusView>): DocumentStatusView => ({
 });
 const states = (change: Partial<DocumentStatusView>) => describeProgress(status(change)).steps.map(step => step.state);
 
-test("a running phase is the active step, the steps before it are done and the percent is the phase's share", () => {
+test("a running phase is the active step and the steps before it are done; no percent is made up for it", () => {
   const view = describeProgress(status({ phase: "extracting", approval_state: "not_required" }));
   assert.equal(view.layout, "steps");
   assert.deepEqual(view.steps.map(step => step.state), ["done", "done", "done", "active", "upcoming"]);
-  assert.equal(view.percent, 55);
+  assert.equal(view.percent, null);
+  assert.equal(view.stage, 4);
   assert.equal(view.running, true);
   assert.equal(view.label, "내용 추출 중");
   assert.match(view.activity, /글자·표·그림/);
-  assert.equal(describeProgress(status({ phase: "inspecting" })).percent, 14);
-  assert.equal(describeProgress(status({ phase: "assessing_security" })).percent, 30);
+  assert.equal(describeProgress(status({ phase: "inspecting" })).stage, 2);
+  assert.equal(describeProgress(status({ phase: "assessing_security" })).stage, 3);
 });
 
 test("a received file waits for the worker, not shown as running", () => {
   const view = describeProgress(status({ phase: "uploaded" }));
   assert.deepEqual(view.steps.map(step => step.state), ["done", "waiting", "upcoming", "upcoming", "upcoming"]);
-  assert.equal(view.percent, 4);
+  assert.equal(view.stage, 2);
   assert.equal(view.running, false);
   assert.equal(view.label, "처리 대기 중");
 });
@@ -40,7 +41,7 @@ test("a pending approval waits at the security step while extraction goes on, an
   assert.equal(extracting.label, "보안 승인 대기");
   const published = describeProgress(status({ phase: "basic_published", approval_state: "pending" }));
   assert.deepEqual(published.steps.map(step => step.state), ["done", "done", "waiting", "done", "waiting"]);
-  assert.equal(published.percent, 90);
+  assert.equal(published.stage, 5);
   assert.equal(published.running, false);
 });
 
@@ -62,14 +63,14 @@ test("a paused document shows where it stopped", () => {
 test("quality review waits at the publishing step", () => {
   const view = describeProgress(status({ phase: "held_for_review" }));
   assert.deepEqual(view.steps.map(step => step.state), ["done", "done", "done", "done", "waiting"]);
-  assert.equal(view.percent, 90);
+  assert.equal(view.stage, 5);
   assert.equal(view.tone, "warn");
 });
 
 test("a searchable document is one compact line; warnings keep it a partial result", () => {
   const done = describeProgress(status({ phase: "basic_published", searchable: true, approval_state: "not_required" }));
   assert.equal(done.layout, "compact");
-  assert.equal(done.percent, 100);
+  assert.equal(done.percent, null);
   assert.equal(done.tone, "done");
   assert.equal(done.label, "검색 가능");
   const warned = describeProgress(status({ phase: "basic_published", searchable: true, warnings: ["parser_unavailable_text_and_tables_only"] }));
@@ -79,7 +80,7 @@ test("a searchable document is one compact line; warnings keep it a partial resu
   assert.notEqual(describeProgress(status({ phase: "basic_published", searchable: false })).tone, "done");
 });
 
-test("refining shows the refinement progress the server gives", () => {
+test("refining shows the refinement progress the server gives, the only measured percent", () => {
   const view = describeProgress(status({ phase: "refining", searchable: true, refinement_progress: .42 }));
   assert.equal(view.percent, 42);
   assert.equal(view.steps[4].state, "active");
@@ -122,9 +123,12 @@ test("the elapsed time is read from the status time with a local clock", () => {
   assert.equal(elapsedLabel("not a time", at), "");
 });
 
-test("the progress bar carries the percent and the current step", () => {
+test("without a measure the bar tells the step, not a percent; with one it carries the percent", () => {
   const markup = renderToStaticMarkup(<ProcessProgress status={status({ phase: "extracting" })}/>);
-  assert.match(markup, /role="progressbar"[^>]*aria-valuenow="55"/);
+  assert.match(markup, /role="progressbar"/);
+  assert.doesNotMatch(markup, /aria-valuenow/);
+  assert.match(markup, /aria-valuetext="내용 추출 중, 5단계 중 4단계"/);
   assert.match(markup, /aria-current="step"/);
-  assert.match(markup, /내용 추출 중/);
+  const refining = renderToStaticMarkup(<ProcessProgress status={status({ phase: "refining", searchable: true, refinement_progress: .42 })}/>);
+  assert.match(refining, /aria-valuenow="42"/);
 });

@@ -33,25 +33,27 @@ const REPROCESS_RESULTS: Partial<Record<string, string>> = {
   rejected: "재처리 결과의 보안 승인이 거부되어 남은 재처리 작업이 취소되었습니다.",
 };
 
-// Model choice per task type: one model, or several for the task types that take several (embedding).
+// Model choice per task type: one model, or several for the task types that take several (embedding). "기본 설정 사용"
+// sends nothing, so the operator's default and its fallbacks apply then; a model chosen by name, the default model
+// included, is the only one used and is not replaced by a fallback. Both stay offered, told apart by their names.
 export function ModelChoice({ task, label, options, value, onChange }: {
   task: string; label: string; options?: ModelOptions; value: string[]; onChange: (value: string[]) => void;
 }) {
   const defaultModel = options?.models.find(item => item.model_id === options.default_model_id);
-  const fallback = defaultModel ? `기본 모델 (${defaultModel.display_name})` : "기본 설정 사용";
+  const fallback = defaultModel ? `기본 설정 사용 (지금 ${defaultModel.display_name})` : "기본 설정 사용";
+  const named = (item: { model_id: string; display_name: string }) =>
+    item.model_id === options?.default_model_id ? `${item.display_name} · 직접 지정` : item.display_name;
   const missing = value.filter(id => !options?.models.some(item => item.model_id === id));
   if (!MULTI_MODEL_TASKS.has(task)) return <label>{label}
     <select value={value[0] ?? ""} onChange={event => onChange(event.target.value ? [event.target.value] : [])}>
       <option value="">{fallback}</option>
       {missing.map(id => <option key={id} value={id}>{id} (현재 선택 불가)</option>)}
-      {/* The default model is the first choice already; choosing it by name would list it twice. */}
-      {options?.models.filter(item => item.model_id !== options.default_model_id || value.includes(item.model_id))
-        .map(item => <option key={item.model_id} value={item.model_id}>{item.display_name}</option>)}
+      {options?.models.map(item => <option key={item.model_id} value={item.model_id}>{named(item)}</option>)}
     </select></label>;
   return <fieldset className="model-multi"><legend>{label} <small>{value.length ? `${value.length}개 선택` : fallback}</small></legend>
     {options?.models.map(item => <label key={item.model_id} className="check"><input type="checkbox" checked={value.includes(item.model_id)}
       onChange={event => onChange(event.target.checked ? [...value, item.model_id] : value.filter(id => id !== item.model_id))}/> {item.display_name}
-      {item.model_id === options.default_model_id && <span className="tag-chip">기본</span>}</label>)}
+      {item.model_id === options.default_model_id && <span className="tag-chip">기본 모델 · 직접 지정</span>}</label>)}
     {missing.map(id => <label key={id} className="check"><input type="checkbox" checked onChange={() => onChange(value.filter(item => item !== id))}/> {id} (현재 선택 불가 · 해제 가능)</label>)}
     {options && !options.models.length && <p className="hint">고를 수 있는 모델이 없습니다.</p>}
   </fieldset>;
@@ -140,6 +142,9 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
         <CoverageMeter label="추출" values={coverages.map(item => item.extracted)}/>
         <CoverageMeter label="검증" values={coverages.map(item => item.validated)}/>
       </> : <p className="unit-note units-none">단위별 추출·검증 기록이 아직 없습니다. 기록이 생기면 내용 종류별 진행이 여기에 나옵니다.</p>}
+      {/* Counted from the pages read so far only; the server gives no total of the coverage. */}
+      {total !== null && total > units.length && <p className="unit-note units-scope">추출·검증은 불러온 {units.length}개 단위만 센 값입니다.
+        {cursor ? " 아래 더 보기로 나머지를 불러오면 함께 셉니다." : ""}</p>}
     </div>
     <ol className="unit-list">
       {units.map(unit => {
@@ -317,7 +322,8 @@ function UploadCard({ session, requester, onUploaded, onError }: {
       </fieldset>
       <details className="form-section is-collapsible">
         <summary><span className="form-section-title">처리 모델</span><span className="form-section-value">{summary.models}</span></summary>
-        <p className="form-section-hint">고르지 않은 기능은 설정 화면의 기본 모델로 처리합니다.</p>
+        <p className="form-section-hint">고르지 않은 기능은 설정의 기본 모델로 처리하고, 쓸 수 없으면 설정한 대체 모델로 넘어갑니다.
+          모델을 직접 고르면 그 모델만 쓰고 다른 모델로 바꾸지 않습니다.</p>
         {groups.map(group => <div key={group.label} className="model-group">
           <h4>{group.label}<small>{group.hint}</small></h4>
           <div className="model-group-fields">
