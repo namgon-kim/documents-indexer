@@ -3,6 +3,7 @@ import { createCounter, createLatest } from "./ordering";
 
 const nextRead = createCounter();
 import { APPROVAL_LABELS, ApiError, download, get, post } from "./api";
+import { Pending } from "./Pending";
 import type {
   ApprovalState, DocumentSecurityState, Page, SecurityAssessment, SecurityDecision, SecurityReviewItem, Session,
 } from "./api";
@@ -57,7 +58,7 @@ function ReviewDetail({ item, session, onDecided, onError }: {
     } finally { setBusy(false); }
   }
 
-  if (!detail) return <p className="hint">불러오는 중…</p>;
+  if (!detail) return <Pending compact title="판별 결과를 불러오는 중"/>;
   const basis = basisOf(detail);
   return <div className="document-details">
     {notice && <p className="settings-inline-notice" role="status">{notice}</p>}
@@ -110,7 +111,7 @@ export function SecurityReviews({ session, onError }: { session: Session; onErro
     <div className="section-heading"><div><span className="section-kicker">SECURITY</span>
       <h2 id="reviews-title">보안 승인 <span className="count-pill">{items.length}</span></h2></div>
       <label className="sr-only" htmlFor="approval-filter">승인 상태</label>
-      <select id="approval-filter" value={state} onChange={event => setState(event.target.value as ApprovalState)} style={{ width: "auto" }}>
+      <select id="approval-filter" className="select-inline" value={state} onChange={event => setState(event.target.value as ApprovalState)}>
         {(["pending", "approved", "rejected"] as const).map(value => <option key={value} value={value}>{APPROVAL_LABELS[value]}</option>)}
       </select></div>
     <p className="hint">승인은 검색 허용 조건을 채울 뿐이며 다른 사용자에게 공개하지 않습니다. 판별 결과는 검색·답변에 쓰이지 않습니다.</p>
