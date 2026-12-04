@@ -221,3 +221,36 @@ def test_a_row_header_named_like_a_long_layout_column_gives_way():
     names = [column.name for column in layers.content_columns]
     assert layers.layout == "long" and names[:2] == ["구분", "단위 #2"]
     assert len({name.casefold() for name in names}) == len(names)
+
+
+def test_a_unit_column_states_the_unit_of_each_row():
+    """`구분 | 단위 | 2022 | 2023`: the unit column's cell is the unit of its row's numbers (contract 1.6 row header)."""
+    grid = grid_from_html('<table><tr><th>구분</th><th>단위</th><th>2022</th><th>2023</th></tr>'
+                          '<tr><td>매출</td><td>억원</td><td>10</td><td>20</td></tr>'
+                          '<tr><td>인원</td><td>명</td><td>5</td><td>6</td></tr></table>', origin="source")
+    structure = analyze(grid)
+    assert {row: (unit.unit, unit.scale, unit.scope) for row, unit in structure.row_units.items()} == {
+        1: ("원", Decimal(100_000_000), "row_header"), 2: ("명", Decimal(1), "row_header")}
+    layers = build_layers(grid, structure)
+    names = [column.name for column in layers.columns]
+    unit, scale, state = (names.index(name) for name in ("단위", "단위 배율", "단위 상태"))
+    assert [(record[unit], record[scale], record[state]) for record in layers.records] == [
+        ("원", Decimal(100_000_000), "confirmed")] * 2 + [("명", None, "confirmed")] * 2
+    cells = {(row[0], row[1]): row for row in layers.cells}
+    position = [name for name, _ in CELL_COLUMNS].index("unit")
+    assert cells[(1, 2)][position] == "원" and cells[(2, 3)][position] == "명"
+
+
+def test_a_unit_shared_by_every_row_is_the_records_column_unit():
+    shared = grid_from_html('<table><tr><th>품목</th><th>단위</th><th>수량</th></tr>'
+                            '<tr><td>사과</td><td>톤</td><td>3</td></tr>'
+                            '<tr><td>배</td><td>톤</td><td>4</td></tr></table>', origin="source")
+    layers = build_layers(shared, analyze(shared))
+    column = next(column for column in layers.content_columns if column.name == "수량")
+    assert layers.layout == "records" and (column.unit, column.unit_state) == ("t", "confirmed")
+    mixed = grid_from_html('<table><tr><th>품목</th><th>단위</th><th>수량</th></tr>'
+                           '<tr><td>사과</td><td>톤</td><td>3</td></tr>'
+                           '<tr><td>상자</td><td>개</td><td>4</td></tr></table>', origin="source")
+    layers = build_layers(mixed, analyze(mixed))
+    column = next(column for column in layers.content_columns if column.name == "수량")
+    assert (column.unit, column.unit_state) == (None, "unconfirmed")

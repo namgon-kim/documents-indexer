@@ -21,13 +21,14 @@ Shape = Literal["records", "cross_tab", "key_value", "irregular"]
 State = Literal["source", "inferred", "unresolved"]
 RowKind = Literal["data", "total", "uncertain_total", "header", "title", "blank", "repeated_header"]
 
-STRUCTURE_RULES_VERSION = "tables-structure-1"
+STRUCTURE_RULES_VERSION = "tables-structure-2"
 MAX_HEADER_ROWS = 5
 MAX_ROW_HEADER_COLS = 3
 NUMERIC_SHARE = Decimal("0.95")
 _TOTAL = re.compile(r"^(?:총?합계|총계|계|소계|누계|전체|total|subtotal|sub-total|grandtotal)$")
 _HEADER_UNIT = re.compile(r"[(\[]\s*(?:단위\s*[:：]?\s*)?([^()\[\]]{1,8}?)\s*[)\]]\s*$")
 _NOTE_UNIT = re.compile(r"단위\s*[:：]?\s*([^\s,;)\]]{1,8})")
+_UNIT_LABEL = re.compile(r"^(?:단위|unit|units)$", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -125,8 +126,9 @@ def analyze(grid: TableGrid) -> TableStructure:
     names = _unique_names(paths)
     columns = [Column(col=c, path=paths[c], name=names[c],
                       unit=_column_unit(paths[c]), row_header=c in row_headers) for c in range(grid.cols)]
+    unit_cols = _unit_columns(anchors, kinds, paths, row_headers)
     row_units = {r: unit for r in range(grid.rows) if kinds[r] == "data"
-                 for unit in [_row_unit(anchors[r], row_headers)] if unit}
+                 for unit in [_row_unit(anchors[r], row_headers, unit_cols)] if unit}
     _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reasons)
     shape = _shape(grid, anchors, values, kinds, band, columns, row_headers, numeric_cols, row_units)
     if band:
@@ -334,10 +336,37 @@ def _column_unit(path: Sequence[str]) -> Unit | None:
     return None
 
 
-def _row_unit(row: Sequence[GridCell | None], row_headers: set[int]) -> Unit | None:
-    for c in sorted(row_headers, reverse=True):
+def _unit_word(text: str) -> Unit | None:
+    """A cell holding only a unit word (`억원`, `명`, `(천원)`) as the unit of its row."""
+    found = UNITS.get(label(text)) if text else None
+    return Unit(found[0], found[1], "row_header") if found else unit_of(text or "", scope="row_header")
+
+
+def _unit_columns(anchors, kinds, paths, row_headers: set[int]) -> list[int]:
+    """Row-header columns that state each row's unit (`구분 | 단위 | 2022 | 2023`): headed `단위` (unit), or whose
+    every filled data cell is a unit word."""
+    data = [r for r, kind in enumerate(kinds) if kind == "data"]
+    found = []
+    for c in sorted(row_headers):
+        texts = [anchors[r][c].text for r in data if anchors[r][c] is not None and anchors[r][c].col == c
+                 and anchors[r][c].text.strip()]
+        headed = bool(paths[c]) and bool(_UNIT_LABEL.match(label(paths[c][-1])))
+        if texts and (headed or all(_unit_word(text) for text in texts)):
+            found.append(c)
+    return found
+
+
+def _row_unit(row: Sequence[GridCell | None], row_headers: set[int], unit_cols: Sequence[int] = ()) -> Unit | None:
+    """The unit a row's header states: a unit in parentheses after its label (`매출(억원)`), else the cell of a
+    unit column (`단위` → `억원`)."""
+    for c in sorted(set(row_headers) - set(unit_cols), reverse=True):
         cell = row[c] if c < len(row) else None
         unit = unit_of(cell.text, scope="row_header") if cell is not None else None
+        if unit:
+            return unit
+    for c in unit_cols:
+        cell = row[c] if c < len(row) else None
+        unit = _unit_word(cell.text) if cell is not None else None
         if unit:
             return unit
     return None

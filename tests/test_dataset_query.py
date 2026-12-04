@@ -127,4 +127,4 @@ def test_a_cross_tab_row_header_named_unit_keeps_the_unit_column(tmp_path):
     finally:
         pool.close()
     assert [column.name for column in result.columns] == ["단위 #2", "단위", "값"]
-    assert raw(result)[0][0] == "억원" and raw(result)[0][1] != "억원"
+    assert raw(result) == [["억원", "원", "1000000000"], ["억원", "원", "2000000000"]]
