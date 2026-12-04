@@ -6,7 +6,8 @@
   so `ORDER BY _row` keeps the table's order and lineage can name the rows behind a result.
 - `t__all`: every row of the records layer with its `_kind` (data, total, uncertain_total).
 - `t__cells`: the source cells (`_row`, `col`, `text`, `value_type`, `num` — in the base unit of `unit`, like
-  the table view —, `dt`, `unit`, `header`, `hidden`, `norm`).
+  the table view —, `dt`, `unit`, `header`, `hidden`, `note` — a footnote mark of a value such as `*` or
+  `주1)` —, `norm`).
 
 Views are trusted SQL over the internal tables `_s<n>_r` and `_s<n>_c`; model SQL can only name the views.
 """
@@ -97,6 +98,6 @@ def table_views(alias: str, dataset: TableDataset, index: int) -> TableViews:
         views.append((f"{alias}__all", f"SELECT _src_rows[1] AS _row, _hidden, _kind, {body} FROM {records}"))
     views.append((f"{alias}__cells", (f"SELECT r AS _row, c AS col, text, value_type, "
                                       f"CASE WHEN scale IS NOT NULL THEN num * scale ELSE num END AS num, dt, unit, "
-                                      f"header, hidden, norm "
+                                      f"header, hidden, note, norm "
                                      f"FROM {cells}")))
     return TableViews(alias, dataset, records, cells, tuple(views), columns)

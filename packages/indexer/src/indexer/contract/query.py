@@ -101,21 +101,23 @@ class RowHeaderValues(ContractModel):
 
 
 class ContextText(ContractModel):
-    """A text found with a table without a search: linked to it by a structural relation (`relation`, such as
-    `caption_of`), or just before or after it among its siblings (`position`: reference context whose relation to
-    the table is not established)."""
+    """A text found with a table without a search: linked to it by a structural relation (`relation`: `caption_of`,
+    `footnote_of`), or reference context whose relation to the table is not established (`position`: just before or
+    after it among its siblings, or a footnote of its source unit, `same_unit`)."""
     text: str
     relation: str | None = None
-    position: Literal["before", "after"] | None = None
+    position: Literal["before", "after", "same_unit"] | None = None
 
 
 class TableContext(ContractModel):
     """What a table states around its cells, kept as written for the model to judge units and conditions from: its
-    caption, linked elements and nearby text (design §9.4)."""
+    caption, linked elements and nearby text, and the footnote marks on the values the result read (design §9.4)."""
     alias: str
     caption: str | None = None
     linked: list[ContextText] = Field(default_factory=list)
     nearby: list[ContextText] = Field(default_factory=list)
+    cell_notes: list[str] = Field(default_factory=list)   # footnote marks (`*`, `주1)`) on the values of the rows read
+    cell_notes_complete: bool = True                     # False when rows or marks were cut
 
 
 class TableQueryResult(ContractModel):
@@ -132,7 +134,7 @@ class TableQueryResult(ContractModel):
     warnings: list[str]
     unmatched_values: list[dict] | None = None   # literals of an empty result that no row of their column holds
     row_headers: list[RowHeaderValues] | None = None  # row-header values of the rows read (numbers of no unit)
-    table_context: list[TableContext] | None = None  # caption and text around the tables (numbers of no unit)
+    table_context: list[TableContext] | None = None  # caption, text around and notes of the tables read
     # Element ranges the result depends on (lineage rows, or whole tables) and the tables it read (1.2).
     source_ranges: list[ElementRef]
     checked_ranges: list[ElementRef]

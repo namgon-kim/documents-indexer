@@ -236,3 +236,70 @@ def test_parser_output_is_not_mutated_and_from_result():
     assert output.failed_pages == {14} and output.unavailable_pages == {11}
     unavailable = coverage(build_model(output, OPTIONS), 11, EvidenceKind.BODY_TEXT)
     assert unavailable.extracted.reasons == ["unprocessed"]
+
+
+def test_footnotes_are_linked_to_their_table_by_structure_only():
+    """Footnotes right after a table are its notes; a page footnote is a table's only when it opens with a mark
+    that ends a cell of exactly one table of the page. Others stay unlinked."""
+    first = "<table><tr><th>구분</th><th>금액</th></tr><tr><td>A</td><td>10*</td></tr></table>"
+    second = "<table><tr><th>구분</th><th>인원</th></tr><tr><td>B</td><td>3주1)</td></tr><tr><td>C</td><td>4</td></tr></table>"
+    elements = [upstage(1, 1, "heading1", "1. 현황", html="<h1>1. 현황</h1>"),
+                upstage(2, 1, "table", "", html=first, coordinates=box(0.1, 0.1, 0.9, 0.3)),
+                upstage(3, 1, "footnote", "* 잠정치", coordinates=box(0.1, 0.31, 0.9, 0.33)),
+                upstage(4, 1, "footnote", "자료: 내부 집계", coordinates=box(0.1, 0.34, 0.9, 0.36)),
+                upstage(5, 1, "paragraph", "본문 문단", coordinates=box(0.1, 0.4, 0.9, 0.45)),
+                upstage(6, 1, "table", "", html=second, coordinates=box(0.1, 0.5, 0.9, 0.7)),
+                upstage(7, 1, "paragraph", "다른 문단", coordinates=box(0.1, 0.72, 0.9, 0.75)),
+                upstage(8, 1, "footnote", "주1) 휴직자 제외", coordinates=box(0.1, 0.9, 0.9, 0.92)),
+                upstage(9, 1, "footnote", "1) 어느 표에도 없는 표시", coordinates=box(0.1, 0.93, 0.9, 0.95))]
+    build = build_model(pdf(elements, page_count=1, failed_pages=frozenset()), OPTIONS)
+    tables = [e for e in build.elements if e.element_type == ElementType.TABLE]
+    links = {by_id.text: target for relation in build.relations if relation.relation_type == RelationType.FOOTNOTE_OF
+             for by_id in [next(e for e in build.elements if e.element_id == relation.source.element_ref.element_id)]
+             for target in [relation.target.element_ref.element_id]}
+    assert links == {"* 잠정치": tables[0].element_id, "자료: 내부 집계": tables[0].element_id,
+                     "주1) 휴직자 제외": tables[1].element_id}
+    assert all(relation.layer == "structural" for relation in build.relations
+               if relation.relation_type == RelationType.FOOTNOTE_OF)
+
+
+class _Models:
+    """The reads `tools.query.context_elements` makes, over one build."""
+
+    def __init__(self, build):
+        self.build = build
+
+    def get_element(self, document_id, generation, element_id):
+        return next((e for e in self.build.elements if e.element_id == element_id), None)
+
+    def list_relations(self, document_id, generation):
+        return self.build.relations
+
+    def list_elements(self, document_id, generation, *, element_type=None, parent_element_id="unset",
+                      source_unit_id=None, limit=100):
+        from types import SimpleNamespace
+        found = [e for e in self.build.elements
+                 if (element_type is None or e.element_type == element_type)
+                 and (parent_element_id == "unset" or e.parent_element_id == parent_element_id)
+                 and (source_unit_id is None or e.source_locations[0].source_unit_id == source_unit_id)]
+        return SimpleNamespace(items=sorted(found, key=lambda e: (e.parent_element_id or "", e.order, e.element_id)))
+
+
+def test_a_table_context_holds_its_linked_footnotes_and_the_page_footnotes_as_reference():
+    from indexer.tools.query import context_elements
+    table_html = "<table><tr><th>구분</th><th>금액</th></tr><tr><td>A</td><td>10*</td></tr></table>"
+    elements = [upstage(1, 1, "heading1", "1. 현황", html="<h1>1. 현황</h1>"),
+                upstage(2, 1, "paragraph", "(단위: 억원)", coordinates=box(0.1, 0.05, 0.9, 0.08)),
+                upstage(3, 1, "table", "", html=table_html, coordinates=box(0.1, 0.1, 0.9, 0.3)),
+                upstage(4, 1, "footnote", "* 잠정치", coordinates=box(0.1, 0.31, 0.9, 0.33)),
+                upstage(5, 1, "paragraph", "본문 하나", coordinates=box(0.1, 0.4, 0.9, 0.45)),
+                upstage(6, 1, "paragraph", "본문 둘", coordinates=box(0.1, 0.5, 0.9, 0.55)),
+                upstage(7, 1, "paragraph", "본문 셋", coordinates=box(0.1, 0.6, 0.9, 0.65)),
+                upstage(8, 1, "footnote", "자료: 통계청", coordinates=box(0.1, 0.9, 0.9, 0.92))]
+    build = build_model(pdf(elements, page_count=1, failed_pages=frozenset()), OPTIONS)
+    [table] = [e for e in build.elements if e.element_type == ElementType.TABLE]
+    found = [(group, text.to_contract()) for group, text, _ in context_elements(_Models(build), table, None)]
+    assert found == [("linked", {"text": "* 잠정치", "relation": "footnote_of"}),
+                     ("nearby", {"text": "(단위: 억원)", "position": "before"}),
+                     ("nearby", {"text": "본문 하나", "position": "after"}),
+                     ("nearby", {"text": "자료: 통계청", "position": "same_unit"})]

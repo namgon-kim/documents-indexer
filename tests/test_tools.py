@@ -286,6 +286,30 @@ def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world
     assert item.content["table_context"] == [{
         "alias": "t1", "caption": None, "linked": [],
         "nearby": [{"text": "사업별 매출 현황", "position": "before"},
-                   {"text": "(단위: 억원)", "position": "before"}]}]
+                   {"text": "(단위: 억원)", "position": "before"}],
+        "cell_notes": [], "cell_notes_complete": True}]
     shown = [assess.content for assess in item.assess if assess.evidence_kind.value == "table_value"]
     assert any("(단위: 억원)" in str(value) for value in shown)
+
+
+def test_footnote_marks_of_the_values_read_come_with_cards_and_results(world):
+    """A mark on a value (`10*`) is a fact of the cell; what it means is in the footnote, which comes along."""
+    table = [["구분", "금액"], ["A", "10*"], ["B", "15"], ["C", "20"]]
+    document_id = world.upload(docx_bytes("사업별 매출 현황", table=table)).document_id
+    world.run()
+    [element] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset"]
+    runner = Runner(world)
+    [card] = world.agent.deps.executor.table_cards(runner.scope(), [element_ref(element)], "A 금액")
+    assert card["cell_notes"] == ["*"]
+    target = element_ref(element).to_contract()
+
+    def query(sql):
+        return runner.call("query", {"tables": [{"alias": "t1", "target": target}], "sql": sql,
+                                     "interpretation": "test"})
+
+    marked = query('select "구분", "금액" from t1 where "구분" = \'A\' order by _row')
+    [context] = marked.items[0].content["table_context"]
+    assert context["cell_notes"] == ["*"] and context["cell_notes_complete"]
+    plain = query('select "구분", "금액" from t1 where "구분" = \'B\' order by _row')
+    assert all(not item.get("cell_notes") for item in plain.items[0].content.get("table_context") or [])

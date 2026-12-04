@@ -104,6 +104,11 @@ TABLE_CAPTION = re.compile(r"^[<\[(]?\s*(?:표|table)(?=\s|\d|[.:])", re.IGNOREC
 FIGURE_CAPTION = re.compile(r"^[<\[(]?\s*(?:그림|도표|차트|figure|chart)(?=\s|\d|[.:])", re.IGNORECASE)
 CONTINUED = re.compile(r"(?:계속|이어짐|continued)", re.IGNORECASE)
 TABLE_NUMBER = re.compile(r"^(?:표|table)\s*\d+(?:[.-]\d+)*", re.IGNORECASE)
+# a note marker: ending a cell's text (`120*`, `매출액주1)`), or opening a footnote (`* 잠정치`, `주1) ...`)
+# (a numbered mark `1)` right after a digit or `(` is part of the value: `(2021)`, `(1)`)
+_MARK = r"(?:\*+|†+|‡+|주\s*\d+\)|(?<![(\d])\d{1,2}\))"
+CELL_MARK = re.compile(_MARK + r"$")
+NOTE_MARK = re.compile(r"^\s*(" + _MARK + r")")
 
 
 @dataclass(frozen=True)
@@ -435,7 +440,9 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
     unit_ids = {spec: source_unit_id(output.document_id, spec.unit_kind, spec.ordinal) for spec in specs}
     blocks = [block for block in all_blocks if _has_content(block)]
     items = _hierarchy(blocks, output)
-    captions, continues = _links([block for block in blocks if not (block.excluded or block.deferred)], items)
+    kept = [block for block in blocks if not (block.excluded or block.deferred)]
+    captions, continues = _links(kept, items)
+    footnotes = _footnotes(kept)
     split = set(continues) | set(continues.values())
     page_ranges = _page_ranges(blocks)
 
@@ -503,7 +510,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         elements.extend(produced)
         by_block[block.index] = produced[0]
 
-    relations = _relations(output, options, by_block, captions, continues)
+    relations = _relations(output, options, by_block, captions, continues, footnotes)
     route = (RouteId.NATIVE_EXTRACTION if all_blocks and all(block.origin == Origin.SOURCE for block in all_blocks
                                                              if not block.deferred)
              else RouteId.LAYOUT_ANALYSIS)
@@ -549,12 +556,50 @@ def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOpti
                       build.evidence_coverage, overview, build.model_version)
 
 
+def _mark(text: str) -> str:
+    return re.sub(r"\s+", "", text)
+
+
+def _footnotes(blocks: list[Block]) -> dict[int, int]:
+    """{footnote block index: table block index}: the footnotes (parser category `footnote`) of a table, by
+    structure only. The footnote blocks right after a table in its unit are its notes; a footnote elsewhere in the
+    unit is a table's when it opens with a marker (`*`, `주1)`, `1)`) that ends a cell of exactly one table of the
+    unit. Any other footnote stays unlinked (reference context of the tables of its unit)."""
+    links: dict[int, int] = {}
+    marks: dict[int, set[str]] = {}
+    for position, block in enumerate(blocks):
+        if block.kind != "table":
+            continue
+        table = first_table(block.html)
+        marks[position] = {_mark(found.group(0)) for cell in (grid_cells(table) if table is not None else [])
+                           for found in [CELL_MARK.search(cell.text.strip())] if found}
+        following = position + 1
+        while following < len(blocks) and blocks[following].unit == block.unit and (
+                blocks[following].kind == "footnote" or blocks[following].kind in FURNITURE - {"caption"}):
+            if blocks[following].kind == "footnote":
+                links[blocks[following].index] = block.index
+            following += 1
+    for block in blocks:
+        if block.kind != "footnote" or block.index in links:
+            continue
+        opening = NOTE_MARK.match(block.text)
+        if not opening:
+            continue
+        owners = [position for position in marks if blocks[position].unit == block.unit
+                  and _mark(opening.group(1)) in marks[position]]
+        if len(owners) == 1:
+            links[block.index] = blocks[owners[0]].index
+    return links
+
+
 def _relations(output: ParserOutput, options: BuildOptions, by_block: Mapping[int, Element],
-               captions: Mapping[int, int], continues: Mapping[int, int]) -> list[Relation]:
+               captions: Mapping[int, int], continues: Mapping[int, int],
+               footnotes: Mapping[int, int] | None = None) -> list[Relation]:
     relations = []
     provenance = Provenance(origin=Origin.INFERRED, attempt_id=options.attempt_id, confidence=None)
     pairs = [(RelationType.CAPTION_OF, captions[target], target) for target in captions] + [
-        (RelationType.CONTINUES, source, continues[source]) for source in continues]
+        (RelationType.CONTINUES, source, continues[source]) for source in continues] + [
+        (RelationType.FOOTNOTE_OF, source, target) for source, target in (footnotes or {}).items()]
     for relation_type, source_block, target_block in pairs:
         if source_block not in by_block or target_block not in by_block:
             continue

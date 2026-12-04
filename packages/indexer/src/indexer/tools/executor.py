@@ -64,6 +64,7 @@ from indexer.contract.tools import (
 )
 from indexer.contract.values import CheckedRange, ElementRef, SourceRange
 from indexer.datasets.access import DatasetAccess
+from indexer.datasets.errors import DatasetQueryError
 from indexer.deadline import DeadlineExceeded, call_deadline
 from indexer.security import assessment_value, make_item
 from indexer.store.documents.interface import DocumentStore
@@ -400,7 +401,8 @@ class ToolExecutor:
 
         A unit is confirmed only from a cell or a column's lowest header; the evidence the agent judges the other
         units from comes with the card before it writes SQL: the caption, a column's `header_path` (its upper
-        headers), and `context` (`_card_context`)."""
+        headers), `context` (`_card_context`: caption and footnotes linked to the table, text near it) and
+        `cell_notes`, the footnote marks its values carry (`*`, `주1)`), whose meaning the footnotes give."""
         cards, seen = [], set()
         for ref in refs:
             key = (ref.document_id, ref.generation, ref.element_id)
@@ -430,14 +432,21 @@ class ToolExecutor:
             context = self._card_context(scope, element, dataset.caption)
             if context:
                 card["context"] = context
+            try:
+                notes, notes_complete = self.datasets.notes(whole, element, dataset)
+            except DatasetQueryError:
+                notes, notes_complete = [], False
+            if notes:
+                card["cell_notes"] = notes if notes_complete else [*notes, "…"]
             values = [str(value) for column in columns for value in column["examples"]] + \
-                [str(value) for found in matching.values() for value in found]
+                [str(value) for found in matching.values() for value in found] + notes
             # a small table's values are its content, checked when it was provided as a hit
             if values and not keeps_every_cell(element) and not self._values_provisionable(scope, element, dataset,
                                                                                             values):
                 card["columns"] = [{key: value for key, value in column.items() if key != "examples"}
                                    for column in columns]
                 card.pop("matching_values", None)
+                card.pop("cell_notes", None)
                 card["values_withheld"] = True
             cards.append(card)
         return cards

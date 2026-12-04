@@ -168,3 +168,23 @@ def test_numbers_of_no_unit_carry_the_row_headers_of_the_rows_read(tmp_path):
 def test_numbers_of_a_confirmed_unit_carry_no_row_headers(run):
     result = run('select "학과", sum("장학금(천원)") as m from t1 group by 1 order by 1')
     assert result.columns[1].unit_state == "confirmed" and result.row_headers is None
+
+
+def test_footnote_marks_are_read_from_the_cells_layer_of_a_large_table(tmp_path, monkeypatch):
+    from indexer.datasets import access as access_module
+    from indexer.datasets.access import DatasetAccess
+    objects = FileSystemObjectStore(tmp_path)
+    catalog = MemoryTableDatasetStore(MemoryDatabase(), Models())
+    marked = HTML.replace("<td>23</td>", "<td>23*</td>").replace("<td>1,500</td>", "<td>1,500주1)</td>")
+    built = DatasetBuilder(objects, catalog).build("d", 1, "e1", LOCATION, grid_from_html(marked, origin="source"), 1)
+    ref = ElementRef.model_validate({"document_id": "d", "generation": 1, "element_id": "e1",
+                                     "element_type": "table"})
+    element = SimpleNamespace(quality_status=QualityStatus.ACCEPTED)
+    monkeypatch.setattr(access_module, "keeps_all_cells", lambda element, dataset: False)  # read the cells layer
+    access = DatasetAccess(catalog, objects, QueryPool(1))
+    try:
+        assert access.notes(ref, element, built.dataset) == (["*", "주1)"], True)
+        assert access.notes(ref, element, built.dataset, {1}) == (["*"], True)   # source row 1: 토목공학과
+        assert access.notes(ref, element, built.dataset, {2}) == ([], True)
+    finally:
+        access.close()

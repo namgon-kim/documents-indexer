@@ -10,16 +10,17 @@ table-value items of each table's source unit. The rows behind an aggregate are 
 decision 2026-12-03): only the result reaches the answer. The evidence names the rows the result depends on
 (`source_ranges`, from the lineage) or the whole tables.
 
-When a number of the result has no confirmed unit, the result keeps what each table read states around its cells
-(`table_context`: caption, linked elements, nearby text) so the answer can name a unit from the source rather than
-from the model's interpretation. That text is part of the result view, so it is checked with it.
+When a number of the result has no confirmed unit, or the values of the rows read carry footnote marks, the result
+keeps what each table read states around its cells (`table_context`: caption, linked elements such as footnotes,
+nearby text, the marks) so the answer can name a unit or a note from the source rather than from the model's
+interpretation. That text is part of the result view, so it is checked with it.
 """
 import json
 from collections.abc import Sequence
 
 from pydantic import ValidationError
 
-from indexer.contract.enums import CheckType, ElementType
+from indexer.contract.enums import CheckType, ElementType, RelationType, TextRole
 from indexer.contract.model import Element
 from indexer.contract.query import (
     UNCONFIRMING_WARNINGS,
@@ -31,7 +32,7 @@ from indexer.contract.query import (
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.tools import ToolOutcome
 from indexer.contract.values import ElementRef, SourceRange
-from indexer.datasets.access import Cells, DatasetAccess
+from indexer.datasets.access import MAX_NOTE_ROWS, Cells, DatasetAccess
 from indexer.datasets.errors import DatasetQueryError
 from indexer.datasets.query import QueryTarget
 from indexer.datasets.sql_check import condition_literals
@@ -141,12 +142,11 @@ def run_query(models: ModelStore, datasets: DatasetAccess, publication: Publicat
         result = datasets.query(targets, query.sql, query.interpretation)
     except DatasetQueryError as error:
         raise ToolFailure(tool_error(error.code, error.message)) from error
-    if result.unitless:
-        read = {use.alias for use in result.tables} or {target.alias for target in targets}
-        found = [context for target in targets if target.alias in read
-                 for context in [_table_context(models, target)] if context is not None]
-        if found:
-            result = result.model_copy(update={"table_context": found})
+    read = {use.alias for use in result.tables} or {target.alias for target in targets}
+    found = [context for target in targets if target.alias in read
+             for context in [_table_context(models, datasets, target, result)] if context is not None]
+    if found:
+        result = result.model_copy(update={"table_context": found})
     done = performed(CheckType.STRUCTURED_QUERY, conditions=[query.sql], target=[t.ref for t in targets],
                      completed=list(result.checked_ranges), exhaustive=result.exhaustive)
     item = query_item(targets, scope, tool_call_id, result)
@@ -156,41 +156,95 @@ def run_query(models: ModelStore, datasets: DatasetAccess, publication: Publicat
 
 CONTEXT_SIBLINGS = 2  # text elements before and after a table given as reference context
 CONTEXT_CHARS = 300  # of each context text
+CONTEXT_UNIT_NOTES = 5  # footnotes of a table's source unit given as reference context
 
 
 def context_elements(models: ModelStore, element: Element, caption: str | None
                      ) -> list[tuple[str, ContextText, Element]]:
-    """Text around a table found without a search, as (`linked` or `nearby`, text, element): the elements linked
-    to it (its caption element, `caption_of`) unless the caption already says it, then the text elements just
-    before and after it among its siblings. Access and the pre-provision check belong to the caller."""
+    """Text around a table found without a search, as (`linked` or `nearby`, text, element). `linked`: the elements
+    a structural relation ties to it, its caption element (`caption_of`, unless the caption already says it) and
+    its footnotes (`footnote_of`). `nearby`, reference context whose relation to the table is not established: the
+    text elements just before and after it among its siblings, then the other footnotes of its source unit (a page
+    footnote of no marker). Access and the pre-provision check belong to the caller."""
     def shown(text: str) -> str:
         text = text.strip()
         return text if len(text) <= CONTEXT_CHARS else text[:CONTEXT_CHARS] + "…"
 
-    caption_id = element.extension.data.get("caption_element_id") if element.extension else None
     found: list[tuple[str, ContextText, Element]] = []
-    linked = models.get_element(element.document_id, element.generation, caption_id) if caption_id else None
-    if linked is not None and linked.text.strip() and linked.text.strip() != (caption or "").strip():
-        found.append(("linked", ContextText(text=shown(linked.text), relation="caption_of"), linked))
+    seen = {element.element_id}
+
+    def add(group: str, item: Element | None, **fields) -> None:
+        if item is None or item.element_id in seen or not item.text.strip():
+            return
+        seen.add(item.element_id)
+        found.append((group, ContextText(text=shown(item.text), **fields), item))
+
+    caption_id = element.extension.data.get("caption_element_id") if element.extension else None
+    caption_element = models.get_element(element.document_id, element.generation, caption_id) if caption_id else None
+    if caption_element is not None and caption_element.text.strip() == (caption or "").strip():
+        seen.add(caption_element.element_id)  # the caption already says it
+    else:
+        add("linked", caption_element, relation=RelationType.CAPTION_OF.value)
+    notes = [relation.source.element_ref for relation in models.list_relations(element.document_id, element.generation)
+             if relation.relation_type == RelationType.FOOTNOTE_OF and relation.target.element_ref is not None
+             and relation.target.element_ref.element_id == element.element_id and relation.source.element_ref]
+    for item in sorted((models.get_element(ref.document_id, ref.generation, ref.element_id) for ref in notes),
+                       key=lambda item: (item.order, item.element_id) if item else (0, "")):
+        add("linked", item, relation=RelationType.FOOTNOTE_OF.value)
     siblings = models.list_elements(element.document_id, element.generation,
                                     parent_element_id=element.parent_element_id, limit=10_000).items
     index = next((i for i, item in enumerate(siblings) if item.element_id == element.element_id), None)
     if index is not None:
         around = [("before", item) for item in siblings[max(0, index - CONTEXT_SIBLINGS):index]] + \
             [("after", item) for item in siblings[index + 1:index + 1 + CONTEXT_SIBLINGS]]
-        found += [("nearby", ContextText(text=shown(item.text), position=position), item)
-                  for position, item in around
-                  if item.element_type == ElementType.TEXT and item.element_id != caption_id and item.text.strip()]
+        for position, item in around:
+            if item.element_type == ElementType.TEXT:
+                add("nearby", item, position=position)
+    unit = element.source_locations[0].source_unit_id
+    page = models.list_elements(element.document_id, element.generation, element_type=ElementType.TEXT,
+                                source_unit_id=unit, limit=10_000).items
+    for item in [item for item in page if item.text_role == TextRole.FOOTNOTE][:CONTEXT_UNIT_NOTES]:
+        add("nearby", item, position="same_unit")
     return found
 
 
-def _table_context(models: ModelStore, target: QueryTarget) -> TableContext | None:
+def _read_rows(result: TableQueryResult, alias: str) -> tuple[set[int] | None, bool]:
+    """(the source rows of `alias` the result read — None for the whole table —, whether the lineage named them
+    all). Collected up to just past `MAX_NOTE_ROWS` (`DatasetAccess.notes` cuts there)."""
+    if result.lineage.level == "table" or result.lineage.rows is None:
+        return None, True
+    rows: set[int] = set()
+    complete = True
+    for result_row in result.lineage.rows:
+        for item in result_row:
+            if item.alias != alias:
+                continue
+            complete = complete and item.complete
+            for span in item.ranges:
+                rows.update(range(span.start_row, min(span.end_row, span.start_row + MAX_NOTE_ROWS) + 1))
+                if len(rows) > MAX_NOTE_ROWS:
+                    return rows, False
+    return rows, complete
+
+
+def _table_context(models: ModelStore, datasets: DatasetAccess, target: QueryTarget,
+                   result: TableQueryResult) -> TableContext | None:
+    """The context of a table the result read, when the model needs it to read the result: a number of no
+    confirmed unit, or footnote marks on the values of the rows read (their meaning is in the footnotes)."""
+    rows, lineage_complete = _read_rows(result, target.alias)
+    try:
+        notes, notes_complete = datasets.notes(target.ref, target.element, target.dataset, rows)
+    except DatasetQueryError:
+        notes, notes_complete = [], False
+    if not result.unitless and not notes:
+        return None
     found = context_elements(models, target.element, target.dataset.caption)
-    if not found and not target.dataset.caption:
+    if not found and not target.dataset.caption and not notes:
         return None
     return TableContext(alias=target.alias, caption=target.dataset.caption,
                         linked=[text for group, text, _ in found if group == "linked"],
-                        nearby=[text for group, text, _ in found if group == "nearby"])
+                        nearby=[text for group, text, _ in found if group == "nearby"],
+                        cell_notes=notes, cell_notes_complete=notes_complete and lineage_complete)
 
 
 def amount_text(value, column) -> str:
