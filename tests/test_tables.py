@@ -200,3 +200,14 @@ def test_pieces_of_a_long_row_repeat_its_leading_cells():
     pieces = _grouped([line])
     assert len(pieces) > 1 and all(piece.startswith("No.: 35 | Feature: Health-aware Routing") for piece in pieces)
     assert all(len(piece) <= ROW_GROUP_CHARS for piece in pieces)
+
+
+
+def test_totals_above_their_rows_are_verified():
+    top = analyze(grid_from_rows([["구분", "인원"], ["합계", "6"], ["가", "1"], ["나", "2"], ["다", "3"]]))
+    assert top.row_kinds[1:] == ("total", "data", "data", "data")
+    groups = analyze(grid_from_rows([["구분", "인원"], ["총계", "10"], ["소계", "3"], ["가", "1"], ["나", "2"],
+                                     ["소계", "7"], ["다", "7"]]))
+    assert groups.row_kinds[1:] == ("total", "total", "data", "data", "total", "data")
+    wrong = analyze(grid_from_rows([["구분", "인원"], ["합계", "9"], ["가", "1"], ["나", "2"]]))
+    assert wrong.row_kinds[1] == "uncertain_total"

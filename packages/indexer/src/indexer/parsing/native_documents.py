@@ -707,7 +707,13 @@ class NativeExtractor:
                         cells.append(f'<{tag} rowspan="{rs}" colspan="{cs}">{escape(value)}</{tag}>')
                         column += int(cs)
                     rows.append('<tr>' + ''.join(cells) + '</tr>')
-                self.add('table', html='<table>' + ''.join(rows) + '</table>', location=location, container=container)
+                # the table's caption (`hp:caption`, above or below it) is part of the table, as in HWP
+                captions = [' '.join(''.join(n.itertext()) for n in caption.iter() if _local(n.tag) == 't').strip()
+                            for caption in node if _local(caption.tag) == 'caption']
+                caption_html = ('<caption>' + escape('\n'.join(text for text in captions if text)) + '</caption>'
+                                if any(captions) else '')
+                self.add('table', html='<table>' + caption_html + ''.join(rows) + '</table>', location=location,
+                         container=container)
                 nested = list(node.iter())[1:]
                 if any(_local(n.tag) == 'tbl' for n in nested):
                     self.warning('중첩 표의 구조는 직접 추출하지 않았습니다.')

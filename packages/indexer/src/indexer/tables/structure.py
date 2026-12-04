@@ -3,7 +3,8 @@
 The header band comes from the source when it marks header cells or declares header rows (`source`); otherwise it
 is inferred from where the column types change below text rows, or, for a table of text only, from a first row of
 distinct labels that do not repeat below (`inferred`). Total rows are labelled (합계, 소계, total, ...) and then
-checked by arithmetic: verified rows are `total`, labelled rows that do not add up are `uncertain_total`.
+checked by arithmetic against the rows above them or, for a total placed above its rows, the rows below:
+verified rows are `total`, labelled rows that do not add up either way are `uncertain_total`.
 Units follow contract 1.6: the narrowest scope wins (cell > column header > row header > caption and notes).
 """
 import re
@@ -379,6 +380,18 @@ def _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reason
         if verified is segment and segment is not everything:
             subtotals.append(r)
         previous = r
+    # a total above its rows (common in statistics tables): the rows below it up to the next total, all rows below
+    # it, or the verified totals below it
+    for index, r in enumerate(labelled):
+        if kinds[r] != "uncertain_total":
+            continue
+        following = labelled[index + 1] if index + 1 < len(labelled) else None
+        segment = [x for x in plain if x > r and (following is None or x < following)]
+        below = [x for x in plain if x > r]
+        later = [x for x in labelled if x > r and kinds[x] == "total"]
+        if _adds_up(values, r, measures, [segment, below] + ([later] if later else [])) is not None:
+            kinds[r] = "total"
+            reasons.remove(f"total_unverified:{r}")
 
 
 def _adds_up(values, row: int, measures: Sequence[int], candidates: Sequence[Sequence[int]]):
