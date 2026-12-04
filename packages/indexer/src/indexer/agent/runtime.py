@@ -67,6 +67,7 @@ from indexer.agent.selector import (
     MODEL_RESOLVED,
     Selected,
     match_conditions,
+    overview_targets,
     page_range_of,
     prerequisite_values,
     rule_input,
@@ -725,8 +726,8 @@ class RunExecution:
             searches = self.ledger.checks_of(check.requirement_id, CheckType.RANKED_SEARCH)
             if any(item.parameters.scope for item in searches):
                 continue
-            terms = next((item.parameters.terms for item in searches if item.parameters.terms),
-                         check.parameters.terms)
+            planned = min(searches, key=lambda item: item.sequence, default=None)  # the goal analysis's search
+            base = planned.parameters if planned is not None else CheckParameters(terms=check.parameters.terms)
             by_document: list[list[ElementRef]] = []
             for call_id in check.tool_call_ids:
                 stored = self.deps.runs.get_tool_result(self.run.run_id, call_id) or {}
@@ -743,8 +744,29 @@ class RunExecution:
                     if refs and len(sections) < MAX_SECTION_SEARCHES:
                         sections.append(refs.pop(0))
             for ref in sections:
-                self.ledger.add_check(check.requirement_id, CheckType.RANKED_SEARCH,
-                                      CheckParameters(terms=terms, scope=[ref]))
+                self.ledger.add_check(check.requirement_id, CheckType.RANKED_SEARCH, CheckParameters(
+                    terms=base.terms, expansion_terms=base.expansion_terms, conditions=base.conditions,
+                    inputs=base.inputs, scope=[ref]))
+
+    def _settle_overview_checks(self) -> None:
+        """An overview read is an entry point, never a method the answer's completeness rests on: one with nothing
+        to read (every target excluded, or a large scope whose search found no document) or one that failed for
+        good is set aside (`not_applicable`), so it neither blocks the goal nor marks its execution partial."""
+        retries = self.deps.settings.limits.max_retries_per_action
+        for check in list(self.ledger.checks.values()):
+            if check.check_type != CheckType.OVERVIEW_READ or check.necessity != "required":
+                continue
+            reason = None
+            if check.state == CheckState.PENDING and overview_targets(self.ledger, check, self.excluded) == []:
+                reason = "no document to read the overview of"
+            elif check.state in (CheckState.FAILED, CheckState.UNSUPPORTED):
+                last = next((action for action in reversed(list(self.ledger.actions.values()))
+                             if check.check_id in action.check_ids), None)
+                if check.state == CheckState.UNSUPPORTED or last is None or last.attempt_count > retries:
+                    reason = "the overview could not be read"
+            if reason:
+                self.ledger.checks[check.check_id] = check.model_copy(
+                    update={"necessity": "not_applicable", "not_applicable_reason": reason})
 
     def _covers(self, check: Check, performed) -> bool:
         """The substitute scan checked the replaced check's conditions over its whole range."""
@@ -776,6 +798,7 @@ class RunExecution:
             self._invalidate()
             self._register_substitutes()
             self._register_section_searches()
+            self._settle_overview_checks()
             self._maintain_judgment_checks(self._candidates())
             changed |= self._rejudge()
             if not self._drop_stale():
@@ -840,6 +863,13 @@ class RunExecution:
 
     def _select(self) -> str:
         selection = select(self.ledger, self.request, self.deps.settings, self.excluded)
+        for check_id in selection.exhausted_checks:
+            # A search inside a section whose identical action already failed for good can never run: set aside,
+            # so it does not keep its goal open (`judgment.exploring_document`).
+            check = self.ledger.checks[check_id]
+            if check.check_type == CheckType.RANKED_SEARCH and check.parameters.scope:
+                self.ledger.checks[check_id] = check.model_copy(update={
+                    "necessity": "not_applicable", "not_applicable_reason": "the same search already failed"})
         reopened, self.reopened = set(self.reopened), set()
         if selection.shared:
             for action_id, check_id in selection.shared:
@@ -989,7 +1019,10 @@ class RunExecution:
             requirement = self.ledger.requirements[requirement_id]
             if not response.proposed_terms or requirement.status == RequirementStatus.SATISFIED:
                 continue
-            if len(self.ledger.checks_of(requirement_id, CheckType.RANKED_SEARCH)) >= 3:
+            # Searches the runtime registered inside sections after an overview read do not count: the model can
+            # still search with new terms when the overview path did not answer.
+            if len([item for item in self.ledger.checks_of(requirement_id, CheckType.RANKED_SEARCH)
+                    if not item.parameters.scope]) >= 3:
                 continue
             self.ledger.add_check(requirement_id, CheckType.RANKED_SEARCH,
                                   CheckParameters(terms=[" ".join(response.proposed_terms)]))
@@ -1138,15 +1171,26 @@ class RunExecution:
         if self.no_progress >= self.deps.settings.no_progress_batches:
             self.stop_reason = StopReason.NO_PROGRESS
 
+    def _question_terms(self, requirement_id) -> set[str]:
+        """Terms the goal analysis wrote from the question: those of the requirement's first check of each
+        searching method. Terms the model proposed after reading evidence (assist) are left out."""
+        first: dict = {}
+        for check in self.ledger.checks_of(requirement_id):
+            if check.check_type in SEARCHING and check.check_type not in first:
+                first[check.check_type] = check
+        return {term for check in first.values() for term in (check.parameters.terms or [])}
+
     def _action_event(self, action_id: str) -> None:
         action = self.ledger.actions[action_id]
         summary = f"{action.tool if action.tool == 'internal' else action.tool.value} {action.status}"
         if action.internal_kind:
             summary += f" ({action.internal_kind})"
         # What the action checks, so a screen can say it in the user's words: the check types and the search terms
-        # (written from the question by goal analysis, never document text), at most three.
+        # the goal analysis wrote from the question (`_question_terms`; never terms read from evidence), at most three.
         checks = [self.ledger.checks[check_id] for check_id in action.check_ids if check_id in self.ledger.checks]
-        terms = list(dict.fromkeys(term for check in checks for term in (check.parameters.terms or [])))[:3]
+        asked = {term for check in checks for term in self._question_terms(check.requirement_id)}
+        terms = list(dict.fromkeys(term for check in checks for term in (check.parameters.terms or [])
+                                   if term in asked))[:3]
         data = {"action_id": action_id, "tool": action.tool if action.tool == "internal" else action.tool.value,
                 "status": action.status, "summary": summary,
                 "check_types": sorted({check.check_type.value for check in checks}),
@@ -1258,6 +1302,8 @@ class RunExecution:
             performed = performed.model_copy(update={"exhaustive": False})
         outcome = result.outcome
         tool_input = dict(data)
+        if check.check_type == CheckType.OVERVIEW_READ and outcome == ToolOutcome.PARTIAL:
+            outcome = ToolOutcome.OK  # an entry withheld at provision is just not shown: the read itself is done
         if outcome == ToolOutcome.UNSUPPORTED:
             state = CheckState.UNSUPPORTED
         elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):

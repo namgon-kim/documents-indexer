@@ -14,7 +14,9 @@ The text keeps the section's heading path, and the representation points at the 
 top-level sections), so a hit leads to the source elements that are the evidence.
 
 No model decided (none set, or none the document's data policy allows) makes none; a failing call skips that one
-summary (the publication goes on: generated kinds are an optional capability). Each call renews the job lease.
+summary, and after `MAX_FAILURES` failed calls in a row the rest is not attempted (the publication goes on:
+generated kinds are an optional capability). Each call renews the job lease, and each representation is recorded
+as soon as it is made, so a job stopped during the calls keeps what was made.
 Reuse (principle 5, no paid call twice for the same input): `representation_version` carries a digest of the prompt
 version, the model version and the input text; a generated representation with the same digest in an earlier
 publication of the document, or already recorded in this one by a retried job, is reused instead of a call.
@@ -47,6 +49,7 @@ INPUT_CHARS = 8000          # the content one call receives; a longer section is
 OUTPUT_CHARS = 1500
 OUTLINE_ITEMS = 60
 TIMEOUT_SECONDS = 90.0
+MAX_FAILURES = 3            # consecutive failed calls after which the rest of the document is not attempted
 
 SECTION_SYSTEM = """[document_summarization: section]
 You summarize one section of a document for a search index. Write in the language of the section text.
@@ -171,14 +174,24 @@ def _cut(text: str) -> str:
     return text if len(text) <= INPUT_CHARS else text[:INPUT_CHARS] + "\n(이하 생략)"
 
 
+def heading_of(path: Sequence[str]) -> str:
+    """A section's heading path on one line (a title may hold line breaks; the summary text follows it)."""
+    return " > ".join(" ".join(part.split()) for part in path if part and part.strip())
+
+
 @dataclass
 class OverviewWriter:
     """Writes the generated representations of one generation (see the module text)."""
     gateway: object                      # model_gateway.ModelGateway (decide, run)
     previous: Callable[[], list[Representation]]  # generated representations already made for the document
     checkpoint: Callable[[], object] | None = None
+    # Records one representation as soon as it is made, so a job stopped or failed during the calls keeps what was
+    # made and its retry reuses it (`previous`) instead of calling the model again.
+    record: Callable[[Representation], None] | None = None
+    failures: int = 0
 
-    def write(self, document, elements: Sequence[Element]) -> list[Representation]:
+    def write(self, document, elements: Sequence[Element], title: str | None = None) -> list[Representation]:
+        """`title`: the document's title (2.10), shown to the overview call before its outline."""
         from indexer.model_gateway import ModelCall, ModelError
 
         if not elements or not hasattr(self.gateway, "decide") or not hasattr(self.gateway, "run"):
@@ -200,28 +213,32 @@ class OverviewWriter:
         made: list[Representation] = []
         summaries: list[tuple[_Section, str]] = []
         for section in chosen_sections(sections):
-            heading = " > ".join(part for part in section.path if part)
+            heading = heading_of(section.path)
             source = _cut(f"{heading}\n\n{section.text}")
             text = self._generate(decision, call, known, model, RepresentationKind.SECTION_SUMMARY, SECTION_SYSTEM,
-                                  source, document.document_id)
+                                  source, document.document_id, prefix=f"{heading}\n")
             if text is None:
                 continue
             summaries.append((section, text))
-            made.append(self._representation(document.document_id, RepresentationKind.SECTION_SUMMARY,
-                                             [section.element.element_id], f"{heading}\n{text}", ElementType.SECTION,
-                                             section.element.element_id, section.pages, model, source))
-        overview = self._overview(document, elements, sections, summaries, decision, call, known, model)
+            made.append(self._keep(self._representation(
+                document.document_id, RepresentationKind.SECTION_SUMMARY, [section.element.element_id],
+                f"{heading}\n{text}", ElementType.SECTION, section.element.element_id, section.pages, model, source)))
+        overview = self._overview(document, elements, sections, summaries, decision, call, known, model, title)
         if overview is not None:
-            made.append(overview)
+            made.append(self._keep(overview))
         return made
 
-    def _overview(self, document, elements, sections, summaries, decision, call, known, model):
+    def _keep(self, item: Representation) -> Representation:
+        if self.record is not None:
+            self.record(item)
+        return item
+
+    def _overview(self, document, elements, sections, summaries, decision, call, known, model, title):
         top = [section for section in sections if section.parent_id is None]
-        title = next((section.element.text for section in top if section.element.text), None)
         parts = [f"제목: {title}" if title else "", "목차:\n" + "\n".join(
             f"- {section.element.text}" for section in top[:OUTLINE_ITEMS]) if top else ""]
         if summaries:
-            parts.append("구역 요약:\n" + "\n\n".join(f"[{' > '.join(section.path)}]\n{text}"
+            parts.append("구역 요약:\n" + "\n\n".join(f"[{heading_of(section.path)}]\n{text}"
                                                     for section, text in summaries))
         else:
             parts.append("본문 앞부분:\n" + "\n".join(text for text in (_content(item) for item in elements) if text))
@@ -249,11 +266,15 @@ class OverviewWriter:
                               version=self._version(kind, model, source))
 
     def _generate(self, decision, call, known: dict, model: list, kind: RepresentationKind, system: str, source: str,
-                  document_id) -> str | None:
+                  document_id, prefix: str = "") -> str | None:
+        """The summary text: reused from a representation of the same input (without its heading `prefix`), else
+        from one call. None after a failed call, or once `MAX_FAILURES` calls in a row failed."""
         reused = known.get(self._version(kind, model, source))
         if reused is not None:
             text = reused.text
-            return text.split("\n", 1)[1] if kind == RepresentationKind.SECTION_SUMMARY and "\n" in text else text
+            return text[len(prefix):] if prefix and text.startswith(prefix) else text
+        if self.failures >= MAX_FAILURES:
+            return None
         if self.checkpoint is not None:
             self.checkpoint()  # renews the lease before a call that may take a while; stops a paused document
         payload = {"messages": [{"role": "system", "content": system}, {"role": "user", "content": source}]}
@@ -263,8 +284,11 @@ class OverviewWriter:
             content = result.value["choices"][0]["message"]["content"]
         except Exception as error:  # noqa: BLE001 - one summary is optional; the publication goes on
             code = getattr(getattr(error, "error", None), "code", type(error).__name__)
-            LOG.warning("document %s: %s call failed (%s): skipped", document_id, kind.value, code)
+            self.failures += 1
+            LOG.warning("document %s: %s call failed (%s): skipped%s", document_id, kind.value, code,
+                        "; the remaining summaries are not attempted" if self.failures >= MAX_FAILURES else "")
             return None
+        self.failures = 0
         if isinstance(content, list):  # content parts of some providers
             content = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
         text = str(content or "").strip()

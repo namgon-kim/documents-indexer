@@ -102,3 +102,51 @@ def test_a_lookup_goal_does_not_read_the_overview(world):
     checks = ledger(world, run.run_id)["checks"]
     assert not any(check["check_type"] == "overview_read" for check in checks)
     assert not any(check["parameters"].get("scope") for check in checks if check["check_type"] == "ranked_search")
+
+
+def test_a_large_scope_reads_the_overview_of_the_documents_its_search_ranked(world):
+    from indexer.contract.tools import OVERVIEW_DOCUMENTS
+
+    for index in range(OVERVIEW_DOCUMENTS + 2):
+        body = PARTS if index == 3 else [("메모", f"회의 메모 {index}번. " * 30)]
+        world.upload(_docx(body), name=f"doc{index}.docx", actor=USER)
+    world.run()
+    world.llm.analysis = {"goals": [goal("교육혁신 추진 배경", goal_type="summary", terms="교육혁신 추진 배경")]}
+    world.llm.stance = lambda requirement, text: "supports"
+    run = ask(world, "교육혁신 계획 요약해 줘")
+    data = ledger(world, run.run_id)
+    overview = next(check for check in data["checks"] if check["check_type"] == "overview_read")
+    read = overview["parameters"]["tool_input"]["document_ids"]
+    found = {item["evidence_ref"]["document_ids"][0] for item in data["evidence"]
+             if item.get("tool_call_id") in next(check for check in data["checks"] if check["check_type"]
+                                                == "ranked_search" and not check["parameters"].get("scope"))["tool_call_ids"]}
+    assert read and set(read) <= found and len(read) <= OVERVIEW_DOCUMENTS  # what the search ranked, not by id
+
+
+def test_section_searches_leave_room_for_the_models_own_terms_and_events_carry_only_question_terms(world):
+    _publish(world)
+    world.llm.analysis = {"goals": [goal("문서의 주요 내용", goal_type="summary", terms="문서 주요 내용")]}
+    world.llm.stance = lambda requirement, text: "irrelevant"  # the overview path answers nothing
+    world.llm.terms = lambda user: ["증거에서 읽은 말"]
+    run = ask(world, "이 문서는 무슨 내용이야?")
+    checks = ledger(world, run.run_id)["checks"]
+    assert any(check["check_type"] == "ranked_search" and check["parameters"]["terms"] == ["증거에서 읽은 말"]
+               for check in checks)
+    events = world.agent.runs.list_events(run.run_id, 0) if hasattr(world.agent.runs, "list_events") else []
+    actions = [event.data for event in events if event.event == "run.action"]
+    assert actions and not any("증거에서 읽은 말" in (data.get("terms") or []) for data in actions)
+
+
+def test_a_withheld_overview_entry_leaves_no_text_in_the_stored_result(world):
+    from indexer.contract.tools import ToolName
+    from indexer.tools.executor import _filtered_output
+
+    document_id = _publish(world)
+    stores = world.stores
+    run = read_overview(stores.models, stores.publication, _scope(world),
+                        ReadInput(mode="overview", document_ids=[document_id]))
+    passed = run.items[:1]  # only the document overview passed provision
+    stored = _filtered_output(ToolName.READ, run.output, passed)
+    entries = stored["documents"][0]["entries"]
+    assert [entry["kind"] for entry in entries] == ["document_overview"]
+    assert all(entry["text"] not in str(stored) for entry in run.output["documents"][0]["entries"][1:])

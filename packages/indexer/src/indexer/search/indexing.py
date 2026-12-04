@@ -108,15 +108,23 @@ class IndexWriter:
     def represent(self, manifest: PublicationManifest, document: Document, fence: JobFence) -> list[Representation]:
         elements = generation_elements(self.models, manifest.document_id, manifest.generation)
         registry = self.registry or default_registry()
-        representations = represent_elements(elements, registry.get)
-        representations += OverviewWriter(self.gateway, lambda: self._generated(manifest),
-                                          self.checkpoint).write(document, elements)
         by_id = {element.element_id: element for element in elements}
-        memberships = [RepresentationMembership(
-            publication_id=manifest.publication_id, representation_id=item.representation_id,
-            element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
-            quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
-            effective_date=document.effective_date, semantic_type=None) for item in representations]
+
+        def membership(item: Representation) -> RepresentationMembership:
+            return RepresentationMembership(
+                publication_id=manifest.publication_id, representation_id=item.representation_id,
+                element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
+                quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
+                effective_date=document.effective_date, semantic_type=None)
+
+        def record(item: Representation) -> None:  # a generated one, kept at once (recording again is a no-op)
+            self.publication.record_representations(manifest.publication_id, [item], [membership(item)], fence)
+
+        overview = self.models.get_overview(manifest.document_id, manifest.generation)
+        representations = represent_elements(elements, registry.get)
+        representations += OverviewWriter(self.gateway, lambda: self._generated(manifest), self.checkpoint,
+                                          record).write(document, elements, overview.title if overview else None)
+        memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
                                                     memberships[start:start + 500], fence)
@@ -130,9 +138,8 @@ class IndexWriter:
         publications = ([item for item in listed if item.publication_id == manifest.publication_id]
                         + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
         for publication in publications:
-            ids = [item.representation_id for item in self.publication.list_memberships(publication.publication_id)]
-            found += [item for item in self.publication.get_representations(ids).values()
-                      if item.kind in GENERATED_KINDS]
+            found += self.publication.representations_of_kinds(publication.publication_id,
+                                                               [kind.value for kind in GENERATED_KINDS])
         return found
 
     def index_lexical(self, manifest: PublicationManifest, representations: list[Representation],

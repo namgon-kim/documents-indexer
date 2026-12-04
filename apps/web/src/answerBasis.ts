@@ -114,7 +114,7 @@ export function answerBasis(answer: Answer, documentName: (id: string) => string
   const seen = new Set<string>();
   const steps = checks.flatMap(check => {
     const words = phrase(check.check_type, check.terms);
-    if (!words) return [];
+    if (!words || check.state === "substituted") return [];  // replaced by a substitute check, told by its own step
     const line = check.state === "completed" ? words[1] : words[0].replace(/는 중$/, "다가 마치지 못했어요");
     if (seen.has(line)) return [];
     seen.add(line);
@@ -122,7 +122,9 @@ export function answerBasis(answer: Answer, documentName: (id: string) => string
   });
   const gaps = reports.flatMap(report => coverageGaps(report.coverage));
   const unconfirmed = reports.reduce((sum, report) => sum + report.unconfirmed.length, 0);
-  const overview = checks.some(check => check.check_type === "overview_read" && check.state === "completed");
+  // The overview path counts only when searches inside sections followed it and the answer cites something.
+  const overview = checks.some(check => check.check_type === "overview_read" && check.state === "completed")
+    && checks.filter(check => check.check_type === "ranked_search").length > 1 && cited > 0;
   const searchOnly = !overview && checks.some(check => check.check_type === "ranked_search")
     && !checks.some(check => WHOLE_RANGE.has(check.check_type));
   const notes = [...new Set(gaps)];

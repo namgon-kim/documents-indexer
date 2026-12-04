@@ -650,6 +650,17 @@ def _filtered_output(tool: ToolName, output: dict[str, Any], items: list[Item]) 
         context = [element for element in output.get("context_elements") or ()
                    if (element["document_id"], element["element_id"]) in refs]
         return {**output, "context_elements": context or None}
+    if tool == ToolName.READ and "documents" in output:
+        # an overview read: only the entries that passed (a withheld summary leaves no text in the stored result)
+        passed = {(item.evidence.element_ref.document_id, item.evidence.element_ref.element_id, item.content.get("kind"))
+                  for item in items if item.evidence is not None and item.evidence.element_ref is not None}
+        documents = []
+        for document in output["documents"]:
+            entries = [entry for entry in document.get("entries", [])
+                       if (document["document_id"], entry["anchor"], entry["kind"]) in passed]
+            if entries:
+                documents.append({**document, "entries": entries})
+        return {**output, "documents": documents}
     if tool == ToolName.GET_RELATIONS and "items" in output:
         kept = {item.content.get("relation_id") for item in items}
         return {**output, "items": [relation for relation in output["items"] if relation["relation_id"] in kept],

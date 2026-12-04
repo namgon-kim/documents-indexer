@@ -106,7 +106,8 @@ def test_the_same_input_is_not_sent_to_the_model_again(world):
     assert calls == len(first)
     record = world.stores.documents.get_document(document_id).document
     elements = world.stores.models.list_elements(document_id, 1, limit=500).items
-    again = OverviewWriter(world.ingestion.runtime.gateway, lambda: first).write(record, elements)
+    title = world.stores.models.get_overview(document_id, 1).title  # as the index writer gives it
+    again = OverviewWriter(world.ingestion.runtime.gateway, lambda: first).write(record, elements, title)
     assert len(world.summarizer.inputs) == calls  # every input already summarized: reused, no call
     assert {item.representation_id for item in again} == {item.representation_id for item in first}
 
@@ -133,3 +134,52 @@ def test_generated_kinds_are_the_contract_kinds():
     assert GENERATED_KINDS == {RepresentationKind.SECTION_SUMMARY, RepresentationKind.DOCUMENT_OVERVIEW}
     with pytest.raises(ValueError):
         RepresentationKind("summary")
+
+
+def test_a_title_with_line_breaks_is_one_heading_line_and_reuse_keeps_the_summary_as_it_was(world):
+    from indexer.search.overview import heading_of
+
+    assert heading_of(["Part one\ncontinued title", " 세부\t과제 "]) == "Part one continued title > 세부 과제"
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    first = _generated(world, document_id)
+    record = world.stores.documents.get_document(document_id).document
+    elements = world.stores.models.list_elements(document_id, 1, limit=500).items
+    title = world.stores.models.get_overview(document_id, 1).title
+    previous = first
+    for _ in range(3):  # each round reuses the one before: the texts never grow
+        previous = OverviewWriter(world.ingestion.runtime.gateway, lambda items=previous: items).write(
+            record, elements, title)
+    assert sorted(item.text for item in previous) == sorted(item.text for item in first)
+
+
+def test_what_was_made_before_a_stop_is_kept_and_reused(world):
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    record = world.stores.documents.get_document(document_id).document
+    elements = world.stores.models.list_elements(document_id, 1, limit=500).items
+    kept, calls = [], []
+
+    def checkpoint():  # the job stops before its second call (a pause, a lost lease)
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("stopped")
+
+    writer = OverviewWriter(world.ingestion.runtime.gateway, list, checkpoint, kept.append)
+    with pytest.raises(RuntimeError):
+        writer.write(record, elements)
+    assert len(kept) == 1  # recorded as soon as it was made
+    before = len(world.summarizer.inputs)
+    OverviewWriter(world.ingestion.runtime.gateway, lambda: kept).write(record, elements)
+    assert len(world.summarizer.inputs) == before + 2  # the kept summary is reused: one section and the overview
+
+
+def test_after_three_failed_calls_in_a_row_the_rest_is_not_attempted(world):
+    failed = []
+
+    def down(request):
+        failed.append(1)
+        return 400, {"error": {"message": "bad request"}}
+
+    world.models.http.handlers["/chat/completions"] = down
+    document_id = _publish(world, _docx([(f"구역 {index}", LONG) for index in range(5)]))
+    assert _generated(world, document_id) == []
+    assert len(failed) == 3  # five sections and an overview to make: three calls, then no more

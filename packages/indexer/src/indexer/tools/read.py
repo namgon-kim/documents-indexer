@@ -608,21 +608,17 @@ def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, gener
     return Item(evidence=evidence, content=content, assess=assess, generated=generated, context_only=True)
 
 
-def overview_entries(models: ModelStore, publication: PublicationStore, scope: RunScope, document_id: str
-                     ) -> tuple[int, list[dict]] | None:
+def overview_entries(models: ModelStore, publication: PublicationStore, scope: RunScope, document_id: str,
+                     publication_id: str | None) -> tuple[int, list[dict]] | None:
     """The overview entries of one document as the snapshot shows it: the generated document overview first, then
     the section summaries in reading order; the top-level outline when nothing was generated. None when the
     document is not in the snapshot."""
     from indexer.search.overview import document_order
 
     generation = publication.visible_generation(scope.snapshot_id, document_id)
-    row = next((item for item in publication.snapshot_documents(scope.snapshot_id)
-                if item.visibility.document_id == document_id), None)
-    if generation is None or row is None or row.publication_id is None:
+    if generation is None or publication_id is None:
         return None
-    ids = [item.representation_id for item in publication.list_memberships(row.publication_id)]
-    generated = [item for item in publication.get_representations(ids).values()
-                 if item.kind.value in ("document_overview", "section_summary")]
+    generated = publication.representations_of_kinds(publication_id, ["document_overview", "section_summary"])
     if generated:
         order = {element.element_id: index for index, element in enumerate(document_order(
             models.list_elements(document_id, generation, element_type=ElementType.SECTION, limit=10_000).items))}
@@ -642,9 +638,10 @@ def overview_entries(models: ModelStore, publication: PublicationStore, scope: R
 def read_overview(models: ModelStore, publication: PublicationStore, scope: RunScope, request: ReadInput) -> ToolRun:
     target = [SourceRange(document_id=document_id) for document_id in request.document_ids]
     output, completed, unprocessed = {"documents": []}, [], []
+    visible = {row.visibility.document_id: row.publication_id for row in publication.snapshot_documents(scope.snapshot_id)}
     for document_id, entry_range in zip(request.document_ids, target, strict=True):
         scope.check_deadline()
-        found = overview_entries(models, publication, scope, document_id)
+        found = overview_entries(models, publication, scope, document_id, visible.get(document_id))
         if found is None:
             unprocessed.append(entry_range)
             continue

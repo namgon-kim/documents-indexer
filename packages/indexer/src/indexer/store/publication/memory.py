@@ -243,6 +243,15 @@ class MemoryPublicationStore:
             table = self._db.table(MEMBERSHIPS)
             return {pair: table[pair] for pair in pairs if pair in table}
 
+    def representations_of_kinds(self, publication_id: PublicationId, kinds: Collection[str]
+                                 ) -> list[Representation]:
+        wanted = {str(kind) for kind in kinds}
+        with self._db.transaction():
+            table = self._db.table(REPRESENTATIONS)
+            found = [table[rep_id] for pub_id, rep_id in sorted(self._db.table(MEMBERSHIPS))
+                     if pub_id == publication_id and rep_id in table]
+        return [item for item in found if item.kind.value in wanted]
+
     def get_representations(self, representation_ids: Collection[RepresentationId]
                             ) -> dict[RepresentationId, Representation]:
         with self._db.transaction():

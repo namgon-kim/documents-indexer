@@ -73,6 +73,7 @@ class Selection:
     shared: list[tuple[str, CheckId]] = field(default_factory=list)  # (succeeded action id, check id)
     needs: list[CheckId] = field(default_factory=list)  # checks waiting for a model decision
     exhausted_fingerprints: int = 0  # candidates dropped as repeats of finished failed actions (cycle)
+    exhausted_checks: list[CheckId] = field(default_factory=list)  # the checks of those candidates
 
 
 def search_filter(request: RunRequest, page_range: tuple[int, int] | None = None,
@@ -160,6 +161,33 @@ def prerequisite_values(ledger: Ledger, check: Check) -> tuple[list[str], list[s
     return terms, evidence_ids, True
 
 
+def overview_targets(ledger: Ledger, check: Check, excluded: set[str]) -> list[str] | None:
+    """The documents an overview read covers: the requirement's resolved target documents when they are at most
+    `OVERVIEW_DOCUMENTS`; otherwise the documents its own search ranked, in rank order, once that search finished
+    (never an arbitrary few of a large scope). None: not decided yet (the scope or the search is still open); []:
+    there is nothing to read the overview of."""
+    source = ledger.requirements[check.requirement_id].relevant_source
+    if source is None:
+        return None
+    targets = sorted({item.document_id for item in source.ranges} - set(excluded))
+    if len(targets) <= OVERVIEW_DOCUMENTS:
+        return targets
+    search = next((item for item in ledger.checks_of(check.requirement_id, CheckType.RANKED_SEARCH)
+                   if not item.parameters.scope), None)
+    if search is None:
+        return []
+    if search.state not in (CheckState.COMPLETED, CheckState.EXHAUSTED, CheckState.FAILED, CheckState.UNSUPPORTED):
+        return None
+    ranked: list[str] = []
+    calls = set(search.tool_call_ids)
+    for item in ledger.evidence.values():
+        if item.tool_call_id in calls:
+            for document_id in item.evidence_ref.document_ids:
+                if document_id in targets and document_id not in ranked:
+                    ranked.append(document_id)
+    return ranked[:OVERVIEW_DOCUMENTS]
+
+
 def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excluded: set[str]
                ) -> tuple[dict | None, list[str]]:
     """The tool input a rule builds for a check (None when a model decision is needed or inputs are missing)."""
@@ -182,12 +210,10 @@ def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excl
             data["representation_kinds"] = TABLE_KINDS
         return data, prerequisites
     if check.check_type == CheckType.OVERVIEW_READ:
-        # The overview of the requirement's resolved target documents, at most `OVERVIEW_DOCUMENTS` of them.
-        source = ledger.requirements[check.requirement_id].relevant_source
-        targets = sorted({item.document_id for item in source.ranges} - set(excluded)) if source else []
+        targets = overview_targets(ledger, check, excluded)
         if not targets:
             return None, prerequisites
-        return {"mode": "overview", "document_ids": targets[:OVERVIEW_DOCUMENTS]}, prerequisites
+        return {"mode": "overview", "document_ids": targets}, prerequisites
     if check.check_type == CheckType.EXACT_MATCH_SCAN:
         conditions = [ExactMatchCondition.model_validate_json(text).to_contract()
                       for text in match_conditions(check)]
@@ -287,6 +313,7 @@ def select(ledger: Ledger, request: RunRequest, settings, excluded: set[str]) ->
                     continue
                 if earlier.status == "failed" and earlier.attempt_count > retries:
                     selection.exhausted_fingerprints += 1
+                    selection.exhausted_checks.append(check.check_id)
                     continue
             _add(candidates, Selected(rule, tool, data, [check.check_id], mark, (PRIORITY[rule], *key_base)))
     ordered = sorted(candidates.values(), key=lambda item: item.sort_key)
