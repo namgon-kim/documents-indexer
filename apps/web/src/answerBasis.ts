@@ -27,6 +27,7 @@ const PHRASES: Record<string, (terms: string) => [string, string]> = {
   relation_lookup: () => ["관련 항목을 이어서 확인하는 중", "관련 항목을 이어서 확인했어요"],
   calculation: () => ["근거 값으로 계산하는 중", "근거 값으로 계산했어요"],
   candidate_judgment: () => ["찾은 내용이 질문에 맞는지 판단하는 중", "찾은 내용이 질문에 맞는지 판단했어요"],
+  overview_read: () => ["문서 개요와 구역 요약으로 구성을 살펴보는 중", "문서 개요와 구역 요약으로 구성을 살펴봤어요"],
 };
 // Internal steps and tools, for events that name no check.
 const OTHER: Record<string, [string, string]> = {
@@ -121,11 +122,14 @@ export function answerBasis(answer: Answer, documentName: (id: string) => string
   });
   const gaps = reports.flatMap(report => coverageGaps(report.coverage));
   const unconfirmed = reports.reduce((sum, report) => sum + report.unconfirmed.length, 0);
-  const searchOnly = checks.some(check => check.check_type === "ranked_search") && !checks.some(check => WHOLE_RANGE.has(check.check_type));
+  const overview = checks.some(check => check.check_type === "overview_read" && check.state === "completed");
+  const searchOnly = !overview && checks.some(check => check.check_type === "ranked_search")
+    && !checks.some(check => WHOLE_RANGE.has(check.check_type));
   const notes = [...new Set(gaps)];
   if (unconfirmed) notes.push(`확인하지 못한 곳이 ${unconfirmed}곳 있어요.`);
   if (reports.some(report => report.not_found_in_checked_range)) notes.push("확인한 범위 안에서는 질문에 맞는 내용을 찾지 못했어요.");
   if (searchOnly && !gaps.length) notes.push("검색에서 가장 관련 높은 부분만 읽었어요. 문서 전체를 처음부터 끝까지 확인하지는 않았어요.");
+  if (overview && !gaps.length) notes.push("문서 개요로 구성을 파악한 뒤 구역마다 원문을 찾아 근거로 썼어요. 개요 문장은 근거로 쓰지 않았어요.");
   const stop = stopNote(answer.stop_reason);
   if (stop) notes.push(stop);
 
@@ -133,7 +137,9 @@ export function answerBasis(answer: Answer, documentName: (id: string) => string
   const headline = !reports.length ? "어디까지 확인했는지 정보가 없어요"
     : answer.answer_status === "not_found" ? `${scope}를 확인했지만 맞는 내용을 찾지 못했어요`
       : cited ? `${scope}에서 근거 ${cited}개를 찾아 답했어요` : `${scope}를 확인했어요`;
-  const tone: AnswerBasis["tone"] = !reports.length ? "unknown" : gaps.length || unconfirmed ? "partial" : searchOnly ? "search" : "complete";
-  const badge = { complete: "범위 전체 확인", search: "검색한 부분만 확인", partial: "일부만 확인", unknown: "확인 범위 모름" }[tone];
+  const tone: AnswerBasis["tone"] = !reports.length ? "unknown" : gaps.length || unconfirmed ? "partial"
+    : searchOnly || overview ? "search" : "complete";
+  const badge = overview && tone === "search" ? "개요와 구역별 원문 확인"
+    : { complete: "범위 전체 확인", search: "검색한 부분만 확인", partial: "일부만 확인", unknown: "확인 범위 모름" }[tone];
   return { headline, tone, badge, steps, documents: documents.map(documentName), notes };
 }

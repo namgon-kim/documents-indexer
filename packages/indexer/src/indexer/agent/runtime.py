@@ -91,11 +91,11 @@ from indexer.contract.agent import (
 from indexer.contract.answer import Answer, ClaimSupport
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import CheckId, DocumentId, EvidenceId, GoalId, ToolCallId
-from indexer.contract.enums import EXHAUSTIVE_CHECK_TYPES, CheckType
+from indexer.contract.enums import EXHAUSTIVE_CHECK_TYPES, CheckType, ElementType
 from indexer.contract.model_refs import TaskType
 from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopReason
 from indexer.contract.tools import ToolCall, ToolName, ToolOutcome
-from indexer.contract.values import Provenance, SourceRange
+from indexer.contract.values import ElementRef, Provenance, SourceRange
 from indexer.store.errors import StoreError
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools.common import Facts, accessible, make_evidence
@@ -148,6 +148,7 @@ class Pending:
     assist_candidates: dict = field(default_factory=dict)
 
 
+MAX_SECTION_SEARCHES = 6  # searches inside sections after an overview read (`_register_section_searches`)
 MAX_INPUT_CORRECTIONS = 2  # assist rounds that may correct refused proposals (`_assist_need`)
 _CORRECTABLE_QUERY_ERRORS = frozenset({"TOOL_INPUT_INVALID", "SQL_INVALID", "SQL_NOT_ALLOWED", "QUERY_LIMIT",
                                        "QUERY_TIMEOUT"})
@@ -713,6 +714,38 @@ class RunExecution:
                                                   terms=check.parameters.terms, scope=scope),
                                   substitutes=check.check_id)
 
+    def _register_section_searches(self) -> None:
+        """After an overview read: one ranked search inside each section the overview lists (its summarized
+        sections, or the top-level outline when nothing was generated), with the requirement's own search terms,
+        taken from the documents in turn and at most `MAX_SECTION_SEARCHES` — so a goal about whole documents
+        gathers its evidence from their parts, from source elements. Registered once per requirement."""
+        for check in list(self.ledger.checks.values()):
+            if check.check_type != CheckType.OVERVIEW_READ or check.state != CheckState.COMPLETED:
+                continue
+            searches = self.ledger.checks_of(check.requirement_id, CheckType.RANKED_SEARCH)
+            if any(item.parameters.scope for item in searches):
+                continue
+            terms = next((item.parameters.terms for item in searches if item.parameters.terms),
+                         check.parameters.terms)
+            by_document: list[list[ElementRef]] = []
+            for call_id in check.tool_call_ids:
+                stored = self.deps.runs.get_tool_result(self.run.run_id, call_id) or {}
+                for document in (stored.get("output") or {}).get("documents", []):
+                    if document["document_id"] in self.excluded:
+                        continue
+                    by_document.append([ElementRef(
+                        document_id=document["document_id"], generation=document["generation"],
+                        element_id=entry["anchor"], element_type=ElementType.SECTION)
+                        for entry in document.get("entries", []) if entry.get("kind") in ("section_summary", "outline")])
+            sections: list[ElementRef] = []
+            while len(sections) < MAX_SECTION_SEARCHES and any(by_document):
+                for refs in by_document:
+                    if refs and len(sections) < MAX_SECTION_SEARCHES:
+                        sections.append(refs.pop(0))
+            for ref in sections:
+                self.ledger.add_check(check.requirement_id, CheckType.RANKED_SEARCH,
+                                      CheckParameters(terms=terms, scope=[ref]))
+
     def _covers(self, check: Check, performed) -> bool:
         """The substitute scan checked the replaced check's conditions over its whole range."""
         expected = sorted(json.dumps(json.loads(text), sort_keys=True) for text in match_conditions(check))
@@ -742,6 +775,7 @@ class RunExecution:
         for _ in range(len(self.ledger.actions) + 1):
             self._invalidate()
             self._register_substitutes()
+            self._register_section_searches()
             self._maintain_judgment_checks(self._candidates())
             changed |= self._rejudge()
             if not self._drop_stale():

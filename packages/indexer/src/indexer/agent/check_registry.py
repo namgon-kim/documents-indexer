@@ -15,6 +15,9 @@ missing mandatory method cannot slip through the model output.
   is resolved from the identified table (assist, 8.4); enumeration by exact names: `exact_match_scan`; absence
   proof: `exact_match_scan` when exact names exist (otherwise there is no whole-range method for a semantic
   condition and the requirement cannot be satisfied, rule 3) plus `ranked_search` to find refuting cases.
+- Goals about whole documents (summary, comparison, version comparison, without a page condition): `overview_read`
+  before the search. Once it completed, the runtime registers one `ranked_search` inside each summarized section
+  (`section_refs`), so the evidence covers the document's parts and still comes from source elements.
 - A goal with a calculation (comparison of values): `calculation` whose operands are resolved from the ledger
   (assist, 8.4), after its prerequisite goals.
 - `out_of_scope`: nothing is registered and nothing is looked up.
@@ -26,6 +29,10 @@ from indexer.contract.enums import CheckType
 from indexer.contract.search import ExactMatchCondition
 
 STRICT_TYPES = frozenset({GoalType.ENUMERATION, GoalType.AGGREGATION, GoalType.ABSENCE_PROOF})
+# Goals about whole documents (structure 4장 검색 단위: section summaries are the entry point of broad questions,
+# the document card chooses among documents): the overview of the target documents is read first, by goal type
+# (never by words of the question). It is context only; the evidence still comes from the source elements.
+OVERVIEW_TYPES = frozenset({GoalType.SUMMARY, GoalType.COMPARISON, GoalType.VERSION_COMPARISON})
 
 
 @dataclass
@@ -73,6 +80,8 @@ def checks_for(goal: PlannedGoal, inputs: list[CheckInput]) -> list[tuple[CheckT
         return checks
     if exact_values:
         checks.append((CheckType.EXACT_MATCH_SCAN, exact))
+    if goal.goal_type in OVERVIEW_TYPES and not goal.page_range:
+        checks.append((CheckType.OVERVIEW_READ, CheckParameters(terms=terms)))
     if goal.goal_type != GoalType.ENUMERATION:
         checks.append((CheckType.RANKED_SEARCH, search))
     return checks

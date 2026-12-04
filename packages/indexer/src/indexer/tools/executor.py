@@ -120,6 +120,8 @@ def default_method(tool: ToolName, data: Any) -> CheckType:
         return CheckType.EXACT_MATCH_SCAN
     if tool == ToolName.READ and isinstance(data, ReadInput) and data.mode == "scan":
         return CheckType.RANGE_SCAN
+    if tool == ToolName.READ and isinstance(data, ReadInput) and data.mode == "overview":
+        return CheckType.OVERVIEW_READ
     if tool == ToolName.LOOKUP_ENTITY and isinstance(data, LookupEntityInput) and data.mode == "occurrences":
         return CheckType.ENTITY_OCCURRENCE_SCAN
     return METHOD[ToolName(tool)]
@@ -256,6 +258,8 @@ class ToolExecutor:
             ref = view.element
             element = self.models.get_element(ref.document_id, ref.generation, ref.element_id)
             return read_tool.view_items(self.datasets, scope, view, element) if element else []
+        if tool == ToolName.READ and data.mode == "overview":
+            return read_tool.overview_items(self.models, scope, output)
         if tool == ToolName.READ:
             matches = [ScanMatch.model_validate(item) for item in output.get("items", [])]
             return read_tool.scan_items(self.models, self.datasets, scope, data, matches)

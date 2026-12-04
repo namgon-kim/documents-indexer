@@ -13,6 +13,7 @@ from indexer.contract.base import ContractModel
 from indexer.contract.capabilities import ElementCapabilities, RepresentationKind, SearchChannel
 from indexer.contract.common import (
     ActionId,
+    DocumentId,
     EntityId,
     EvidenceId,
     RequestContext,
@@ -184,8 +185,14 @@ class ReadContext(ContractModel):
     after: Annotated[int, Field(ge=0, le=20)]
 
 
+OVERVIEW_DOCUMENTS = 5  # documents one overview read covers
+
+
 class ReadInput(ContractModel):
-    mode: Literal["view", "scan"]
+    # `overview` (beyond 6.4): the generated document overview and section summaries of `document_ids` in the
+    # snapshot, or their top-level outline when none was generated. Generated text is context, never evidence.
+    mode: Literal["view", "scan", "overview"]
+    document_ids: Annotated[list[DocumentId], Field(min_length=1, max_length=OVERVIEW_DOCUMENTS)] | None = None
     element_ref: ElementRef | None = None
     context: ReadContext | None = None
     scan_scope: Annotated[list[Annotated[ElementRef | SourceRange, Field(union_mode="left_to_right")]],
@@ -200,6 +207,8 @@ class ReadInput(ContractModel):
             raise ValueError("view needs element_ref (6.4)")
         if self.mode == "scan" and (not self.scan_scope or not self.scan_conditions):
             raise ValueError("scan needs scan_scope and scan_conditions (6.4)")
+        if self.mode == "overview" and not self.document_ids:
+            raise ValueError("overview needs document_ids")
         return self
 
 

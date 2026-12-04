@@ -25,6 +25,15 @@ from indexer.contract.values import CoverageGapReason, QualityStatus
 
 CONFIRMED_QUALITY = frozenset({QualityStatus.ACCEPTED, QualityStatus.USER_VERIFIED})
 DONE = frozenset({CheckState.COMPLETED, CheckState.SUBSTITUTED})
+OPEN = frozenset({CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CONTINUATION})
+
+
+def exploring_document(required: list) -> bool:
+    """A goal about whole documents is still reading them: its overview read, or a search the runtime registered
+    inside a section after it, can still run. Its first supporting evidence does not settle it then (the evidence
+    should come from the document's parts, not from whatever the first search ranked highest)."""
+    return any(check.state in OPEN and (check.check_type == CheckType.OVERVIEW_READ or (
+        check.check_type == CheckType.RANKED_SEARCH and check.parameters.scope)) for check in required)
 
 
 def stances(ledger: Ledger, requirement: EvidenceRequirement, valid: set[EvidenceId],
@@ -62,7 +71,7 @@ def requirement_status(ledger: Ledger, requirement: EvidenceRequirement, valid: 
     results = _results(ledger, required, supports)
     if required:
         if requirement.strictness == "standard":
-            if results or (refutes and goal.goal_type == GoalType.FACT_CHECK):
+            if (results or (refutes and goal.goal_type == GoalType.FACT_CHECK)) and not exploring_document(required):
                 return RequirementStatus.SATISFIED
             if supports:
                 return RequirementStatus.PARTIAL

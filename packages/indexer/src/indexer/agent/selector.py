@@ -15,7 +15,7 @@ takes the first applicable rule, common rules first, then the tool rules:
 | 7 | `tool.query` | `structured_query` with a resolved plan |
 | 8 | `tool.calculate` | `calculation` with resolved operands |
 | 9 | `tool.get_relations` | `relation_lookup` with a start handle |
-| 10 | `tool.read` | `content_read`/`range_scan` with handles |
+| 10 | `tool.read` | `content_read`/`range_scan` with handles; `overview_read` of the resolved target documents |
 | 11 | `tool.ranked_search` | `ranked_search`, `target_identification` |
 
 The batch is sorted by (rule priority, goal order, requirement order, `Check.sequence`) and cut at
@@ -34,7 +34,8 @@ from indexer.contract.common import CheckId, RequestContext
 from indexer.contract.enums import CheckType
 from indexer.contract.runs import RunRequest
 from indexer.contract.search import ExactMatchCondition
-from indexer.contract.tools import ToolName
+from indexer.contract.tools import OVERVIEW_DOCUMENTS, ToolName
+from indexer.contract.values import ElementRef
 
 RULES = ["common.continue_page", "common.retry", "common.resolve_prerequisite", "common.substitute",
          "tool.lookup_entity", "tool.exact_search", "tool.query", "tool.calculate", "tool.get_relations",
@@ -45,6 +46,7 @@ TOOL_RULE = {CheckType.EXACT_MATCH_SCAN: ("tool.exact_search", ToolName.SEARCH),
              CheckType.CALCULATION: ("tool.calculate", ToolName.CALCULATE),
              CheckType.RELATION_LOOKUP: ("tool.get_relations", ToolName.GET_RELATIONS),
              CheckType.CONTENT_READ: ("tool.read", ToolName.READ), CheckType.RANGE_SCAN: ("tool.read", ToolName.READ),
+             CheckType.OVERVIEW_READ: ("tool.read", ToolName.READ),
              CheckType.REVISION_LINEAGE: ("tool.get_relations", ToolName.GET_RELATIONS),
              CheckType.RANKED_SEARCH: ("tool.ranked_search", ToolName.SEARCH),
              CheckType.TARGET_IDENTIFICATION: ("tool.ranked_search", ToolName.SEARCH),
@@ -170,11 +172,22 @@ def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excl
         tables = check.check_type == CheckType.TARGET_IDENTIFICATION
         data = {"mode": "ranked", "query": query or "?", "limit": settings.search_limit, "rerank": True}
         found = search_filter(request, page_range_of(check), tables, documents)
+        # A search the code registered inside one section (after an overview read): its section's subtree only.
+        sections = [item.to_contract() for item in check.parameters.scope or () if isinstance(item, ElementRef)]
+        if sections:
+            found = {**(found or {}), "section_refs": sections}
         if found:
             data["filter"] = found
         if tables:
             data["representation_kinds"] = TABLE_KINDS
         return data, prerequisites
+    if check.check_type == CheckType.OVERVIEW_READ:
+        # The overview of the requirement's resolved target documents, at most `OVERVIEW_DOCUMENTS` of them.
+        source = ledger.requirements[check.requirement_id].relevant_source
+        targets = sorted({item.document_id for item in source.ranges} - set(excluded)) if source else []
+        if not targets:
+            return None, prerequisites
+        return {"mode": "overview", "document_ids": targets[:OVERVIEW_DOCUMENTS]}, prerequisites
     if check.check_type == CheckType.EXACT_MATCH_SCAN:
         conditions = [ExactMatchCondition.model_validate_json(text).to_contract()
                       for text in match_conditions(check)]

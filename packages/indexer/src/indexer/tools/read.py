@@ -36,8 +36,10 @@ from indexer.datasets.query import QueryTarget
 from indexer.datasets.views import quote
 from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
+from indexer.contract.source_units import EvidenceKind
+from indexer.contract.values import Origin, Provenance
 from indexer.search.service import assessment_item, matched_spans, occurrences_in, rerank_text
-from indexer.security import AssessmentItem
+from indexer.security import AssessmentItem, assessment_value, make_item
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import ModelStore
@@ -52,6 +54,7 @@ from indexer.tools.common import (
     ToolRun,
     element_evidence,
     fail,
+    make_evidence,
     performed,
     tool_error,
     unsupported,
@@ -552,13 +555,15 @@ def run_read(models: ModelStore, datasets: DatasetAccess, publication: Publicati
              request: ReadInput) -> ToolRun:
     if request.mode == "view":
         return read_view(models, datasets, publication, scope, request)
+    if request.mode == "overview":
+        return read_overview(models, publication, scope, request)
     return read_scan(models, datasets, publication, scope, request)
 
 
 def direct_refs(request: ReadInput) -> tuple[list[ElementRef], list[str]]:
     """Element references and document ids the input names directly (6.9 검사 4)."""
     refs = [request.element_ref] if request.element_ref else []
-    documents: list[str] = []
+    documents: list[str] = list(request.document_ids or ())
     for item in request.scan_scope or ():
         if isinstance(item, ElementRef):
             refs.append(item)
@@ -566,3 +571,94 @@ def direct_refs(request: ReadInput) -> tuple[list[ElementRef], list[str]]:
             documents.append(item.document_id)
     return refs, documents
 
+
+
+# --- overview (beyond 6.4) -------------------------------------------------------------------------------------
+
+
+def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, generation: int, kind: str,
+                    representation_id: str | None, anchor_id: str, text: str) -> Item | None:
+    """One entry of an overview read: a generated summary (context, never evidence: its anchor section leads to
+    the source) or, without one, a section title of the outline. The text is checked before provision like any
+    content of the document (4.9, 6.9)."""
+    anchor = models.get_element(document_id, generation, anchor_id)
+    if anchor is None:
+        return None
+    generated = representation_id is not None
+    if generated:
+        evidence = make_evidence(kind="element", document_ids=[document_id], element_ref=element_ref(anchor),
+                                 snapshot_id=scope.snapshot_id, source_locations=list(anchor.source_locations),
+                                 excerpt=text[:EXCERPT_CHARS], values=[],
+                                 provenance=Provenance(origin=Origin.MODEL_GENERATED, confidence=None),
+                                 quality_status=anchor.quality_status)
+        units = sorted({location.source_unit_id for location in anchor.source_locations})
+        assess = [make_item(SourceRange(document_id=document_id, source_unit_ids=units or None), EvidenceKind.BODY_TEXT,
+                            assessment_value(EvidenceKind.BODY_TEXT, text=text))] if units else []
+    else:
+        evidence, assess = element_evidence(anchor, scope.snapshot_id), element_check_items(anchor, None)
+    content = {"kind": kind, "document_id": document_id, "text": text[:EXCERPT_CHARS],
+               "section": anchor.element_id if anchor.element_type == ElementType.SECTION else None}
+    return Item(evidence=evidence, content=content, assess=assess, generated=generated, context_only=True)
+
+
+def overview_entries(models: ModelStore, publication: PublicationStore, scope: RunScope, document_id: str
+                     ) -> tuple[int, list[dict]] | None:
+    """The overview entries of one document as the snapshot shows it: the generated document overview first, then
+    the section summaries in reading order; the top-level outline when nothing was generated. None when the
+    document is not in the snapshot."""
+    from indexer.search.overview import document_order
+
+    generation = publication.visible_generation(scope.snapshot_id, document_id)
+    row = next((item for item in publication.snapshot_documents(scope.snapshot_id)
+                if item.visibility.document_id == document_id), None)
+    if generation is None or row is None or row.publication_id is None:
+        return None
+    ids = [item.representation_id for item in publication.list_memberships(row.publication_id)]
+    generated = [item for item in publication.get_representations(ids).values()
+                 if item.kind.value in ("document_overview", "section_summary")]
+    if generated:
+        order = {element.element_id: index for index, element in enumerate(document_order(
+            models.list_elements(document_id, generation, element_type=ElementType.SECTION, limit=10_000).items))}
+        generated.sort(key=lambda item: (item.kind.value != "document_overview", order.get(item.element_ids[0], 0)))
+        return generation, [{"kind": item.kind.value, "representation_id": item.representation_id,
+                             "anchor": item.element_ids[0], "text": item.text} for item in generated]
+    overview = models.get_overview(document_id, generation)
+    outline = overview.outline if overview is not None else []
+    titles = []
+    for element_id in outline:
+        element = models.get_element(document_id, generation, element_id)
+        if element is not None:
+            titles.append({"kind": "outline", "representation_id": None, "anchor": element_id, "text": element.text})
+    return generation, titles
+
+
+def read_overview(models: ModelStore, publication: PublicationStore, scope: RunScope, request: ReadInput) -> ToolRun:
+    target = [SourceRange(document_id=document_id) for document_id in request.document_ids]
+    output, completed, unprocessed = {"documents": []}, [], []
+    for document_id, entry_range in zip(request.document_ids, target, strict=True):
+        scope.check_deadline()
+        found = overview_entries(models, publication, scope, document_id)
+        if found is None:
+            unprocessed.append(entry_range)
+            continue
+        generation, entries = found
+        output["documents"].append({"document_id": document_id, "generation": generation, "entries": entries})
+        completed.append(entry_range)
+    items = overview_items(models, scope, output)
+    outcome = ToolOutcome.OK if items else ToolOutcome.EMPTY
+    if not completed:
+        raise fail("DOCUMENT_NOT_FOUND", "문서를 찾을 수 없습니다.")
+    return ToolRun(outcome, performed(CheckType.OVERVIEW_READ, target=target, completed=completed,
+                                      unprocessed=unprocessed, exhaustive=False), output, items)
+
+
+def overview_items(models: ModelStore, scope: RunScope, output: dict) -> list[Item]:
+    """The items of an overview read, rebuilt from its saved output and the stored elements (also on resume)."""
+    items = []
+    for document in output.get("documents", []):
+        for entry in document.get("entries", []):
+            item = _overview_entry(models, scope, document["document_id"], document["generation"], entry["kind"],
+                                   entry.get("representation_id"), entry["anchor"], entry["text"])
+            if item is not None:
+                items.append(item)
+    return items
