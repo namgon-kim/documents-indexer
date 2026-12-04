@@ -303,3 +303,33 @@ def test_a_table_context_holds_its_linked_footnotes_and_the_page_footnotes_as_re
                      ("nearby", {"text": "(단위: 억원)", "position": "before"}),
                      ("nearby", {"text": "본문 하나", "position": "after"}),
                      ("nearby", {"text": "자료: 통계청", "position": "same_unit"})]
+
+
+def test_a_negative_or_a_code_in_parentheses_is_not_a_footnote_mark():
+    table = ("<table><tr><th>구분</th><th>손익</th></tr><tr><td>A</td><td>(12.5)</td></tr>"
+             "<tr><td>B(1)</td><td>3.1)</td></tr></table>")
+    elements = [upstage(1, 1, "heading1", "1. 손익", html="<h1>1. 손익</h1>"),
+                upstage(2, 1, "table", "", html=table, coordinates=box(0.1, 0.1, 0.9, 0.3)),
+                upstage(3, 1, "paragraph", "본문", coordinates=box(0.1, 0.4, 0.9, 0.45)),
+                upstage(4, 1, "footnote", "5) 다른 각주", coordinates=box(0.1, 0.9, 0.9, 0.92)),
+                upstage(5, 1, "footnote", "1) 또 다른 각주", coordinates=box(0.1, 0.93, 0.9, 0.95))]
+    build = build_model(pdf(elements, page_count=1, failed_pages=frozenset()), OPTIONS)
+    assert not [r for r in build.relations if r.relation_type == RelationType.FOOTNOTE_OF]
+
+
+def test_the_context_of_a_split_table_holds_the_footnotes_of_every_part():
+    from indexer.tools.query import context_elements
+    table = "<table><tr><th>항목</th><th>금액</th></tr><tr><td>A</td><td>1</td></tr></table>"
+    marked = "<table><tr><th>항목</th><th>금액</th></tr><tr><td>B</td><td>2*</td></tr></table>"
+    elements = [upstage(1, 1, "heading1", "1. 예산", html="<h1>1. 예산</h1>"),
+                upstage(2, 1, "caption", "표 3 예산", coordinates=box(0.1, 0.1, 0.4, 0.12)),
+                upstage(3, 1, "table", "", html=table, coordinates=box(0.1, 0.2, 0.9, 0.9)),
+                upstage(4, 2, "caption", "표 3 예산 (계속)", coordinates=box(0.1, 0.05, 0.4, 0.07)),
+                upstage(5, 2, "table", "", html=marked, coordinates=box(0.1, 0.1, 0.9, 0.5)),
+                upstage(6, 2, "footnote", "* 잠정치", coordinates=box(0.1, 0.51, 0.9, 0.53)),
+                upstage(7, 2, "footnote", "자료: 내부", coordinates=box(0.1, 0.9, 0.9, 0.92))]
+    build = build_model(pdf(elements, page_count=2, failed_pages=frozenset()), OPTIONS)
+    first = next(e for e in build.elements if e.element_type == ElementType.TABLE)
+    found = [(group, text.to_contract()) for group, text, _ in context_elements(_Models(build), first, None)]
+    assert ("linked", {"text": "* 잠정치", "relation": "footnote_of"}) in found
+    assert ("linked", {"text": "자료: 내부", "relation": "footnote_of"}) in found

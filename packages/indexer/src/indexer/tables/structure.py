@@ -44,7 +44,7 @@ class Column:
     col: int                       # grid column
     path: tuple[str, ...]          # header texts from top to bottom
     name: str                      # unique display name
-    unit: Unit | None              # the unit its lowest header states (confirmed)
+    unit: Unit | None              # the unit its own cell of the lowest header row states (confirmed)
     row_header: bool = False
     kind: Literal["data", "total", "uncertain_total"] = "data"   # cross tables: total columns
 
@@ -123,7 +123,7 @@ def analyze(grid: TableGrid) -> TableStructure:
     row_headers = _row_header_columns(grid, anchors, values, kinds, numeric_cols)
     names = _unique_names(paths)
     columns = [Column(col=c, path=paths[c], name=names[c],
-                      unit=_column_unit(paths[c]), row_header=c in row_headers) for c in range(grid.cols)]
+                      unit=_column_unit(anchors, band, c), row_header=c in row_headers) for c in range(grid.cols)]
     row_units = {r: unit for r in range(grid.rows) if kinds[r] == "data"
                  for unit in [_row_unit(anchors[r], row_headers)] if unit}
     _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reasons)
@@ -325,9 +325,14 @@ def _row_header_columns(grid, anchors, values, kinds, numeric_cols) -> set[int]:
     return found
 
 
-def _column_unit(path: Sequence[str]) -> Unit | None:
-    """The unit the lowest header states; an upper header spans columns it may not all apply to."""
-    return unit_of(path[-1], scope="column_header") if path else None
+def _column_unit(anchors, band: Sequence[int], col: int) -> Unit | None:
+    """The unit the column's own cell of the lowest header row states. An upper header, or a header cell spanning
+    several columns, may cover numbers it does not apply to (a 비중 column under `매출액(억원)`); so may an upper
+    header over a column whose lowest header cell is empty."""
+    cell = anchors[band[-1]][col] if band else None
+    if cell is None or cell.col_span != 1:
+        return None
+    return unit_of(cell.text, scope="column_header")
 
 
 def _row_unit(row: Sequence[GridCell | None], row_headers: set[int]) -> Unit | None:

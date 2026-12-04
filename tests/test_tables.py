@@ -147,6 +147,9 @@ def test_only_the_lowest_header_and_the_cell_confirm_a_unit():
     structure = analyze(grid)
     units = {column.name: column.unit.unit if column.unit else None for column in structure.columns}
     assert units == {"구분": None, "매출액(억원) > 금액": None, "매출액(억원) > 비중": None, "인원(명)": "명"}
+    empty = analyze(grid_from_rows([["구분", "매출액(억원)", "매출액(억원)"], ["구분", "2022", ""],
+                                    ["A", "10", "11"], ["B", "15", "16"]], header_rows=2))
+    assert [column.unit for column in empty.columns] == [None, None, None]   # an empty lowest cell takes nothing
 
 
 def test_key_value_layer():

@@ -109,14 +109,26 @@ class ContextText(ContractModel):
     position: Literal["before", "after", "same_unit"] | None = None
 
 
+class ColumnHeaders(ContractModel):
+    """The header texts of a column the SQL names, from the top: an upper header may state a unit or a condition
+    of the column (`매출액(억원) > 2022`) that is not confirmed as its own."""
+    column: str
+    header_path: list[str]
+
+
 class TableContext(ContractModel):
     """What a table states around its cells, kept as written for the model to judge units and conditions from: its
-    caption, linked elements and nearby text, and the footnote marks on the values the result read (design §9.4)."""
+    caption, the upper headers of the columns read, linked elements and nearby text, and the footnote marks of its
+    values (design §9.4)."""
     alias: str
     caption: str | None = None
+    headers: list[ColumnHeaders] = Field(default_factory=list)
     linked: list[ContextText] = Field(default_factory=list)
     nearby: list[ContextText] = Field(default_factory=list)
-    cell_notes: list[str] = Field(default_factory=list)   # footnote marks (`*`, `주1)`) on the values of the rows read
+    cell_notes: list[str] = Field(default_factory=list)   # footnote marks (`*`, `주1)`) of its values
+    # `values_read`: on the values of the rows and columns the result read; `table`: somewhere in the table (a
+    # result whose lineage names no rows), not established on the values read
+    cell_notes_scope: Literal["values_read", "table"] = "values_read"
     cell_notes_complete: bool = True                     # False when rows or marks were cut
 
 

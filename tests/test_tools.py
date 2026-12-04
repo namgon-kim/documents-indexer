@@ -284,32 +284,83 @@ def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world
     assert total.result.outcome == ToolOutcome.OK
     [item] = total.items
     assert item.content["table_context"] == [{
-        "alias": "t1", "caption": None, "linked": [],
+        "alias": "t1", "caption": None, "headers": [], "linked": [],
         "nearby": [{"text": "사업별 매출 현황", "position": "before"},
                    {"text": "(단위: 억원)", "position": "before"}],
-        "cell_notes": [], "cell_notes_complete": True}]
+        "cell_notes": [], "cell_notes_scope": "values_read", "cell_notes_complete": True}]
     shown = [assess.content for assess in item.assess if assess.evidence_kind.value == "table_value"]
     assert any("(단위: 억원)" in str(value) for value in shown)
 
 
 def test_footnote_marks_of_the_values_read_come_with_cards_and_results(world):
-    """A mark on a value (`10*`) is a fact of the cell; what it means is in the footnote, which comes along."""
-    table = [["구분", "금액"], ["A", "10*"], ["B", "15"], ["C", "20"]]
-    document_id = world.upload(docx_bytes("사업별 매출 현황", table=table)).document_id
+    """A mark on a value (`10*`) is a fact of the cell; what it means is in the footnote, which comes along. A
+    result gives the marks of the values of the rows and columns it read, or, when its lineage names no rows, the
+    table's marks as such."""
+    from indexer.contract.query import TableQuery
+    from indexer.tools.query import query_check_items
+    table = [["구분", "금액", "인원"], ["A", "10*", "3"], ["B", "15", "4†"], ["C", "20", "5"]]
+    document_id = world.upload(docx_bytes("사업별 현황", table=table)).document_id
     world.run()
     [element] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
                  if item.extension and item.extension.data.get("representation") == "dataset"]
     runner = Runner(world)
-    [card] = world.agent.deps.executor.table_cards(runner.scope(), [element_ref(element)], "A 금액")
-    assert card["cell_notes"] == ["*"]
+    executor = world.agent.deps.executor
+    [card] = executor.table_cards(runner.scope(), [element_ref(element)], "A 금액")
+    assert card["cell_notes"] == ["*", "†"] and "cell_notes_complete" not in card
     target = element_ref(element).to_contract()
 
     def query(sql):
-        return runner.call("query", {"tables": [{"alias": "t1", "target": target}], "sql": sql,
-                                     "interpretation": "test"})
+        data = {"tables": [{"alias": "t1", "target": target}], "sql": sql, "interpretation": "test"}
+        called = runner.call("query", data)
+        assert called.result.outcome == ToolOutcome.OK
+        [item] = called.items  # the stored result rebuilds the same check items, its context included
+        assert query_check_items(executor.models, executor.datasets, TableQuery.model_validate(data),
+                                 called.result.output) == item.assess
+        [context] = item.content["table_context"]
+        return context
 
     marked = query('select "구분", "금액" from t1 where "구분" = \'A\' order by _row')
-    [context] = marked.items[0].content["table_context"]
-    assert context["cell_notes"] == ["*"] and context["cell_notes_complete"]
-    plain = query('select "구분", "금액" from t1 where "구분" = \'B\' order by _row')
-    assert all(not item.get("cell_notes") for item in plain.items[0].content.get("table_context") or [])
+    assert (marked["cell_notes"], marked["cell_notes_scope"]) == (["*"], "values_read")
+    other_column = query('select "금액" from t1 where "구분" = \'B\' order by _row')  # 인원's † is not read
+    assert other_column["cell_notes"] == []
+    whole = query('select distinct "구분", "금액" from t1 where "구분" = \'B\' order by 1')  # table lineage
+    assert (whole["cell_notes"], whole["cell_notes_scope"]) == (["*", "†"], "table")
+
+
+def _two_header_docx() -> bytes:
+    """구분 | 매출액(억원) over 국내 · 해외, both header rows repeated (declared) and the upper one merged (a cross
+    table of periods would put the upper header in its column-head values, which `row_headers` give)."""
+    import io
+
+    from docx import Document
+    from docx.oxml import OxmlElement
+    document = Document()
+    document.add_paragraph("현황")
+    rows = [["구분", "매출액(억원)", ""], ["", "국내", "해외"], ["A", "10", "11"], ["B", "15", "16"]]
+    grid = document.add_table(rows=len(rows), cols=3)
+    for row_index, row in enumerate(rows):
+        for column, value in enumerate(row):
+            grid.cell(row_index, column).text = value
+    grid.cell(0, 1).merge(grid.cell(0, 2))
+    grid.cell(0, 0).merge(grid.cell(1, 0))
+    for row in grid.rows[:2]:
+        row._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def test_a_result_gives_the_upper_headers_of_the_columns_it_names(world):
+    document_id = world.upload(_two_header_docx()).document_id
+    world.run()
+    [element] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset"]
+    runner = Runner(world)
+    [card] = world.agent.deps.executor.table_cards(runner.scope(), [element_ref(element)], "A")
+    names = [column["name"] for column in card["columns"]]
+    amount = next(name for name in names if "국내" in name)
+    called = runner.call("query", {"tables": [{"alias": "t1", "target": element_ref(element).to_contract()}],
+                                   "sql": f'select sum("{amount}") as total from t1', "interpretation": "test"})
+    [context] = called.items[0].content["table_context"]
+    assert context["headers"] == [{"column": amount, "header_path": ["매출액(억원)", "국내"]}]
+    assert called.result.output["columns"][0]["unit_state"] == "unconfirmed"  # the upper header's unit

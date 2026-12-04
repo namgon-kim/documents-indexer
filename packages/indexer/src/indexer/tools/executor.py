@@ -437,7 +437,9 @@ class ToolExecutor:
             except DatasetQueryError:
                 notes, notes_complete = [], False
             if notes:
-                card["cell_notes"] = notes if notes_complete else [*notes, "…"]
+                card["cell_notes"] = notes
+                if not notes_complete:
+                    card["cell_notes_complete"] = False
             values = [str(value) for column in columns for value in column["examples"]] + \
                 [str(value) for found in matching.values() for value in found] + notes
             # a small table's values are its content, checked when it was provided as a hit
@@ -447,6 +449,7 @@ class ToolExecutor:
                                    for column in columns]
                 card.pop("matching_values", None)
                 card.pop("cell_notes", None)
+                card.pop("cell_notes_complete", None)
                 card["values_withheld"] = True
             cards.append(card)
         return cards

@@ -80,6 +80,7 @@ class TableDataset(ContractModel):
     hidden_rows: list[NonNegative] = Field(default_factory=list)
     uncertain_total_rows: list[NonNegative] = Field(default_factory=list)
     formula_cells: NonNegative = 0      # cells whose value is a formula's stored result
+    note_marks: list[str] = Field(default_factory=list)   # distinct footnote marks (`*`, `주1)`) of its values
     files: list[DatasetFile] = Field(default_factory=list)
     columns: list[DatasetColumnInfo] = Field(default_factory=list)
     created_at: datetime | None = None

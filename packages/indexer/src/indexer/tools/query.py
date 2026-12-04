@@ -24,6 +24,7 @@ from indexer.contract.enums import CheckType, ElementType, RelationType, TextRol
 from indexer.contract.model import Element
 from indexer.contract.query import (
     UNCONFIRMING_WARNINGS,
+    ColumnHeaders,
     ContextText,
     TableContext,
     TableQuery,
@@ -156,16 +157,18 @@ def run_query(models: ModelStore, datasets: DatasetAccess, publication: Publicat
 
 CONTEXT_SIBLINGS = 2  # text elements before and after a table given as reference context
 CONTEXT_CHARS = 300  # of each context text
-CONTEXT_UNIT_NOTES = 5  # footnotes of a table's source unit given as reference context
+CONTEXT_UNIT_NOTES = 5  # footnotes of a table's source units given as reference context
+CONTEXT_LINKED_NOTES = 10  # footnotes linked to a table that its context gives
 
 
 def context_elements(models: ModelStore, element: Element, caption: str | None
                      ) -> list[tuple[str, ContextText, Element]]:
     """Text around a table found without a search, as (`linked` or `nearby`, text, element). `linked`: the elements
     a structural relation ties to it, its caption element (`caption_of`, unless the caption already says it) and
-    its footnotes (`footnote_of`). `nearby`, reference context whose relation to the table is not established: the
-    text elements just before and after it among its siblings, then the other footnotes of its source unit (a page
-    footnote of no marker). Access and the pre-provision check belong to the caller."""
+    its footnotes (`footnote_of`, of any part of a table split across pages: its dataset holds them all). `nearby`,
+    reference context whose relation to the table is not established: the text elements just before and after it
+    among its siblings, then the other footnotes of the source units of its parts (a page footnote of no mark).
+    Access and the pre-provision check belong to the caller."""
     def shown(text: str) -> str:
         text = text.strip()
         return text if len(text) <= CONTEXT_CHARS else text[:CONTEXT_CHARS] + "…"
@@ -185,11 +188,15 @@ def context_elements(models: ModelStore, element: Element, caption: str | None
         seen.add(caption_element.element_id)  # the caption already says it
     else:
         add("linked", caption_element, relation=RelationType.CAPTION_OF.value)
-    notes = [relation.source.element_ref for relation in models.list_relations(element.document_id, element.generation)
+    relations = models.list_relations(element.document_id, element.generation)
+    parts = _parts(element.element_id, relations)
+    notes = [relation.source.element_ref for relation in relations
              if relation.relation_type == RelationType.FOOTNOTE_OF and relation.target.element_ref is not None
-             and relation.target.element_ref.element_id == element.element_id and relation.source.element_ref]
-    for item in sorted((models.get_element(ref.document_id, ref.generation, ref.element_id) for ref in notes),
-                       key=lambda item: (item.order, item.element_id) if item else (0, "")):
+             and relation.target.element_ref.element_id in parts and relation.source.element_ref]
+    linked_notes = [item for item in (models.get_element(ref.document_id, ref.generation, ref.element_id)
+                                      for ref in notes) if item is not None]
+    for item in sorted(linked_notes, key=lambda item: (item.source_locations[0].source_unit_id, item.order,
+                                                       item.element_id))[:CONTEXT_LINKED_NOTES]:
         add("linked", item, relation=RelationType.FOOTNOTE_OF.value)
     siblings = models.list_elements(element.document_id, element.generation,
                                     parent_element_id=element.parent_element_id, limit=10_000).items
@@ -200,17 +207,46 @@ def context_elements(models: ModelStore, element: Element, caption: str | None
         for position, item in around:
             if item.element_type == ElementType.TEXT:
                 add("nearby", item, position=position)
-    unit = element.source_locations[0].source_unit_id
-    page = models.list_elements(element.document_id, element.generation, element_type=ElementType.TEXT,
-                                source_unit_id=unit, limit=10_000).items
-    for item in [item for item in page if item.text_role == TextRole.FOOTNOTE][:CONTEXT_UNIT_NOTES]:
-        add("nearby", item, position="same_unit")
+    units = [element.source_locations[0].source_unit_id]
+    for part in sorted(parts - {element.element_id}):
+        other = models.get_element(element.document_id, element.generation, part)
+        if other is not None and other.source_locations[0].source_unit_id not in units:
+            units.append(other.source_locations[0].source_unit_id)
+    added = 0
+    for unit in units:
+        page = models.list_elements(element.document_id, element.generation, element_type=ElementType.TEXT,
+                                    source_unit_id=unit, limit=10_000).items
+        for item in page:
+            if added >= CONTEXT_UNIT_NOTES:
+                return found
+            if item.text_role == TextRole.FOOTNOTE and item.element_id not in seen:
+                add("nearby", item, position="same_unit")
+                added += 1
     return found
 
 
+def _parts(element_id: str, relations) -> set[str]:
+    """The element ids of a table split across pages that `element_id` is part of (`continues`, both ways)."""
+    links: dict[str, set[str]] = {}
+    for relation in relations:
+        if relation.relation_type == RelationType.CONTINUES and relation.source.element_ref \
+                and relation.target.element_ref:
+            source, target = relation.source.element_ref.element_id, relation.target.element_ref.element_id
+            links.setdefault(source, set()).add(target)
+            links.setdefault(target, set()).add(source)
+    parts, pending = {element_id}, [element_id]
+    while pending:
+        for other in links.get(pending.pop(), ()):
+            if other not in parts:
+                parts.add(other)
+                pending.append(other)
+    return parts
+
+
 def _read_rows(result: TableQueryResult, alias: str) -> tuple[set[int] | None, bool]:
-    """(the source rows of `alias` the result read — None for the whole table —, whether the lineage named them
-    all). Collected up to just past `MAX_NOTE_ROWS` (`DatasetAccess.notes` cuts there)."""
+    """(the source rows of `alias` the result read — None when its lineage names no rows (a table-level result) —,
+    whether the lineage named them all). Collected up to just past `MAX_NOTE_ROWS` (`DatasetAccess.notes` cuts
+    there)."""
     if result.lineage.level == "table" or result.lineage.rows is None:
         return None, True
     rows: set[int] = set()
@@ -227,24 +263,42 @@ def _read_rows(result: TableQueryResult, alias: str) -> tuple[set[int] | None, b
     return rows, complete
 
 
+def _read_columns(target: QueryTarget, result: TableQueryResult):
+    """(the dataset columns the SQL names, their source grid columns — None when one has none: a long layout's
+    value or column-head column covers many)."""
+    use = next((use for use in result.tables if use.alias == target.alias), None)
+    named = set(use.columns) if use is not None else set()
+    columns = [column for column in target.dataset.columns if column.name in named]
+    if not columns or any(not column.src_cols for column in columns):
+        return columns, None
+    return columns, {col for column in columns for col in column.src_cols}
+
+
 def _table_context(models: ModelStore, datasets: DatasetAccess, target: QueryTarget,
                    result: TableQueryResult) -> TableContext | None:
     """The context of a table the result read, when the model needs it to read the result: a number of no
-    confirmed unit, or footnote marks on the values of the rows read (their meaning is in the footnotes)."""
+    confirmed unit, or footnote marks of the table's values (their meaning is in the footnotes). The marks are
+    those of the values of the rows and columns read when the lineage names the rows; otherwise those of the table,
+    marked `table`."""
     rows, lineage_complete = _read_rows(result, target.alias)
+    columns, cols = _read_columns(target, result)
     try:
-        notes, notes_complete = datasets.notes(target.ref, target.element, target.dataset, rows)
+        notes, notes_complete = datasets.notes(target.ref, target.element, target.dataset, rows,
+                                               cols if rows is not None else None)
     except DatasetQueryError:
         notes, notes_complete = [], False
     if not result.unitless and not notes:
         return None
     found = context_elements(models, target.element, target.dataset.caption)
-    if not found and not target.dataset.caption and not notes:
+    headers = [ColumnHeaders(column=column.name, header_path=column.header_path) for column in columns
+               if len(column.header_path) > 1]
+    if not found and not target.dataset.caption and not notes and not headers:
         return None
-    return TableContext(alias=target.alias, caption=target.dataset.caption,
+    return TableContext(alias=target.alias, caption=target.dataset.caption, headers=headers,
                         linked=[text for group, text, _ in found if group == "linked"],
                         nearby=[text for group, text, _ in found if group == "nearby"],
-                        cell_notes=notes, cell_notes_complete=notes_complete and lineage_complete)
+                        cell_notes=notes, cell_notes_scope="values_read" if rows is not None else "table",
+                        cell_notes_complete=notes_complete and lineage_complete)
 
 
 def amount_text(value, column) -> str:

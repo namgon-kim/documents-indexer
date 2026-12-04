@@ -7,8 +7,8 @@
 - `candidates(element, values)`: cells whose normalized text contains one of the values (`search_key`): a superset
   of what an exact match finds there; the caller confirms each with its own matching rule. More than `limit`
   candidates is `CandidatesCut`: the caller cannot conclude about that table (an unconfirmed range).
-- `notes(element, rows)`: the footnote marks (`*`, `주1)`) values of the table carry, of the given source rows or
-  of every row; what a mark means is in the table's footnotes (`footnote_of`).
+- `notes(element, rows, cols)`: the footnote marks (`*`, `주1)`) values of the table carry, of the given source rows
+  and columns or of all; what a mark means is in the table's footnotes (`footnote_of`).
 
 Internal SQL is built from fixed text and quoted literals and goes through the same validation as model SQL.
 """
@@ -126,23 +126,29 @@ class DatasetAccess:
             raise CandidatesCut(f"more than {limit} candidate cells")
         return {(int(row), int(col)): text for row, col, text in rows}
 
-    def notes(self, ref: ElementRef, element: Element, dataset: TableDataset,
-              rows: set[int] | None = None) -> tuple[list[str], bool]:
-        """(the distinct footnote marks of the values in `rows` — every row when None —, whether all were read).
-        More than `MAX_NOTE_ROWS` rows or `MAX_NOTES` marks are cut."""
+    def notes(self, ref: ElementRef, element: Element, dataset: TableDataset, rows: set[int] | None = None,
+              cols: set[int] | None = None) -> tuple[list[str], bool]:
+        """(the distinct footnote marks of the values in `rows` and `cols` — all when None —, whether all were
+        read). A table whose dataset keeps no marks (`note_marks`) is not read. More than `MAX_NOTE_ROWS` rows or
+        `MAX_NOTES` marks are cut."""
+        if not dataset.note_marks:
+            return [], True
+        if rows is None and cols is None:
+            return dataset.note_marks[:MAX_NOTES], len(dataset.note_marks) <= MAX_NOTES
         complete = rows is None or len(rows) <= MAX_NOTE_ROWS
         if rows is not None:
             rows = set(sorted(rows)[:MAX_NOTE_ROWS])
-            if not rows:
-                return [], True
+        if (rows is not None and not rows) or (cols is not None and not cols):
+            return [], complete
         if keeps_all_cells(element, dataset):
             extension = TableExtension.model_validate(element.extension.data)
             found = sorted({note for cell in extension.cells if not cell.is_header
-                            and (rows is None or cell.row in rows)
+                            and (rows is None or cell.row in rows) and (cols is None or cell.col in cols)
                             for note in [cell.note or parse_text(cell.value.raw).note] if note})
         else:
-            sql = (f"SELECT DISTINCT note FROM t__cells WHERE note IS NOT NULL AND NOT header{_row_filter(rows)} "
-                   f"ORDER BY note LIMIT {MAX_NOTES + 1}")
+            col_filter = "" if cols is None else f" AND col IN ({', '.join(str(int(col)) for col in sorted(cols))})"
+            sql = (f"SELECT DISTINCT note FROM t__cells WHERE note IS NOT NULL AND NOT header{_row_filter(rows)}"
+                   f"{col_filter} ORDER BY note LIMIT {MAX_NOTES + 1}")
             found = [str(row[0]) for row in self._internal_rows(ref, element, dataset, sql)]
         return found[:MAX_NOTES], complete and len(found) <= MAX_NOTES
 

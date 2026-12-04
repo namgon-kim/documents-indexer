@@ -146,6 +146,7 @@ class DatasetBuilder:
             hidden_rows=sorted(set(structure.data_rows) & _hidden_rows(grid)),
             uncertain_total_rows=[row for row, kind in enumerate(structure.row_kinds) if kind == "uncertain_total"],
             formula_cells=sum(1 for cell in grid.cells if cell.formula_state == "cached"),
+            note_marks=_note_marks(layers.cells),
             files=[_file_info(layer, file) for layer, file in files.items()],
             columns=_column_infos(layers.content_columns))
         return BuiltTable(dataset, structure, small)
@@ -264,6 +265,16 @@ def _unique(names: Sequence[str]) -> list[str]:
         seen[key] = seen.get(key, 0) + 1
         result.append(name if seen[key] == 1 else f"{name} #{seen[key]}")
     return result
+
+
+_NOTE, _HEADER = (next(index for index, (name, _) in enumerate(CELL_COLUMNS) if name == wanted)
+                  for wanted in ("note", "header"))
+
+
+def _note_marks(cells) -> list[str]:
+    """The distinct footnote marks of the values of a table (its cells layer), kept on the dataset so a card or a
+    result of a table without marks reads no cells for them. A streamed sheet's values carry none."""
+    return sorted({row[_NOTE] for row in cells if row[_NOTE] and not row[_HEADER]})
 
 
 def _stream_value(record: Mapping[str, Any] | None) -> tuple[Parsed, str]:

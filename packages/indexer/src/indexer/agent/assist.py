@@ -83,8 +83,8 @@ You help a document search agent with semantic decisions it cannot make by code.
   opening with the mark says what they mean (a provisional figure, a condition); state such a note in the
   interpretation when it bears on the numbers. A unit
   usually applies to amounts, not to a ratio, a year or a code column. Never add, compare or average numbers of
-  different or unjudged units, and never convert units (no multiplying by a unit's scale): report numbers in the
-  unit the table states. Write each unit you judged and where you read it in the interpretation (`금액: 억원, from
+  different or unjudged units, and never convert a unit you judged (no multiplying by its scale): report those
+  numbers in the unit the table states. Write each unit you judged and where you read it in the interpretation (`금액: 억원, from
   the caption`); with no evidence for a unit, say the unit is unknown.
   SQL rules: read only the views of the aliases — `t1` (data rows and rows that may be totals; numbers with a
   confirmed unit in its base unit), `t1__all` (every row with `_kind` data/total/uncertain_total) and `t1__cells` (source cells:
@@ -98,8 +98,9 @@ You help a document search agent with semantic decisions it cannot make by code.
   or {"source": {"query_result": {"run_id": ..., "tool_call_id": ...}, "row": 0, "column": "<result column>"}}.
 - A query result shows its SQL and interpretation: judge whether that SQL states the requirement's conditions.
   When its numbers have no confirmed unit it lists `row_headers`: the labels, unit-column values and column heads
-  of the rows it read, and `table_context`: the caption, linked elements, nearby text and the footnote marks on
-  the values read (`cell_notes`) of the tables it read.
+  of the rows it read, and `table_context`: the caption, the upper headers of the columns it names (`headers`),
+  linked elements, nearby text and footnote marks (`cell_notes`: on the values read, or somewhere in the table when
+  `cell_notes_scope` is `table`) of the tables it read.
   Check against them the units judged before the query (a unit column's value applies to the
   amounts of its row, not to a ratio, a year or a code column); a result that added amounts of different units is
   wrong: propose the query again, selecting the unit column with the values.

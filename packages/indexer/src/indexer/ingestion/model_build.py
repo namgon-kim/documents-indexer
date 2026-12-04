@@ -105,8 +105,8 @@ FIGURE_CAPTION = re.compile(r"^[<\[(]?\s*(?:그림|도표|차트|figure|chart)(?
 CONTINUED = re.compile(r"(?:계속|이어짐|continued)", re.IGNORECASE)
 TABLE_NUMBER = re.compile(r"^(?:표|table)\s*\d+(?:[.-]\d+)*", re.IGNORECASE)
 # a note marker: ending a cell's text (`120*`, `매출액주1)`), or opening a footnote (`* 잠정치`, `주1) ...`)
-# (a numbered mark `1)` right after a digit or `(` is part of the value: `(2021)`, `(1)`)
-_MARK = r"(?:\*+|†+|‡+|주\s*\d+\)|(?<![(\d])\d{1,2}\))"
+# (a numbered mark `1)` right after a digit, `.` or `(` is part of the value: `(2021)`, `(1)`, `(12.5)`)
+_MARK = r"(?:\*+|†+|‡+|주\s*\d+\)|(?<![(\d.])\d{1,2}\))"
 CELL_MARK = re.compile(_MARK + r"$")
 NOTE_MARK = re.compile(r"^\s*(" + _MARK + r")")
 
@@ -560,6 +560,16 @@ def _mark(text: str) -> str:
     return re.sub(r"\s+", "", text)
 
 
+def _cell_mark(text: str) -> str | None:
+    """The note mark ending a cell's text; a closing `)` that pairs an opening one closes the value (`(A1)`,
+    `(주1)` are values or labels, `(1,234)` a negative), not a mark."""
+    text = text.strip()
+    found = CELL_MARK.search(text)
+    if found is None or (found.group(0).endswith(")") and text.count("(") >= text.count(")")):
+        return None
+    return _mark(found.group(0))
+
+
 def _footnotes(blocks: list[Block]) -> dict[int, int]:
     """{footnote block index: table block index}: the footnotes (parser category `footnote`) of a table, by
     structure only. The footnote blocks right after a table in its unit are its notes; a footnote elsewhere in the
@@ -571,8 +581,8 @@ def _footnotes(blocks: list[Block]) -> dict[int, int]:
         if block.kind != "table":
             continue
         table = first_table(block.html)
-        marks[position] = {_mark(found.group(0)) for cell in (grid_cells(table) if table is not None else [])
-                           for found in [CELL_MARK.search(cell.text.strip())] if found}
+        marks[position] = {mark for cell in (grid_cells(table) if table is not None else [])
+                           for mark in [_cell_mark(cell.text)] if mark}
         following = position + 1
         while following < len(blocks) and blocks[following].unit == block.unit and (
                 blocks[following].kind == "footnote" or blocks[following].kind in FURNITURE - {"caption"}):
