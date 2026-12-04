@@ -12,7 +12,7 @@ it from being a confirmed result).
 """
 from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from indexer.contract.base import ContractModel
 from indexer.contract.values import ElementRef, RowRange, TypedValue, ValueType
@@ -49,6 +49,17 @@ class TableQuery(ContractModel):
     tables: Annotated[list[QueryTable], Field(min_length=1, max_length=MAX_TABLES)]
     sql: Annotated[str, Field(min_length=1, max_length=MAX_SQL_CHARS)]
     interpretation: Annotated[str, Field(min_length=1, max_length=2000)]
+
+    @model_validator(mode="after")
+    def _distinct_views(self):
+        """Every alias names its own three views: aliases differ and none is another alias's `__all`/`__cells`."""
+        aliases = [table.alias for table in self.tables]
+        if len(set(aliases)) != len(aliases):
+            raise ValueError("table aliases must be distinct")
+        views = {f"{alias}{suffix}" for alias in aliases for suffix in ("__all", "__cells")}
+        if clash := sorted(set(aliases) & views):
+            raise ValueError(f"an alias may not be another alias's view name: {', '.join(clash)}")
+        return self
 
 
 class TableUse(ContractModel):

@@ -8,6 +8,7 @@ SQL compares a text column with is looked up, and literals no row holds come bac
 unverified (`empty_result_unverified`).
 """
 import json
+import re
 from collections.abc import Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -45,8 +46,9 @@ from indexer.datasets.errors import SQL_NOT_ALLOWED, DatasetQueryError
 from indexer.datasets.pool import QueryPool
 from indexer.datasets.sandbox import QueryJob, QueryLimits, QueryOutput, SourceFile
 from indexer.datasets.sql_check import CheckedSql, check_sql, require_order
-from indexer.datasets.views import SYSTEM_NAMES, TableViews, ViewColumn, quote, table_views
+from indexer.datasets.views import TableViews, ViewColumn, quote, table_views
 from indexer.store.objects.interface import ObjectStore, local_file
+from indexer.tables.layers import SYSTEM_NAMES
 
 MAX_RANGES = 200
 SIMILAR_VALUES = 10
@@ -133,9 +135,14 @@ class QueryService:
                 complete = False
                 continue
             name = next(name for name in table.columns if name.lower() == column)
-            pattern = mode == "like"
-            condition = {"like": f"{quote(name)} ILIKE {_literal(value)}",
-                         "folded": f"lower(CAST({quote(name)} AS VARCHAR)) = lower({_literal(value)})",
+            pattern = mode in ("like", "ilike")
+            # the condition's own comparison (a case-sensitive LIKE stays case-sensitive): a value that differs
+            # only in case is then reported with its stored spelling among the similar values
+            text = f"CAST({quote(name)} AS VARCHAR)"
+            condition = {"like": f"{text} LIKE {_literal(value)}",
+                         "ilike": f"{text} ILIKE {_literal(value)}",
+                         "contains": f"contains({text}, {_literal(value)})",
+                         "folded": f"lower({text}) = lower({_literal(value)})",
                          "equal": f"{quote(name)} = {_literal(value)}"}[mode]
             found = self._probe(sources, tables, f"SELECT count(*) FROM {view} WHERE {condition}")
             if found and found[0][0]:
@@ -143,9 +150,9 @@ class QueryService:
             core = value.strip("%_") if pattern else value
             similar = self._probe(sources, tables, (
                 f"SELECT DISTINCT {quote(name)} FROM {view} WHERE {quote(name)} IS NOT NULL AND "
-                f"(contains(lower({quote(name)}), lower({_literal(core)})) OR "
-                f"contains(lower({_literal(core)}), lower({quote(name)})) OR "
-                f"jaro_winkler_similarity(lower({quote(name)}), lower({_literal(core)})) >= 0.85) "
+                f"(contains(lower({text}), lower({_literal(core)})) OR "
+                f"contains(lower({_literal(core)}), lower({text})) OR "
+                f"jaro_winkler_similarity(lower({text}), lower({_literal(core)})) >= 0.85) "
                 f"ORDER BY 1 LIMIT {SIMILAR_VALUES}"))
             unmatched.append({"column": name, "value": value, "similar_values": [str(row[0]) for row in similar]})
         return unmatched, complete
@@ -158,7 +165,8 @@ class QueryService:
         internal = len(names) - (len(plan.added) if plan.level != "table" else 0)
         user = list(range(internal))
         tree = json.loads(checked.normalized)
-        columns = [self._column(frame.schema.field(index), index, tree, tables) for index in user]
+        columns = _readable([self._column(frame.schema.field(index), index, tree, tables) for index in user],
+                            {name for table in tables for name in table.columns})
         # by position: a result may name two columns alike (`SELECT a, a`)
         values = [frame.column(index).to_pylist() for index in range(len(names))]
         records = [{name: values[index][row] for index, name in enumerate(names) if index >= internal}
@@ -270,6 +278,58 @@ class QueryService:
 # --- helpers ----------------------------------------------------------------------------------------------------
 
 
+_LABELS = {"sum": "합계", "avg": "평균", "mean": "평균", "min": "최소", "max": "최대", "count": "건수",
+           "median": "중앙값"}
+_AGGREGATE_NAME = re.compile(r'^(?P<function>[a-z_]+)\((?P<distinct>distinct )?'
+                             r'(?:"(?P<quoted>(?:[^"]|"")+)"|(?P<column>[^"()]+))\)$', re.IGNORECASE)
+
+
+def _label(name: str) -> str:
+    """A readable name for a result column DuckDB named after its expression (`sum("금액")` → `금액 합계`,
+    `count_star()` → `건수`); other expressions lose DuckDB's identifier quotes and outer parentheses. A column
+    the SQL named itself (an alias, a view column) keeps its name."""
+    if name == "count_star()":
+        return "건수"
+    found = _AGGREGATE_NAME.match(name)
+    column = (found["quoted"].replace('""', '"') if found and found["quoted"] else
+              (found["column"] or "").strip() if found else "")
+    if found and found["function"].lower() in _LABELS and column and column != "*":
+        label = _LABELS[found["function"].lower()]
+        if found["distinct"]:
+            label = "고유 " + label
+        return f"{column} {label}"
+    if '"' not in name and "count_star()" not in name and not (name.startswith("(") and name.endswith(")")):
+        return name
+    text = name.replace("count_star()", "count(*)").replace('"', "")
+    while text.startswith("(") and text.endswith(")") and _balanced(text[1:-1]):
+        text = text[1:-1]
+    return text
+
+
+def _balanced(text: str) -> bool:
+    depth = 0
+    for char in text:
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth < 0:
+            return False
+    return depth == 0
+
+
+def _readable(columns: list[ResultColumn], known: set[str]) -> list[ResultColumn]:
+    """Result columns under readable, distinct names (the names the answer and its evidence show); `known`: the
+    view column names, kept as they are."""
+    seen: set[str] = set()
+    result = []
+    for column in columns:
+        base = column.name if column.name in SYSTEM_NAMES or column.name in known else _label(column.name)
+        name, index = base, 2
+        while name.casefold() in seen:
+            name, index = f"{base} #{index}", index + 1
+        seen.add(name.casefold())
+        result.append(column if name == column.name else column.model_copy(update={"name": name}))
+    return result
+
+
 def _needed(table: TableViews, read: frozenset[str]) -> TableViews:
     """The views and layers of a table the SQL reads: the records layer for `t`/`t__all`, the cells layer for
     `t__cells` (a large table's cells layer is many times its records)."""
@@ -364,9 +424,12 @@ def _typed(value: Any, kind: pa.DataType) -> TypedValue:
     if isinstance(value, bool):
         return TypedValue(raw=str(value).lower(), value=value, value_type=ValueType.BOOLEAN)
     if isinstance(value, Decimal):
-        return TypedValue(raw=f"{value:f}", value=value,
-                          value_type=ValueType.INTEGER if value == value.to_integral_value() and
-                          not str(value).count(".") else ValueType.DECIMAL)
+        # the zeros the SQL type's scale adds (`DECIMAL(38,12)` of the cells layer, a unit scale applied) are not
+        # part of the number: `3500000.000000000000` is shown as `3500000`
+        number = value.normalize() if value else Decimal(0)
+        text = f"{number:f}"
+        return TypedValue(raw=text, value=number,
+                          value_type=ValueType.DECIMAL if "." in text else ValueType.INTEGER)
     if isinstance(value, int):
         return TypedValue(raw=str(value), value=Decimal(value), value_type=ValueType.INTEGER)
     if isinstance(value, float):
@@ -455,11 +518,10 @@ def _mixed(tree: Any, columns: dict[str, ViewColumn]) -> bool:
     return any(_mixed(value, columns) for value in tree.values())
 
 
-def _literals(where: dict) -> tuple[list[tuple[str, str, bool]], bool]:
-    """(column, text literal, mode: equal / folded / like) of the conditions that compare a column with a text
-    value, and
-    whether every condition is of that kind (AND/OR of them)."""
-    found: list[tuple[str, str, bool]] = []
+def _literals(where: dict) -> tuple[list[tuple[str, str, str]], bool]:
+    """(column, text literal, mode: equal / folded / like / ilike / contains) of the conditions that compare a
+    column with a text value, and whether every condition is of that kind (AND/OR of them)."""
+    found: list[tuple[str, str, str]] = []
     complete = True
 
     def text(node) -> str | None:
@@ -507,12 +569,12 @@ def _literals(where: dict) -> tuple[list[tuple[str, str, bool]], bool]:
             if name and values and all(value is not None for value in values):
                 found.extend((name, value, mode(children[0])) for value in values)
                 return
-        if kind == "FUNCTION" and str(node.get("function_name", "")).lower() in {"~~", "~~*", "contains"}:
+        modes = {"~~": "like", "~~*": "ilike", "contains": "contains"}
+        if kind == "FUNCTION" and str(node.get("function_name", "")).lower() in modes:
             children = _args(node)
             if len(children) == 2 and column(children[0]) and text(children[1]) is not None:
-                value = text(children[1])
-                pattern = node["function_name"] != "contains"
-                found.append((column(children[0]), value if pattern else f"%{value}%", "like"))
+                found.append((column(children[0]), text(children[1]),
+                              modes[str(node["function_name"]).lower()]))
                 return
         complete = False
 

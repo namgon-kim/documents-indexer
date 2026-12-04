@@ -13,8 +13,7 @@ Views are trusted SQL over the internal tables `_s<n>_r` and `_s<n>_c`; model SQ
 from dataclasses import dataclass
 
 from indexer.contract.datasets import DatasetColumnInfo, TableDataset
-
-SYSTEM_NAMES = frozenset({"_row", "_hidden", "_kind"})
+from indexer.tables.layers import LONG_COLUMN_NAMES, distinct_names
 
 
 def quote(name: str) -> str:
@@ -43,15 +42,8 @@ class TableViews:
         return [name for name, _ in self.views]
 
 
-def _display_names(columns: list[DatasetColumnInfo]) -> list[str]:
-    names, seen = [], set(SYSTEM_NAMES)
-    for column in columns:
-        name, index = column.name, 2
-        while name.casefold() in seen:
-            name, index = f"{column.name} #{index}", index + 1
-        seen.add(name.casefold())
-        names.append(name)
-    return names
+def _display_names(columns: list[DatasetColumnInfo], reserved: tuple[str, ...] = ()) -> list[str]:
+    return distinct_names([column.name for column in columns], reserved)
 
 
 def _scaled(column: DatasetColumnInfo) -> str:
@@ -72,21 +64,24 @@ def table_views(alias: str, dataset: TableDataset, index: int) -> TableViews:
         for column in dataset.columns:
             by_role.setdefault(column.role, []).append(column)
         heads = by_role.get("row_header", []) + by_role.get("header_level", [])
-        names = _display_names(heads)
-        parts = [f"{quote(column.physical_name)} AS {quote(name)}" for column, name in zip(heads, names, strict=True)]
-        columns |= {name: ViewColumn(name, column) for column, name in zip(heads, names, strict=True)}
         value = by_role["value"][0]
         unit, scale, state, kind = (by_role[role][0] for role in ("unit", "unit_scale", "unit_state", "col_kind"))
+        # the names the view adds below are kept for those columns (a row header named `단위` gives way)
+        value_name, unit_name, _, state_name, kind_name = LONG_COLUMN_NAMES
+        names = _display_names(heads, LONG_COLUMN_NAMES)
+        parts = [f"{quote(column.physical_name)} AS {quote(name)}" for column, name in zip(heads, names, strict=True)]
+        columns |= {name: ViewColumn(name, column) for column, name in zip(heads, names, strict=True)}
         if value.sql_type.startswith("DECIMAL"):
             expression = (f"CASE WHEN {quote(state.physical_name)} = 'confirmed' AND {quote(scale.physical_name)} "
                           f"IS NOT NULL THEN {quote(value.physical_name)} * {quote(scale.physical_name)} "
                           f"ELSE {quote(value.physical_name)} END")
         else:
             expression = quote(value.physical_name)
-        parts += [f"{expression} AS \"값\"", f"{quote(unit.physical_name)} AS \"단위\"",
-                  f"{quote(state.physical_name)} AS \"단위 상태\"", f"{quote(kind.physical_name)} AS \"열 구분\""]
-        columns |= {"값": ViewColumn("값", value), "단위": ViewColumn("단위", unit),
-                    "단위 상태": ViewColumn("단위 상태", state), "열 구분": ViewColumn("열 구분", kind)}
+        parts += [f"{expression} AS {quote(value_name)}", f"{quote(unit.physical_name)} AS {quote(unit_name)}",
+                  f"{quote(state.physical_name)} AS {quote(state_name)}",
+                  f"{quote(kind.physical_name)} AS {quote(kind_name)}"]
+        columns |= {value_name: ViewColumn(value_name, value), unit_name: ViewColumn(unit_name, unit),
+                    state_name: ViewColumn(state_name, state), kind_name: ViewColumn(kind_name, kind)}
         body = ", ".join(parts)
         views.append((alias, (f"SELECT _src_r AS _row, _hidden, {body} FROM {records} "
                              f"WHERE _kind IN ('data', 'uncertain_total') AND {quote(kind.physical_name)} <> 'total'")))

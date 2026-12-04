@@ -252,6 +252,20 @@ def test_a_correctable_query_error_reopens_the_check_for_the_model(world):
     assert [action["status"] for action in queries][:2] == ["failed", "succeeded"]
 
 
+def test_a_query_is_corrected_at_most_max_input_corrections_times(world):
+    """A query the model keeps writing wrong is planned again `MAX_INPUT_CORRECTIONS` times, then left failed."""
+    from indexer.agent.runtime import MAX_INPUT_CORRECTIONS
+
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("금액 100 이상 건수", "aggregation", terms="금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select count(*) as "건수" from t1 where "금액" >= 100')
+    run = ask(world, "금액 100원 이상 건수는?")
+    queries = [action for action in ledger(world, run.run_id)["actions"] if action["tool"] == "query"]
+    assert [action["status"] for action in queries] == ["failed"] * (1 + MAX_INPUT_CORRECTIONS)
+
+
 def test_access_lost_during_the_run_removes_its_evidence_and_rejudges(world):
     keep = publish(world, BUDGET)
     lost = publish(world, BUDGET, "두 번째 사본입니다.", name="b.docx", allow_duplicate=True)

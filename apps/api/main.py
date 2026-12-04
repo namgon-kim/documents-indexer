@@ -30,6 +30,7 @@ from indexer.contract.common import ConversationId, DocumentId, RunId, permissio
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.contracts import IndexerError
+from indexer.datasets.access import close_shared
 from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores, vector_index
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.runtime import IngestionSettings
@@ -149,6 +150,7 @@ def build_ingestion(config: Config, resources: _Resources) -> tuple[Ingestion, s
         stores = memory_stores(config.objects_root)
         registry, kind = MemoryModelRegistryStore(stores.db), "memory"
     gateway = build_gateway(registry, stores.documents, secrets_dir=config.secrets_root, client=client)
+    resources.closers.append(lambda: close_shared(stores))  # the query processes of table datasets
     # The API checks content before providing it (citations of a finished run, direct reads): content not yet
     # assessed is assessed here, with the same assessor as the workers (`GatewayAssessor`).
     return assemble(stores, IngestionSettings(), _base_instructions(config), assessor=GatewayAssessor(gateway),

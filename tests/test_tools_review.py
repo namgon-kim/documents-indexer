@@ -672,3 +672,20 @@ def test_a_long_hit_excerpt_shows_where_the_search_matched():
     assert "enable_health_routing" in exact
     assert focused_excerpt(text, representation="nothing here", limit=300) == text[:300]  # unlocated: the start
     assert focused_excerpt("short text", representation=representation) == "short text"
+
+
+def test_query_aliases_name_distinct_views():
+    import pytest
+    from indexer.contract.query import TableQuery
+    from indexer.tools.common import ToolFailure
+    from indexer.tools.query import parse_query
+
+    ref = {"document_id": "d", "generation": 1, "element_id": "e", "element_type": "table"}
+    for aliases in (["t", "t"], ["t", "t__all"], ["a", "a__cells"]):
+        data = {"tables": [{"alias": alias, "target": ref} for alias in aliases], "sql": "select 1",
+                "interpretation": "x"}
+        with pytest.raises(ToolFailure) as refused:
+            parse_query(data)
+        assert refused.value.error.code == "TOOL_INPUT_INVALID"
+    assert TableQuery.model_validate({"tables": [{"alias": "t1", "target": ref}, {"alias": "t2", "target": ref}],
+                                      "sql": "select 1", "interpretation": "x"})

@@ -22,7 +22,7 @@ from indexer.tables.grid import GridCell, TableGrid
 from indexer.tables.structure import Column, TableStructure, Unit, parsed
 from indexer.tables.values import EMPTY, Parsed
 
-LAYERS_RULES_VERSION = "tables-layers-1"
+LAYERS_RULES_VERSION = "tables-layers-2"
 _NOT_WORD = re.compile(r"[\W_]+")
 MAX_PLACES = 18
 MAX_INTEGER_DIGITS = 20
@@ -234,6 +234,25 @@ CELL_COLUMNS = (
 )
 
 
+# the columns the long layout adds after the row headers and header levels (their names in the query view)
+LONG_COLUMN_NAMES = ("값", "단위", "단위 배율", "단위 상태", "열 구분")
+SYSTEM_NAMES = frozenset({"_row", "_hidden", "_kind"})  # system columns of the query views
+
+
+def distinct_names(names: Sequence[str], reserved: Iterable[str] = ()) -> list[str]:
+    """`names` made distinct (case folded) from each other, from the system names and from `reserved`: a later or
+    colliding name gets ` #2`, ` #3`, …"""
+    seen = {name.casefold() for name in (*SYSTEM_NAMES, *reserved)}
+    result = []
+    for name in names:
+        candidate, index = name, 2
+        while candidate.casefold() in seen:
+            candidate, index = f"{name} #{index}", index + 1
+        seen.add(candidate.casefold())
+        result.append(candidate)
+    return result
+
+
 def search_key(text: str) -> str:
     """The cells layer's `norm`: NFKC, case folded, letters and digits only. Any exact-match normalization removes
     at most this much, so `contains(norm, search_key(value))` finds every cell an exact match can match."""
@@ -333,9 +352,11 @@ def _long(grid, structure, anchors) -> tuple[tuple[ColumnSpec, ...], tuple[tuple
     heads = [column for column in used if column.row_header]
     measures = [column for column in used if not column.row_header]
     levels = max((len(column.path) for column in measures), default=0) or 1
-    head_drafts = [ColumnSpec(f"c{index}", column.name, "VARCHAR", "row_header", path=column.path,
-                              src_cols=(column.col,)) for index, column in enumerate(heads)]
     level_names = ["열 머리"] if levels == 1 else [f"열 머리 {level + 1}" for level in range(levels)]
+    # a row header may be named like a column the long layout adds (`구분 | 단위 | 2022 | …`): it gives way
+    head_names = distinct_names([column.name for column in heads], reserved=(*level_names, *LONG_COLUMN_NAMES))
+    head_drafts = [ColumnSpec(f"c{index}", head_names[index], "VARCHAR", "row_header", path=column.path,
+                              src_cols=(column.col,)) for index, column in enumerate(heads)]
     offset = len(heads)
     level_specs = [ColumnSpec(f"c{offset + level}", level_names[level], "VARCHAR", "header_level")
                    for level in range(levels)]
@@ -355,7 +376,8 @@ def _long(grid, structure, anchors) -> tuple[tuple[ColumnSpec, ...], tuple[tuple
     head_specs = head_profiler.finish(head_drafts, [None] * len(heads))
     stats = value_profiler.stats[0]
     numbers = stats.kinds["number"] + stats.kinds["percent"]
-    value_spec = value_profiler.finish([ColumnSpec(f"c{offset}", "값", "VARCHAR", "value")], [None])[0]
+    value_spec = value_profiler.finish([ColumnSpec(f"c{offset}", LONG_COLUMN_NAMES[0], "VARCHAR", "value")],
+                                       [None])[0]
     if value_spec.sql_type.startswith("DECIMAL"):
         # every number of the long value column shares one type (percents are ratios); units are per row
         places = max(stats.places["number"], stats.places["percent"])
@@ -363,10 +385,11 @@ def _long(grid, structure, anchors) -> tuple[tuple[ColumnSpec, ...], tuple[tuple
                              value_type="integer" if places == 0 else "decimal", unit=None, unit_scale=None,
                              unit_state="not_applicable", unit_scope=None, mixed_units=False,
                              unparsed_count=sum(stats.kinds.values()) - numbers)
-    extra = [ColumnSpec(f"c{offset + 1}", "단위", "VARCHAR", "unit"),
-             ColumnSpec(f"c{offset + 2}", "단위 배율", "DECIMAL(38,0)", "unit_scale"),
-             ColumnSpec(f"c{offset + 3}", "단위 상태", "VARCHAR", "unit_state"),
-             ColumnSpec(f"c{offset + 4}", "열 구분", "VARCHAR", "col_kind")]
+    unit_name, scale_name, state_name, kind_name = LONG_COLUMN_NAMES[1:]
+    extra = [ColumnSpec(f"c{offset + 1}", unit_name, "VARCHAR", "unit"),
+             ColumnSpec(f"c{offset + 2}", scale_name, "DECIMAL(38,0)", "unit_scale"),
+             ColumnSpec(f"c{offset + 3}", state_name, "VARCHAR", "unit_state"),
+             ColumnSpec(f"c{offset + 4}", kind_name, "VARCHAR", "col_kind")]
     head_values = {r: [convert(spec, *_value_at(anchors, structure, r, column.col)[:2])
                        for spec, column in zip(head_specs, heads, strict=True)] for r in rows}
     records = []

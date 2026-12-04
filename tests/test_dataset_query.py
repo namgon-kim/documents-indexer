@@ -78,7 +78,7 @@ def test_empty_results_of_having_are_unverified(run):
 
 def test_cells_view_numbers_are_in_the_base_unit(run):
     result = run("select sum(num) from t1__cells where unit = '원'")
-    assert raw(result) == [["3500000.000000000000"]]
+    assert raw(result) == [["3500000"]]
 
 
 def test_tables_read_in_a_subquery_are_evidence_as_whole_tables(run):
@@ -86,3 +86,45 @@ def test_tables_read_in_a_subquery_are_evidence_as_whole_tables(run):
     assert result.lineage.level == "row"
     whole = [ref for ref in result.source_ranges if ref.range is None]
     assert [ref.element_id for ref in whole] == ["e2"]
+
+
+def test_unaliased_result_columns_get_readable_names(run):
+    result = run('select sum("입학생(명)"), count(*), count(distinct "학과"), "입학년도" + 1 from t1 '
+                 'group by "입학년도" order by 1')
+    assert [column.name for column in result.columns] == ["입학생(명) 합계", "건수", "학과 고유 건수", "입학년도 + 1"]
+    assert not any('"' in column.name or "count_star" in column.name for column in result.columns)
+    result = run('select "학과", "입학년도" from t1 order by _row')
+    assert [column.name for column in result.columns] == ["학과", "입학년도"]
+
+
+def test_decimal_results_drop_the_zeros_of_their_sql_scale(run):
+    result = run("select sum(num) from t1__cells where unit = '원'")
+    assert raw(result) == [["3500000"]] and result.rows[0][0].value_type == "integer"
+
+
+def test_like_conditions_are_rechecked_with_their_own_case_rule(run):
+    result = run("select count(*) from t1 where \"학과\" like '%seoul%'")
+    assert raw(result) == [["0"]] and "filter_value_not_found" in result.warnings
+    assert result.unmatched_values == [{"column": "학과", "value": "%seoul%", "similar_values": ["Seoul"]}]
+    result = run("select count(*) from t1 where contains(\"학과\", 'seoul')")
+    assert result.unmatched_values[0]["value"] == "seoul" and "filter_value_not_found" in result.warnings
+    result = run("select count(*) from t1 where \"학과\" ilike '%seoul%' and \"입학년도\" = 2019")
+    assert raw(result) == [["0"]] and "filter_value_not_found" not in result.warnings
+
+
+def test_a_cross_tab_row_header_named_unit_keeps_the_unit_column(tmp_path):
+    objects = FileSystemObjectStore(tmp_path)
+    builder = DatasetBuilder(objects, MemoryTableDatasetStore(MemoryDatabase(), Models()))
+    html = ('<table><tr><th>구분</th><th>단위</th><th>2022</th><th>2023</th></tr>'
+            '<tr><td>매출</td><td>억원</td><td>10</td><td>20</td></tr></table>')
+    built = builder.build("d", 1, "e9", LOCATION, grid_from_html(html, origin="source"), 1)
+    ref = ElementRef.model_validate({"document_id": "d", "generation": 1, "element_id": "e9", "element_type": "table"})
+    target = QueryTarget("t", ref, SimpleNamespace(quality_status=QualityStatus.ACCEPTED), built.dataset)
+    pool = QueryPool(1)
+    try:
+        result = QueryService(objects, pool).run([target], 'select "단위 #2", "단위", "값" from t order by _row, 3',
+                                                 "test")
+    finally:
+        pool.close()
+    assert [column.name for column in result.columns] == ["단위 #2", "단위", "값"]
+    assert raw(result)[0][0] == "억원" and raw(result)[0][1] != "억원"

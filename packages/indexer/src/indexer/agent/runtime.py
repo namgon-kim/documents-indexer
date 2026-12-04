@@ -187,7 +187,8 @@ class RunExecution:
         self.stop_reason: StopReason | None = None
         self.answer: Answer | None = None
         self._assist_rejected: list[dict[str, str]] = []  # proposals the last assist call refused (in memory)
-        self._corrections = 0
+        self._corrections = 0  # correction rounds used (`MAX_INPUT_CORRECTIONS`)
+        self._reopened = False  # a check was reopened for correction since the last assist call (one round)
         self.pending = Pending()
         self.settled = False
         self.no_progress = 0
@@ -915,6 +916,7 @@ class RunExecution:
             return "judge"  # 8.7: the code continues with what it can do
         response = assist_module.parse(reply.value, plan, self.ledger, self.valid)
         self._assist_rejected = plan.rejected  # given back to the next assist call to correct
+        self._reopened = False
         if plan.rejected:
             self._corrections += 1
         proposed = reply.value.get("proposed_actions") if isinstance(reply.value, dict) else None
@@ -1263,14 +1265,18 @@ class RunExecution:
                 and requirement.strictness == "strict" and not self._chain_evidence(check_id):
             self._record_empty_check(check_id)
         reason = _correctable(check, result)
-        if reason and self._corrections <= MAX_INPUT_CORRECTIONS:
+        if reason and (self._reopened or self._corrections < MAX_INPUT_CORRECTIONS):
             # The model can correct this plan (a contract error, or an empty result whose text condition names no
             # value of its column): the check opens again and the next assist round gets the reason. The result
             # stays in the ledger as unconfirmed evidence (its warning or error keeps it out of the answer).
             self.ledger.update_check(check_id, state=CheckState.PENDING, parameters=self.ledger.checks[
                 check_id].parameters.model_copy(update={"tool_input": None}))
-            self._assist_rejected = [{"check_id": check_id, "tool": result.tool.value, "reason": reason}]
-            self._corrections += 1
+            # every check reopened before the next assist call is corrected in that one round
+            self._assist_rejected = [*self._assist_rejected,
+                                     {"check_id": check_id, "tool": result.tool.value, "reason": reason}]
+            if not self._reopened:
+                self._corrections += 1
+                self._reopened = True
             LOG.info("run %s: %s reopened for correction: %s", self.run.run_id, check_id, reason[:300])
 
     def _confirmed_result(self, check_id: CheckId, state: CheckState, outcome: ToolOutcome, tool_input: dict) -> bool:

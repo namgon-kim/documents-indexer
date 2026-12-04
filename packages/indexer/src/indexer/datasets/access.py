@@ -130,3 +130,10 @@ def shared_access(stores) -> DatasetAccess | None:
         found = DatasetAccess(stores.table_datasets, stores.objects)
         stores._dataset_access = found
     return found
+
+
+def close_shared(stores) -> None:
+    """Stop the query processes of a store set's dataset access, if it started any (process shutdown)."""
+    found = getattr(stores, "_dataset_access", None)
+    if found is not None:
+        found.close()

@@ -211,3 +211,13 @@ def test_totals_above_their_rows_are_verified():
     assert groups.row_kinds[1:] == ("total", "total", "data", "data", "total", "data")
     wrong = analyze(grid_from_rows([["구분", "인원"], ["합계", "9"], ["가", "1"], ["나", "2"]]))
     assert wrong.row_kinds[1] == "uncertain_total"
+
+
+def test_a_row_header_named_like_a_long_layout_column_gives_way():
+    grid = grid_from_html('<table><tr><th>구분</th><th>단위</th><th>2022</th><th>2023</th></tr>'
+                          '<tr><td>매출</td><td>억원</td><td>10</td><td>20</td></tr>'
+                          '<tr><td>인원</td><td>명</td><td>5</td><td>6</td></tr></table>', origin="source")
+    layers = build_layers(grid, analyze(grid))
+    names = [column.name for column in layers.content_columns]
+    assert layers.layout == "long" and names[:2] == ["구분", "단위 #2"]
+    assert len({name.casefold() for name in names}) == len(names)
