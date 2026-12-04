@@ -29,6 +29,7 @@ cursor bound to the snapshot, the conditions, the result unit and the requester.
 """
 import json
 import logging
+import re
 import unicodedata
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
@@ -112,6 +113,8 @@ from indexer.store.publication.interface import PublicationStore, SnapshotDocume
 from openpyxl.utils import get_column_letter
 
 LOG = logging.getLogger("indexer.search")
+RERANK_CHARS = 2000  # the part of a candidate the reranker reads (its matched lines, `focused_excerpt`)
+MATCHED_KEYS = 3  # representations of one element that locate its match (rows of a table, chunks of a text)
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
 EXCERPT_CHARS = 600
 EXACT_MATCH = "search.exact_match"
@@ -469,6 +472,8 @@ class SearchService:
             wanted)[:retrieval_top_n]
         elements = {handle: self.models.get_element(*handle) for handle in ordered}
         ordered = [handle for handle in ordered if elements[handle] is not None]
+        for handle in ordered:  # what of the element matched: its best representations, in rank order
+            candidates[handle]["matched"] = "\n".join(texts[key] for key in candidates[handle]["keys"][:MATCHED_KEYS])
         retrieved = len(ordered)
         reranked_count, rerank_error = None, None
         if request.rerank and ordered:
@@ -497,8 +502,9 @@ class SearchService:
                 element_ref=entry["ref"], representation_id=item.representation_id, representation_kind=item.kind,
                 rank=rank, score=entry["score"],
                 matched_channels=sorted({SearchChannel(channel) for channel in entry["channels"]}),
-                excerpt=item.text[:EXCERPT_CHARS], generated=False, source_locations=element.source_locations,
-                provenance=element.provenance, quality_status=element.quality_status))
+                excerpt=(entry.get("matched") or item.text)[:EXCERPT_CHARS * MATCHED_KEYS], generated=False,
+                source_locations=element.source_locations, provenance=element.provenance,
+                quality_status=element.quality_status))
         return SearchResponse(
             mode="ranked", hits=Page(items=hits, continuation=Continuation(has_more=False, next_cursor=None),
                                      total_count=None),
@@ -548,7 +554,9 @@ class SearchService:
         if decision is None:
             return allowed, None, None, set(allowed)  # no reranking model fits the combined policy: skipped (5.5)
         take = min(rerank_top_n, len(allowed))
-        documents = [rerank_text(elements[handle]) for handle in allowed]
+        # the part of each candidate the search matched (a long element's start would hide a match deep inside)
+        documents = [focused_excerpt(rerank_text(elements[handle]), representation=candidates[handle].get("matched"),
+                                     limit=RERANK_CHARS) for handle in allowed]
         try:
             result = self.gateway.run(decision, call,
                                       lambda adapter: adapter.rerank(request.query, documents, take)).value
@@ -955,3 +963,96 @@ def assessment_item(element: Element):
         return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE,
                                                                                     cells=cells))
     return make_item(source_range, EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text=element.text))
+
+
+_EXCERPT_SPACE = re.compile(r"\s+")
+
+
+def _fold(text: str) -> str:
+    return _EXCERPT_SPACE.sub(" ", unicodedata.normalize("NFKC", text or "")).strip().casefold()
+
+
+def focused_excerpt(text: str, *, representation: str | None = None, values: Sequence[str] = (),
+                    limit: int = EXCERPT_CHARS) -> str:
+    """The excerpt of a hit (and what the reranker reads): the element's own checked text, cut to where the search
+    matched.
+
+    A text within `limit` is given whole. Otherwise its lines are chosen where the match is: lines with at least
+    half of their cells (` | ` parts of a table row) in the matched representations (a ranked hit's row groups or
+    chunks; a long row's pieces each hold part of it), or lines holding a searched value (an exact match). A table
+    keeps its first line (the header) ahead of them; parts left out are marked `…`. Without a located match the
+    excerpt is the text's beginning. The excerpt is never other text than the element's: what is checked is still
+    all of it."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    matched = _fold(representation or "")
+    wanted = [_fold(value) for value in values if _fold(value)]
+
+    def located(line: str) -> bool:
+        folded = _fold(line)
+        if not folded:
+            return False
+        if wanted and any(value in folded for value in wanted):
+            return True
+        if matched:
+            cells = [_fold(cell) for cell in line.split(" | ")]
+            cells = [cell for cell in cells if cell]
+            # at least half of its cells: a long row's pieces each hold part of it
+            return bool(cells) and 2 * sum(1 for cell in cells if cell in matched) >= len(cells)
+        return False
+
+    chosen = [index for index, line in enumerate(lines) if index and located(line)]
+    if not chosen:
+        anchor = _anchor(text, representation or "")
+        if anchor is not None:  # a chunk is a slice of the text: start a little before where it is
+            start = max(0, anchor - limit // 4)
+            return text[start:start + limit]
+        return _best_window(text, matched, wanted, limit)
+    keep = [0, *chosen] if " | " in lines[0] else chosen
+    parts, used, last = [], 0, None
+    for index in keep:
+        line = lines[index]
+        piece = (line if last is None or index == last + 1 else "…\n" + line)
+        if used + len(piece) + 1 > limit:
+            break
+        parts.append(piece)
+        used += len(piece) + 1
+        last = index
+    return "\n".join(parts) or text[:limit]
+
+
+_WORD = re.compile(r"\w{2,}")
+_PROBE = 40
+
+
+def _anchor(text: str, representation: str) -> int | None:
+    """Where the matched representations' text lies in the element text (its first piece found, in rank order)."""
+    for part in representation.split("\n"):
+        part = part.strip()
+        if len(part) < _PROBE:
+            continue
+        for probe in (part[:_PROBE], part[-_PROBE:], part[len(part) // 2 - _PROBE // 2:len(part) // 2 + _PROBE // 2]):
+            position = text.find(probe)
+            if position >= 0:
+                return position
+    return None
+
+
+def _best_window(text: str, matched: str, wanted: list[str], limit: int) -> str:
+    """A long text without located lines (one long paragraph): the `limit`-sized window holding a searched value,
+    or sharing the most words with the matched representations; the start when neither locates anything."""
+    windows = [text[start:end] for _, start, end in split_text_ranges(text, chars=limit)]
+    if wanted:
+        found = next((window for window in windows if any(value in _fold(window) for value in wanted)), None)
+        if found is not None:
+            return found
+    words = set(_WORD.findall(matched))
+    if not words or len(windows) < 2:
+        return text[:limit]
+    present = [words & set(_WORD.findall(_fold(window))) for window in windows]
+    spread = {word: sum(1 for found in present if word in found) for word in words}
+    # a word found in every window says nothing about where the match is: rarer words weigh more
+    scores = [sum(1 / spread[word] for word in found) for found in present]
+    best = max(range(len(windows)), key=lambda index: (scores[index], -index))
+    return windows[best] if scores[best] else text[:limit]

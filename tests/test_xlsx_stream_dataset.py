@@ -97,6 +97,8 @@ def test_large_data_sheet_is_published_as_a_dataset(loaded):
     total = rows.query("rows", "select sum(c5) from rows").fetchall()[0][0]
     assert total == sum(100 * (index % 5) for index in range(ROWS))  # as written; the view applies 천원
     assert data["row_count"] == ROWS + 2 and f"{ROWS}행" in table.text
+    # a large table keeps no row text: the values of its few-valued text columns make it findable by them
+    assert "학과 값:" in table.text and all(name in table.text for name in DEPARTMENTS)
     summary = world.stores.table_datasets.generation(document_id, 1)
     assert summary.complete and summary.table_count == summary.ready_count >= 2
     # Only the header and a sample were assessed at upload: the sheet stays an unconfirmed range.

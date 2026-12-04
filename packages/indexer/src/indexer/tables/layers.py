@@ -29,6 +29,7 @@ MAX_INTEGER_DIGITS = 20
 CELL_NUM_PLACES = 12
 TYPE_SHARE = Decimal("0.95")
 TOP_VALUES = 20
+ALL_VALUES = 200  # a column with at most this many distinct values keeps them all (its values become searchable)
 _DISTINCT_CAP = 100_000
 
 Role = Literal["system", "row_header", "attribute", "measure", "key", "value", "header_level", "unit",
@@ -86,7 +87,7 @@ class _Stats:
         key = text.strip()
         if len(self.distinct) < _DISTINCT_CAP:
             self.distinct.add(key)
-        if len(self.top) < 10 * TOP_VALUES or key in self.top:
+        if len(self.top) < 10 * TOP_VALUES or key in self.top:  # every value while there are at most 200
             self.top[key] += 1
 
 
@@ -162,7 +163,8 @@ class Profiler:
                                "unit_scope": scope if resolved and not mixed else None}
             else:
                 unit_fields = {"unit": None, "unit_scale": None, "unit_state": "not_applicable", "unit_scope": None}
-            top = tuple(text for text, _ in stats.top.most_common(TOP_VALUES) if text)
+            every = len(stats.distinct) <= ALL_VALUES and sql_type == "VARCHAR"
+            top = tuple(text for text, _ in stats.top.most_common(ALL_VALUES if every else TOP_VALUES) if text)
             specs.append(replace(draft, sql_type=sql_type, value_type=value_type, places=places,
                                  overflow=overflow, mixed_units=mixed, null_count=stats.nulls,
                                  unparsed_count=unparsed, distinct_count=len(stats.distinct),

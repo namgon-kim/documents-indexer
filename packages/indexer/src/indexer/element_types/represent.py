@@ -108,12 +108,24 @@ def section_represent(element: Element, context: RepresentContext) -> list[Repre
     return block_chunks(element, element.text, RepresentContext(context.section_path, element.element_id))
 
 
+ROW_KEY_CHARS = 120  # the leading cells a piece of a long row repeats, so each piece still names its row
+
+
+def _row_pieces(line: str) -> list[str]:
+    """A row longer than a group split at word boundaries; every piece after the first starts with the row's
+    leading cells (its number, name or key), so a piece found alone still says which row it belongs to."""
+    key = " | ".join(line.split(" | ")[:2])[:ROW_KEY_CHARS]
+    room = max(ROW_GROUP_CHARS - len(key) - 5, ROW_GROUP_CHARS // 2)
+    first, *rest = list(split_text(line, chars=room))
+    return [first, *(f"{key} | … {piece}" for piece in rest)]
+
+
 def _grouped(lines: Iterable[str]) -> list[str]:
     """Consecutive data rows grouped up to `ROW_GROUP_CHARS` (a longer row is split at word boundaries)."""
     groups: list[str] = []
     current: list[str] = []
     for line in lines:
-        pieces = [line] if len(line) <= ROW_GROUP_CHARS else list(split_text(line, chars=ROW_GROUP_CHARS))
+        pieces = [line] if len(line) <= ROW_GROUP_CHARS else _row_pieces(line)
         for piece in pieces:
             candidate = "\n".join([*current, piece])
             if current and len(candidate) > ROW_GROUP_CHARS:

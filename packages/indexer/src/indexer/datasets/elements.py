@@ -9,7 +9,9 @@ from indexer.contract.datasets import TableDataset
 from indexer.contract.model import Element, TableExtension, TableFragment
 from indexer.contract.values import RowRange
 from indexer.datasets.build import BuiltTable
+from indexer.tables.layers import ALL_VALUES
 
+VALUE_CHARS = 1500  # value list of one column in a large table's summary
 _SHAPES = {"records": "행 목록", "cross_tab": "교차표", "key_value": "항목-값", "irregular": "비정형"}
 
 
@@ -23,6 +25,19 @@ def summary_text(dataset: TableDataset, title: str | None) -> str:
         if column.unit:
             detail += f", {column.unit}" + (f" ×{column.scale:f}" if column.scale else "")
         lines.append(f"{column.name} ({detail})")
+    # the values of text columns with few distinct values (departments, categories, states): a large table keeps
+    # no row text, so this is how a question naming such a value finds the table
+    for column in dataset.columns:
+        if column.sql_type != "VARCHAR" or not column.top_values or not 0 < column.distinct_count <= ALL_VALUES:
+            continue
+        values, used = [], 0
+        for value in column.top_values:
+            if used + len(value) > VALUE_CHARS:
+                break
+            values.append(value)
+            used += len(value) + 2
+        more = column.distinct_count - len(values)
+        lines.append(f"{column.name} 값: {', '.join(values)}" + (f" 외 {more}개" if more > 0 else ""))
     return "\n".join(lines)
 
 

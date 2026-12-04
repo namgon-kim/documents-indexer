@@ -190,3 +190,13 @@ def test_markdown_pipe_tables():
     structure = analyze(grid)
     assert structure.header_source == "source" and structure.columns[1].unit.unit == "명"
     assert markdown_table("값 | 설명\n그냥 문장") is None
+
+
+
+def test_pieces_of_a_long_row_repeat_its_leading_cells():
+    from indexer.element_types.represent import ROW_GROUP_CHARS, _grouped
+
+    line = "No.: 35 | Feature: Health-aware Routing | " + " | ".join(f"설명{i}: " + "값 " * 120 for i in range(4))
+    pieces = _grouped([line])
+    assert len(pieces) > 1 and all(piece.startswith("No.: 35 | Feature: Health-aware Routing") for piece in pieces)
+    assert all(len(piece) <= ROW_GROUP_CHARS for piece in pieces)
