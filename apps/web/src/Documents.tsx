@@ -112,11 +112,23 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
   const mounted = useRef(true);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
 
+  // One "더 보기" at a time: a second press while the page is read would ask for the same cursor again.
+  const paging = useRef(false);
+  const [more, setMore] = useState(false);
   async function load(next?: string) {
+    if (next) {
+      if (paging.current) return;
+      paging.current = true; setMore(true);
+    }
     try {
       const page = await get<Page<SourceUnit>>(`/v1/documents/${id}/source-units` + (next ? `?cursor=${encodeURIComponent(next)}` : ""), session);
       if (!mounted.current) return;
-      setUnits(current => next ? [...(current ?? []), ...page.items] : page.items);
+      // A unit already shown is not added twice, so the counts below stay right.
+      setUnits(current => {
+        if (!next) return page.items;
+        const shown = new Set((current ?? []).map(unit => unit.source_unit_id));
+        return [...(current ?? []), ...page.items.filter(unit => !shown.has(unit.source_unit_id))];
+      });
       setCursor(page.continuation.has_more ? page.continuation.next_cursor : null);
       setTotal(page.total_count);
     } catch (reason) {
@@ -124,6 +136,8 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
       // Never keep what was shown once the server refuses it; a transient error on "더 보기" keeps the read pages.
       if (notAccessible(reason) || !next) { setUnits(undefined); setCursor(null); setFailure(notAccessible(reason) ? NOT_ACCESSIBLE : "원본 구조를 불러오지 못했습니다."); }
       if (!notAccessible(reason)) onError(reason);
+    } finally {
+      if (next) { paging.current = false; if (mounted.current) setMore(false); }
     }
   }
   useEffect(() => { void load(); }, [id, session]);
@@ -143,7 +157,8 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
         <CoverageMeter label="검증" values={coverages.map(item => item.validated)}/>
       </> : <p className="unit-note units-none">단위별 추출·검증 기록이 아직 없습니다. 기록이 생기면 내용 종류별 진행이 여기에 나옵니다.</p>}
       {/* Counted from the pages read so far only; the server gives no total of the coverage. */}
-      {total !== null && total > units.length && <p className="unit-note units-scope">추출·검증은 불러온 {units.length}개 단위만 센 값입니다.
+      {/* Partial whenever more units exist: by the total, or by a next page when the server gives no total. */}
+      {((total !== null && total > units.length) || cursor) && <p className="unit-note units-scope">추출·검증은 불러온 {units.length}개 단위만 센 값입니다.
         {cursor ? " 아래 더 보기로 나머지를 불러오면 함께 셉니다." : ""}</p>}
     </div>
     <ol className="unit-list">
@@ -177,7 +192,7 @@ function SourceUnits({ id, session, onError }: { id: string; session: Session; o
         </li>;
       })}
     </ol>
-    {cursor && <button className="secondary" onClick={() => void load(cursor)}>더 보기</button>}
+    {cursor && <button className="secondary" disabled={more} onClick={() => void load(cursor)}>{more ? "불러오는 중…" : "더 보기"}</button>}
   </div>;
 }
 
@@ -323,7 +338,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
       <details className="form-section is-collapsible">
         <summary><span className="form-section-title">처리 모델</span><span className="form-section-value">{summary.models}</span></summary>
         <p className="form-section-hint">고르지 않은 기능은 설정의 기본 모델로 처리하고, 쓸 수 없으면 설정한 대체 모델로 넘어갑니다.
-          모델을 직접 고르면 그 모델만 쓰고 다른 모델로 바꾸지 않습니다.</p>
+          임베딩은 검색 공간이 달라지지 않도록 대체 모델로 넘어가지 않습니다. 모델을 직접 고르면 그 모델만 쓰고 다른 모델로 바꾸지 않습니다.</p>
         {groups.map(group => <div key={group.label} className="model-group">
           <h4>{group.label}<small>{group.hint}</small></h4>
           <div className="model-group-fields">
