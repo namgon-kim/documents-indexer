@@ -89,12 +89,20 @@ def cells_item(element: Element, location, cells: Cells) -> AssessmentItem:
     return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=values))
 
 
+def keeps_every_cell(element: Element) -> bool:
+    """A small dataset table keeps all its cells, so its own content (`assessment_item`) holds every value."""
+    data = element.extension.data if element.extension and element.element_type == ElementType.TABLE else {}
+    return any(not cell.get("is_header") for cell in data.get("cells") or ())
+
+
 def element_check_items(element: Element, datasets: DatasetAccess | None = None) -> list[AssessmentItem]:
     """The check items of a whole element as provided by a ranked hit or a read view: its `assessment_item` and,
-    for a dataset table, its header cells (a dataset table is never checked by its generated summary alone)."""
+    for a large dataset table, its header cells (its content is a generated summary, never checked alone). A
+    small table's content already holds its header, so no second item is made (one check, not two)."""
     items = [assessment_item(element)]
     headers = header_cells(element)
-    if headers and element.extension and element.extension.data.get("representation") == "dataset":
+    if headers and element.extension and element.extension.data.get("representation") == "dataset" \
+            and not keeps_every_cell(element):
         items.append(cells_item(element, element.source_locations[0], headers))
     return items
 
@@ -203,16 +211,18 @@ def _headers_text(element: Element) -> str:
 
 
 def provided_items(targets: Sequence[QueryTarget], result: TableQueryResult) -> list[AssessmentItem]:
-    """The header cells of each table (the column names the result and its evidence show) and the result view
-    (module doc); never the table's rows or its row text. Built from the result alone, so a stored result gives
+    """Each table as its search hit was checked (a small table's content, a large table's header cells: the
+    column names the result shows) and the result view (module doc); never a large table's rows. Built from the result alone, so a stored result gives
     the same items (`query_check_items`)."""
     shown = json.dumps(view(result), ensure_ascii=False, sort_keys=True, default=str)
     read = {use.alias for use in result.tables} or {target.alias for target in targets}
     items = []
     for target in targets:
         location = target.dataset.source_location
-        headers = header_cells(target.element)
-        if headers:
+        if keeps_every_cell(target.element):
+            # the table as its search hit was checked: the same item, so the check is not made again
+            items.append(assessment_item(target.element))
+        elif headers := header_cells(target.element):
             items.append(cells_item(target.element, location, headers))
         if target.alias not in read:
             continue

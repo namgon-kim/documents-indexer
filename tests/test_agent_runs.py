@@ -513,3 +513,33 @@ def test_requested_scope_without_access_runs_on_the_remaining_documents(world):
     assert answer["answer_status"] == "answered" and theirs not in json.dumps(answer)  # case 8
     ranges = ledger(world, run.run_id)["requirements"][0]["relevant_source"]["ranges"]
     assert ranges == [{"document_id": mine}]
+
+
+def test_the_answer_keeps_its_time_when_exploration_runs_long(world):
+    """Exploration stops before the wall-time limit (`answer_reserve_seconds`), so the goals it settled are still
+    answered when another goal is left unresolved: a partial answer, never none at all."""
+    from datetime import timedelta
+
+    publish(world, BUDGET)
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    deps = world.agent.deps
+    real_clock, offset = deps.clock, {"value": timedelta(0)}
+    deps.clock = lambda: real_clock() + offset["value"]
+    execute = deps.executor.execute
+
+    def slow_query(call, scope, token):  # the query takes 150 of the run's 180 seconds
+        if call.tool == "query":
+            offset["value"] += timedelta(seconds=150)
+        return execute(call, scope, token)
+
+    deps.executor.execute = slow_query
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", ref="g1", terms="교육혁신 사업 예산"),
+                                    goal("금액 합계", "aggregation", ref="g2", terms="예산 금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "교육혁신" in requirement and "1,200" in text \
+        else "irrelevant"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
+    run = ask(world, "교육혁신 사업 예산과 예산 금액 합계는?")
+    answer = stored_answer(world, run.run_id)
+    assert answer["stop_reason"] == "limit_exhausted"
+    assert answer["answer_status"] == "partial" and any("1,200" in claim["text"] for claim in answer["claims"])

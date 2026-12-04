@@ -112,7 +112,9 @@ def test_element_view_of_a_dataset_table_checks_its_header_cells(api, world, mon
     seen = _capture(world, monkeypatch)
     view = api.get(f"/v1/documents/{document_id}/elements/{table.element_id}")
     assert view.status_code == 200, view.text
-    assert any(item.evidence_kind == EvidenceKind.TABLE_VALUE for item in seen)  # not the summary alone
+    # a small dataset table keeps every cell: its content (header included) is what is checked
+    assert any(item.evidence_kind in (EvidenceKind.TABLE_VALUE, EvidenceKind.BODY_TEXT) and "부서" in
+               str(item.content) for item in seen)  # not the summary alone
 
 
 def test_element_view_refuses_a_range_it_cannot_apply(api, world):

@@ -280,8 +280,15 @@ class RunExecution:
     def _elapsed_ms(self) -> int:
         return int((self.deps.clock() - self.run.started_at).total_seconds() * 1000)
 
+    def _exploration_ms(self) -> int:
+        """The wall time exploration may use: the limit less the answer reserve (`answer_reserve_seconds`)."""
+        limit = self.run.limits.max_wall_time_ms
+        reserve = min(int(self.deps.settings.answer_reserve_seconds * 1000), limit // 3)
+        return limit - reserve
+
     def _over_time(self) -> bool:
-        return self._elapsed_ms() > self.run.limits.max_wall_time_ms
+        """Exploration is over: the rest of the wall time is the answer's."""
+        return self._elapsed_ms() > self._exploration_ms()
 
     def _source_facts(self) -> SourceFacts:
         if self.sources is None:
@@ -334,7 +341,8 @@ class RunExecution:
         (none for a failed call). None: nothing was called (the limit or the time is used up)."""
         tokens = self.budget.remaining("max_model_tokens")
         output = tokens - self._input_tokens(system, payload)
-        seconds = (self.run.limits.max_wall_time_ms - self._elapsed_ms()) / 1000
+        end = self.run.limits.max_wall_time_ms if task == TaskType.ANSWER_GENERATION else self._exploration_ms()
+        seconds = (end - self._elapsed_ms()) / 1000
         if output <= 0 or seconds <= 0 or not self.budget.reserve(max_model_calls=1, max_model_tokens=tokens):
             self.limit_hit = True
             return None
@@ -1066,7 +1074,7 @@ class RunExecution:
             call = ToolCall(tool_call_id=call_id, run_id=self.run.run_id, tool=ToolName(selected.tool),
                             snapshot_id=self.run.snapshot_id, request_context=self.context, action_id=action_id,
                             input=selected.input,
-                            deadline_ms=max(0, self.run.limits.max_wall_time_ms - self._elapsed_ms()))
+                            deadline_ms=max(0, self._exploration_ms() - self._elapsed_ms()))
             executed = self.deps.executor.execute(call, self._scope(), self.token)
             self.budget.settle(max_tool_calls=1, **({"max_actions": 1} if new else {}))
             if self._cancel_requested():

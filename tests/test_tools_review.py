@@ -118,11 +118,11 @@ def test_query_checks_what_it_provides_and_records_the_cells_it_read(world):
     output = result.output
     assert [ref.to_contract() for ref in result.performed.completed_ranges] == output["checked_ranges"]
     [item] = executed.items
-    cells = [value for assess in item.assess for _, value in (assess.content or {}).get("cells") or ()]
-    assert set(cells) == {"부서", "품목", "금액(원)", "수량", "일자"}  # the table's header cells, no row values
-    texts = " ".join((assess.content or {}).get("text") or "" for assess in item.assess)
-    assert "150" in texts  # the result view the answer receives is checked
-    assert "개발" not in texts and "소모품" not in texts  # rows behind the aggregate are not read or provided
+    # a small table is checked as its search hit was (its own content, header included: the same check, cached)
+    # and the result view the answer receives
+    from indexer.search.service import assessment_item
+    assert item.assess[0] == assessment_item(_dataset_table(world, document_id)) and len(item.assess) == 2
+    assert "부서" in _assessed(item) and "150" in (item.assess[1].content or {}).get("text", "")
     inputs = [ref.element_ref.to_contract() for ref in item.evidence.inputs]
     assert inputs == output["source_ranges"]  # the evidence names the rows the result depends on
     assert output["lineage"]["level"] == "group" and output["source_ranges"][0]["range"]["kind"] == "row_range"
@@ -495,8 +495,8 @@ def test_a_ranked_hit_on_a_dataset_table_checks_its_header_cells(world):
     executed = runner.call("search", {"mode": "ranked", "query": "부서 품목 금액 수량 일자", "limit": 10})
     [item] = [item for item in executed.items if item.evidence.document_ids == [document_id]
               and item.evidence.element_ref.element_type == "table"]
-    assert {"부서", "품목", "금액(원)"} <= _header_cells(item)  # the column summary derives from them
-    assert "소모품" not in _header_cells(item)  # rows are not what a ranked hit provides
+    # a small table keeps every cell: its own content (header included) is its one check item
+    assert len(item.assess) == 1 and all(name in _assessed(item) for name in ("부서", "품목", "금액(원)"))  # rows are not what a ranked hit provides
 
 
 def test_a_read_view_of_a_dataset_table_checks_the_cells_it_returns(world):
@@ -505,7 +505,7 @@ def test_a_read_view_of_a_dataset_table_checks_the_cells_it_returns(world):
     runner = Runner(world)
     data = {"mode": "view", "element_ref": element_ref(table).to_contract()}
     executed = runner.call("read", data)
-    assert {"부서", "품목", "금액(원)"} <= _header_cells(executed.items[0])
+    assert all(name in _assessed(executed.items[0]) for name in ("부서", "품목", "금액(원)"))
     stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
     again = world.agent.deps.executor.rehydrate("read", data, stored, runner.scope())
     assert [item.assess for item in again.items] == [item.assess for item in executed.items]

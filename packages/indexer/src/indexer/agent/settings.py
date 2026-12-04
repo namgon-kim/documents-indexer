@@ -27,4 +27,7 @@ class AgentSettings:
     exact_limit: int = 20  # exact-match hits per page
     model_timeout_seconds: float = 60.0
     max_answer_attempts: int = 2  # answer assembly rounds (a required claim removed reopens the search once)
+    # wall time kept for answer generation: exploration stops this much before the run's wall-time limit, so what
+    # was settled is still answered (at most a third of the limit)
+    answer_reserve_seconds: float = 60.0
     history_turns: int = 6  # previous turns given to goal analysis (each ≤ 4000 chars, 7.8)

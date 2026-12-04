@@ -30,10 +30,12 @@ the stored result stays as saved, and what is returned is the result usable now 
 and when items fall out, the same settlement as step 10 without a rerun (`partial`, the content and the ranges of
 documents no longer accessible left out without a trace, request-only restrictions as unprocessed ranges).
 """
+import contextvars
 import logging
 import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -82,11 +84,13 @@ from indexer.tools.common import (
     fail,
     nothing_performed,
 )
+from indexer.tools.query import keeps_every_cell
 from indexer.tools.relations import relation_items, run_get_relations, run_lookup_entity
 from indexer.tools.search import exact_inputs, run_search, search_items
 
 LOG = logging.getLogger(__name__)
 MAX_CARDS = 4  # tables one assist request describes for SQL (`table_cards`)
+ASSESS_PARALLEL = 4  # documents whose pre-provision checks run at the same time (`_assessed`)
 
 METHOD = {ToolName.SEARCH: CheckType.RANKED_SEARCH, ToolName.READ: CheckType.CONTENT_READ,
           ToolName.QUERY: CheckType.STRUCTURED_QUERY, ToolName.LOOKUP_ENTITY: CheckType.TARGET_IDENTIFICATION,
@@ -419,7 +423,9 @@ class ToolExecutor:
                 card["matching_values"] = matching
             values = [str(value) for column in columns for value in column["examples"]] + \
                 [str(value) for found in matching.values() for value in found]
-            if values and not self._values_provisionable(scope, element, dataset, values):
+            # a small table's values are its content, checked when it was provided as a hit
+            if values and not keeps_every_cell(element) and not self._values_provisionable(scope, element, dataset,
+                                                                                            values):
                 card["columns"] = [{key: value for key, value in column.items() if key != "examples"}
                                    for column in columns]
                 card.pop("matching_values", None)
@@ -470,14 +476,25 @@ class ToolExecutor:
                 by_document.setdefault(assess.document_id, []).append((index, assess, generation))
         worst: dict[int, str] = {}
         order = {"provisionable": 0, "incomplete": 1, "withheld": 2}
-        for document_id, found in by_document.items():
-            scope.check_deadline()
+        scope.check_deadline()
+        context = contextvars.copy_context()
+
+        def assess(pair: tuple[str, list]) -> tuple[list, Any]:
+            document_id, found = pair
             generation = next((entry[2] for entry in found if entry[2] is not None), None)
-            check = self.security.ensure_assessed(document_id, [entry[1] for entry in found], "query",
-                                                  scope.request_context, generation=generation, run_id=scope.run_id)
+            return found, self.security.ensure_assessed(document_id, [entry[1] for entry in found], "query",
+                                                        scope.request_context, generation=generation,
+                                                        run_id=scope.run_id)
+
+        # documents are checked independently (one model call each when not checked before): at the same time,
+        # each in a copy of this call's context (its deadline)
+        with ThreadPoolExecutor(max_workers=min(ASSESS_PARALLEL, len(by_document) or 1)) as pool:
+            results = list(pool.map(lambda pair: context.copy().run(assess, pair), by_document.items()))
+        for found, check in results:
             for (index, _, _), status in zip(found, check.statuses, strict=True):
                 if order[status] > order[worst.get(index, "provisionable")]:
                     worst[index] = status
+        scope.check_deadline()
         return worst
 
     @staticmethod

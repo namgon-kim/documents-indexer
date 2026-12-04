@@ -70,7 +70,7 @@ def covers(element_range: ElementRange | None, row: int, col: int) -> bool:
     if element_range.kind == "row_range":
         return element_range.row_range.start_row <= row <= element_range.row_range.end_row
     return False
-from indexer.tools.query import cells_item, element_check_items, header_cells
+from indexer.tools.query import cells_item, element_check_items, header_cells, keeps_every_cell
 
 READ_SCAN = "tool.read.scan"
 SCAN_PAGE = 50
@@ -358,6 +358,10 @@ def _exact(datasets: DatasetAccess, scope: RunScope, target: _Target, condition:
     otherwise the (spanned) text."""
     element, within = target.element, target.within
     dataset = _dataset(datasets, element)
+    if dataset is not None and keeps_every_cell(element):  # a small table: its cells, checked with the element
+        found = [item for item in occurrences_in(element, [condition])
+                 if covers(within, item.element_range.cell_range.start_row, item.element_range.cell_range.start_col)]
+        return (rerank_text(element)[:EXCERPT_CHARS] if found else None), [assessment_item(element)]
     if dataset is not None:
         try:
             candidates = datasets.candidates(element_ref(element), element, dataset, list(condition.values))

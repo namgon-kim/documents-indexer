@@ -41,7 +41,7 @@ from indexer.tools.common import (
     fail,
     performed,
 )
-from indexer.tools.query import cells_item, element_check_items, header_cells
+from indexer.tools.query import cells_item, element_check_items, header_cells, keeps_every_cell
 
 
 def _ranges(items) -> list[CheckedRange]:
@@ -134,7 +134,7 @@ def _dataset_item(datasets: DatasetAccess, element: Element, values: list[str]) 
     """The cells an exact match provides in a dataset table: its header cells and the cells holding a searched
     value (what the hit's occurrences point at; design table-datasets §11)."""
     dataset = datasets.dataset(element)
-    if dataset is None:
+    if dataset is None or keeps_every_cell(element):  # a small table's own item holds every cell
         return None
     try:
         found = datasets.candidates(element_ref(element), element, dataset, values)
