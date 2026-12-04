@@ -313,15 +313,7 @@ def _row_flags(grid: TableGrid, structure: TableStructure, anchors, row: int) ->
 
 
 def _column_unit(structure: TableStructure, column: Column) -> Unit | None:
-    """Contract 1.6 for a records column: its header's unit, else the unit every data row states in its row header
-    (one shared unit; rows of different units leave it unconfirmed), else the caption's."""
-    return column.unit or _shared_row_unit(structure) or structure.caption_unit
-
-
-def _shared_row_unit(structure: TableStructure) -> Unit | None:
-    data = [row for row, kind in enumerate(structure.row_kinds) if kind == "data"]
-    units = {structure.row_units.get(row) for row in data}
-    return next(iter(units)) if data and len(units) == 1 else None
+    return column.unit or structure.caption_unit
 
 
 def _wide(grid, structure, anchors, *, key_value: bool) -> tuple[tuple[ColumnSpec, ...], tuple[tuple, ...]]:
