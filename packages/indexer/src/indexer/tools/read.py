@@ -1,10 +1,9 @@
 """`read` (6.4): element view and code scans of a confirmed range over the stored text and structured values.
 
 Nothing reads or parses an original file (structure 1.1): `view` reads the stored element of the snapshot
-generation, `scan` compares stored text (`ExactMatchCondition`, the search service's occurrence rule) and stored
-dataset values (`ValueCondition`, run as a `count` plan by `DatasetStore.execute`, so the 6.5 filter meaning and
-unit rules — `one_basis`, `UNIT_MISMATCH`, `QUERY_AMBIGUOUS` — are the query's own). Semantic conditions are not
-accepted.
+generation, `scan` compares stored text (`ExactMatchCondition`, the search service's occurrence rule; a dataset
+table's cells come from its cells layer) and dataset values (`ValueCondition`, run as SQL on the table's query
+view, so values compare in the column's base unit as a query reads them). Semantic conditions are not accepted.
 
 A scan covers exactly the requested range (6.1 `completed_ranges`: never estimated): an `ElementRef.range` limits
 the scan to its `char_span` (text elements) or its cells and rows (`cell_range`/`row_range`, tables); a
@@ -18,29 +17,30 @@ scanned for the elements inside but stays unprocessed. `PerformedScope`: `target
 last page with nothing unprocessed.
 
 Pre-provision check (4.9, 6.9): a view provides the element (and its neighbours) whole, checked by
-`query.element_check_items` — for a dataset table also its header cells, which are the only cells a view returns
-(the rows stay in the dataset). A scan match provides an excerpt of checked content (the element's
-`assessment_item`; a grid table's cell values) and, for a dataset table, facts of the cells read in the range —
-every header and row cell for an exact match, the filter column cells the `count` plan read
-(`QueryResult.checked_ranges`) for a value condition — so those cells are checked too.
+`query.element_check_items` — for a dataset table also its header cells; a ranged view of a large dataset table
+also the cells it shows. A scan match provides an excerpt of checked content (the element's `assessment_item`; a
+grid table's cell values) and, for a dataset table, the header cells and the matched cells (design table-datasets
+§11: the cells provided, not every row read).
 """
 from dataclasses import dataclass, field
 
 from indexer.contract.base import canonical_hash
 from indexer.contract.enums import CheckType, ElementType
 from indexer.contract.model import Element
-from indexer.contract.query import ColumnRef, QueryPlan, TableFilter
 from indexer.contract.search import ExactMatchCondition
 from indexer.contract.tools import ReadInput, ReadView, ScanMatch, ToolOutcome, ValueCondition
 from indexer.contract.values import CheckedRange, Continuation, ElementRange, ElementRef, SourceRange
+from indexer.datasets.access import CandidatesCut, DatasetAccess, keeps_all_cells
+from indexer.datasets.errors import DatasetQueryError
+from indexer.datasets.query import QueryTarget
+from indexer.datasets.views import quote
 from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
-from indexer.search.service import assessment_item, dataset_occurrences, occurrences_in, rerank_text
+from indexer.search.service import assessment_item, matched_spans, occurrences_in, rerank_text
 from indexer.security import AssessmentItem
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
-from indexer.store.model.coordinates import table_origin
-from indexer.store.model.interface import DatasetStore, ModelStore
+from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
     EXCERPT_CHARS,
@@ -53,9 +53,24 @@ from indexer.tools.common import (
     element_evidence,
     fail,
     performed,
+    tool_error,
     unsupported,
 )
-from indexer.tools.query import cells_item, covers, dataset_cells, element_check_items
+
+VIEW_ROWS = 200  # rows of a large dataset table a ranged view shows (design table-datasets §12)
+
+
+def covers(element_range: ElementRange | None, row: int, col: int) -> bool:
+    """A table cell lies in a 2.5.2 range (`None`: the whole element); only cell and row ranges name cells."""
+    if element_range is None:
+        return True
+    if element_range.kind == "cell_range":
+        cells = element_range.cell_range
+        return cells.start_row <= row <= cells.end_row and cells.start_col <= col <= cells.end_col
+    if element_range.kind == "row_range":
+        return element_range.row_range.start_row <= row <= element_range.row_range.end_row
+    return False
+from indexer.tools.query import cells_item, element_check_items, header_cells, keeps_every_cell
 
 READ_SCAN = "tool.read.scan"
 SCAN_PAGE = 50
@@ -75,32 +90,58 @@ def _element(models: ModelStore, ref: ElementRef) -> Element:
     return element
 
 
-def _structure(element: Element, datasets: DatasetStore) -> dict | None:
+def _structure(element: Element, datasets: DatasetAccess | None) -> dict | None:
     """Only the structure the model needs (6.2): table cells, dataset columns."""
     if element.element_type != ElementType.TABLE or element.extension is None:
         return None
     data = element.extension.data
-    if data.get("representation") == "dataset" and data.get("dataset_id"):
-        record = datasets.get_dataset(data["dataset_id"])
-        if record is None:
-            return None
-        return {"dataset_columns": [{"ordinal": column.ordinal, "name": column.name, "unit": column.unit,
-                                     "type": column.inferred_type.value} for column in record.dataset.columns],
-                "row_count": record.dataset.row_count}
+    dataset = datasets.dataset(element) if datasets is not None else None
+    if dataset is not None:
+        return {"dataset_columns": [{"name": column.name, "type": column.value_type.value, "unit": column.unit,
+                                     "role": column.role} for column in dataset.columns],
+                "row_count": dataset.row_count, "shape": dataset.shape, "structure": dataset.structure_state}
     cells = data.get("cells") or []
     return {"cells": [{"row": cell.get("row"), "col": cell.get("col"), "text": (cell.get("value") or {}).get("raw")}
                       for cell in cells[:400]], "cells_truncated": len(cells) > 400}
 
 
-def _ranged(element: Element, element_range: ElementRange) -> Element:
+def _dataset_range_cells(element: Element, element_range: ElementRange, datasets: DatasetAccess | None) -> list:
+    """The cells of a range of a large dataset table, read from its cells layer (at most `VIEW_ROWS` rows)."""
+    dataset = datasets.dataset(element) if datasets is not None else None
+    if dataset is None:
+        raise fail("CAPABILITY_UNAVAILABLE", "이 범위는 요소 열람에서 제공할 수 없습니다.")
+    if element_range.kind == "row_range":
+        rows = (element_range.row_range.start_row, element_range.row_range.end_row)
+        columns = None
+    else:
+        rows = (element_range.cell_range.start_row, element_range.cell_range.end_row)
+        columns = (element_range.cell_range.start_col, element_range.cell_range.end_col)
+    rows = (rows[0], min(rows[1], rows[0] + VIEW_ROWS - 1))
+    try:
+        found = datasets.cells(element_ref(element), element, dataset, rows=rows, columns=columns)
+    except DatasetQueryError as error:
+        raise ToolFailure(tool_error(error.code, error.message)) from error
+    headers = {(cell["row"], cell["col"]) for cell in element.extension.data.get("cells") or ()}
+    quality = element.quality_status.value if hasattr(element.quality_status, "value") else element.quality_status
+    return [{"row": row, "col": col, "row_span": 1, "col_span": 1,
+             "value": {"raw": text, "value": text, "value_type": "text"}, "is_header": (row, col) in headers,
+             "provenance": element.provenance.to_contract(), "quality_status": quality}
+            for (row, col), text in sorted(found.items())]
+
+
+def _ranged(element: Element, element_range: ElementRange, datasets: DatasetAccess | None = None) -> Element:
     """The part of `element` that `element_range` names (see `element_view`)."""
     cell_based = _cell_based(element)
     if element_range.kind == "char_span" and not cell_based:
         span = element_range.char_span
         return element.model_copy(update={"text": element.text[span.start:span.end]})
     data = element.extension.data if element.extension is not None else {}
-    if element_range.kind in ("cell_range", "row_range") and cell_based and data.get("representation") != "dataset":
-        cells = [cell for cell in data.get("cells") or () if covers(element_range, cell.get("row"), cell.get("col"))]
+    if element_range.kind in ("cell_range", "row_range") and cell_based:
+        if data.get("representation") == "dataset" and not _keeps_cells(element, datasets):
+            cells = _dataset_range_cells(element, element_range, datasets)
+        else:
+            cells = [cell for cell in data.get("cells") or ()
+                     if covers(element_range, cell.get("row"), cell.get("col"))]
         if not cells:
             raise fail("EVIDENCE_NOT_FOUND", "근거를 찾을 수 없습니다.")
         rows: dict[int, list[str]] = {}
@@ -112,17 +153,24 @@ def _ranged(element: Element, element_range: ElementRange) -> Element:
     raise fail("CAPABILITY_UNAVAILABLE", "이 범위는 요소 열람에서 제공할 수 없습니다.")
 
 
+def _keeps_cells(element: Element, datasets: DatasetAccess | None) -> bool:
+    dataset = datasets.dataset(element) if datasets is not None else None
+    if dataset is None:
+        return any(not cell.get("is_header") for cell in element.extension.data.get("cells") or ())
+    return keeps_all_cells(element, dataset)
+
+
 def element_view(models: ModelStore, element: Element, element_range: ElementRange | None = None,
-                 before: int = 0, after: int = 0) -> ReadView:
+                 before: int = 0, after: int = 0, *, datasets: DatasetAccess | None = None) -> ReadView:
     """The `ReadView` of one stored element (6.4): the range of it when given, the sibling context and the type
     bundle's capabilities. Shared by the `read` tool and the element view endpoint (10.2); access and the
     pre-provision check belong to the caller.
 
     Ranges are applied, never widened to the whole element: a `char_span` of a text element cuts its text; a cell
     or row range of a grid table keeps the cells in it (their text, row by row). A range the view cannot apply
-    (a span of a table, cells of a dataset table — its rows are read with `query` —, diagram nodes, form fields)
-    is `CAPABILITY_UNAVAILABLE`."""
-    shown = _ranged(element, element_range) if element_range is not None else element
+    (a span of a table, diagram nodes, form fields) is `CAPABILITY_UNAVAILABLE`. A range of a large dataset table
+    is read from its cells layer, at most `VIEW_ROWS` rows (design table-datasets §12)."""
+    shown = _ranged(element, element_range, datasets) if element_range is not None else element
     context_elements: list[Element] = []
     if before or after:
         siblings = models.list_elements(element.document_id, element.generation,
@@ -138,34 +186,55 @@ def element_view(models: ModelStore, element: Element, element_range: ElementRan
                     region_image_available=False, continuation=NO_MORE)
 
 
-def read_view(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+def read_view(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
               request: ReadInput) -> ToolRun:
     ref = request.element_ref
     _visible(publication, scope, ref)
     element = _element(models, ref)
     context = request.context
-    view = element_view(models, element, ref.range, context.before if context else 0, context.after if context else 0)
+    view = element_view(models, element, ref.range, context.before if context else 0, context.after if context else 0,
+                        datasets=datasets)
     target = [ref.model_copy(update={"range": None}) if ref.range is None else ref]
     return ToolRun(ToolOutcome.OK, performed(CheckType.CONTENT_READ, conditions=[], target=target,
                                              completed=target, exhaustive=False),
                    view.to_contract(), view_items(datasets, scope, view, element))
 
 
-def view_items(datasets: DatasetStore, scope: RunScope, view: ReadView, element: Element) -> list[Item]:
+def view_items(datasets: DatasetAccess, scope: RunScope, view: ReadView, element: Element) -> list[Item]:
     """`element`: the stored element (the view may show a range of it)."""
     shown = view.element
     content = {"text": shown.text[:EXCERPT_CHARS * 4]}
     structure = _structure(element, datasets)
     if structure:
         content["structure"] = structure
+    assess = element_check_items(element, datasets)
+    assess += shown_cells_items(element, shown)  # a range of a large dataset table: the cells shown
     items = [Item(evidence=element_evidence(element, scope.snapshot_id, shown.text), content=content,
-                  assess=element_check_items(element, datasets), confidence=element.provenance.confidence)]
+                  assess=assess, confidence=element.provenance.confidence)]
     for neighbour in view.context_elements or ():
         items.append(Item(evidence=element_evidence(neighbour, scope.snapshot_id), context_only=True,
                           content={"text": neighbour.text[:EXCERPT_CHARS], "context_of": element.element_id},
                           assess=element_check_items(neighbour, datasets),
                           confidence=neighbour.provenance.confidence))
     return items
+
+
+def shown_cells_items(element: Element, shown: Element) -> list[AssessmentItem]:
+    """The check item of the cells a ranged view of a large dataset table shows, read from its cells layer; none
+    when the view shows only cells the stored element holds (they are checked with the element)."""
+    cells = _dataset_cells_shown(shown)
+    stored = {(cell["row"], cell["col"]) for cell in (element.extension.data.get("cells") or ()
+                                                      if element.extension is not None else ())}
+    if not cells or set(cells) <= stored:
+        return []
+    return [cells_item(element, element.source_locations[0], cells)]
+
+
+def _dataset_cells_shown(shown: Element) -> dict:
+    data = shown.extension.data if shown.extension is not None else {}
+    if data.get("representation") != "dataset":
+        return {}
+    return {(cell["row"], cell["col"]): (cell.get("value") or {}).get("raw") or "" for cell in data.get("cells") or ()}
 
 
 # --- scan ---------------------------------------------------------------------------------------------------
@@ -272,40 +341,39 @@ def _scope_entry(models: ModelStore, publication: PublicationStore, scope: RunSc
         cursor = page.continuation.next_cursor
 
 
-def _rows(datasets: DatasetStore, dataset_id: str) -> list:
-    rows, start = [], 0
-    while True:
-        batch = datasets.list_rows(dataset_id, start, 1000)
-        rows += batch
-        if len(batch) < 1000:
-            return rows
-        start += len(batch)
-
-
-def _dataset(datasets: DatasetStore, element: Element):
-    extension = element.extension.data if element.extension and element.element_type == ElementType.TABLE else {}
-    if extension.get("representation") != "dataset":
+def _dataset(datasets: DatasetAccess, element: Element):
+    if not (element.extension and element.element_type == ElementType.TABLE
+            and element.extension.data.get("representation") == "dataset"):
         return None
-    record = datasets.get_dataset(extension["dataset_id"])
-    if record is None or record.status != "ready":
+    dataset = datasets.dataset(element)
+    if dataset is None:
         raise unsupported("the dataset is not ready")
-    return record.dataset
+    return dataset
 
 
-def _exact(datasets: DatasetStore, scope: RunScope, target: _Target, condition: ExactMatchCondition
+def _exact(datasets: DatasetAccess, scope: RunScope, target: _Target, condition: ExactMatchCondition
            ) -> tuple[str | None, list[AssessmentItem]]:
     """The condition's occurrences inside the target's range (search rule 5.4) on the element's source content:
-    a dataset table's header cells and rows, a grid table's cells, otherwise the (spanned) text."""
+    a dataset table's cells (candidates from its cells layer, confirmed by the same rule), a grid table's cells,
+    otherwise the (spanned) text."""
     element, within = target.element, target.within
     dataset = _dataset(datasets, element)
-    if dataset is not None:
-        found = [item for item in dataset_occurrences(element, dataset, _rows(datasets, dataset.dataset_id),
-                                                      [condition])
+    if dataset is not None and keeps_every_cell(element):  # a small table: its cells, checked with the element
+        found = [item for item in occurrences_in(element, [condition])
                  if covers(within, item.element_range.cell_range.start_row, item.element_range.cell_range.start_col)]
-        cells = dataset_cells(element, dataset, datasets, [element_ref(element).model_copy(update={"range": within})],
-                              scope.check_deadline)
-        assess = [assessment_item(element), cells_item(element, dataset, cells)]
-        return (element.text[:EXCERPT_CHARS] if found else None), assess
+        return (rerank_text(element)[:EXCERPT_CHARS] if found else None), [assessment_item(element)]
+    if dataset is not None:
+        try:
+            candidates = datasets.candidates(element_ref(element), element, dataset, list(condition.values))
+        except CandidatesCut:
+            raise _NotInRange from None  # the table cannot be scanned exactly: an unprocessed range
+        except DatasetQueryError as error:
+            raise ToolFailure(tool_error(error.code, error.message)) from error
+        matched = {key: text for key, text in (header_cells(element) | candidates).items()
+                   if covers(within, *key) and matched_spans(text, [condition])}
+        assess = [assessment_item(element), cells_item(element, dataset.source_location,
+                                                       header_cells(element) | matched)]
+        return (element.text[:EXCERPT_CHARS] if matched else None), assess
     if _cell_based(element):  # a grid table: its cells
         found = [item for item in occurrences_in(element, [condition])
                  if covers(within, item.element_range.cell_range.start_row, item.element_range.cell_range.start_col)]
@@ -320,49 +388,75 @@ def _exact(datasets: DatasetStore, scope: RunScope, target: _Target, condition: 
     return text[max(0, span.start - 80):span.end + 80], [assessment_item(element)]
 
 
-def _value(datasets: DatasetStore, scope: RunScope, target: _Target, condition: ValueCondition
+_OPERATORS = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
+
+
+def _value_sql(column: str, condition: ValueCondition) -> str:
+    """The SQL condition of a value condition on a column of the table view (numbers in their base unit)."""
+    name = quote(column)
+    if condition.operator == "is_blank":
+        return f"{name} IS NULL"
+    if condition.operator == "not_blank":
+        return f"{name} IS NOT NULL"
+    value = condition.value
+    amount = value.amount() if value is not None else None
+    if amount is not None and condition.operator != "contains":
+        return f"{name} {_OPERATORS[condition.operator]} {amount[0]:f}"
+    text = (value.raw if value is not None and value.raw is not None else str(value.value if value else ""))
+    literal = "'" + text.replace("'", "''") + "'"
+    if condition.operator == "contains":
+        return f"contains(lower(CAST({name} AS VARCHAR)), lower({literal}))"
+    return f"CAST({name} AS VARCHAR) {_OPERATORS[condition.operator]} {literal}"
+
+
+def _value(datasets: DatasetAccess, scope: RunScope, target: _Target, condition: ValueCondition
            ) -> tuple[str | None, list[AssessmentItem]]:
-    """Rows of the element's dataset whose column `field` satisfies the condition: a `count` plan with the
-    condition as its filter, so the dataset query's filter meaning and unit rules apply unchanged (6.5)."""
+    """Rows of the element's dataset whose column `field` satisfies the condition, run on the table's view (the
+    same view and units a query reads)."""
     element, within = target.element, target.within
-    blank = condition.operator in ("is_blank", "not_blank")
-    plan = QueryPlan(target=element_ref(element), operation="count", filters=[TableFilter(
-        column=ColumnRef(column_name=condition.field), operator=condition.operator,
-        value=None if blank else condition.value, blanks="exclude")])
-    try:
-        result = datasets.execute(scope.snapshot_id, plan)
-    except StoreError as error:
-        raise ToolFailure(error.error, unsupported=error.code == "CAPABILITY_UNAVAILABLE") from error
     dataset = _dataset(datasets, element)
     if dataset is None:
         raise unsupported("value conditions apply to dataset tables only")
+    column = next((item for item in dataset.columns if item.name == condition.field), None)
+    if column is None:
+        raise fail("TOOL_INPUT_INVALID", f"the table has no column {condition.field!r}")
+    value = condition.value
+    if value is not None and value.unit_state == "confirmed" and value.unit and column.unit_state == "confirmed" \
+            and column.unit and value.unit != column.unit:
+        raise fail("TOOL_INPUT_INVALID", f"the value's unit {value.unit!r} is not the column's unit "
+                                         f"{column.unit!r}")
+    if value is not None and value.value_type == "percent" and column.value_type != "percent":
+        raise fail("TOOL_INPUT_INVALID", "a percent value cannot be compared with a column of amounts")
     if within is not None and within.kind == "cell_range" and not any(
-            within.cell_range.start_col <= ref.range.cell_range.end_col
-            and ref.range.cell_range.start_col <= within.cell_range.end_col
-            for ref in result.checked_ranges if ref.range is not None and ref.range.kind == "cell_range"):
+            within.cell_range.start_col <= col <= within.cell_range.end_col for col in column.src_cols):
         raise _NotInRange
-    checked = {key: value for key, value in dataset_cells(element, dataset, datasets, list(result.checked_ranges),
-                                                          scope.check_deadline).items()
-               if covers(within, *key)}
-    matched = {key: value for key, value in dataset_cells(element, dataset, datasets, list(result.source_ranges),
-                                                          scope.check_deadline).items()
-               if key in checked}
-    assess = [assessment_item(element), cells_item(element, dataset, checked)]
+    rows = ""
+    if within is not None and within.kind in ("cell_range", "row_range"):
+        span = within.cell_range if within.kind == "cell_range" else within.row_range
+        rows = f" AND _row BETWEEN {int(span.start_row)} AND {int(span.end_row)}"
+    sql = (f"SELECT _row, {quote(column.name)} FROM t WHERE {_value_sql(column.name, condition)}{rows} "
+           f"ORDER BY _row LIMIT 20")
+    try:
+        result = datasets.query([QueryTarget("t", element_ref(element), element, dataset)], sql, "read scan")
+    except DatasetQueryError as error:
+        raise ToolFailure(tool_error(error.code, error.message)) from error
+    col = column.src_cols[0] if column.src_cols else 0
+    matched = {(int(row[0].value), col): row[1].raw or "" for row in result.rows if row[0].value is not None}
+    assess = [assessment_item(element), cells_item(element, dataset.source_location, header_cells(element) | matched)]
     if not matched:
         return None, assess
-    origin = table_origin(element.source_locations[0].a1_range or dataset.source_location.a1_range)
-    lines = [f"row {row + origin[0]}: {condition.field} = {value}" for (row, _), value in sorted(matched.items())]
+    lines = [f"row {row}: {condition.field} = {value}" for (row, _), value in sorted(matched.items())]
     return "\n".join(lines[:20]), assess
 
 
-def _evaluate(datasets: DatasetStore, scope: RunScope, target: _Target,
+def _evaluate(datasets: DatasetAccess, scope: RunScope, target: _Target,
               condition: ExactMatchCondition | ValueCondition) -> tuple[str | None, list[AssessmentItem]]:
     if isinstance(condition, ExactMatchCondition):
         return _exact(datasets, scope, target, condition)
     return _value(datasets, scope, target, condition)
 
 
-def _scan(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+def _scan(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
           request: ReadInput, lost: set[int] | None = None):
     """Every target × condition evaluated once: the matches, the whole checked input (one `Input` per target
     with the check items of everything the scan read there, matched or not) and the entries left unprocessed."""
@@ -388,7 +482,7 @@ def _scan(models: ModelStore, datasets: DatasetStore, publication: PublicationSt
     return matches, inputs, unhonored, partial
 
 
-def read_scan(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+def read_scan(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
               request: ReadInput) -> ToolRun:
     for condition in request.scan_conditions:
         if isinstance(condition, ExactMatchCondition) and condition.expansion_values:
@@ -430,7 +524,7 @@ def _scan_item(scope: RunScope, element: Element, index: int, excerpt: str, asse
                 confidence=element.provenance.confidence)
 
 
-def scan_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, request: ReadInput,
+def scan_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, request: ReadInput,
                matches: list[ScanMatch]) -> list[Item]:
     """The items of saved scan matches (resume): the same checks of the same range, nothing new is matched."""
     items = []
@@ -445,7 +539,7 @@ def scan_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, requ
     return items
 
 
-def scan_inputs(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+def scan_inputs(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
                 request: ReadInput) -> tuple[list[Input], list[CheckedRange]]:
     """The checked input of a saved scan, rebuilt with the first run's rule (`_scan`), and the scope entries that
     can no longer be rebuilt (their elements or documents are gone)."""
@@ -454,7 +548,7 @@ def scan_inputs(models: ModelStore, datasets: DatasetStore, publication: Publica
     return inputs, [item for index, item in enumerate(request.scan_scope) if index in lost]
 
 
-def run_read(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+def run_read(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
              request: ReadInput) -> ToolRun:
     if request.mode == "view":
         return read_view(models, datasets, publication, scope, request)

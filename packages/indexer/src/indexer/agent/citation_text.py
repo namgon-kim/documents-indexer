@@ -6,7 +6,7 @@ old display can be shown as `[근거 확인 불가]` (never a verification succe
 breaks, at sentence ends not followed by a citation, and after a citation followed by a new sentence.
 """
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 CITATION = re.compile(r'\[((?=[\d,\-\s]*\d)[\d,\-\s]+)\]')
 MAX_CITATIONS = 100
@@ -69,11 +69,26 @@ class Unit:
     end: int
     text: str
     separator: str  # the text after the unit up to the next unit (whitespace or line breaks)
+    header: tuple[str, ...] | None = None  # a Markdown table row: the column labels of its table
+    is_header: bool = False  # a Markdown table header row: labels, read with each row below it
 
     @property
     def formatting(self) -> bool:
-        """Formatting only (table rules, list markers, separators): may stay outside claims (9.4)."""
-        return bool(FORMATTING.match(strip_citations(self.text)))
+        """Formatting only (table rules, list markers, separators, table header labels): may stay outside claims
+        (9.4); a header's labels are verified through the rows that use them (`statement`)."""
+        return self.is_header or bool(FORMATTING.match(strip_citations(self.text)))
+
+    @property
+    def statement(self) -> str:
+        """The claim the unit makes: a table row read with its column labels (`label: cell, …`), else its text."""
+        if not self.header:
+            return self.text
+        cells = _cells(strip_citations(self.text))
+        if len(cells) != len(self.header):
+            return self.text
+        marks = "".join(match.group(0) for match in CITATION.finditer(self.text))
+        return ", ".join(f"{label}: {cell}" for label, cell in zip(self.header, cells, strict=True)) + (
+            f" {marks}" if marks else "")
 
 
 def split_units(body: str) -> list[Unit]:
@@ -95,4 +110,30 @@ def split_units(body: str) -> list[Unit]:
         offset = start + (len(raw) - len(raw.lstrip()))
         trailing = raw[len(raw.rstrip()):]
         units.append(Unit(offset, offset + len(stripped), stripped, trailing + separator))
-    return units
+    return _tables(units)
+
+
+def _row(text: str) -> bool:
+    bare = strip_citations(text).strip()
+    return bare.startswith("|") and bare.endswith("|") and len(bare) > 1
+
+
+def _cells(text: str) -> list[str]:
+    return [cell.strip() for cell in text.strip().strip("|").split("|")]
+
+
+def _tables(units: list[Unit]) -> list[Unit]:
+    """Markdown tables: a row followed by a `|---|` rule is the header; the rows after the rule carry its labels."""
+    result = list(units)
+    labels: tuple[str, ...] | None = None
+    for index, unit in enumerate(result):
+        rule = index + 1 < len(result) and _row(result[index + 1].text) and "-" in result[index + 1].text \
+            and bool(FORMATTING.match(result[index + 1].text))
+        if _row(unit.text) and rule:
+            labels = tuple(strip_citations(cell).strip() for cell in _cells(unit.text))
+            result[index] = replace(unit, is_header=True)
+        elif _row(unit.text) and labels is not None and not unit.formatting:
+            result[index] = replace(unit, header=labels)
+        elif not _row(unit.text):
+            labels = None
+    return result

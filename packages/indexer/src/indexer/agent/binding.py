@@ -175,61 +175,41 @@ def label(value: Any) -> str:
 
 
 def result_statements(content: dict[str, Any]) -> list[Statement]:
-    """Statements of a `query`/`calculate` result's content (`Item.content`)."""
-    unit_data = content.get("unit")
-    unit = unit_data.get("unit") if isinstance(unit_data, dict) else unit_data
-    scale = _decimal(str(unit_data["scale"])) if isinstance(unit_data, dict) and unit_data.get("scale") else None
-    shared = set(words(str(content.get("operation") or "")))
-    for rule in content.get("filters") or ():
-        shared |= words(label(rule.get("value")))
-    shared_words = frozenset(shared)
+    """Statements of a `query`/`calculate` result's content (`Item.content`): a calculation's value, a query's row
+    count and each returned row (its text cells and column names as targets, its numbers — amounts in a confirmed
+    unit as the view states them — as quantities). A single returned row also states its numbers without a
+    target: it is the whole answer of the query."""
+    shared_words = frozenset(words(str(content.get("interpretation") or "")))
 
     def typed(data) -> list[Quantity]:
         try:
-            return _typed(TypedValue.model_validate(data), unit, scale) if isinstance(data, dict) else []
+            return _typed(TypedValue.model_validate(data)) if isinstance(data, dict) else []
         except ValueError:
             return []
 
     found: list[Statement] = []
-    conditions = [item for rule in content.get("filters") or () for item in _rule_quantities(rule)]
-    if conditions:
+    conditions = [item for text in content.get("conditions") or () for item, _ in quantities(str(text))]
+    if conditions:  # what the query was asked about: stated in a claim, never bound as a result value
         found.append(Statement(targets=shared_words, words=shared_words, quantities=conditions, needs_target=False,
                                condition=True))
-    whole = [*typed(content.get("value")), *typed(content.get("result"))]
-    for key in ("min", "max"):
-        whole += typed((content.get("range") or {}).get(key))
-    if isinstance(content.get("matched_count"), int):  # the result's own row count, stated with no unit
-        whole.append(Quantity(Decimal(content["matched_count"]), None))
+    whole = typed(content.get("result"))
+    if isinstance(content.get("row_count"), int):  # the result's own row count, stated with no unit
+        whole.append(Quantity(Decimal(content["row_count"]), None))
     if whole:
         found.append(Statement(targets=shared_words, words=shared_words, quantities=whole, needs_target=False))
-    for group in content.get("groups") or ():
-        name = label(group.get("key"))
-        found.append(Statement(targets=shared_words | words(name), words=shared_words | words(name),
-                               quantities=[*typed(group.get("value")), *(item for item, _ in quantities(name)),
-                                           Quantity(Decimal(int(group.get("row_count") or 0)), None)]))
-    for bucket in content.get("buckets") or ():
-        name = label(bucket.get("value"))
-        found.append(Statement(targets=shared_words | words(name), words=shared_words | words(name),
-                               quantities=[*(item for item, _ in quantities(name)),
-                                           Quantity(Decimal(int(bucket.get("count") or 0)), None)]))
-    for row in content.get("rows") or ():
-        cells = {str(key): "" if value is None else str(value) for key, value in row.items() if key != "source_row"}
-        text = " ".join(f"{key} {value}" for key, value in cells.items())
+    names = [str(column.get("name") or "") for column in content.get("columns") or () if isinstance(column, dict)]
+    rows = [row for row in content.get("rows") or () if isinstance(row, list)]
+    for row in rows:
+        cells = [(name, "" if value is None else str(value)) for name, value in zip(names, row, strict=False)
+                 if not name.startswith("_")]
+        text = " ".join(f"{name} {value}" for name, value in cells)
+        numbers = [item for _, value in cells for item, _ in quantities(value)]
         found.append(Statement(targets=shared_words | words(text), words=shared_words | words(text),
-                               quantities=[item for value in cells.values() for item, _ in quantities(value)]))
+                               quantities=numbers))
+        if len(rows) == 1 and numbers:
+            found.append(Statement(targets=shared_words, words=shared_words, quantities=numbers,
+                                   needs_target=False))
     return found
-
-
-def _rule_quantities(rule: dict[str, Any]) -> list[Quantity]:
-    """The quantities a filter value states: its typed amount and the numbers written in its text."""
-    data = rule.get("value")
-    if not isinstance(data, dict):
-        return []
-    try:
-        found = _typed(TypedValue.model_validate(data))
-    except ValueError:
-        found = []
-    return found + [item for item, _ in quantities(label(data))]
 
 
 def evidence_statements(ref: EvidenceRef, content: dict[str, Any] | None) -> list[Statement]:

@@ -2,8 +2,8 @@
 
 The control service already recorded `deleted_at` (hidden from every read), moved the phase to `deleting` and
 cancelled the document's jobs (revoking running leases). This job aborts the publications still in preparation,
-removes the document's search entries (lexical, vectors), representations and memberships and its objects
-(source, local content, raw outputs), and ends in `deleted`. A document under
+removes the document's search entries (lexical, vectors), representations and memberships, its table dataset
+catalog and its objects (source, local content, raw outputs, dataset files), and ends in `deleted`. A document under
 legal hold keeps its objects and stays `deleting` (4.6: cleanup is held, reads stay blocked). Generation rows and
 the active manifest are kept for retention (4.6); reads already exclude the document through `deleted_at`.
 """
@@ -28,6 +28,8 @@ def run(ctx: JobContext) -> None:
     if stores.indexes is not None:  # search entries, then the representations and memberships (4.6)
         stores.indexes.remove_document(ctx.document_id)
         stores.publication.remove_document(ctx.document_id)
+    if stores.table_datasets is not None:  # the dataset catalog goes with its Parquet objects (table-datasets §10.5)
+        stores.table_datasets.delete_document(ctx.document_id)
     keys = stores.objects.list_keys(document_prefix(ctx.document_id))
     for key in keys:
         stores.objects.delete(key)

@@ -5,8 +5,8 @@
   or retried job and the `extract` job reuse it instead of reading the source again.
 - One item per placed block (`security.make_item`: body text, or table values as markup and text), grouped by
   source unit: each unit is one processing unit of the first assessment.
-- Units without readable content (scanned pages, images) and units that draw images (PDF image objects, figure
-  blocks) are not fully assessed: `assessment_coverage` is `partial` with those units as `unconfirmed_ranges`,
+- Units without readable content (scanned pages, images), units that draw images (PDF image objects, figure
+  blocks) and XLSX sheets read as a stream (header and sample rows only, `routes.local`) are not fully assessed: `assessment_coverage` is `partial` with those units as `unconfirmed_ranges`,
   and their content is assessed before provision (4.9). `extract` sets the coverage again from the content it
   extracted, adding units it could not confirm and keeping the earlier ones (`refresh_coverage`). When nothing at all can
   be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
@@ -136,6 +136,10 @@ def assessment_items(document_id: DocumentId, document: Document, units: list[So
     image_pages = set(content.notes.get("image_pages", ()))
     image_units = [unit.source_unit_id for unit in units
                    if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in image_pages]
+    # Streamed XLSX sheets: only the header and a sample of rows were read for the assessment (`routes.local`).
+    sampled = set(content.notes.get("partial_sheets", ()))
+    image_units += [unit.source_unit_id for unit in units
+                    if unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled]
     items, unconfirmed = content_items(document_id, units, output, image_units)
     if not items:  # nothing readable: one empty item, which the assessor reports as a failed assessment
         first = units[0]

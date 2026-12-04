@@ -49,13 +49,18 @@ ALLOWED = {
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
                  "indexer.store.lease"),
     "element_types": ("indexer.contract", "indexer.embedding_input"),
+    # Table datasets (design table-datasets §2): `tables` holds pure functions over the contract; `datasets`
+    # builds, catalogs and queries them.
+    "tables": ("indexer.contract",),
+    "datasets": ("indexer.contract", "indexer.tables", "indexer.store", "indexer.deadline"),
     # Contract 11.2 ingestion.scheduler → workers → element_types, routes → model_gateway, security (upload
     # assessment), store.*; plus access (change requests and duplicate candidates, plan F-05) and the existing
     # local readers reused as logic pieces (inspection, office_inspection, native extraction, parse request).
     "ingestion": ("indexer.contract", "indexer.element_types", "indexer.store", "indexer.security",
                   "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
-                  "indexer.parsing.native_documents", "indexer.parsing.contracts", "indexer.contracts",
-                  "indexer.search", "indexer.xlsx_structure"),
+                  "indexer.parsing.native_documents", "indexer.parsing.xlsx_stream", "indexer.parsing.contracts",
+                  "indexer.contracts",
+                  "indexer.search", "indexer.xlsx_structure", "indexer.datasets", "indexer.tables"),
     # Contract 11.2 search → store.publication, store.model, access; model_gateway (query encoders, reranking,
     # document embeddings), security (pre-provision checks before reranking), element_types (`represent`).
     "search": ("indexer.contract", "indexer.element_types", "indexer.embedding_input", "indexer.store",
@@ -63,12 +68,13 @@ ALLOWED = {
     # Contract 11.2 tools → search, store.model, store.publication, store.documents, access; security (pre-provision
     # checks of returned content, F-10), element_types (capabilities of read views).
     "tools": ("indexer.contract", "indexer.search", "indexer.store", "indexer.access", "indexer.security",
-              "indexer.element_types", "indexer.deadline"),
+              "indexer.element_types", "indexer.deadline", "indexer.datasets"),
     # Contract 11.2 agent → tools, store.runs (and the snapshot-side reads of 7.6 coverage: store.publication,
     # store.model), model_gateway, security (query-time checks), access; search for the read snapshot of a new
     # run (4.4). The `run-worker` entrypoint (`agent.cli`) wires the same stores and services as `ingest-worker`.
     "agent": ("indexer.contract", "indexer.tools", "indexer.store", "indexer.model_gateway", "indexer.security",
-              "indexer.access", "indexer.search", "indexer.ingestion.assembly", "indexer.ingestion.runtime"),
+              "indexer.access", "indexer.search", "indexer.ingestion.assembly", "indexer.ingestion.runtime",
+              "indexer.datasets"),
 }
 
 

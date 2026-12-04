@@ -108,12 +108,24 @@ def section_represent(element: Element, context: RepresentContext) -> list[Repre
     return block_chunks(element, element.text, RepresentContext(context.section_path, element.element_id))
 
 
+ROW_KEY_CHARS = 120  # the leading cells a piece of a long row repeats, so each piece still names its row
+
+
+def _row_pieces(line: str) -> list[str]:
+    """A row longer than a group split at word boundaries; every piece after the first starts with the row's
+    leading cells (its number, name or key), so a piece found alone still says which row it belongs to."""
+    key = " | ".join(line.split(" | ")[:2])[:ROW_KEY_CHARS]
+    room = max(ROW_GROUP_CHARS - len(key) - 5, ROW_GROUP_CHARS // 2)
+    first, *rest = list(split_text(line, chars=room))
+    return [first, *(f"{key} | … {piece}" for piece in rest)]
+
+
 def _grouped(lines: Iterable[str]) -> list[str]:
     """Consecutive data rows grouped up to `ROW_GROUP_CHARS` (a longer row is split at word boundaries)."""
     groups: list[str] = []
     current: list[str] = []
     for line in lines:
-        pieces = [line] if len(line) <= ROW_GROUP_CHARS else list(split_text(line, chars=ROW_GROUP_CHARS))
+        pieces = [line] if len(line) <= ROW_GROUP_CHARS else _row_pieces(line)
         for piece in pieces:
             candidate = "\n".join([*current, piece])
             if current and len(candidate) > ROW_GROUP_CHARS:
@@ -141,7 +153,9 @@ def table_represent(element: Element, extension: TableExtension | None, context:
         return default_represent(element, context)
     prefix = _prefix(context)
     title = embedding_text(context.caption or "")
-    if extension.representation == "dataset":
+    if extension.representation == "dataset" and not any(not cell.is_header for cell in extension.cells):
+        # a large dataset table keeps its header only: its text is the column summary (design table-datasets §6.5);
+        # a small one keeps every cell and is represented like a grid table (summary and rows)
         lines = element.text.splitlines()
         summary = _join(title, lines[0] if lines else "")
         reps = [_make(element, RepresentationKind.TABLE_SUMMARY,

@@ -28,8 +28,10 @@ counted on the document model (element text, or table cells for grid tables, nev
 cursor bound to the snapshot, the conditions, the result unit and the requester.
 """
 import json
+import logging
+import re
 import unicodedata
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from itertools import pairwise
@@ -105,11 +107,14 @@ from indexer.security import assessment_value, make_item
 from indexer.store.base import decode_cursor, encode_cursor, utc_now
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
-from indexer.store.model.coordinates import sheet_cell, table_column, table_origin, table_row
+from indexer.store.model.coordinates import table_origin
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore, SnapshotDocument
 from openpyxl.utils import get_column_letter
 
+LOG = logging.getLogger("indexer.search")
+RERANK_CHARS = 2000  # the part of a candidate the reranker reads (its matched lines, `focused_excerpt`)
+MATCHED_KEYS = 3  # representations of one element that locate its match (rows of a table, chunks of a text)
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
 EXCERPT_CHARS = 600
 EXACT_MATCH = "search.exact_match"
@@ -151,7 +156,7 @@ class SearchService:
     gateway: Any = None  # model_gateway.ModelGateway
     security: Any = None  # security.SecurityService (pre-provision checks before reranking)
     clock: Callable[[], datetime] = utc_now
-    datasets: Any = None  # store.model DatasetStore: the rows of dataset tables (exact match reads them)
+    datasets: Any = None  # datasets.access.DatasetAccess: cells of dataset tables (exact match reads them)
 
     # --- snapshots ---------------------------------------------------------------------------------------------
 
@@ -467,6 +472,8 @@ class SearchService:
             wanted)[:retrieval_top_n]
         elements = {handle: self.models.get_element(*handle) for handle in ordered}
         ordered = [handle for handle in ordered if elements[handle] is not None]
+        for handle in ordered:  # what of the element matched: its best representations, in rank order
+            candidates[handle]["matched"] = "\n".join(texts[key] for key in candidates[handle]["keys"][:MATCHED_KEYS])
         retrieved = len(ordered)
         reranked_count, rerank_error = None, None
         if request.rerank and ordered:
@@ -495,8 +502,9 @@ class SearchService:
                 element_ref=entry["ref"], representation_id=item.representation_id, representation_kind=item.kind,
                 rank=rank, score=entry["score"],
                 matched_channels=sorted({SearchChannel(channel) for channel in entry["channels"]}),
-                excerpt=item.text[:EXCERPT_CHARS], generated=False, source_locations=element.source_locations,
-                provenance=element.provenance, quality_status=element.quality_status))
+                excerpt=(entry.get("matched") or item.text)[:EXCERPT_CHARS * MATCHED_KEYS], generated=False,
+                source_locations=element.source_locations, provenance=element.provenance,
+                quality_status=element.quality_status))
         return SearchResponse(
             mode="ranked", hits=Page(items=hits, continuation=Continuation(has_more=False, next_cursor=None),
                                      total_count=None),
@@ -546,7 +554,9 @@ class SearchService:
         if decision is None:
             return allowed, None, None, set(allowed)  # no reranking model fits the combined policy: skipped (5.5)
         take = min(rerank_top_n, len(allowed))
-        documents = [rerank_text(elements[handle]) for handle in allowed]
+        # the part of each candidate the search matched (a long element's start would hide a match deep inside)
+        documents = [focused_excerpt(rerank_text(elements[handle]), representation=candidates[handle].get("matched"),
+                                     limit=RERANK_CHARS) for handle in allowed]
         try:
             result = self.gateway.run(decision, call,
                                       lambda adapter: adapter.rerank(request.query, documents, take)).value
@@ -665,26 +675,25 @@ class SearchService:
             extension = (_REGISTRY[ElementType.TABLE].extension(element)
                          if element.element_type == ElementType.TABLE else None)
             if extension is not None and extension.representation == "dataset":
-                record = self.datasets.get_dataset(extension.dataset_id) if self.datasets is not None else None
-                if record is None or record.status != "ready":
+                dataset = self.datasets.dataset(element) if self.datasets is not None else None
+                if dataset is None:
                     gaps.append(SourceRange(document_id=element.document_id,
                                             source_unit_ids=[element.source_locations[0].source_unit_id]))
                     continue
-                occurrences = dataset_occurrences(element, record.dataset, self._rows(record.dataset), conditions)
+                values = [value for condition in conditions for value in condition.values]
+                try:
+                    cells = self.datasets.candidates(element_ref(element), element, dataset, values)
+                except Exception:  # noqa: BLE001 - too many candidates or a failed query: not concluded
+                    LOG.warning("exact match on dataset %s not concluded", dataset.dataset_id)
+                    gaps.append(SourceRange(document_id=element.document_id,
+                                            source_unit_ids=[element.source_locations[0].source_unit_id]))
+                    continue
+                occurrences = dataset_occurrences(element, cells, conditions)
             else:
                 occurrences = occurrences_in(element, conditions)
             if occurrences:
                 found.append((element, occurrences))
         return found, gaps + self._unextracted(target, scope)
-
-    def _rows(self, dataset) -> Iterator:
-        start = 0
-        while True:
-            rows = self.datasets.list_rows(dataset.dataset_id, start, 1000)
-            yield from rows
-            if len(rows) < 1000:
-                return
-            start += len(rows)
 
     def _unextracted(self, target: Target, scope: Scope) -> list[SourceRange]:
         """Source units that may hold text the scan could not read: an evidence kind that can carry a searched value
@@ -841,6 +850,11 @@ def _token_edge(text: str, index: int, step: int) -> bool:
     return not (char in _CONNECTORS and 0 <= beyond < len(text) and text[beyond].isalnum())
 
 
+def matched_spans(text: str, conditions: Sequence[ExactMatchCondition]) -> list[tuple[int, int]]:
+    """The spans of `text` an exact match finds (the search rule of 5.4), for callers outside the search."""
+    return _all_spans(text, conditions)
+
+
 def _all_spans(text: str, conditions: Sequence[ExactMatchCondition]) -> list[tuple[int, int]]:
     """Distinct source spans matching any value of any condition (not `expansion_values`, 5.3): one place in
     the source is one occurrence however many values or conditions match it."""
@@ -865,31 +879,28 @@ def occurrences_in(element: Element, conditions: Sequence[ExactMatchCondition]) 
             for start, end in _all_spans(element.text, conditions)]
 
 
-def dataset_occurrences(element: Element, dataset, rows: Iterable, conditions: Sequence[ExactMatchCondition]
-                        ) -> list[Occurrence]:
-    """Occurrences in a dataset table, on its source cells only: the header cells the element keeps (contract
-    2.5: `cells` of a dataset table hold the header) and every row value at its source row. Positions are table
-    coordinates (`CellRange`, row 0 = the table's first sheet row) and each occurrence's `source_location` names
-    the sheet cell. Generated texts — the column names joined across header rows, the element text — are not
-    source content."""
+def dataset_occurrences(element: Element, cells: dict[tuple[int, int], str],
+                        conditions: Sequence[ExactMatchCondition]) -> list[Occurrence]:
+    """Occurrences in a dataset table, on its source cells only: the header cells the element keeps and the
+    candidate cells of its cells layer (`DatasetAccess.candidates`), each confirmed by the exact-match rule.
+    Positions are table coordinates (`CellRange`, row 0 = the table's first row); in a sheet each occurrence's
+    `source_location` names the sheet cell. Generated texts (the column summary) are not source content."""
     location = element.source_locations[0]
-    origin = table_origin(location.a1_range or dataset.source_location.a1_range)
+    origin = table_origin(location.a1_range) if location.a1_range else None
     extension = _REGISTRY[ElementType.TABLE].extension(element)
-    found = [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
-                              cell.col + cell.col_span - 1,
-                              a1=f"{get_column_letter(origin[1] + cell.col)}{origin[0] + cell.row}")
-             for cell in (extension.cells if extension else ()) if cell.is_header
-             for _ in _all_spans(cell.value.raw or "", conditions)]
-    columns = {column.ordinal: column for column in dataset.columns}
-    for row in rows:
-        row_at = table_row(row, origin)
-        for ordinal, value in sorted(row.values.items()):
-            raw = value.raw if value.raw is not None else "" if value.value is None else str(value.value)
-            column = columns.get(ordinal)
-            col = table_column(column, origin) if column else ordinal
-            a1 = sheet_cell(row, column) if column else None
-            found += [_cell_occurrence(location, row_at, col, row_at, col, a1=a1)
-                      for _ in _all_spans(raw, conditions)]
+    found = []
+    for cell in (extension.cells if extension else ()):
+        if cell.is_header:
+            a1 = f"{get_column_letter(origin[1] + cell.col)}{origin[0] + cell.row}" if origin else None
+            found += [_cell_occurrence(location, cell.row, cell.col, cell.row + cell.row_span - 1,
+                                       cell.col + cell.col_span - 1, a1=a1)
+                      for _ in _all_spans(cell.value.raw or "", conditions)]
+    headers = {(cell.row, cell.col) for cell in (extension.cells if extension else ()) if cell.is_header}
+    for (row, col), text in sorted(cells.items()):
+        if (row, col) in headers:
+            continue
+        a1 = f"{get_column_letter(origin[1] + col)}{origin[0] + row}" if origin else None
+        found += [_cell_occurrence(location, row, col, row, col, a1=a1) for _ in _all_spans(text, conditions)]
     return found
 
 
@@ -952,3 +963,96 @@ def assessment_item(element: Element):
         return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE,
                                                                                     cells=cells))
     return make_item(source_range, EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text=element.text))
+
+
+_EXCERPT_SPACE = re.compile(r"\s+")
+
+
+def _fold(text: str) -> str:
+    return _EXCERPT_SPACE.sub(" ", unicodedata.normalize("NFKC", text or "")).strip().casefold()
+
+
+def focused_excerpt(text: str, *, representation: str | None = None, values: Sequence[str] = (),
+                    limit: int = EXCERPT_CHARS) -> str:
+    """The excerpt of a hit (and what the reranker reads): the element's own checked text, cut to where the search
+    matched.
+
+    A text within `limit` is given whole. Otherwise its lines are chosen where the match is: lines with at least
+    half of their cells (` | ` parts of a table row) in the matched representations (a ranked hit's row groups or
+    chunks; a long row's pieces each hold part of it), or lines holding a searched value (an exact match). A table
+    keeps its first line (the header) ahead of them; parts left out are marked `…`. Without a located match the
+    excerpt is the text's beginning. The excerpt is never other text than the element's: what is checked is still
+    all of it."""
+    if len(text) <= limit:
+        return text
+    lines = text.split("\n")
+    matched = _fold(representation or "")
+    wanted = [_fold(value) for value in values if _fold(value)]
+
+    def located(line: str) -> bool:
+        folded = _fold(line)
+        if not folded:
+            return False
+        if wanted and any(value in folded for value in wanted):
+            return True
+        if matched:
+            cells = [_fold(cell) for cell in line.split(" | ")]
+            cells = [cell for cell in cells if cell]
+            # at least half of its cells: a long row's pieces each hold part of it
+            return bool(cells) and 2 * sum(1 for cell in cells if cell in matched) >= len(cells)
+        return False
+
+    chosen = [index for index, line in enumerate(lines) if index and located(line)]
+    if not chosen:
+        anchor = _anchor(text, representation or "")
+        if anchor is not None:  # a chunk is a slice of the text: start a little before where it is
+            start = max(0, anchor - limit // 4)
+            return text[start:start + limit]
+        return _best_window(text, matched, wanted, limit)
+    keep = [0, *chosen] if " | " in lines[0] else chosen
+    parts, used, last = [], 0, None
+    for index in keep:
+        line = lines[index]
+        piece = (line if last is None or index == last + 1 else "…\n" + line)
+        if used + len(piece) + 1 > limit:
+            break
+        parts.append(piece)
+        used += len(piece) + 1
+        last = index
+    return "\n".join(parts) or text[:limit]
+
+
+_WORD = re.compile(r"\w{2,}")
+_PROBE = 40
+
+
+def _anchor(text: str, representation: str) -> int | None:
+    """Where the matched representations' text lies in the element text (its first piece found, in rank order)."""
+    for part in representation.split("\n"):
+        part = part.strip()
+        if len(part) < _PROBE:
+            continue
+        for probe in (part[:_PROBE], part[-_PROBE:], part[len(part) // 2 - _PROBE // 2:len(part) // 2 + _PROBE // 2]):
+            position = text.find(probe)
+            if position >= 0:
+                return position
+    return None
+
+
+def _best_window(text: str, matched: str, wanted: list[str], limit: int) -> str:
+    """A long text without located lines (one long paragraph): the `limit`-sized window holding a searched value,
+    or sharing the most words with the matched representations; the start when neither locates anything."""
+    windows = [text[start:end] for _, start, end in split_text_ranges(text, chars=limit)]
+    if wanted:
+        found = next((window for window in windows if any(value in _fold(window) for value in wanted)), None)
+        if found is not None:
+            return found
+    words = set(_WORD.findall(matched))
+    if not words or len(windows) < 2:
+        return text[:limit]
+    present = [words & set(_WORD.findall(_fold(window))) for window in windows]
+    spread = {word: sum(1 for found in present if word in found) for word in words}
+    # a word found in every window says nothing about where the match is: rarer words weigh more
+    scores = [sum(1 / spread[word] for word in found) for found in present]
+    best = max(range(len(windows)), key=lambda index: (scores[index], -index))
+    return windows[best] if scores[best] else text[:limit]

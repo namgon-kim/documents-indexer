@@ -22,8 +22,8 @@ without progress → `no_progress`. Goal verdicts and stop reasons are kept apar
 """
 import json
 import logging
-import re
 import unicodedata
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -34,8 +34,6 @@ from langgraph.graph import END, START, StateGraph
 from indexer.agent import answer as assembly
 from indexer.agent import assist as assist_module
 from indexer.agent.answer_status import decide
-from indexer.agent.binding import label as value_text
-from indexer.agent.binding import sequence
 from indexer.agent.check_registry import PlannedGoal, checks_for, strictness
 from indexer.agent.coverage import (
     TABLE_KINDS,
@@ -53,7 +51,13 @@ from indexer.agent.goal_analysis import (
     physical_pdf_pages,
     validate,
 )
-from indexer.agent.judgment import ambiguous, goal_outputs, goal_verdict, requirement_status, stances
+from indexer.agent.judgment import (
+    ambiguity_holds,
+    goal_outputs,
+    goal_verdict,
+    requirement_status,
+    stances,
+)
 from indexer.agent.ledger import Ledger
 from indexer.agent.limits import Budget
 from indexer.agent.llm import AgentModelError, ModelCaller
@@ -93,11 +97,9 @@ from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopRea
 from indexer.contract.tools import ToolCall, ToolName, ToolOutcome
 from indexer.contract.values import Provenance, SourceRange
 from indexer.store.errors import StoreError
-from indexer.store.model.query import dataset_of
 from indexer.tools import Executed, RunScope, ToolExecutor
-from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, accessible, make_evidence
-from indexer.tools.query import UNCONFIRMED_RESULT_WARNINGS
+from indexer.tools.query import unconfirmed_warnings
 
 LOG = logging.getLogger(__name__)
 SEARCHING = frozenset({CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION, CheckType.EXACT_MATCH_SCAN,
@@ -146,6 +148,30 @@ class Pending:
     assist_candidates: dict = field(default_factory=dict)
 
 
+MAX_INPUT_CORRECTIONS = 2  # assist rounds that may correct refused proposals (`_assist_need`)
+_CORRECTABLE_QUERY_ERRORS = frozenset({"TOOL_INPUT_INVALID", "SQL_INVALID", "SQL_NOT_ALLOWED", "QUERY_LIMIT",
+                                       "QUERY_TIMEOUT"})
+# Warnings of a query the model can remove by rewriting its SQL, with what to change (design table-datasets §7.4).
+_CORRECTABLE_WARNINGS = {
+    "filter_value_not_found": "the result is empty because a text condition names no value of its column; rewrite "
+                              "the condition with the column's stored values listed in unmatched_values",
+    "truncated": "the result has more rows than are returned; aggregate or narrow it so every row is returned",
+    "ambiguous_total_rows": "the rows read include rows that may be totals; read `<alias>__all` and keep "
+                            "`_kind = 'data'` rows, or state in the interpretation why they belong",
+}
+
+
+def _correctable(check, result) -> str | None:
+    """Why a structured query the model planned can be planned again, or None."""
+    if check.check_type != CheckType.STRUCTURED_QUERY:
+        return None
+    if result.outcome == ToolOutcome.ERROR and result.error and result.error.code in _CORRECTABLE_QUERY_ERRORS:
+        return f"{result.error.code}: {result.error.message}"
+    warnings = (result.output or {}).get("warnings") or ()
+    reasons = [reason for warning, reason in _CORRECTABLE_WARNINGS.items() if warning in warnings]
+    return "; ".join(reasons) or None
+
+
 class RunExecution:
     def __init__(self, deps: AgentDeps, run: Run, fencing_token: int):
         self.deps, self.run, self.token = deps, run, fencing_token
@@ -160,6 +186,9 @@ class RunExecution:
         self.status = run.status
         self.stop_reason: StopReason | None = None
         self.answer: Answer | None = None
+        self._assist_rejected: list[dict[str, str]] = []  # proposals the last assist call refused (in memory)
+        self._corrections = 0  # correction rounds used (`MAX_INPUT_CORRECTIONS`)
+        self._reopened = False  # a check was reopened for correction since the last assist call (one round)
         self.pending = Pending()
         self.settled = False
         self.no_progress = 0
@@ -252,8 +281,15 @@ class RunExecution:
     def _elapsed_ms(self) -> int:
         return int((self.deps.clock() - self.run.started_at).total_seconds() * 1000)
 
+    def _exploration_ms(self) -> int:
+        """The wall time exploration may use: the limit less the answer reserve (`answer_reserve_seconds`)."""
+        limit = self.run.limits.max_wall_time_ms
+        reserve = min(int(self.deps.settings.answer_reserve_seconds * 1000), limit // 3)
+        return limit - reserve
+
     def _over_time(self) -> bool:
-        return self._elapsed_ms() > self.run.limits.max_wall_time_ms
+        """Exploration is over: the rest of the wall time is the answer's."""
+        return self._elapsed_ms() > self._exploration_ms()
 
     def _source_facts(self) -> SourceFacts:
         if self.sources is None:
@@ -287,8 +323,8 @@ class RunExecution:
                      for candidate in item.get("candidates", [])]
         try:
             planned = validate(reply.value, self.request.question, clarified, self.run.limits.max_logical_depth)
-        except AnalysisInvalid:
-            LOG.warning("run %s: the goal analysis did not satisfy the plan contract", self.run.run_id)
+        except AnalysisInvalid as error:
+            LOG.warning("run %s: the goal analysis did not satisfy the plan contract: %s", self.run.run_id, error)
             return "fail"
         self._register(planned)
         self._checkpoint(force=True)
@@ -306,7 +342,8 @@ class RunExecution:
         (none for a failed call). None: nothing was called (the limit or the time is used up)."""
         tokens = self.budget.remaining("max_model_tokens")
         output = tokens - self._input_tokens(system, payload)
-        seconds = (self.run.limits.max_wall_time_ms - self._elapsed_ms()) / 1000
+        end = self.run.limits.max_wall_time_ms if task == TaskType.ANSWER_GENERATION else self._exploration_ms()
+        seconds = (end - self._elapsed_ms()) / 1000
         if output <= 0 or seconds <= 0 or not self.budget.reserve(max_model_calls=1, max_model_tokens=tokens):
             self.limit_hit = True
             return None
@@ -318,7 +355,10 @@ class RunExecution:
             self.budget.settle({"max_model_tokens": 0}, max_model_calls=1, max_model_tokens=tokens)
             # The operator's only trace of a missing or failing model (no default model for the task, provider
             # down): the task and the error code, never the content sent.
-            LOG.warning("run %s: %s model call failed: %s", self.run.run_id, task.value, error.error.code)
+            details = error.error.details or {}
+            LOG.warning("run %s: %s model call failed: %s%s", self.run.run_id, task.value, error.error.code,
+                        f" (HTTP {details['status']}: {details.get('provider_message', '')})"
+                        if "status" in details else "")
             raise
         self.budget.settle({"max_model_tokens": reply.tokens}, max_model_calls=1, max_model_tokens=tokens)
         if reply.prompt_tokens:
@@ -582,20 +622,12 @@ class RunExecution:
         return self.call_evidence[call_id]
 
     def _keep_content(self, executed: Executed, tool_input: dict) -> None:
-        """The agent's reading of a derived result: the `ModelView` content with every group, bucket and row of the
-        saved output (the view caps them; `result_view`)."""
+        """The agent's reading of a derived result: the `ModelView` content with every row of the saved output
+        (the view caps them; `result_view`)."""
         output = executed.result.output if executed.result.tool == ToolName.QUERY else None
         for item in executed.items:
             if item.evidence is not None and item.evidence.kind in ("query_result", "calculation"):
-                names = self._column_names(tool_input) if output and output.get("rows") else {}
-                self.result_content[item.evidence.content_hash] = full_content(item.content, output, names)
-
-    def _column_names(self, tool_input: dict) -> dict[int, str]:
-        plan = query_tool.parse_plan(tool_input)
-        target = plan.target
-        element = self.deps.models.get_element(target.document_id, target.generation, target.element_id)
-        record = self.deps.datasets.get_dataset(dataset_of(element, plan)) if element is not None else None
-        return {column.ordinal: column.name for column in record.dataset.columns} if record else {}
+                self.result_content[item.evidence.content_hash] = full_content(item.content, output)
 
     def _content_of(self, evidence_id: EvidenceId) -> dict | None:
         """The content of a `query`/`calculate` result as the executor rebuilds it from the immutable saved tool
@@ -637,6 +669,10 @@ class RunExecution:
                     if requirement.requirement_id not in found[evidence_id]:
                         found[evidence_id].append(requirement.requirement_id)
         return found
+
+    def _ambiguity_holds(self, goal) -> bool:
+        return ambiguity_holds(self.ledger, goal, self._goal_evidence(goal.goal_id) & self.valid,
+                               settled=self.settled)
 
     def _goal_evidence(self, goal_id: GoalId) -> set[EvidenceId]:
         return {evidence_id for requirement in self.ledger.requirements_of(goal_id)
@@ -719,7 +755,7 @@ class RunExecution:
             checks = self.ledger.checks_of(requirement.requirement_id)
             goal = self.ledger.goals[requirement.goal_id]
             coverage = requirement.coverage.model_copy(update={
-                "scope": scope_of(checks, ambiguous(goal)),
+                "scope": scope_of(checks, self._ambiguity_holds(goal)),
                 "source_processing": source_processing_of(self._relevant_source(requirement), checks, facts),
                 "execution": execution_of(checks, limit_exhausted=self.limit_hit)})
             requirement = self.ledger.update_requirement(requirement.requirement_id, coverage=coverage)
@@ -729,7 +765,8 @@ class RunExecution:
                 evidence_ids=stances(self.ledger, requirement, self.valid, Stance.SUPPORTS),
                 counter_evidence_ids=stances(self.ledger, requirement, self.valid, Stance.REFUTES))
         for goal in list(self.ledger.goals.values()):
-            verdict = goal_verdict(self.ledger, goal, self.valid, settled=self.settled)
+            verdict = goal_verdict(self.ledger, goal, self.valid, settled=self.settled,
+                                   evidence=self._goal_evidence(goal.goal_id) & self.valid)
             if goal.goal_id in self.reopened and verdict == GoalVerdict.SATISFIED:
                 verdict = GoalVerdict.INSUFFICIENT
             outputs = goal_outputs(self.ledger, goal, self.valid) if verdict == GoalVerdict.SATISFIED else []
@@ -812,8 +849,12 @@ class RunExecution:
                               | set(self.pending.assist_requirements if reason in ("new_search_terms",
                                                                                    "no_applicable_rule") else ()),
                               key=lambda item: int(item[1:]))
+        # Proposals the last assist call had refused are given back for correction (`assist.build`): each round
+        # with refusals is a new attempt, up to `MAX_INPUT_CORRECTIONS`, inside the run's model-call limits.
+        correction = self._corrections if self._assist_rejected and self._corrections <= MAX_INPUT_CORRECTIONS else 0
         mark = canonical_hash({"reason": reason, "candidates": sorted(candidates), "checks": open_checks,
-                               "requirements": requirements, "excluded": sorted(self.excluded)})
+                               "requirements": requirements, "excluded": sorted(self.excluded),
+                               "correction": correction})
         tried = [action for action in self.ledger.actions.values() if action.fingerprint == mark]
         if any(action.status == "succeeded" for action in tried) or len(tried) > \
                 self.run.limits.max_retries_per_action:
@@ -844,7 +885,9 @@ class RunExecution:
             return self._stop(StopReason.LIMIT_EXHAUSTED)
         plan = assist_module.build(self.ledger, reason, self.request.question, requirements, candidates, open_checks,
                                    self.valid, self.budget.remaining_limits(), self.deps.settings.view_budget_bytes,
-                                   self._content_of)
+                                   self._content_of, rejected=self._assist_rejected,
+                                   cards=lambda refs: self.deps.executor.table_cards(self._scope(), refs,
+                                                                                    self.request.question))
         action_id = self.ledger.new_action_id()
         self.ledger.put_action(Action(
             action_id=action_id, check_ids=check_ids, tool="internal", internal_kind="model_judgment",
@@ -872,6 +915,14 @@ class RunExecution:
                 return self._stop(StopReason.LIMIT_EXHAUSTED)
             return "judge"  # 8.7: the code continues with what it can do
         response = assist_module.parse(reply.value, plan, self.ledger, self.valid)
+        self._assist_rejected = plan.rejected  # given back to the next assist call to correct
+        self._reopened = False
+        if plan.rejected:
+            self._corrections += 1
+        proposed = reply.value.get("proposed_actions") if isinstance(reply.value, dict) else None
+        LOG.info("run %s: assist %s (%s) -> %s judgments, %s of %s proposed actions accepted", self.run.run_id,
+                 action_id, reason, len(response.judgments) if response else 0,
+                 len(response.proposed_actions) if response else 0, len(proposed) if isinstance(proposed, list) else 0)
         if response is not None:
             self._apply_assist(response, plan)
         waiting = {item for values in self._candidates().values() for item in values}
@@ -1025,7 +1076,7 @@ class RunExecution:
             call = ToolCall(tool_call_id=call_id, run_id=self.run.run_id, tool=ToolName(selected.tool),
                             snapshot_id=self.run.snapshot_id, request_context=self.context, action_id=action_id,
                             input=selected.input,
-                            deadline_ms=max(0, self.run.limits.max_wall_time_ms - self._elapsed_ms()))
+                            deadline_ms=max(0, self._exploration_ms() - self._elapsed_ms()))
             executed = self.deps.executor.execute(call, self._scope(), self.token)
             self.budget.settle(max_tool_calls=1, **({"max_actions": 1} if new else {}))
             if self._cancel_requested():
@@ -1133,6 +1184,12 @@ class RunExecution:
 
     def _apply(self, action_id: str, executed: Executed) -> None:
         action = self.ledger.actions[action_id]
+        result = executed.result
+        error = getattr(result, "error", None)
+        # The operator's trace of each tool call: which tool for which checks, its outcome and, on failure, the
+        # contract error (code and system message; never the question or document content).
+        LOG.info("run %s: %s %s for %s -> %s%s", self.run.run_id, action_id, action.tool, ",".join(action.check_ids),
+                 result.outcome.value, f" ({error.code}: {error.message})" if error else "")
         for check_id in action.check_ids:
             if check_id in self.ledger.checks:
                 self._apply_to_check(check_id, executed, action.input)
@@ -1171,10 +1228,10 @@ class RunExecution:
         elif check.check_type in EXHAUSTIVE_CHECK_TYPES or check.check_type == CheckType.CALCULATION:
             # A structured result with an unconfirming warning (a query's or a calculation's) is not a confirmed
             # complete result (6.5, 6.8, 7.3): the check is exhausted, so its result cannot satisfy a requirement.
-            warnings = set((result.output or {}).get("warnings") or ())
             whole = check.check_type == CheckType.CALCULATION or (performed.exhaustive
                                                                   and not performed.unprocessed_ranges)
-            state = CheckState.COMPLETED if whole and not warnings & UNCONFIRMED_RESULT_WARNINGS else CheckState.EXHAUSTED
+            state = CheckState.COMPLETED if whole and not unconfirmed_warnings(result.output) \
+                else CheckState.EXHAUSTED
         else:
             state = CheckState.COMPLETED
         if check.state != CheckState.RUNNING:
@@ -1207,51 +1264,35 @@ class RunExecution:
         if state == CheckState.COMPLETED and check.check_type in EXHAUSTIVE_CHECK_TYPES \
                 and requirement.strictness == "strict" and not self._chain_evidence(check_id):
             self._record_empty_check(check_id)
+        reason = _correctable(check, result)
+        if reason and (self._reopened or self._corrections < MAX_INPUT_CORRECTIONS):
+            # The model can correct this plan (a contract error, or an empty result whose text condition names no
+            # value of its column): the check opens again and the next assist round gets the reason. The result
+            # stays in the ledger as unconfirmed evidence (its warning or error keeps it out of the answer).
+            self.ledger.update_check(check_id, state=CheckState.PENDING, parameters=self.ledger.checks[
+                check_id].parameters.model_copy(update={"tool_input": None}))
+            # every check reopened before the next assist call is corrected in that one round
+            self._assist_rejected = [*self._assist_rejected,
+                                     {"check_id": check_id, "tool": result.tool.value, "reason": reason}]
+            if not self._reopened:
+                self._corrections += 1
+                self._reopened = True
+            LOG.info("run %s: %s reopened for correction: %s", self.run.run_id, check_id, reason[:300])
 
     def _confirmed_result(self, check_id: CheckId, state: CheckState, outcome: ToolOutcome, tool_input: dict) -> bool:
-        """Whether code alone may judge a `query`/`calculate` result as supporting its requirement (structure 7.8,
-        plan A-05/A-08: code settles only what it can match exactly; everything else goes to the model's judgment,
-        8.4):
-
-        - execution: the call succeeded and the check completed over its whole target (no continuation left, no
-          unconfirming warning, 6.5 · 7.6);
-        - `query`: the operation is the one the question or goal asks for (합계 → sum, 평균 → average, ...); the
-          aggregated and grouping columns are named in the question, goal or its conditions; every period/value
-          condition of the goal is an `eq` filter on a column named there with exactly the condition's value, and
-          every filter is such a condition; no join. Any other condition kind (section, validity, document, other)
-          or operator (a `gte` on 등록연도 for "2025년") is not settled by code;
-        - `calculate`: the operation is the goal's planned calculation and every operand taken from the ledger is
-          valid evidence already judged `supports`."""
+        """Whether code alone may judge a `calculate` result as supporting its requirement (structure 7.8, plan
+        A-05/A-08): the call succeeded over its whole target, the operation is the goal's planned calculation and
+        every operand taken from the ledger is valid evidence already judged `supports`. A `query` result is
+        never judged by code: whether its SQL states the question's conditions is the model's judgment (design
+        table-datasets §12, R05-1), which receives the SQL and its interpretation with the result."""
         if state != CheckState.COMPLETED or outcome != ToolOutcome.OK:
             return False
         check = self.ledger.checks[check_id]
-        goal = self.ledger.goals[self.ledger.requirements[check.requirement_id].goal_id]
-        if check.check_type == CheckType.CALCULATION:
-            operands = self._evidence_in_input(check)
-            return tool_input.get("operation") in (check.parameters.conditions or ()) and operands <= self.valid \
-                and all(self._supporting(evidence_id) for evidence_id in operands)
-        asked_text = f"{self.request.question} {goal.statement}"
-        asked = sequence(" ".join([asked_text, *(item.value for item in goal.conditions)]))
-        if tool_input.get("join") or tool_input.get("operation") not in _asked_operations(asked_text):
+        if check.check_type != CheckType.CALCULATION:
             return False
-        for key in ("column", "group_by"):
-            if tool_input.get(key) is not None and not _named(tool_input[key], asked):
-                return False
-        filters = [rule for rule in tool_input.get("filters") or () if isinstance(rule, dict)]
-        matched: set[int] = set()
-        for condition in goal.conditions:
-            if condition.condition_id.startswith(("scope-", "amb")) or condition.condition_id == "pdf-pages" \
-                    or condition.kind == "unit":
-                continue  # the scope, ambiguity options and display units are settled elsewhere
-            if condition.kind not in ("period", "value"):
-                return False
-            found = [index for index, rule in enumerate(filters) if rule.get("operator") == "eq"
-                     and _named(rule.get("column"), asked) and _same_value(value_text(rule.get("value")),
-                                                                            condition.value)]
-            if not found:
-                return False
-            matched |= set(found)
-        return len(matched) == len(filters)
+        operands = self._evidence_in_input(check)
+        return tool_input.get("operation") in (check.parameters.conditions or ()) and operands <= self.valid \
+            and all(self._supporting(evidence_id) for evidence_id in operands)
 
     def _chain_evidence(self, check_id: CheckId) -> bool:
         return any(self._evidence_of_call(call_id) for call_id in self.ledger.checks[check_id].tool_call_ids)
@@ -1399,9 +1440,17 @@ class RunExecution:
                         self.model_usages.append(second.usage)
                         draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of)
                         self._judge_claims(draft)
+                kept = Counter(item.support.value for item in draft.verified)
+                LOG.info("run %s: answer draft of %s chars, %s statements by verification: %s", self.run.run_id,
+                         len(reply.value or ""), len(draft.verified), dict(kept))
                 body, claims, numbered = assembly.build_body(draft)
+            else:
+                LOG.warning("run %s: no answer model reply (limit reached or call failed)", self.run.run_id)
         clarifications = assembly.clarifications(self.ledger, self.valid, self._goal_evidence)
         status = decide(self.ledger, claims, incomplete=self.incomplete)
+        LOG.info("run %s: answer %s from %s evidence, %s claims (%s supported), %s clarifications", self.run.run_id,
+                 status.value, len(evidence_ids), len(claims),
+                 sum(1 for claim in claims if claim.support == ClaimSupport.SUPPORTED), len(clarifications))
         if not claims:
             body = assembly.status_body(status, clarifications)
         elif clarifications:
@@ -1509,33 +1558,6 @@ class RunExecution:
 
 def _fold(text: str) -> str:
     return unicodedata.normalize("NFKC", text).casefold()
-
-
-_OPERATIONS = {"count": ("건수", "개수", "몇", "인원수", "횟수"), "sum": ("합계", "합산", "총액", "총합"),
-               "average": ("평균",), "max": ("최대", "최고", "가장 큰", "가장 많", "가장 높"),
-               "min": ("최소", "최저", "가장 작", "가장 적", "가장 낮"), "distribution": ("분포", "구성"),
-               "date_range": ("기간", "시작일", "종료일"), "rows": ("목록", "내역", "나열")}
-
-
-def _asked_operations(text: str) -> set[str]:
-    """The query operations a question or goal statement asks for by its wording."""
-    folded = _fold(text)
-    return {operation for operation, cues in _OPERATIONS.items() if any(cue in folded for cue in cues)}
-
-
-def _named(column: Any, asked: list[str]) -> bool:
-    """A column given by name whose name is a word (or the stem of a word) of the question, goal or conditions."""
-    name = column.get("column_name") if isinstance(column, dict) else None
-    names = sequence(name or "")
-    return bool(names) and all(any(word.startswith(part) for word in asked) for part in names)
-
-
-def _same_value(text: str, condition: str) -> bool:
-    """A filter value states exactly the condition's value (the same digits, or the same words)."""
-    digits = re.findall(r"\d+", _fold(condition))
-    if digits:
-        return re.findall(r"\d+", _fold(text)) == digits
-    return bool(sequence(text)) and sequence(text) == sequence(condition)
 
 
 def _documents_named(value: Any) -> set[DocumentId]:

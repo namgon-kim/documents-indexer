@@ -30,9 +30,12 @@ the stored result stays as saved, and what is returned is the result usable now 
 and when items fall out, the same settlement as step 10 without a rerun (`partial`, the content and the ranges of
 documents no longer accessible left out without a trace, request-only restrictions as unprocessed ranges).
 """
+import contextvars
 import logging
+import re
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any
 
@@ -43,6 +46,7 @@ from indexer.contract.enums import CheckType
 from indexer.contract.errors import make_error
 from indexer.contract.model import read_relation
 from indexer.contract.search import SearchResponse
+from indexer.contract.source_units import EvidenceKind
 from indexer.contract.tools import (
     CalculateInput,
     CalculateOutput,
@@ -59,10 +63,13 @@ from indexer.contract.tools import (
     ToolResult,
 )
 from indexer.contract.values import CheckedRange, ElementRef, SourceRange
+from indexer.datasets.access import DatasetAccess
+from indexer.datasets.errors import DatasetQueryError
 from indexer.deadline import DeadlineExceeded, call_deadline
+from indexer.security import assessment_value, make_item
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
-from indexer.store.model.interface import DatasetStore, ModelStore
+from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
 from indexer.tools import query as query_tool
 from indexer.tools import read as read_tool
@@ -78,10 +85,13 @@ from indexer.tools.common import (
     fail,
     nothing_performed,
 )
+from indexer.tools.query import keeps_every_cell
 from indexer.tools.relations import relation_items, run_get_relations, run_lookup_entity
 from indexer.tools.search import exact_inputs, run_search, search_items
 
 LOG = logging.getLogger(__name__)
+MAX_CARDS = 4  # tables one assist request describes for SQL (`table_cards`)
+ASSESS_PARALLEL = 4  # documents whose pre-provision checks run at the same time (`_assessed`)
 
 METHOD = {ToolName.SEARCH: CheckType.RANKED_SEARCH, ToolName.READ: CheckType.CONTENT_READ,
           ToolName.QUERY: CheckType.STRUCTURED_QUERY, ToolName.LOOKUP_ENTITY: CheckType.TARGET_IDENTIFICATION,
@@ -97,11 +107,12 @@ def parse_input(tool: ToolName | str, data: dict[str, Any]) -> Any:
     except ValueError as error:
         raise fail("TOOL_INPUT_INVALID", "unknown tool (only the six tools of contract 6 exist)") from error
     if tool == ToolName.QUERY:
-        return query_tool.parse_plan(data)
+        return query_tool.parse_query(data)
     try:
         return _INPUTS[tool].model_validate(data)
     except ValidationError as error:
-        raise fail("TOOL_INPUT_INVALID", f"the {tool.value} input does not satisfy its contract") from error
+        raise fail("TOOL_INPUT_INVALID", f"the {tool.value} input does not satisfy its contract: "
+                   + query_tool.validation_reasons(error)) from error
 
 
 def default_method(tool: ToolName, data: Any) -> CheckType:
@@ -126,7 +137,7 @@ class ToolExecutor:
     documents: DocumentStore
     publication: PublicationStore
     models: ModelStore
-    datasets: DatasetStore
+    datasets: DatasetAccess
     search: Any  # search.service.SearchService
     security: Any  # security.SecurityService (None only where no content check applies)
     runs: Any  # store.runs.RunStore
@@ -331,7 +342,8 @@ class ToolExecutor:
         if tool == ToolName.READ:
             return read_tool.run_read(self.models, self.datasets, self.publication, scope, data)
         if tool == ToolName.QUERY:
-            return query_tool.run_query(self.models, self.datasets, scope, call.tool_call_id, data)
+            return query_tool.run_query(self.models, self.datasets, self.publication, scope, call.tool_call_id,
+                                        data)
         if tool == ToolName.LOOKUP_ENTITY:
             return run_lookup_entity(data)
         if tool == ToolName.GET_RELATIONS:
@@ -381,6 +393,114 @@ class ToolExecutor:
                 unchecked += [item for item in entry.ranges if item not in unchecked]
         return kept, dropped, unchecked
 
+    def table_cards(self, scope: RunScope, refs: list[ElementRef], question: str) -> list[dict]:
+        """Cards of the dataset tables among `refs` for writing SQL (design table-datasets §7.4): columns with
+        types, units and roles, a few frequent values, and the stored values that contain a term of the question
+        (value linking, run in a query process). Cell values are given only when they pass the pre-provision
+        check (`table_value` items, trigger `query`); otherwise the card says `values_withheld`.
+
+        A unit is confirmed only from a cell or a column's lowest header; the evidence the agent judges the other
+        units from comes with the card before it writes SQL: the caption, a column's `header_path` (its upper
+        headers), `context` (`_card_context`: caption and footnotes linked to the table, text near it) and
+        `cell_notes`, the footnote marks its values carry (`*`, `주1)`), whose meaning the footnotes give."""
+        cards, seen = [], set()
+        for ref in refs:
+            key = (ref.document_id, ref.generation, ref.element_id)
+            if key in seen or len(cards) >= MAX_CARDS:
+                continue
+            seen.add(key)
+            element = self.models.get_element(ref.document_id, ref.generation, ref.element_id)
+            dataset = self.datasets.dataset(element) if self.datasets is not None else None
+            if dataset is None or not accessible(scope.request_context, Facts(self.documents), {ref.document_id}):
+                continue
+            whole = ref.model_copy(update={"range": None})
+            columns = [{"name": column.name, "type": column.value_type.value, "role": column.role,
+                        **({"header_path": column.header_path} if len(column.header_path) > 1 else {}),
+                        **({"unit": column.unit} if column.unit else {}),
+                        **({"unit_state": column.unit_state} if column.unit_state != "not_applicable" else {}),
+                        **({"column_kind": column.kind} if column.kind != "data" else {}),
+                        **({"empty": column.null_count} if column.null_count else {}),
+                        **({"unparsed": column.unparsed_count} if column.unparsed_count else {}),
+                        "examples": column.top_values[:5]} for column in dataset.columns
+                       if column.role != "unit_scale"]  # a cross table's scale is applied in its view, not a column
+            matching = self._matching_values(whole, element, dataset, question)
+            card = {"element_ref": whole.to_contract(), "alias": f"t{len(cards) + 1}", "caption": dataset.caption,
+                    "shape": dataset.shape, "layout": dataset.layout, "structure": dataset.structure_state,
+                    "rows": dataset.row_count, "columns": columns}
+            if matching:
+                card["matching_values"] = matching
+            context = self._card_context(scope, element, dataset.caption)
+            if context:
+                card["context"] = context
+            try:
+                notes, notes_complete = self.datasets.notes(whole, element, dataset)
+            except DatasetQueryError:
+                notes, notes_complete = [], False
+            if notes:
+                card["cell_notes"] = notes
+                if not notes_complete:
+                    card["cell_notes_complete"] = False
+            values = [str(value) for column in columns for value in column["examples"]] + \
+                [str(value) for found in matching.values() for value in found] + notes
+            # a small table's values are its content, checked when it was provided as a hit
+            if values and not keeps_every_cell(element) and not self._values_provisionable(scope, element, dataset,
+                                                                                            values):
+                card["columns"] = [{key: value for key, value in column.items() if key != "examples"}
+                                   for column in columns]
+                card.pop("matching_values", None)
+                card.pop("cell_notes", None)
+                card.pop("cell_notes_complete", None)
+                card["values_withheld"] = True
+            cards.append(card)
+        return cards
+
+    def _card_context(self, scope: RunScope, element, caption: str | None) -> dict[str, list[dict]]:
+        """`query_tool.context_elements` of a table: `linked` (structurally linked) and `nearby` (reference
+        context). Each passes the pre-provision check as a whole element; one that does not is left out."""
+        found = query_tool.context_elements(self.models, element, caption)
+        if not found:
+            return {}
+        withheld = self._assessed(scope, [(query_tool.element_check_items(item), item.generation)
+                                          for _, _, item in found])
+        context: dict[str, list[dict]] = {}
+        for position, (group, text, _) in enumerate(found):
+            if position not in withheld:
+                context.setdefault(group, []).append(text.to_contract())
+        return context
+
+    def _matching_values(self, ref: ElementRef, element, dataset, question: str) -> dict[str, list[str]]:
+        terms = [term for term in re.findall(r"[\w]+", question) if len(term) >= 2][:12]
+        if not terms:
+            return {}
+        try:
+            cells = self.datasets.candidates(ref, element, dataset, terms, limit=500)
+        except Exception:  # noqa: BLE001 - value linking is a help (too many candidates, a failed query)
+            return {}
+        by_col = {col: column.name for column in dataset.columns for col in column.src_cols}
+        headers = {(cell["row"], cell["col"]) for cell in element.extension.data.get("cells") or ()
+                   if cell.get("is_header")}
+        found: dict[str, list[str]] = {}
+        for (row, col), text in sorted(cells.items()):
+            name = by_col.get(col)
+            if name is None or (row, col) in headers or not text.strip():
+                continue
+            values = found.setdefault(name, [])
+            if text not in values and len(values) < 5:
+                values.append(text)
+        return found
+
+    def _values_provisionable(self, scope: RunScope, element, dataset, values: list[str]) -> bool:
+        if self.security is None:
+            return True
+        location = dataset.source_location
+        source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
+                                   source_locations=[location])
+        item = make_item(source_range, EvidenceKind.TABLE_VALUE,
+                         assessment_value(EvidenceKind.TABLE_VALUE, text="\n".join(values)))
+        check = self.security.ensure_assessed(element.document_id, [item], "query", scope.request_context,
+                                              generation=element.generation, run_id=scope.run_id)
+        return all(status == "provisionable" for status in check.statuses)
+
     def _assessed(self, scope: RunScope, entries: list[tuple[list[Any], int | None]]) -> dict[int, str]:
         """The worst pre-provision status of each entry (its check items, its generation), per document."""
         if self.security is None:
@@ -391,14 +511,25 @@ class ToolExecutor:
                 by_document.setdefault(assess.document_id, []).append((index, assess, generation))
         worst: dict[int, str] = {}
         order = {"provisionable": 0, "incomplete": 1, "withheld": 2}
-        for document_id, found in by_document.items():
-            scope.check_deadline()
+        scope.check_deadline()
+        context = contextvars.copy_context()
+
+        def assess(pair: tuple[str, list]) -> tuple[list, Any]:
+            document_id, found = pair
             generation = next((entry[2] for entry in found if entry[2] is not None), None)
-            check = self.security.ensure_assessed(document_id, [entry[1] for entry in found], "query",
-                                                  scope.request_context, generation=generation, run_id=scope.run_id)
+            return found, self.security.ensure_assessed(document_id, [entry[1] for entry in found], "query",
+                                                        scope.request_context, generation=generation,
+                                                        run_id=scope.run_id)
+
+        # documents are checked independently (one model call each when not checked before): at the same time,
+        # each in a copy of this call's context (its deadline)
+        with ThreadPoolExecutor(max_workers=min(ASSESS_PARALLEL, len(by_document) or 1)) as pool:
+            results = list(pool.map(lambda pair: context.copy().run(assess, pair), by_document.items()))
+        for found, check in results:
             for (index, _, _), status in zip(found, check.statuses, strict=True):
                 if order[status] > order[worst.get(index, "provisionable")]:
                     worst[index] = status
+        scope.check_deadline()
         return worst
 
     @staticmethod
@@ -445,7 +576,7 @@ class ToolExecutor:
 def _unrebuilt(tool: ToolName, data: Any, output: dict[str, Any], items: list[Item]) -> list[CheckedRange]:
     """Elements a saved result returned that its rebuilt items no longer hold (the element or dataset is gone)."""
     if tool == ToolName.QUERY:
-        return [] if items else [data.target.model_copy(update={"range": None})]
+        return [] if items else [table.target.model_copy(update={"range": None}) for table in data.tables]
     if tool == ToolName.SEARCH:
         returned = [hit["element_ref"] for hit in output.get("hits", {}).get("items", [])]
     elif tool == ToolName.READ and data.mode == "view":

@@ -297,8 +297,13 @@ class PostgresPublicationStore:
         members = self._db.one(conn, """SELECT count(*) AS n FROM {publication}.memberships m
             JOIN {model}.representations r ON r.representation_id = m.representation_id
             WHERE m.publication_id = %s""", (manifest.publication_id,))
+        datasets = self._db.one(conn, """SELECT g.table_count = (SELECT count(*) FROM {dataset}.datasets d
+              WHERE d.document_id = g.document_id AND d.generation = g.generation
+                AND d.status IN ('ready', 'failed')) AS complete
+            FROM {dataset}.generations g WHERE g.document_id = %s AND g.generation = %s""", key)
         return ComponentCheck(bool(sealed and sealed["sealed"]), missing["n"], members["n"],
-                              manifest.representation_count, unready_channels(manifest))
+                              manifest.representation_count, unready_channels(manifest),
+                              datasets_complete=bool(datasets and datasets["complete"]))
 
     def mark_ready(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest:
         with self._db.transaction() as conn:

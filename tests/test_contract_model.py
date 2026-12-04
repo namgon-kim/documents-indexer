@@ -14,8 +14,6 @@ from indexer.contract.enums import (
     table_complexity,
 )
 from indexer.contract.model import (
-    Dataset,
-    DatasetRow,
     DiagramExtension,
     DocumentOverview,
     Element,
@@ -138,22 +136,18 @@ def test_2_5_figure_diagram_form_rules():
     assert "value" not in form["fields"][0]
 
 
-def test_2_5_8_dataset_round_trip():
-    dataset = roundtrip(Dataset, {
-        "dataset_id": "ds1", "document_id": "d1", "generation": 1,
-        "source_location": {"document_id": "d1", "source_unit_id": "su1", "unit_kind": "sheet",
-                            "sheet_name": "S", "a1_range": "A1:B3"},
-        "columns": [{"ordinal": 0, "name": "코드", "source_column": "A", "inferred_type": "text",
-                     "is_identifier": True},
-                    {"ordinal": 1, "name": "금액", "inferred_type": "decimal", "scale": "1000", "unit": "원",
-                     "is_identifier": False}],
-        "row_count": 2, "header_row_count": 1})
-    assert dataset["columns"][1]["scale"] == "1000"
-    row = roundtrip(DatasetRow, {"row_index": 0, "values": {"1": {"raw": "1", "value": "1", "value_type": "integer"}},
-                                 "source_row": 2, "row_kind": "data", "hidden": False})
-    assert list(DatasetRow.model_validate(row).values) == [1]
-    with pytest.raises(ValidationError):
-        Dataset.model_validate({**dataset, "columns": [dataset["columns"][0], dataset["columns"][0]]})
+def test_2_5_8_table_dataset_round_trip():
+    from indexer.contract.datasets import TableDataset, dataset_id_for
+
+    dataset = roundtrip(TableDataset, {
+        "dataset_id": dataset_id_for("d1", 1, "e1"), "document_id": "d1", "generation": 1, "element_id": "e1",
+        "status": "ready", "rules_version": "r1", "content_hash": "sha256:x",
+        "source_location": {"document_id": "d1", "source_unit_id": "u1", "unit_kind": "sheet", "sheet_name": "S",
+                            "a1_range": "A1:B3"},
+        "columns": [{"ordinal": 0, "physical_name": "c0", "name": "금액(천원)", "sql_type": "DECIMAL(38,0)",
+                     "value_type": "integer", "role": "attribute", "unit": "원", "scale": "1000",
+                     "unit_state": "confirmed"}]})
+    assert dataset["dataset_id"].startswith("ds_") and len(dataset["dataset_id"]) == 35
 
 
 def test_2_8_entity_and_mention():

@@ -15,9 +15,10 @@ from indexer.contract.enums import CheckType, RelationLayer, RelationType
 from indexer.contract.model import Relation, RelationEndpoint
 from indexer.contract.tools import GetRelationsInput, LookupEntityInput, ToolOutcome
 from indexer.contract.values import Continuation
+from indexer.datasets.access import DatasetAccess
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
-from indexer.store.model.interface import DatasetStore, ModelStore
+from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
     Facts,
@@ -58,7 +59,7 @@ def _matches(endpoint: RelationEndpoint, start: RelationEndpoint) -> bool:
     return start.document_id is not None and endpoint.document_id == start.document_id
 
 
-def run_get_relations(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, facts: Facts,
+def run_get_relations(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, facts: Facts,
                       scope: RunScope, request: GetRelationsInput) -> ToolRun:
     start = request.from_
     layers = set(request.layers or (RelationLayer.STRUCTURAL, RelationLayer.ENTITY))
@@ -108,7 +109,7 @@ def run_get_relations(models: ModelStore, datasets: DatasetStore, publication: P
     return ToolRun(ToolOutcome.OK, done, output, items)
 
 
-def relation_items(models: ModelStore, datasets: DatasetStore, scope: RunScope,
+def relation_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope,
                    page: list[tuple[Relation, str]]) -> list[Item]:
     """One item per relation. A relation rests on both of its endpoints: the item depends on the documents of
     both and of the relation, and its pre-provision check covers both endpoint elements (`element_check_items`:

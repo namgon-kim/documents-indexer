@@ -280,6 +280,29 @@
 - `ingestion/datasets.py`: 확정된 XLSX 표 영역(Excel 표 또는 사용자 확인, 머리글 있음) → `Dataset`(열 = 영역 열, 이름 = 머리글, 머리글 끝의 `(원)`·`[천원]` 등 알려진 단위만 `unit`·`scale`·`unit_source = column_header`, 아니면 숫자는 `unconfirmed`), 행 = 머리글 띠 다음(선언된 합계 행 `total`, 선언 없는 수는 `uncertain_total`, 숨김 행 표시). `extract`가 세대 임대 토큰으로 500행 묶음(`rows:<첫>-<끝>`) 적재 → `ready`, 표 요소는 `representation = dataset`(격자 셀 없음, 텍스트 = 열 구성 요약)로 바뀌고 능력 정보 재계산. 원본 추출(`native_documents`)의 영역 셀 조각에 타입 값·수식 상태와 영역 숨김 행을 추가했다.
 - `DatasetStore.execute(snapshot_id, plan)`: `store/model/query.py`(계획 검사·열 해석 `QUERY_AMBIGUOUS`·결과 구성, 메모리 평가기 = 기준 의미), `store/model/query_sql.py`(PostgreSQL: 필터·집계·그룹·분포·날짜 범위·정렬·페이지를 매개변수 SQL로, 서수는 데이터셋 열 정수만). 의미: 확정 합계 제외, 숨김 행 선택, `uncertain_total` 경고, 빈 값은 `blanks`로, 숫자는 `value × scale` 1회, 단위 미확정 숫자 집계는 `QUERY_AMBIGUOUS`, 단위 혼합 `UNIT_MISMATCH`, 빈 집합은 값 없음(`count`만 0), 계산값 없는 수식은 누락 + 경고, `target_unit` 같은 단위 배율 환산, 커서(계획 해시·스냅샷에 묶임, offset 상한 없음). 스냅샷이 대상 세대를 보이지 않으면 `DOCUMENT_NOT_FOUND`, 만료 `SNAPSHOT_EXPIRED`.
 
+- 대용량 시트(구조 방안 T4·4.3): 직접 추출 한도(`office_inspection.SheetLimits`)를 넘는 시트는 `NativeExtractor`에 넘기지 않는다.
+  - 경로 선택: `routes.local`이 시트를 스트리밍으로 재서(XML 32MB 초과는 크기로 판단) 넘는 시트를 고른다. 나머지 시트는 그 시트를 뺀 패키지 사본(`xlsx_stream.write_without_sheets`)으로 직접 추출한다.
+  - 균일 데이터 시트 판정: `parsing/xlsx_stream.py`가 첫 행을 모든 열에 글자가 있는 한 줄 머리글로 보고, 병합 셀과 머리글 밖 열의 값이 없는지 행 단위로 확인한다. 1차 통과에서 열별 `typed` 값 통계(`datasets.ColumnProfile`), 행 수, 표본 20행을 모은다. 영역은 `origin = uniform`(`uniform_verified`, 확정)이다.
+  - 적재: `extract`가 원본을 다시 스트리밍으로 읽어 500행 묶음으로 적재한다(`stream_rows`). 빈 행은 건너뛰고 시트 행 번호는 유지한다. 지역 내용 JSON에는 머리글·표본·통계만 남는다.
+  - 균일하지 않은 대용량 시트: `extraction_limit_exceeded`로 실패하고 사유를 남긴다. 분할 처리는 미구현이다.
+  - 보안 판별: 업로드 판별은 머리글과 표본 행만 읽고, 그 시트는 미확인 범위(`assessment_coverage = partial`, `notes.partial_sheets`)로 남긴다.
+  - 남은 일: 질의 도구의 제공 전 판별이 `checked_ranges`의 셀 전체를 한 항목으로 판별하므로, 대용량 데이터셋 집계의 판별 방식은 정하지 않았다.
+  - 실측(시트 1개, 111,858행 × 31열, 시트 XML 161MB): 판별 23초, 행 변환 30초, 최대 메모리 134MiB. PostgreSQL 적재까지 끝까지 134초.
+
+- 단위 없는 숫자(사용자 결정, 2026-12-03): 머리글에 단위가 없는 숫자(`unit_state = unconfirmed`)는 열 이름으로 단위 유무를 짐작하지 않는다.
+  - 필터·그룹·정렬·집계는 원본에 적힌 숫자 그대로 계산한다.
+  - 확인된 단위가 있는 값과 섞이거나 `target_unit`으로 환산할 때만 `QUERY_AMBIGUOUS`이다.
+  - 집계 결과나 반환 행이 그런 숫자를 내면 결과 단위는 `unconfirmed`이고 `unconfirmed_unit` 경고가 붙는다(답에 단위를 붙이지 않음). 개수와 필터·그룹 키에는 경고가 없다.
+- 질의 결과의 제공 전 판별(사용자 결정, 2026-12-03): 질의가 읽은 모든 셀(`checked_ranges`)이 아니라 결과가 제공하는 것만 판별한다(`tools.query.provided_items`).
+  - 판별 대상은 대상 요소, 쓰인 열의 머리글 셀, 답이 받는 결과 보기(값·그룹·구간·반환 행)이다.
+  - 집계 뒤의 행은 판별을 위해 읽지 않는다. 실측(111,858행 시트, 소득분위별 개수): 판별 입력이 셀 115,591개(읽기 116초)에서 항목 3개(4,295자)로 줄었고, 질의 도구 전체는 7.2초다.
+  - 정확 일치 검색과 `read` scan의 데이터셋 셀 읽기는 그대로다.
+- 목표 분석의 되묻기(사용자 결정, 2026-12-03): 문서를 읽기 전에 붙인 `ambiguity`는 가설로 다룬다(`judgment.ambiguity_holds`).
+  - 목표 탐색이 끝나기 전에는 유지한다.
+  - 탐색이 끝난 뒤에는 그 목표의 접근 가능한 근거가 후보를 둘 이상 언급할 때만 되묻는다.
+  - 그 밖에는(예: 구절 전체가 표의 열 이름 하나) 근거로 판정한다.
+  - 요구 사항의 범위 완전성과 목표 판정이 같은 규칙을 쓴다. 되묻기 후보의 근거 판정도 같은 언급 규칙(`judgment.mentions`)이다.
+
 ### 삭제·이동한 기존 모듈
 - 삭제: `bm25_index`(→ `search/lexical_rules.py`·`lexical_index.py`), `search_engine`(→ `search/fusion.py`), `dense_index`(`EmbeddingClient` → `model_gateway/adapters/clients.py`, `DenseIndex` → `search/vector_index.py`), `reranker`(→ `adapters/clients.CohereReranker`, 재순위 어댑터는 `(후보 순번, 점수)`를 돌려줌), `diagnostics`(호출자 없음), `embedding_adaptation`·`representation`·`table_evidence`(기존 청크 사전 전용, 새 표현이 대체). `embedding_input`은 말단 규칙 모듈로 유지(`render_embedding` 삭제, `EMBEDDING_INPUT_RULE` 추가).
 - 테스트: `test_search_engine`·`test_search_limits` 삭제(새 `test_representation`·`test_search`가 대체), `test_new_adapters`의 Dense 색인 사례 삭제·이동 클래스로 갱신, `test_split_and_parser_regressions`의 `split_cell_source` 사례 삭제. 의존 허용 목록에 `search`(contract·element_types·embedding_input·store·access·security·model_gateway), `ingestion → search·xlsx_structure`, `element_types → embedding_input` 추가, `model_gateway`에서 삭제 모듈 제거.
@@ -606,6 +629,17 @@
 - 진단 로그: 모델 호출 실패(`agent` 런타임)와 보안 판별 모델 없음·호출 실패를 WARNING으로 남긴다(이전에는 운영자가 원인을 볼 수 없었음).
 - 미사용 코드 삭제(vulture, 진입점 기준 import 도달성, `tsc --noUnusedLocals`): 도달하지 않는 모듈 9개와 그 테스트, 쓰이지 않는 함수·상수, 웹 `Chat.tsx`의 순서 처리를 `ordering.createGeneration`으로 통일.
 - 검증: 문서 절차를 격리 환경에서 실제로 따라 함. 개발(DB·API·워커·로그인·업로드·모델 등록·게시), 운영 compose(`config -q`, `up --build --wait`, 접근 키 로그인과 요청 문맥으로 업로드 → 모델 없음 승인 대기 → 설정 API로 모델 등록 → 게시·검색 가능, 백업 후 빈 상태에서 복원 → 문서 3건 유지). 저장소 전체 ruff, pytest(PostgreSQL 17) 1451 통과·2 건너뜀, `npm test`(7)·`npm run build`, tsc 미사용 검사.
+
+## feat/document-datasets
+
+- 설계: `docs/implementation/rag-v2/table-datasets-design.md`(v0.2, 독립 검토 반영, §18 구현 중 결정, §19 계약 대조).
+- 모든 형식의 표 → `TableGrid`(공통 격자) → 구조 해석(머리글·행 머리·합계 검증·모양·단위) → cells·records 두 층 Parquet + PostgreSQL `dataset` 카탈로그(마이그레이션 0010, 이전 `model.dataset_*` 삭제). 큰 XLSX 시트는 원본을 두 번 스트리밍(프로파일 → 쓰기).
+- 질의: 모델이 SQL을 쓰고 AST 허용 목록 검증 → spawn 하위 프로세스의 잠긴 인메모리 DuckDB(2.0.1 고정)에서 실행. 표별 뷰(기준 단위, `_row` = 원본 행), 계보(행·그룹·표), 경고, 빈 결과·0행 집계의 리터럴 확인과 비슷한 저장값 제시(교정 라운드). QueryPlan DSL과 JSONB 데이터셋 저장소 삭제.
+- 에이전트: 표 카드(열·단위·대표값·질문 일치 값, 제공 전 판별), 질의 결과는 모델이 판정(코드 확정 제거), 답변 대조는 결과 행과 SQL 조건 리터럴을 구분.
+- 단위: 파서는 사실을 보존하고 에이전트가 의미를 판단한다. 확정은 셀 자체 단위와 열의 최하위 머리글 행에서 그 열만 덮는 칸의 단위만(뷰가 기준 단위로 환산). 상위 머리글·행 이름·표 제목·단위 열의 단위는 원문 그대로 근거로 남긴다(행 이름 단위는 교차표 판정에만 쓴다). 표 카드가 SQL 작성 전에 근거를 준다: 제목, 열 `header_path`, `context.linked`(`caption_of`·`footnote_of`로 연결된 요소), `context.nearby`(앞뒤 글 요소 2개씩과 같은 원본 단위의 각주 최대 5개, 관계 미확정 참고 문맥, 각각 제공 전 판별), `cell_notes`(값에 붙은 각주 표시 `*`·`주1)`, 빌드 때 데이터셋 `note_marks`에 저장해 표시 없는 표는 셀을 읽지 않는다). 쪽을 넘는 표는 모든 부분의 각주와 쪽 각주를 모은다. 판단한 단위와 출처는 질의 해석에 적고, 판단 단위는 환산하지 않는다. 미확정 숫자의 질의 결과에는 읽은 행의 행 머리(`row_headers`)와 읽은 표의 제목·SQL이 쓴 열의 상위 머리글(`headers`)·연결 요소·주변 글·각주 표시(`table_context`; 계보가 행을 지목하면 읽은 행·열 값의 표시 `values_read`, 아니면 표 전체 표시 `table`; 각주 표시가 있으면 단위가 확정돼도 붙인다)를 원문으로 담아 사후 확인과 답변의 단위 근거로 쓴다(결과 화면과 함께 제공 전 판별). 답변은 해석문만으로 단위를 쓰지 않는다. 각주 연결(`footnote_of`, 구조 규칙만): 표 바로 뒤에 이어지는 파서 각주 블록은 그 표의 각주, 같은 단위의 다른 각주는 여는 표시(`*`, `주1)`, `1)`)가 단위 안 한 표의 셀 끝에만 있을 때 그 표의 각주. 나머지는 연결하지 않는다(참고 문맥). 각주 블록은 쪽 파서 경로에서만 생긴다.
+- 형식: DOCX 병합(gridSpan·vMerge·gridBefore)·머리글 행, PPTX 머리글 행, Markdown 표, 쪽 넘김 표 병합.
+- 정리: 버려진 추출 시도의 데이터셋을 작업자가 주기적으로 삭제, 문서 삭제 시 카탈로그 삭제.
+- 실데이터 확인(2026-12-03 엑셀, 111,858행 × 31열): 생성 82초, 필터 집계 약 0.04초, `= '토목공학과'` → 0행 + 비슷한 저장값 1개(교정 대상), 수정 질의 23명.
 
 ## Stacked branches summary
 

@@ -367,6 +367,21 @@ export const WARNING_LABELS: Record<string, string> = {
     "사용할 수 있는 문서 파서가 없어 텍스트 층의 글자와 표만 추출했습니다. 이미지·스캔 쪽은 처리되지 않았습니다(재처리로 다시 시도할 수 있습니다).",
 };
 
+export const FAILURE_REASON_LABELS: Record<string, string> = {
+  encrypted: "암호가 걸린 문서입니다.", distribution_restricted: "배포용으로 제한된 문서입니다.",
+  corrupted: "문서 구조를 읽을 수 없습니다.", unsupported_format: "지원하지 않는 형식입니다.",
+  size_limit_exceeded: "파일 크기가 업로드 한도를 넘습니다.",
+  extraction_limit_exceeded: "문서(시트·표·이미지)가 직접 추출할 수 있는 크기를 넘습니다.",
+  provider_unavailable: "외부 처리 서비스에 연결하지 못했습니다.", internal: "처리 중 오류가 발생했습니다.",
+};
+
+/** The next step for a failure. A size limit is not fixed by converting the format, so it gets its own advice. */
+export function failureActionLabel(failure: { reason: string; user_action: string }): string {
+  if (failure.reason === "extraction_limit_exceeded" || failure.reason === "size_limit_exceeded")
+    return "시트를 나누거나 행·열을 줄여 다시 올려 주세요.";
+  return USER_ACTION_LABELS[failure.user_action] ?? "";
+}
+
 export const USER_ACTION_LABELS: Record<string, string> = {
   reupload_decrypted: "암호를 해제한 파일을 다시 올려 주세요.", convert_format: "지원 형식으로 변환해 다시 올려 주세요.",
   wait_for_retry: "자동 재시도를 기다려 주세요.", review_and_publish: "품질 검토가 필요합니다.",

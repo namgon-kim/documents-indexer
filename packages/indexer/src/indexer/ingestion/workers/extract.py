@@ -23,15 +23,24 @@ group 1 I-09 minimal gate, plan P-02 model build).
   publishes with `quality_warnings`, as the operator's policy says.
 """
 import json
+import logging
+from collections.abc import Mapping
+from contextlib import contextmanager
+from functools import partial
 from io import BytesIO
 from typing import Any
 
 from indexer.contract.common import Actor, AttemptId
+from indexer.contract.datasets import DatasetGeneration
 from indexer.contract.documents import DocumentFormat
+from indexer.contract.enums import ElementType, RelationType
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
+from indexer.contract.model import TableExtension, TableFragment
 from indexer.contract.source_units import SourceUnitKind
-from indexer.ingestion.datasets import as_dataset_element, batches, dataset_plans
+from indexer.contract.values import RowRange
+from indexer.datasets.build import DatasetBuilder, StreamSource
+from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import DocumentFailed, RetryLater
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
 from indexer.ingestion.model_build import BuildOptions, build_model, replace_elements
@@ -52,6 +61,10 @@ from indexer.ingestion.workers.inspect import specs_of
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
+from indexer.tables.grid import merge_grids
+from indexer.tables.sources import a1, grid_from_element, grid_from_xlsx_region
+
+LOG = logging.getLogger("indexer.ingestion.extract")
 
 # Gateway error that ends the document's first pass: a request the gateway cannot take at all.
 _PERMANENT_MODEL_ERRORS = {"INVALID_REQUEST"}
@@ -59,6 +72,7 @@ _WHOLE_PAGE = [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 1.0, "y": 1.0},
 
 
 _RAW_PROGRESS = "layout_raw_key"
+TABLE_DATASET_FAILED = "table_dataset_failed"  # quality warning: a table's dataset could not be built
 
 
 def _attempt_raw_key(ctx: JobContext) -> str:
@@ -165,18 +179,125 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
                         unavailable_pages=frozenset(raw.get("unavailable", ())), units=specs), None
 
 
-def _load_datasets(ctx: JobContext, output: ParserOutput, generation, build, fencing_token: int) -> dict:
-    """Confirmed XLSX table regions → datasets, loaded in row batches under the generation lease (P-17)."""
-    store = ctx.runtime.stores.datasets
-    if store is None or output.format != DocumentFormat.XLSX:
+def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build) -> dict:
+    """element id → what its dataset is built from (design table-datasets §3.1): an XLSX region's typed cells,
+    a streamed XLSX sheet, or the cells of the table element (every other format)."""
+    from indexer.ingestion.datasets import region_confirmed
+
+    regions = {(region.get("sheet"), f"{region.get('start')}:{region.get('end')}"): region
+               for item in output.elements if isinstance(region := item.get("_xlsx_region"), Mapping)}
+    origin = "source" if output.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS else "parser"
+    sources = {}
+    for element in build.elements:
+        if element.element_type != ElementType.TABLE or element.extension is None:
+            continue
+        extension = TableExtension.model_validate(element.extension.data)
+        if not extension.cells:
+            continue
+        location = element.source_locations[0] if element.source_locations else None
+        region = regions.get((location.sheet_name, location.a1_range)) if location is not None else None
+        if region is not None and isinstance(region.get("stream"), Mapping):
+            sources[element.element_id] = _stream_source(ctx, record, region)
+        elif region is not None:  # made when the table is built, so a failure is that table's alone
+            sources[element.element_id] = partial(grid_from_xlsx_region, region,
+                                                  header_confirmed=region_confirmed(region))
+        else:
+            sources[element.element_id] = partial(
+                grid_from_element, extension, origin=origin, route="native" if origin == "source" else "layout",
+                provider=output.provider, page=location.page_number if location else None)
+    return _merge_continuations(build, sources)
+
+
+def _continuation_chains(build) -> list[list[str]]:
+    """Table elements linked by `CONTINUES` (a table split across pages: the later part continues the earlier),
+    as chains from the first part."""
+    previous = {relation.source.element_ref.element_id: relation.target.element_ref.element_id
+                for relation in build.relations if relation.relation_type == RelationType.CONTINUES
+                and relation.source.element_ref is not None and relation.target.element_ref is not None}
+    following = {target: source for source, target in previous.items()}
+    chains = []
+    for head in sorted(set(previous.values()) - set(previous)):
+        chain = [head]
+        while chain[-1] in following and following[chain[-1]] not in chain:
+            chain.append(following[chain[-1]])
+        chains.append(chain)
+    return chains
+
+
+def _merge_continuations(build, sources: dict) -> dict:
+    """A table split across pages becomes one dataset on its first part (design table-datasets §4); the other
+    parts keep their grid elements."""
+    for chain in _continuation_chains(build):
+        if not all(isinstance(sources.get(element_id), partial) for element_id in chain):
+            continue
+        parts = [sources[element_id] for element_id in chain]
+
+        def merged(parts=parts):
+            grids = [part() for part in parts]
+            return merge_grids([(grid, grid.cells[0].source.get("page") if grid.cells else None) for grid in grids])
+
+        sources[chain[0]] = merged
+        for element_id in chain[1:]:
+            sources.pop(element_id)
+    return sources
+
+
+def _fragments(build, element, built) -> list | None:
+    """The fragments of a merged table's first element: one per part, in rows of the merged grid."""
+    chain = next((chain for chain in _continuation_chains(build) if chain[0] == element.element_id), None)
+    grid_fragments = built.grid_fragments
+    if chain is None or len(grid_fragments) != len(chain):
+        return None
+    by_id = {item.element_id: item for item in build.elements}
+    return [TableFragment(source_unit_id=by_id[element_id].source_locations[0].source_unit_id,
+                          row_range=RowRange(start_row=part.first_row, end_row=part.last_row))
+            for element_id, part in zip(chain, grid_fragments, strict=True)]
+
+
+def _stream_source(ctx: JobContext, record: DocumentRecord, region: Mapping) -> StreamSource:
+    from indexer.parsing.xlsx_stream import WorkbookStream, data_sheet_from_json
+
+    sheet = region["stream"]["sheet"]
+    width = len(region["stream"]["columns"])
+
+    @contextmanager
+    def rows():
+        with ctx.source_file(record) as path, WorkbookStream(path) as book:
+            yield book.iter_data_rows(data_sheet_from_json(sheet))
+
+    headers = {a1(cell["address"])[1]: cell for cell in region.get("cells") or () if cell.get("address")}
+    return StreamSource(sheet=region["sheet"], header_row=sheet["header_row"], left=sheet["left"],
+                        right=sheet["left"] + width - 1, headers=headers, row_count=sheet["row_count"], rows=rows,
+                        caption=region.get("title_text"))
+
+
+def _build_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutput, generation, build,
+                    fencing_token: int) -> dict:
+    """Every table element → a dataset under the generation lease (design table-datasets §6.4); the generation's
+    summary is recorded last, so its publication can check that each table has a ready or failed dataset."""
+    store = ctx.runtime.stores.table_datasets
+    if store is None:
         return {}
-    plans = dataset_plans(ctx.document_id, generation, build.elements, output.elements)
-    for plan in plans.values():
-        store.prepare_dataset(plan.dataset, fencing_token)
-        for batch_key, rows in batches(plan.rows):
-            store.append_rows(plan.dataset.dataset_id, batch_key, rows, fencing_token)
-        store.mark_dataset_ready(plan.dataset.dataset_id, fencing_token)
-    return plans
+    sources = _table_sources(ctx, record, output, build)
+    builder = DatasetBuilder(ctx.runtime.stores.objects, store, checkpoint=ctx.checkpoint)
+    by_id = {element.element_id: element for element in build.elements}
+    built = {}
+    for element_id, source in sources.items():
+        element = by_id[element_id]
+        built[element_id] = builder.build(ctx.document_id, generation, element_id, element.source_locations[0],
+                                          source, fencing_token)
+        dataset = built[element_id].dataset
+        LOG.info("dataset %s of document %s %s: %s rows x %s columns (%s, %s)", dataset.dataset_id,
+                 ctx.document_id, dataset.status, dataset.row_count, dataset.column_count, dataset.shape,
+                 dataset.structure_state)
+        ctx.checkpoint()
+    ready = sum(1 for item in built.values() if item.dataset.status == "ready")
+    if ready < len(built):
+        LOG.warning("document %s: %s of %s table datasets failed", ctx.document_id, len(built) - ready, len(built))
+    store.record_generation(DatasetGeneration(document_id=ctx.document_id, generation=generation,
+                                              table_count=len(built), ready_count=ready,
+                                              failed_count=len(built) - ready), fencing_token)
+    return built
 
 
 def run(ctx: JobContext) -> None:
@@ -198,10 +319,12 @@ def run(ctx: JobContext) -> None:
         raise DocumentFailed(FailureReason.INTERNAL, make_error("INTERNAL_ERROR", "문서 모델을 만들 수 없습니다.",
                                                                  category=ErrorCategory.INTERNAL),
                              UserAction.CONTACT_OPERATOR) from error
-    datasets = _load_datasets(ctx, output, generation, build, lease.fencing_token)
+    datasets = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)
     if datasets:
         build = replace_elements(build, output, options, [
-            as_dataset_element(element, datasets[element.element_id]) if element.element_id in datasets else element
+            dataset_element(element, datasets[element.element_id],
+                            fragments=_fragments(build, element, datasets[element.element_id]))
+            if element.element_id in datasets else element
             for element in build.elements])
     models.write_generation(ctx.document_id, generation, fencing_token=lease.fencing_token,
                             elements=build.elements, relations=build.relations, source_units=build.source_units,
@@ -212,6 +335,8 @@ def run(ctx: JobContext) -> None:
     models.generation_leases.release((ctx.document_id, generation), lease.fencing_token)
     report = evaluate(build, ctx.runtime.settings.quality)
     warnings = ([PARSER_UNAVAILABLE_WARNING] if no_parser else []) + list(report.warnings)
+    if any(item.dataset.status == "failed" for item in datasets.values()):
+        warnings.append(TABLE_DATASET_FAILED)  # those tables keep their grid; structured queries are unavailable
     result = {"generation": generation, "element_count": len(build.elements),
               "quality_warnings": warnings, "missing_unit_ratio": report.missing_unit_ratio,
               "failed_region_ratio": report.failed_region_ratio, "source_text_recall": report.source_text_recall}

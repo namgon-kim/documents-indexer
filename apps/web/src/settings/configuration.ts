@@ -55,12 +55,16 @@ export const CAPABILITY_LABELS: Record<string, string> = {
   query_embedding: "질의 임베딩", layout_analysis: "레이아웃 분석", text_recognition: "텍스트 인식", reranking: "재순위",
 };
 export const FIELD_LABELS: Record<string, string> = {
-  context_tokens: "컨텍스트 토큰 수", document_model: "문서 인코더", query_model: "질의 인코더",
+  context_tokens: "컨텍스트 토큰 수", reasoning_effort: "추론 수준", temperature: "temperature",
+  max_output_tokens: "최대 출력 토큰 수", document_model: "문서 인코더", query_model: "질의 인코더",
   dimension_count: "벡터 차원 수", max_input_bytes: "최대 입력 크기 (바이트)", batch_size: "배치 크기",
   mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)",
 };
 export const FIELD_HINTS: Record<string, string> = {
   context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
+  reasoning_effort: "추론 모델에 보내는 값 (예: none, minimal, low, medium, high). 비우면 보내지 않고 모델 기본값을 씁니다.",
+  temperature: "비우면 보내지 않습니다. 추론 모델은 대개 1만 받습니다(추론 수준이 none이면 0 가능).",
+  max_output_tokens: "한 번에 생성할 최대 토큰. 비우면 모델이 거부할 때 알려 준 상한을 자동으로 씁니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
   options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "모델이 반환하는 벡터의 길이 (예: 1024)",
 };
@@ -108,7 +112,11 @@ export function parseSettings(spec: TypeSpec, values: Record<string, string>): R
       if (value === "" && field.types.includes("str")) result[field.key] = value;
       continue;
     }
-    if (field.types.includes("int")) {
+    if (field.types.includes("float")) {  // a number setting (int or float), e.g. temperature 0 or 0.2
+      const num = Number(value);
+      if (!Number.isFinite(num)) throw new Error((FIELD_LABELS[field.key] ?? field.key) + "에는 숫자를 입력해 주세요.");
+      result[field.key] = num;
+    } else if (field.types.includes("int")) {
       const num = Number(value);
       if (!/^[-+]?\d+$/.test(value) || !Number.isSafeInteger(num) || num <= 0)
         throw new Error((FIELD_LABELS[field.key] ?? field.key) + "에는 양의 정수를 입력해 주세요.");
@@ -116,10 +124,6 @@ export function parseSettings(spec: TypeSpec, values: Record<string, string>): R
     } else if (field.types.includes("bool")) {
       if (value !== "true" && value !== "false") throw new Error("참/거짓 값을 선택해 주세요.");
       result[field.key] = value === "true";
-    } else if (field.types.includes("float")) {
-      const num = Number(value);
-      if (!Number.isFinite(num)) throw new Error("숫자를 입력해 주세요.");
-      result[field.key] = num;
     } else if (field.types.includes("str")) result[field.key] = value;
     else throw new Error("지원하지 않는 설정 자료형입니다.");
   }

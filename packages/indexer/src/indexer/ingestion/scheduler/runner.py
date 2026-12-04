@@ -24,11 +24,13 @@ from indexer.contract.ingestion import (
     UserAction,
 )
 from indexer.contract.jobs import JobKind, JobStatus
+from indexer.contracts import IndexerError
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import FAILABLE_PHASES, reprocess_status
 from indexer.ingestion.workers import assess, delete, extract, inspect, publish
 from indexer.ingestion.workers.context import JobContext
+from indexer.ingestion.workers.datasets_cleanup import CLEANUP_INTERVAL, cleanup_datasets
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobRecord
@@ -43,6 +45,14 @@ HANDLERS: dict[JobKind, Handler] = {
     JobKind.PUBLISH: publish.run,
     JobKind.DELETE_DOCUMENT: delete.run,
 }
+
+
+def _brief(result) -> dict | None:
+    """A job result for the log: counts, states and ids as they are, each list as its length (the results hold
+    no document content)."""
+    if not isinstance(result, Mapping):
+        return None
+    return {key: (f"[{len(value)}]" if isinstance(value, (list, tuple)) else value) for key, value in result.items()}
 
 
 def _internal(error: BaseException) -> Error:
@@ -66,10 +76,18 @@ class IngestWorker:
         record, fence = claimed
         ctx = JobContext(self.runtime, record, fence, self.owner)
         self._report_reprocess(record)
+        job = record.job
+        LOG.info("job %s started: kind=%s document=%s attempt=%s", record.job_id, job.job_kind.value,
+                 job.document_id, job.attempt_count)
         try:
             with ctx.keep_alive():  # the lease is renewed for as long as the handler runs
-                self.handlers[record.job.job_kind](ctx)
+                self.handlers[job.job_kind](ctx)
+            done = self.runtime.stores.jobs.get(record.job_id)
+            LOG.info("job %s finished: kind=%s document=%s status=%s result=%s", record.job_id, job.job_kind.value,
+                     job.document_id, done.status.value if done else None, _brief(done.result if done else None))
         except JobStopped as stop:
+            LOG.info("job %s stopped: kind=%s document=%s status=%s", record.job_id, job.job_kind.value,
+                     job.document_id, stop.status.value)
             status = stop.status
             self._quietly(lambda: self._park(ctx, status))
         except DocumentFailed as failed:
@@ -86,6 +104,12 @@ class IngestWorker:
             else:
                 LOG.exception("job %s failed", record.job_id)
                 self._fail(ctx, error.error, retryable=True, reason=FailureReason.INTERNAL)
+        except IndexerError as error:  # a leaf reader or parser adapter refused (e.g. a parser's HTTP error)
+            # Its own code and system message, not "INTERNAL_ERROR": the operator and the user see why it failed.
+            retryable = error.retryable or error.status >= 500
+            refused = make_error(error.code, error.message, category=ErrorCategory.UNAVAILABLE).model_copy(
+                update={"retryable": retryable})
+            self._fail(ctx, refused, retryable=retryable, reason=FailureReason.PROVIDER_UNAVAILABLE)
         except Exception as error:
             contract_error = getattr(error, "error", None)
             if isinstance(contract_error, Error):
@@ -122,6 +146,7 @@ class IngestWorker:
         return count
 
     def run_forever(self, stop: threading.Event, idle_seconds: float = 1.0) -> None:
+        last_cleanup = None
         while not stop.is_set():
             try:
                 ran = self.run_once()
@@ -129,6 +154,13 @@ class IngestWorker:
                 LOG.exception("worker loop error")
                 ran = None
             if ran is None:
+                now = self.runtime.clock()
+                if last_cleanup is None or now - last_cleanup >= CLEANUP_INTERVAL:
+                    last_cleanup = now
+                    try:
+                        cleanup_datasets(self.runtime)  # datasets of abandoned attempts (table-datasets §10.4)
+                    except Exception:
+                        LOG.exception("dataset cleanup error")
                 stop.wait(idle_seconds)
 
     def _park(self, ctx: JobContext, status: JobStatus) -> None:
@@ -158,6 +190,11 @@ class IngestWorker:
         if exhausted and failure is None:
             action = UserAction.CONTACT_OPERATOR
             failure = DocumentFailure(reason=reason, error=error, user_action=action)
+        # Only the contract error is logged (code, category and its system message), never document content.
+        LOG.warning("job %s %s: kind=%s document=%s attempt=%s reason=%s code=%s category=%s message=%s",
+                    ctx.record.job_id, "failed" if exhausted else "will retry", job.job_kind.value, job.document_id,
+                    job.attempt_count, (failure.reason if failure else reason).value, error.code,
+                    error.category.value, error.message)
         processing = stores.documents.get_processing_state(ctx.document_id)
 
         def record() -> None:

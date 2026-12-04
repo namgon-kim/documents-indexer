@@ -3,7 +3,7 @@ import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
 import {
   APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, PHASE_LABELS, REPROCESS_ACTIVE, REPROCESS_LABELS,
-  TASK_LABELS, UPLOAD_TASKS, USER_ACTION_LABELS, WARNING_LABELS, backoff, download, formatBytes, get, locationLabel, post, put,
+  TASK_LABELS, UPLOAD_TASKS, WARNING_LABELS, FAILURE_REASON_LABELS, failureActionLabel, backoff, download, formatBytes, get, locationLabel, post, put,
   streamEvents, upload,
 } from "./api";
 import type {
@@ -352,7 +352,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
     </div>
     <div className="document-details">
       {view.warnings.map(warning => <div key={warning} className="settings-inline-notice" role="note">⚠ {WARNING_LABELS[warning] ?? warning}</div>)}
-      {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {USER_ACTION_LABELS[view.failure.user_action] ?? ""}</p>}
+      {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {FAILURE_REASON_LABELS[view.failure.reason] ?? ""} {failureActionLabel(view.failure)}</p>}
       <p className="hint">현재 결과: {view.searchable ? "검색 가능" : "검색되지 않음"}
         {view.reprocess && ` · 재처리: ${REPROCESS_LABELS[view.reprocess.state]} (${new Date(view.reprocess.updated_at).toLocaleString("ko-KR")})`}</p>
       {view.reprocess && REPROCESS_RESULTS[view.reprocess.state] && <p className={view.reprocess.state === "failed"

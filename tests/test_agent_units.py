@@ -87,7 +87,8 @@ def test_answer_text_splits_into_claims_whose_spans_cover_every_fact():
     units = split_units(text)
     assert [unit.text for unit in units] == ["가 사업 예산은 1,000원이다.[1]", "나 사업은 2024년에 시작했다.[2]",
                                              "- 목록 항목[1]", "|구분|값|", "|---|---|", "|가|1,000|[1]"]
-    assert [unit.formatting for unit in units] == [False, False, False, False, True, False]
+    assert [unit.formatting for unit in units] == [False, False, False, True, True, False]  # header = labels
+    assert units[-1].statement == "구분: 가, 값: 1,000 [1]"  # the row is read with them
     for unit in units:
         assert text[unit.start:unit.end] == unit.text
 
@@ -242,9 +243,11 @@ def test_assist_responses_are_validated_by_code():
                        "reason": "invented"}],
         "proposed_actions": [
             {"check_id": query_check.check_id, "tool": "query",
-             "input": {"target": target, "operation": "sum", "column": {"column_name": "금액(원)"}}},
+             "input": {"tables": [{"alias": "t1", "target": target}], "sql": 'select sum("금액(원)") from t1',
+                       "interpretation": "금액 합계"}},
             {"check_id": query_check.check_id, "tool": "query",
-             "input": {"target": {**target, "element_id": "el_unknown"}, "operation": "count"}},
+             "input": {"tables": [{"alias": "t1", "target": {**target, "element_id": "el_unknown"}}],
+                       "sql": "select count(*) from t1", "interpretation": "건수"}},
             {"check_id": "C99", "tool": "search", "input": {"mode": "ranked", "query": "x", "limit": 3}},
             {"check_id": query_check.check_id, "tool": "read", "input": {"mode": "view", "element_ref": target}}],
         "proposed_requirements": [], "proposed_terms": [],
@@ -252,7 +255,7 @@ def test_assist_responses_are_validated_by_code():
                          "goals": [{"parent": None, "goal_type": "lookup", "statement": "unrelated"}]}},
         plan, ledger, {table.evidence_id})
     assert [item.evidence_id for item in response.judgments] == [table.evidence_id]
-    assert len(response.proposed_actions) == 1 and response.proposed_actions[0].input["operation"] == "sum"
+    assert len(response.proposed_actions) == 1 and "sum" in response.proposed_actions[0].input["sql"]
     assert response.plan_changes is None  # a goal not tied to the existing goals (case 20)
     assert assist.parse({"judgments": [], "plan_changes": {
         "reason": "x", "affected_goal_ids": [], "requirements": [{"goal_id": "G1", "status": "satisfied"}],
@@ -296,6 +299,14 @@ def test_goal_analysis_is_validated_by_code():
                             {"ref": "b", "goal_type": "lookup", "statement": "y", "depends_on": ["a"]}]}, "q", [], 4)
     with pytest.raises(AnalysisInvalid):
         validate({"goals": [{"ref": "a", "goal_type": "guess", "statement": "x"}]}, "q", [], 4)
+    # A described "calculation" on a goal with nothing to combine is dropped; on a goal with operands it fails.
+    [table] = validate({"goals": [{"ref": "a", "goal_type": "aggregation", "statement": "x", "structured": True,
+                                   "calculation": "코드별 사람 수 집계"}]}, "q", [], 4)
+    assert table.calculation is None and table.structured
+    with pytest.raises(AnalysisInvalid):
+        validate({"goals": [{"ref": "a", "goal_type": "lookup", "statement": "x"},
+                            {"ref": "b", "goal_type": "comparison", "statement": "y", "depends_on": ["a"],
+                             "calculation": "비교"}]}, "q", [], 4)
     chain = [{"ref": f"g{index}", "goal_type": "lookup", "statement": "x",
               "depends_on": [f"g{index - 1}"] if index else []} for index in range(3)]
     with pytest.raises(AnalysisInvalid):
@@ -306,6 +317,15 @@ def test_physical_pdf_page_references_are_ported():
     assert physical_pdf_pages("PDF 3쪽과 5쪽 내용") == [3, 5]
     assert physical_pdf_pages("PDF 문서의 page 7") == [7]
     assert physical_pdf_pages("인쇄된 PDF 3쪽") == []
+
+
+def test_a_table_row_is_a_statement_with_its_column_labels():
+    from indexer.agent.citation_text import split_units
+
+    units = split_units("합계는 3명이다. [1]\n\n| 분위 | 인원 |\n|---|---:|\n| 0 | 2명 [1] |\n| 1 | 1명 [1] |\n\n끝.")
+    assert [unit.formatting for unit in units] == [False, True, True, False, False, False]
+    assert [unit.statement for unit in units if unit.header] == ["분위: 0, 인원: 2명 [1]", "분위: 1, 인원: 1명 [1]"]
+    assert units[-1].statement == "끝."  # a line after the table is no longer a row of it
 
 
 # --- re-exposure (9.5) -----------------------------------------------------------------------------------------

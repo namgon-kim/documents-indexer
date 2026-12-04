@@ -1,7 +1,7 @@
 """What a model is given of a `query`/`calculate` result, kept apart from the stored result (contract 6.2, 6.5, 9.4;
 plan A-01 `ModelView` 크기 맞춤, A-08).
 
-The tool's `ModelView` content caps groups, buckets and rows (`tools.query.VIEW_ROWS`); the agent's own reading of
+The tool's `ModelView` content caps the rows (`tools.query.VIEW_ROWS`); the agent's own reading of
 a result is the full immutable saved output (`full_content`): claims are verified against it and the answer model
 gets as much of it as its input budget holds (`fit`). Whatever part is left out is recorded in the model input
 (`truncated`: shown and total counts per part, the excerpt or values cut), so neither the model nor the code treats
@@ -17,20 +17,14 @@ def size(value: Any) -> int:
     return len(json.dumps(value, ensure_ascii=False, default=str).encode("utf-8"))
 
 
-def full_content(view: dict[str, Any], output: dict[str, Any] | None, names: dict[int, str]) -> dict[str, Any]:
-    """The view content with every group, bucket and row of the saved `QueryResult` output (`names`: column
-    ordinal → name for rows)."""
+def full_content(view: dict[str, Any], output: dict[str, Any] | None) -> dict[str, Any]:
+    """The view content with every returned row of the saved query output (`TableQueryResult.rows`, values as
+    the view states them: amounts in a confirmed unit, otherwise as stored)."""
     content = dict(view)
-    if not output:
-        return content
-    for part in ("groups", "buckets"):
-        if output.get(part) is not None:
-            content[part] = list(output[part])
-    if output.get("rows") is not None:
-        content["rows"] = [{"source_row": row["source_row"],
-                            **{names.get(int(ordinal), str(ordinal)): value.get("raw")
-                               for ordinal, value in row["values"].items()}}
-                           for row in output["rows"] if isinstance(row, dict) and "values" in row]
+    if output and output.get("rows") is not None:
+        from indexer.tools.query import result_rows
+
+        content["rows"] = result_rows(output)
     return content
 
 

@@ -42,8 +42,6 @@ from indexer.contract.values import (
     RowRange,
     SourceLocation,
     TypedValue,
-    UnitSource,
-    ValueType,
 )
 from indexer.contract.values import Origin as _Origin
 
@@ -203,6 +201,8 @@ class TableExtension(ContractModel):
     hidden_rows: list[NonNegative] | None = None
     uncertain_total_rows: list[NonNegative] | None = None
     dataset_id: DatasetId | None = None
+    # how the dataset's structure was read (design table-datasets §4): `source`, `inferred` or `unresolved`
+    dataset_structure: Literal["source", "inferred", "unresolved"] | None = None
 
     @model_validator(mode="after")
     def _check(self):
@@ -348,45 +348,6 @@ class FormulaExtension(ContractModel):
 
 class DatasetExtension(ContractModel):
     dataset_id: DatasetId
-
-
-class DatasetColumn(ContractModel):
-    ordinal: NonNegative
-    name: str
-    source_column: Annotated[str, Field(pattern=r"^[A-Z]{1,3}$")] | None = None
-    inferred_type: ValueType
-    unit: str | None = None
-    scale: PositiveDecimal | None = None
-    unit_source: UnitSource | None = None
-    is_identifier: bool
-    description: str | None = None
-
-
-class Dataset(ContractModel):
-    dataset_id: DatasetId
-    document_id: DocumentId
-    generation: Generation
-    source_location: SourceLocation
-    columns: list[DatasetColumn]
-    row_count: NonNegative
-    header_row_count: NonNegative
-
-    @model_validator(mode="after")
-    def _check(self):
-        ordinals = [column.ordinal for column in self.columns]
-        if len(set(ordinals)) != len(ordinals):
-            raise ValueError("dataset column ordinals must be unique")
-        if self.source_location.document_id != self.document_id:
-            raise ValueError("dataset source location must belong to the dataset's document")
-        return self
-
-
-class DatasetRow(ContractModel):
-    row_index: NonNegative
-    values: dict[NonNegative, TypedValue]
-    source_row: Positive
-    row_kind: Literal["data", "total", "uncertain_total"]
-    hidden: bool
 
 
 # Extension data type of each element type (2.5). `text` has no extension.

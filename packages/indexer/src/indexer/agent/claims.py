@@ -44,7 +44,7 @@ from indexer.contract.agent import Stance
 from indexer.contract.answer import ClaimSupport
 from indexer.contract.common import DocumentId, EvidenceId, GoalId
 from indexer.contract.values import EvidenceRef
-from indexer.tools.query import UNCONFIRMED_RESULT_WARNINGS
+from indexer.tools.query import unconfirmed_warnings
 
 Content = Callable[[EvidenceId], dict[str, Any] | None]
 
@@ -103,7 +103,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         base.requirement_ids = list(deciding)
     statements = [statement for evidence_id, ref in zip(evidence_ids, refs, strict=True)
                   for statement in evidence_statements(ref, content(evidence_id))]
-    binding = bind(unit.text, statements)
+    binding = bind(unit.statement, statements)  # a table row is read with its column labels
     if binding.support == ClaimSupport.UNSUPPORTED:
         base.reason = binding.reason
         return base
@@ -124,7 +124,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         # What the value is, not what the claim means: no entailment judgment makes it a confirmed value.
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value is not confirmed"
         return base
-    if binding.support is None and restates(unit.text, refs):
+    if binding.support is None and restates(unit.statement, refs):
         base.support = ClaimSupport.SUPPORTED
         return base
     base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True
@@ -140,7 +140,7 @@ def _unconfirmed(evidence_id: EvidenceId, ref: EvidenceRef, content: Content) ->
         return False
     if any(value.unit_state == "unconfirmed" for value in ref.values or ()):
         return True
-    return bool(set((content(evidence_id) or {}).get("warnings") or ()) & UNCONFIRMED_RESULT_WARNINGS)
+    return bool(unconfirmed_warnings(content(evidence_id)))
 
 
 def _dependencies(claim: Verified, ledger: Ledger, refs: list[EvidenceRef], deciding: dict) -> None:

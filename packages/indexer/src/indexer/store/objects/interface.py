@@ -6,6 +6,11 @@ start with the document (`documents/<document_id>/...`) can be found and removed
 Deletion is idempotent; the retention, reference and cancellation rules of 4.6 are the caller's check.
 """
 import re
+import shutil
+import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from typing import BinaryIO, Protocol
 
 from indexer.store.errors import store_error
@@ -29,3 +34,17 @@ class ObjectStore(Protocol):
     def list_keys(self, prefix: str) -> list[str]:
         """Keys under `prefix` (a key prefix ending at a segment boundary, e.g. `documents/<id>`), sorted;
         used to find and remove one document's objects (4.7)."""
+
+
+@contextmanager
+def local_file(store: ObjectStore, key: str) -> Iterator[Path]:
+    """A local path holding the object while the block runs (design table-datasets §10.6): the store's own file
+    when it keeps one (`local_path`), otherwise a temporary copy removed afterwards."""
+    own = getattr(store, "local_path", None)
+    if own is not None:
+        yield own(key)
+        return
+    with store.get(key) as source, tempfile.NamedTemporaryFile(prefix="object-", delete=True) as target:
+        shutil.copyfileobj(source, target, CHUNK_SIZE)
+        target.flush()
+        yield Path(target.name)

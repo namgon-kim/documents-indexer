@@ -61,6 +61,13 @@
 
 [웹 화면](http://127.0.0.1:8000/)을 열면 `INDEXER_ACCESS_KEY`가 비어 있을 때 loopback 접속은 자동으로 로그인한다. 처음에는 **설정**에서 모델을 등록한다([첫 모델 설정](#7-첫-모델-설정)). 검사는 `make check`로 실행한다.
 
+로컬 로그는 각 프로세스를 실행한 터미널의 표준 출력에 나온다. 문서 처리 기록은 `make ingest-worker` 터미널에서 본다. 작업(`inspect`, `assess_security`, `extract`, `publish`)마다 `job <id> started`와 결과 요약(원본 단위 수, 승인 상태, 요소 수, 세대 등)이 붙은 `finished`가 찍힌다. 큰 엑셀 시트의 스트리밍 판별과 데이터셋 적재 진행도 함께 찍힌다. 실패·재시도는 `WARNING` 줄에 `reason`·`code`·`message`가 찍힌다. 질문 실행은 `make run-worker` 터미널에 `run <id> started`·`ended: status=…`로 찍힌다. API 터미널에는 `run <id> queued`가 찍힌다. 질문이 계속 '대기 중'이면 `run-worker`가 실행 중인지 확인한다. 화면도 15초가 지나면 같은 안내를 보여 준다. 문서 본문, 질문, 답변은 로그에 남기지 않는다. 파일로 남기려면 `make ingest-worker 2>&1 | tee -a data/ingest-worker.log`처럼 실행한다. 지난 실패는 데이터베이스에서도 확인한다.
+
+```sh
+docker compose -f docker-compose.dev.yml exec postgres psql -U indexer -d indexer \
+  -c "select job_kind, status, error->>'code', error->>'message', updated_at from jobs.jobs where status in ('failed','retry_wait') order by updated_at desc limit 20"
+```
+
 `INDEXER_DATABASE_URL`을 비우면 API가 메모리 저장소로 실행된다. 재시작하면 모두 사라지고, 워커는 시작을 거부하므로 업로드한 문서는 처리되지 않는다. 질문 실행은 API가 직접 처리한다. 화면 개발용으로만 사용한다.
 
 ## 운영 배포
@@ -154,10 +161,12 @@ curl -fsS http://127.0.0.1:8000/health
 
 | 공급자 종류 | 모델 유형 | 모델 설정 키 | 호출 |
 |---|---|---|---|
-| `openai_compatible` | `llm` | `context_tokens`(정수, 현재 사용하지 않음) | `{주소}/chat/completions` |
+| `openai_compatible` | `llm` | `context_tokens`(정수, 현재 사용하지 않음), `reasoning_effort`(추론 수준 문자열), `temperature`(숫자), `max_output_tokens`(정수) | `{주소}/chat/completions` |
 | `openai_compatible` | `embedding` | `document_model`, `query_model`, `dimension_count`(필수), `max_input_bytes`, `batch_size` | `{주소}/embeddings` |
 | `upstage`, `paddle_vl` | `document_parser` | `mode`, `options`, `sync_timeout` ([파서 설정](../implementation/05-processing-settings.md)) | 각 파서 API |
 | `cohere` | `reranker` | 없음 | `{주소}/rerank` |
+
+LLM의 `reasoning_effort`와 `temperature`는 값을 넣은 경우에만 요청에 실린다. 추론 모델(예: GPT 추론 계열)은 `temperature`를 1만 받는 경우가 많다. 추론 수준이 `none`이 아니면 0을 넣지 않는다. `max_output_tokens`를 비워 두면, 모델이 더 큰 `max_tokens`를 거부하면서 알려 준 상한으로 한 번 다시 보내고, 그 상한을 프로세스가 기억한다. 모델이 요청을 거부하면 실행 작업자 로그에 `MODEL_REQUEST_REJECTED (HTTP 400: …)`와 공급자의 거부 사유가 찍힌다.
 
 `upstage`와 `cohere`는 인증 정보가 필요하고 `openai_compatible`과 `paddle_vl`은 선택이다. 연결 검증은 `openai_compatible`만 `{주소}/models`를 실제로 호출하고 나머지는 설정 형식만 확인한다.
 

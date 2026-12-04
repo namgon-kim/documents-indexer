@@ -12,9 +12,9 @@ from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from qdrant_client import QdrantClient
 
 from tests.support.contract_suite import implementations
+from tests.support.dataset_files import budget_xlsx as xlsx_bytes
 from tests.support.ingestion import USER, context, docx_bytes
 from tests.support.search import exact, ranked, search_world
-from tests.test_dataset_query import xlsx_bytes
 
 world = implementations(memory=lambda request: search_world(request, "memory"),
                         postgres=lambda request: search_world(request, "postgres"))
@@ -273,3 +273,15 @@ def test_late_write_of_a_released_publication_writes_nothing():
     index.remove(["r1"])  # retention released the representation
     assert not index.upsert(space, "P1", [_point("r1")], [], accepts=lambda: False)  # the publication is retired
     assert index.stored(space, ["r1"]) == {}
+
+
+def test_the_reranker_reads_the_part_of_a_long_element_that_matched(reranking):
+    filler = " ".join(f"일반 운영 항목 {index} 은 정기 점검 대상이다." for index in range(160))
+    document_id = _publish(reranking, filler + " 마지막으로 위성통신 예산은 별도 편성한다.")
+    search = reranking.ingestion.search
+    snapshot = search.capture_snapshot(context())
+    search.search(ranked(snapshot, "위성통신 예산", rerank=True, limit=5), run_id="run-1")
+    [text] = [element.text for element in reranking.stores.models.list_elements(document_id, 1, limit=100).items
+              if "위성통신" in element.text]
+    [sent] = reranking.rerank.calls
+    assert len(text) > 2000 and any("위성통신" in item and item in text for item in sent)

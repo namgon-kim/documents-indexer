@@ -3,6 +3,7 @@
 `search` takes `SearchRequest` (5.3) without `snapshot_id`·`request_context` and returns `SearchResponse` (5.4);
 `query` takes `QueryPlan` and returns `QueryResult` (6.5, `contract.query`). The other inputs and outputs are here.
 """
+from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Any, Literal
 
@@ -22,7 +23,6 @@ from indexer.contract.common import (
 from indexer.contract.enums import CheckType, RelationLayer, RelationType
 from indexer.contract.errors import Error
 from indexer.contract.model import Element, Mention, RelationEndpoint
-from indexer.contract.query import ColumnRef, FilterOperator, TargetUnit
 from indexer.contract.search import ExactMatchCondition, SearchFilter
 from indexer.contract.values import (
     CheckedRange,
@@ -37,6 +37,23 @@ from indexer.contract.values import (
 )
 
 # 6.1
+
+
+class FilterOperator(StrEnum):
+    EQ = "eq"
+    NE = "ne"
+    LT = "lt"
+    LTE = "lte"
+    GT = "gt"
+    GTE = "gte"
+    CONTAINS = "contains"
+    IS_BLANK = "is_blank"
+    NOT_BLANK = "not_blank"
+
+
+class TargetUnit(ContractModel):
+    unit: str
+    scale: Annotated[Decimal, Field(gt=0)]
 
 
 class ToolName(StrEnum):
@@ -265,10 +282,11 @@ class QueryResultRef(ContractModel):
 
 
 class QueryResultSource(ContractModel):
+    """A cell of a query result (design table-datasets §12): `row` of the returned rows (0-based) and the result
+    column's name (`None`: the result's only numeric column)."""
     query_result: QueryResultRef
-    group_key: TypedValue | None = None
-    row_index: Annotated[int, Field(ge=0)] | None = None
-    column: ColumnRef | None = None
+    row: Annotated[int, Field(ge=0)] = 0
+    column: str | None = None
 
 
 class QuestionLiteralSource(ContractModel):

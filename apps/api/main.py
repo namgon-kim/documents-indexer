@@ -30,6 +30,7 @@ from indexer.contract.common import ConversationId, DocumentId, RunId, permissio
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.contracts import IndexerError
+from indexer.datasets.access import close_shared
 from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores, vector_index
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.runtime import IngestionSettings
@@ -39,6 +40,7 @@ from indexer.model_gateway.factory import build_gateway
 from indexer.model_registry import ModelError, ModelRegistryService
 from indexer.observability import log_context
 from indexer.security import BaseInstructions, SecurityServiceError
+from indexer.security.gateway_assessor import GatewayAssessor
 from indexer.store.errors import StoreError
 from indexer.store.objects.interface import CHUNK_SIZE
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -148,7 +150,11 @@ def build_ingestion(config: Config, resources: _Resources) -> tuple[Ingestion, s
         stores = memory_stores(config.objects_root)
         registry, kind = MemoryModelRegistryStore(stores.db), "memory"
     gateway = build_gateway(registry, stores.documents, secrets_dir=config.secrets_root, client=client)
-    return assemble(stores, IngestionSettings(), _base_instructions(config), gateway=gateway), kind
+    resources.closers.append(lambda: close_shared(stores))  # the query processes of table datasets
+    # The API checks content before providing it (citations of a finished run, direct reads): content not yet
+    # assessed is assessed here, with the same assessor as the workers (`GatewayAssessor`).
+    return assemble(stores, IngestionSettings(), _base_instructions(config), assessor=GatewayAssessor(gateway),
+                    gateway=gateway), kind
 
 
 def _parse_json_part(value: str | None, adapter: TypeAdapter, name: str):
@@ -166,10 +172,21 @@ def _content_disposition(file_name: str) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(file_name, safe='')}"
 
 
+def _show_info_logs() -> None:
+    """The application's INFO logs on stderr, as the workers have them. uvicorn configures only its own loggers,
+    so without a root handler only warnings reached the terminal (Python's last-resort handler). A host that
+    configured logging itself keeps its configuration."""
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(level=logging.INFO)
+        logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per HTTP request
+
+
 def create_app(config: Config | None = None, *, ingestion: Ingestion | None = None, agent: AgentService | None = None,
                inline_runs: bool | None = None, models: ModelRegistryService | None = None) -> FastAPI:
     """`models`: the model registry of the settings API; by default the registry behind the ingestion gateway."""
     config = config or Config.from_env()
+    _show_info_logs()
     dev_context = development_context(config.dev_actor, config.dev_auth)  # refused outside development
     auth = Auth(config, AuthStore(config.data_dir))
     resources = _Resources()
@@ -393,6 +410,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         if not body.wait:
             if inline_runs:
                 background.add_task(agent.execute, run.run_id, runner)
+            LOG.info("run %s queued (%s)", run.run_id, "run here" if inline_runs else "a run-worker leases it")
             return JSONResponse(status_code=202, content={"run_id": run.run_id})
         return await run_in_threadpool(finished_view, context, run.run_id, True)
 

@@ -5,6 +5,8 @@ Only evidence that is valid now counts: its documents still pass the access judg
 the runtime from current values). Supporting evidence must be confirmed quality (`accepted`, `user_verified`);
 degraded or unprocessed content is kept but does not establish a result (8.5: a reprocess request is noted).
 """
+import unicodedata
+
 from indexer.agent.ledger import Ledger
 from indexer.contract.agent import (
     CheckState,
@@ -105,6 +107,34 @@ def ambiguous(goal: Goal) -> bool:
     return any(entry.change == "ambiguity" for entry in goal.history)
 
 
+def mentions(ref, label: str) -> bool:
+    """The evidence names the candidate (NFKC, case-folded substring of its excerpt)."""
+    return _fold(label) in _fold(ref.excerpt or "")
+
+
+def _fold(text: str) -> str:
+    return unicodedata.normalize("NFKC", text).casefold()
+
+
+def supported_candidates(ledger: Ledger, goal: Goal, evidence_ids: set[EvidenceId]) -> list[str]:
+    """The goal's ambiguity candidates that its evidence names."""
+    return [candidate.description for candidate in goal.candidates
+            if any(mentions(ledger.evidence[evidence_id].evidence_ref, candidate.description)
+                   for evidence_id in evidence_ids)]
+
+
+def ambiguity_holds(ledger: Ledger, goal: Goal, evidence_ids: set[EvidenceId], *, settled: bool) -> bool:
+    """An ambiguity of the goal analysis is a hypothesis made before any document was read (user decision,
+    2026-12-03): it stands while the goal is still explored, and afterwards only when the goal's accessible
+    evidence names at least two of its candidates. Otherwise the documents do not bear it out — e.g. the phrase
+    names one column of a table — and the goal is judged on its evidence like any other."""
+    if not ambiguous(goal):
+        return False
+    if not (settled or exploration_done(ledger, goal)):
+        return True
+    return len(supported_candidates(ledger, goal, evidence_ids)) >= 2
+
+
 def exploration_done(ledger: Ledger, goal: Goal) -> bool:
     """No required check of the goal can still run (used to end a limited exploration of an ambiguity)."""
     return all(check.state not in (CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CONTINUATION)
@@ -112,16 +142,19 @@ def exploration_done(ledger: Ledger, goal: Goal) -> bool:
                for check in ledger.checks_of(requirement.requirement_id) if check.necessity == "required")
 
 
-def goal_verdict(ledger: Ledger, goal: Goal, valid: set[EvidenceId], *, settled: bool) -> GoalVerdict:
+def goal_verdict(ledger: Ledger, goal: Goal, valid: set[EvidenceId], *, settled: bool,
+                 evidence: set[EvidenceId] | None = None) -> GoalVerdict:
     """7.2 rules 1-7 in order. `settled`: no executable action remains for the goal (the limited exploration of
-    an ambiguity is over)."""
+    an ambiguity is over). `evidence`: the goal's accessible evidence, which decides whether an analysis ambiguity
+    holds (`ambiguity_holds`); without it the ambiguity always holds."""
     if goal.goal_type == GoalType.OUT_OF_SCOPE:
         return GoalVerdict.OUT_OF_SCOPE
     requirements = ledger.requirements_of(goal.goal_id)
     prerequisites = all(ledger.goals[other].verdict == GoalVerdict.SATISFIED or not ledger.goals[other].required
                         for other in goal.depends_on)
-    is_ambiguous = ambiguous(goal) or any(CoverageGapReason.AMBIGUOUS_SCOPE in item.coverage.scope.reasons
-                                          for item in requirements)
+    held = ambiguous(goal) if evidence is None else ambiguity_holds(ledger, goal, evidence, settled=settled)
+    is_ambiguous = held or any(CoverageGapReason.AMBIGUOUS_SCOPE in item.coverage.scope.reasons
+                               for item in requirements)
     if requirements and prerequisites and not is_ambiguous and all(
             item.status == RequirementStatus.SATISFIED for item in requirements):
         return GoalVerdict.SATISFIED

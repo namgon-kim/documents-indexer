@@ -5,8 +5,9 @@ Pre-provision check (4.9, 6.9): what a hit provides is exactly what is checked, 
 (which may carry enclosing section titles or other elements' captions); the saved output carries the same excerpt.
 A dataset table's excerpt is its column summary, derived from its header cells, so those are checked with it
 (`query.element_check_items`).
-An exact match on a dataset table also reports facts derived from the cells it read (occurrence counts and
-positions), so those header and row cells are checked too (`query.dataset_cells`).
+An exact match on a dataset table also reports facts derived from the cells it matched (occurrence counts and
+positions), so its header cells and the matched cells are checked too (`_dataset_item`; design table-datasets §11:
+the cells provided, not every row of the table).
 
 An exact match also concludes about every element it scanned without a match (an empty result is a verified empty
 set, 6.1): the elements of each completed document are its checked input (`exact_inputs`, an `Input` per document;
@@ -18,17 +19,18 @@ unprocessed. Only when no channel worked at all is the call an `error`.
 """
 from pydantic import ValidationError
 
-from indexer.contract.enums import CheckType, ElementType
+from indexer.contract.enums import CheckType
 from indexer.contract.model import Element
 from indexer.contract.search import SearchRequest, SearchResponse
 from indexer.contract.tools import SearchInput, ToolOutcome
 from indexer.contract.values import CheckedRange, Continuation
-from indexer.search.service import SearchError, SearchService, assessment_item, rerank_text
+from indexer.datasets.access import DatasetAccess
+from indexer.element_types.bundle import element_ref
+from indexer.search.service import SearchError, SearchService, assessment_item, focused_excerpt, rerank_text
 from indexer.security import AssessmentItem
-from indexer.store.model.interface import DatasetStore, ModelStore
+from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
-    EXCERPT_CHARS,
     Input,
     Item,
     RunScope,
@@ -37,9 +39,8 @@ from indexer.tools.common import (
     element_evidence,
     fail,
     performed,
-    unsupported,
 )
-from indexer.tools.query import cells_item, dataset_cells, element_check_items
+from indexer.tools.query import cells_item, element_check_items, header_cells, keeps_every_cell
 
 
 def _ranges(items) -> list[CheckedRange]:
@@ -65,7 +66,7 @@ def conditions_of(search: SearchInput) -> list[str]:
     return conditions
 
 
-def run_search(service: SearchService, models: ModelStore, datasets: DatasetStore, scope: RunScope,
+def run_search(service: SearchService, models: ModelStore, datasets: DatasetAccess, scope: RunScope,
                search: SearchInput) -> ToolRun:
     try:
         request = SearchRequest.model_validate({**search.to_contract(), "snapshot_id": scope.snapshot_id,
@@ -84,7 +85,7 @@ def run_search(service: SearchService, models: ModelStore, datasets: DatasetStor
     return _result(models, datasets, scope, search, response)
 
 
-def _result(models: ModelStore, datasets: DatasetStore, scope: RunScope, search: SearchInput,
+def _result(models: ModelStore, datasets: DatasetAccess, scope: RunScope, search: SearchInput,
             response: SearchResponse) -> ToolRun:
     channels = response.channels_used
     failed = [channel for channel in channels if channel.outcome in ("error", "partial")]
@@ -128,18 +129,21 @@ def checked_output(response: SearchResponse, items: list[Item]) -> dict:
     return output
 
 
-def _dataset_item(datasets: DatasetStore, element: Element) -> AssessmentItem | None:
-    """The cells an exact match read in a dataset table: its header cells and every row value."""
-    extension = element.extension.data if element.extension and element.element_type == ElementType.TABLE else {}
-    if extension.get("representation") != "dataset":
+def _dataset_item(datasets: DatasetAccess, element: Element, values: list[str]) -> AssessmentItem | None:
+    """The cells an exact match provides in a dataset table: its header cells and the cells holding a searched
+    value (what the hit's occurrences point at; design table-datasets §11)."""
+    dataset = datasets.dataset(element)
+    if dataset is None or keeps_every_cell(element):  # a small table's own item holds every cell
         return None
-    record = datasets.get_dataset(extension["dataset_id"])
-    if record is None:
-        raise unsupported("the dataset is not available")
-    return cells_item(element, record.dataset, dataset_cells(element, record.dataset, datasets))
+    try:
+        found = datasets.candidates(element_ref(element), element, dataset, values)
+    except Exception:  # noqa: BLE001 - the search left this table unconfirmed; only the header is provided
+        found = {}
+    cells = header_cells(element) | found
+    return cells_item(element, dataset.source_location, cells)
 
 
-def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, search: SearchInput,
+def search_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, search: SearchInput,
                  response: SearchResponse) -> list[Item]:
     exact = response.mode == "exact_match"
     items = []
@@ -149,7 +153,10 @@ def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, se
         element = models.get_element(ref.document_id, ref.generation, ref.element_id)
         if element is None:
             continue
-        excerpt = rerank_text(element)[:EXCERPT_CHARS]  # exactly the values of `assessment_item(element)`
+        values = [value for condition in search.exact_conditions or () for value in condition.values] if exact else []
+        # lines of the element's checked content (`assessment_item`), chosen where the search matched
+        excerpt = focused_excerpt(rerank_text(element), representation=None if exact else hit.excerpt,
+                                  values=values)
         content = {"excerpt": excerpt}
         assess = element_check_items(element, datasets)  # a dataset table: plus the header cells
         if hit.rank is not None:
@@ -159,15 +166,15 @@ def search_items(models: ModelStore, datasets: DatasetStore, scope: RunScope, se
                                              for condition in search.exact_conditions or ()]
             if hit.occurrence_count is not None:
                 content["occurrence_count"] = hit.occurrence_count
-            cells = _dataset_item(datasets, element)
-            if cells is not None:  # an exact match read every cell: all of them, not only the header
+            cells = _dataset_item(datasets, element, values)
+            if cells is not None:  # the header and the matched cells it points at
                 assess = [assessment_item(element), cells]
         items.append(Item(evidence=element_evidence(element, scope.snapshot_id, excerpt), content=content,
                           assess=assess, generated=hit.generated, confidence=hit.provenance.confidence))
     return items
 
 
-def exact_inputs(models: ModelStore, datasets: DatasetStore, publication: PublicationStore, scope: RunScope,
+def exact_inputs(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
                  completed: list[CheckedRange]) -> list[Input]:
     """The checked input of an exact match: every element of each completed document generation of the snapshot,
     with the same check items a hit of it carries (`assessment_item`, dataset cells)."""
@@ -184,12 +191,10 @@ def exact_inputs(models: ModelStore, datasets: DatasetStore, publication: Public
             for element in page.items:
                 if not element.source_locations:
                     continue
-                assess.append(assessment_item(element))
-                cells = _dataset_item(datasets, element)
-                if cells is not None:
-                    assess.append(cells)
+                assess += element_check_items(element, datasets)
             if not page.continuation.has_more:
                 break
             cursor = page.continuation.next_cursor
         inputs.append(Input([range_], assess, generation))
     return inputs
+

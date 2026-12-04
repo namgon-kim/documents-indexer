@@ -1,11 +1,12 @@
 """Question runs end to end (contract 7–9; plan A-04–A-12; appendix A cases 18–32) over the real ingestion,
 search, tools and run stores on memory and PostgreSQL, with the fake LLM of `tests.support.agent`."""
 import json
+import logging
 
 import pytest
 from indexer.agent.settings import AgentSettings, default_limits
 
-from tests.support.agent import agent_world, ask, goal, ledger, stored_answer
+from tests.support.agent import agent_world, ask, goal, ledger, sql_proposal, stored_answer
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import OTHER, context, docx_bytes
@@ -105,21 +106,25 @@ def test_ambiguous_question_returns_clarifications_and_a_follow_up_makes_the_con
     assert [turn["run_id"] for turn in turns] == [first.run_id, second.run_id]
 
 
+def test_failed_turns_are_not_given_to_the_goal_analysis_as_previous_turns(world):
+    publish(world, BUDGET)
+    world.llm.analysis = {"goals": "not a plan"}
+    failed = ask(world, "교육혁신 사업 예산은?", conversation_id="conv-f")
+    assert failed.status.value == "failed"
+    seen = []
+    world.llm.analysis = lambda user: seen.append(user) or {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
+    ask(world, "교육혁신 사업 예산은?", conversation_id="conv-f")
+    assert seen[0]["previous_turns"] == []  # the failed turn has no answer to resolve a reference with
+
+
 def test_aggregation_runs_the_query_plan_the_model_resolves_and_completes_only_over_all_rows(world):
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
 
-    def plan(user, operation="sum", **extra):
-        [check] = [item for item in user["open_checks"] if item["check_type"] == "structured_query"]
-        table = next(item for item in user["candidates"] + user["known_evidence"] if "element_ref" in item)
-        return [{"check_id": check["check_id"], "tool": "query", "input": {
-            "target": table["element_ref"], "operation": operation, "column": {"column_name": "금액(원)"},
-            **extra}}]
-
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
-    world.llm.stance = lambda requirement, text: "supports"
-    world.llm.proposals = lambda user: plan(user) if any(
-        item["check_type"] == "structured_query" for item in user["open_checks"]) else []
+    # the query result answers; the table itself is context (its rows are given only in part, 9.2)
+    world.llm.stance = lambda requirement, text: "supports" if "합계 =" in text else "context"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
     run = ask(world, "예산 금액 합계는?")
     answer = stored_answer(world, run.run_id)
     data = ledger(world, run.run_id)
@@ -128,19 +133,137 @@ def test_aggregation_runs_the_query_plan_the_model_resolves_and_completes_only_o
     [query] = [action for action in data["actions"] if action["tool"] == "query"]
     assert query["selected_by"] == "model" and "rule_id" not in query  # the plan came from the assist (8.4)
     result = next(item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result")
-    assert result["assessments"][0]["judged_by"] == "code"  # case 22: the structured result is judged by code
+    # a query result is judged by the model, which sees its SQL and interpretation (design table-datasets §12)
+    assert result["assessments"][0]["judged_by"] == "model"
     assert answer["answer_status"] == "answered"
     assert any("520" in claim["text"] and claim["derived_from"] for claim in answer["claims"])
 
-    # Case 23: a query that did not cover all rows (offset) never completes the strict requirement.
+    # Case 23: a query whose result is cut (more rows than are returned) never completes the strict requirement.
     world.llm.calls.clear()
-    world.llm.proposals = lambda user: plan(user, "rows", offset=1) if any(
-        item["check_type"] == "structured_query" for item in user["open_checks"]) else []
+    world.llm.proposals = lambda user: sql_proposal(user, 'select a."부서" from t1 a, t1 b, t1 c order by 1')
     partial = ask(world, "예산 행 목록은?")
     data = ledger(world, partial.run_id)
     assert checks(data)["structured_query"] == ["exhausted"]
-    assert data["requirements"][0]["status"] == "partial" and data["goals"][0]["verdict"] == "insufficient"
+    assert data["requirements"][0]["status"] != "satisfied" and data["goals"][0]["verdict"] != "satisfied"
+    [cut] = [item for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result"][:1]
+    assert "(일부)" in cut["evidence_ref"]["excerpt"]  # 125 rows, 100 returned: `truncated`
     assert stored_answer(world, partial.run_id)["answer_status"] != "answered"
+
+
+def test_an_analysis_ambiguity_the_documents_do_not_bear_out_does_not_stop_the_answer(world):
+    """The goal analysis guesses an ambiguity before reading anything; when the evidence names none (or one) of its
+    candidates — the phrase is one column of the table — the goal is judged on its evidence (user decision)."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+
+    ambiguity = {"question": "예산과 금액을 모두 볼까요, 하나라도 볼까요?", "options": [
+        {"label": "모두 해당", "condition_kind": "target_set"}, {"label": "하나라도 해당", "condition_kind": "target_set"}]}
+    world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True,
+                                         ambiguity=ambiguity)]}
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
+    run = ask(world, "예산 및 금액 합계는?")
+    answer = stored_answer(world, run.run_id)
+    assert ledger(world, run.run_id)["goals"][0]["verdict"] == "satisfied"
+    assert answer["answer_status"] == "answered" and not answer["clarifications"]
+    assert any("520" in claim["text"] for claim in answer["claims"])
+
+
+def test_refused_proposals_are_given_back_for_correction(world, caplog):
+    """A proposal whose input fails the tool contract is logged with the reason and given back to the next assist
+    call, which may correct it (an input wrapped in its tool name is unwrapped, not refused)."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    seen = []
+
+    def proposals(user):
+        found = sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
+        if not found:
+            return []
+        seen.append(user.get("rejected_proposals"))
+        if len(seen) == 1:  # wrapped in its tool name and without its interpretation
+            data = dict(found[0]["input"])
+            data.pop("interpretation")
+            found[0]["input"] = {"query": data}
+        return found
+
+    world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = proposals
+    with caplog.at_level(logging.INFO, logger="indexer.agent"):
+        run = ask(world, "예산 금액 합계는?")
+    assert seen[0] is None and "interpretation: Field required" in seen[1][0]["reason"]
+    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
+    logged = " ".join(record.getMessage() for record in caplog.records)
+    assert "assist proposal dropped" in logged and "query for" in logged and "-> ok" in logged
+
+
+def test_a_condition_naming_no_stored_value_is_corrected_from_the_similar_stored_values(world):
+    """A text condition that no row holds ("영" where the column holds "영업") is not answered as 0: the empty
+    result names the column's similar stored values (`unmatched_values`, `filter_value_not_found`), the check opens
+    again and the model rewrites the condition with a stored value."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    seen = []
+
+    def proposals(user):
+        rejected = user.get("rejected_proposals")
+        seen.append(rejected)
+        value = "영업" if rejected else "영"
+        return sql_proposal(user, f'select count(*) as "건수" from t1 where "부서" = \'{value}\'')
+
+    world.llm.analysis = {"goals": [goal("영 부서 건수", "aggregation", terms="부서 건수", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = proposals
+    run = ask(world, "영 부서 건수는?")
+    data = ledger(world, run.run_id)
+    outputs = [world.agent.runs.get_tool_result(run.run_id, item["tool_call_id"])["output"]
+               for item in data["evidence"] if item["evidence_ref"]["kind"] == "query_result"]
+    first, second = outputs[0], outputs[-1]
+    assert "filter_value_not_found" in first["warnings"]
+    assert first["unmatched_values"] == [{"column": "부서", "value": "영", "similar_values": ["영업"]}]
+    assert any(rejected and "unmatched_values" in rejected[0]["reason"] for rejected in seen)
+    assert second["rows"][0][0]["value"] == "2" and not set(second["warnings"]) & {"filter_value_not_found"}
+    assert stored_answer(world, run.run_id)["answer_status"] == "answered"
+
+
+def test_a_correctable_query_error_reopens_the_check_for_the_model(world):
+    """A query refused for a reason the model can fix (here a column the table does not have, `SQL_INVALID`)
+    opens its check again and the next assist round gets the reason."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    seen = []
+
+    def proposals(user):
+        found = sql_proposal(user, 'select count(*) as "건수" from t1 where "금액" >= 100')
+        if found:
+            seen.append(user.get("rejected_proposals"))
+            if len(seen) > 1:
+                found = sql_proposal(user, 'select count(*) as "건수" from t1 where "금액(원)" >= 100')
+        return found
+
+    world.llm.analysis = {"goals": [goal("금액 100 이상 건수", "aggregation", terms="금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = proposals
+    run = ask(world, "금액 100원 이상 건수는?")
+    assert len(seen) >= 2 and seen[1][0]["reason"].startswith("SQL_INVALID")
+    assert "학과" not in seen[1][0]["reason"]
+    queries = [action for action in ledger(world, run.run_id)["actions"] if action["tool"] == "query"]
+    assert [action["status"] for action in queries][:2] == ["failed", "succeeded"]
+
+
+def test_a_query_is_corrected_at_most_max_input_corrections_times(world):
+    """A query the model keeps writing wrong is planned again `MAX_INPUT_CORRECTIONS` times, then left failed."""
+    from indexer.agent.runtime import MAX_INPUT_CORRECTIONS
+
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("금액 100 이상 건수", "aggregation", terms="금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "행:" in text else "context"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select count(*) as "건수" from t1 where "금액" >= 100')
+    run = ask(world, "금액 100원 이상 건수는?")
+    queries = [action for action in ledger(world, run.run_id)["actions"] if action["tool"] == "query"]
+    assert [action["status"] for action in queries] == ["failed"] * (1 + MAX_INPUT_CORRECTIONS)
 
 
 def test_access_lost_during_the_run_removes_its_evidence_and_rejudges(world):
@@ -211,7 +334,7 @@ class Crash(BaseException):
     """A process death: not an `Exception`, so nothing in the runtime handles it."""
 
 
-def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_tool_again(world):
+def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_tool_again(world, caplog):
     publish(world, BUDGET)
     world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
     # The wall-time limit counts from the run start, the downtime included; leave room for the lease expiry.
@@ -235,9 +358,13 @@ def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_
     assert [action["status"] for action in data["actions"] if action["tool"] == "search"] == ["running"]
     assert world.agent.runs.claim_next("runtime-2", world.agent.deps.settings.lease_ttl) is None  # lease alive
     world.clock.advance(minutes=10)
-    assert world.agent.work_once("runtime-2")
+    with caplog.at_level(logging.INFO, logger="indexer.agent.service"):
+        assert world.agent.work_once("runtime-2")
     finished = world.agent.runs.get_run(run.run_id)
     assert finished.status.value == "completed" and stored_answer(world, run.run_id)["answer_status"] == "answered"
+    logged = [record.getMessage() for record in caplog.records]  # the run-worker shows what it ran
+    assert any(f"run {run.run_id} started" in line for line in logged)
+    assert any(f"run {run.run_id} ended: status=completed" in line for line in logged)
     assert len(searches) == 1  # the saved result was applied; the tool did not run again
     actions = ledger(world, run.run_id)["actions"]
     assert [action["status"] for action in actions if action["tool"] == "search"] == ["succeeded"]
@@ -400,3 +527,33 @@ def test_requested_scope_without_access_runs_on_the_remaining_documents(world):
     assert answer["answer_status"] == "answered" and theirs not in json.dumps(answer)  # case 8
     ranges = ledger(world, run.run_id)["requirements"][0]["relevant_source"]["ranges"]
     assert ranges == [{"document_id": mine}]
+
+
+def test_the_answer_keeps_its_time_when_exploration_runs_long(world):
+    """Exploration stops before the wall-time limit (`answer_reserve_seconds`), so the goals it settled are still
+    answered when another goal is left unresolved: a partial answer, never none at all."""
+    from datetime import timedelta
+
+    publish(world, BUDGET)
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    deps = world.agent.deps
+    real_clock, offset = deps.clock, {"value": timedelta(0)}
+    deps.clock = lambda: real_clock() + offset["value"]
+    execute = deps.executor.execute
+
+    def slow_query(call, scope, token):  # the query takes 150 of the run's 180 seconds
+        if call.tool == "query":
+            offset["value"] += timedelta(seconds=150)
+        return execute(call, scope, token)
+
+    deps.executor.execute = slow_query
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", ref="g1", terms="교육혁신 사업 예산"),
+                                    goal("금액 합계", "aggregation", ref="g2", terms="예산 금액", structured=True)]}
+    world.llm.stance = lambda requirement, text: "supports" if "교육혁신" in requirement and "1,200" in text \
+        else "irrelevant"
+    world.llm.proposals = lambda user: sql_proposal(user, 'select sum("금액(원)") as "합계" from t1')
+    run = ask(world, "교육혁신 사업 예산과 예산 금액 합계는?")
+    answer = stored_answer(world, run.run_id)
+    assert answer["stop_reason"] == "limit_exhausted"
+    assert answer["answer_status"] == "partial" and any("1,200" in claim["text"] for claim in answer["claims"])

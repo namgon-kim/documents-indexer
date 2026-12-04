@@ -150,3 +150,20 @@ def test_unknown_checkpoint_prevents_all_new_visual_requests_even_with_gaps(tmp_
     assert parser.calls == 0 and result.incomplete
     assert len([item for item in result.elements if item.get('_origin') == 'native_image']) == 2
 
+
+
+def test_hwpx_table_caption_belongs_to_the_table(tmp_path):
+    from indexer.tables.grid import grid_from_html
+
+    path = tmp_path / 'caption.hwpx'
+    with ZipFile(path, 'w') as archive:
+        archive.writestr('Contents/content.hpf', '<package></package>')
+        archive.writestr('Contents/section0.xml', '''<section><p><run><tbl>
+          <caption side="TOP"><subList><p><run><t>표 3. 학과별 인원</t></run></p></subList></caption>
+          <tr><tc header="1"><cellSpan rowSpan="1" colSpan="1"/><subList><p><run><t>학과</t></run></p></subList></tc></tr>
+          <tr><tc><cellSpan rowSpan="1" colSpan="1"/><subList><p><run><t>토목</t></run></p></subList></tc></tr>
+          </tbl></run></p></section>''')
+    result = NativeExtractor(None, 'native_text').extract(path, 'hwpx')
+    [table] = [item for item in result.elements if item['category'] == 'table']
+    grid = grid_from_html(table['content']['html'], origin='source')
+    assert grid.caption == '표 3. 학과별 인원' and [cell.text for cell in grid.cells] == ['학과', '토목']

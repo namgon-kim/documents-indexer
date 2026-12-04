@@ -175,26 +175,35 @@ def test_entities_are_unsupported_and_relations_answer_from_the_structural_layer
     assert structural.performed.method.value == "relation_lookup"
 
 
-def test_query_runs_a_plan_on_a_dataset_and_reports_whole_range_execution(world):
+def test_query_runs_sql_on_a_dataset_and_reports_whole_range_execution(world):
     document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
     world.run()
     [table] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
                if item.extension and item.extension.data.get("representation") == "dataset"]
     runner = Runner(world)
     target = element_ref(table).to_contract()
-    total = runner.call("query", {"target": target, "operation": "sum", "column": {"column_name": "금액(원)"}})
+
+    def query(sql):
+        return runner.call("query", {"tables": [{"alias": "t1", "target": target}], "sql": sql,
+                                     "interpretation": "test"})
+
+    total = query('select sum("금액(원)") as total from t1')  # the declared total row is not in the view
     assert total.result.outcome == ToolOutcome.OK and total.result.performed.exhaustive
     [item] = total.items
     assert item.evidence.kind == "query_result" and item.evidence.values[0].value == Decimal(520)
-    assert item.evidence.query_plan_hash == total.result.output["plan_hash"]
-    assert {assess.evidence_kind.value for assess in item.assess} >= {"table_value"}  # the input rows are checked
-    page = runner.call("query", {"target": target, "operation": "rows", "limit": 2})
-    assert page.result.performed.continuation.has_more and not page.result.performed.exhaustive
-    ambiguous = runner.call("query", {"target": target, "operation": "sum", "column": {"column_name": "없음"}})
-    assert ambiguous.result.outcome == ToolOutcome.ERROR and ambiguous.result.error.code == "QUERY_AMBIGUOUS"
-    joined = runner.call("query", {"target": target, "operation": "count", "join": {
-        "target": target, "approved_pairs": [{"left_row": 2, "right_row": 2}]}})
-    assert joined.result.outcome == ToolOutcome.UNSUPPORTED
+    assert item.evidence.query_plan_hash == total.result.output["query_hash"]
+    assert total.result.output["columns"][0]["unit"] == "원"
+    assert "table_context" not in item.content  # a confirmed unit needs no context
+    assert {assess.evidence_kind.value for assess in item.assess} >= {"table_value"}  # the result view is checked
+    rows = query('select "부서", "품목", _hidden from t1 order by _row')
+    assert rows.result.output["row_count"] == 5 and rows.result.output["lineage"]["level"] == "row"
+    assert [row[2]["value"] for row in rows.result.output["rows"]] == [False, False, False, False, True]
+    missing = query('select sum("없음") from t1')
+    assert missing.result.outcome == ToolOutcome.ERROR and missing.result.error.code == "SQL_INVALID"
+    files = query("select * from read_csv('/etc/hosts')")
+    assert files.result.outcome == ToolOutcome.ERROR and files.result.error.code == "SQL_NOT_ALLOWED"
+    unordered = query('select "부서" from t1')
+    assert unordered.result.outcome == ToolOutcome.ERROR and unordered.result.error.code == "SQL_NOT_ALLOWED"
 
 
 def _evidence(runner, evidence_id, document_id, value: TypedValue) -> None:
@@ -251,3 +260,107 @@ def test_content_that_fails_the_pre_provision_check_leaves_no_trace(world):
     executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
     assert executed.items == [] and executed.result.outcome == ToolOutcome.EMPTY
     assert executed.result.output["hits"]["items"] == []
+
+
+def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world):
+    """A unit outside the cell and the column's own header is not confirmed; the card carries what the agent judges
+    it from: the caption, upper headers and the text just around the table (reference context)."""
+    table = [["구분", "금액", "비중"], ["A", "10", "40"], ["B", "15", "60"]]
+    document_id = world.upload(docx_bytes("사업별 매출 현황", "(단위: 억원)", table=table)).document_id
+    world.run()
+    [element] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset"]
+    runner = Runner(world)
+    [card] = world.agent.deps.executor.table_cards(runner.scope(), [element_ref(element)], "A 금액")
+    assert card["context"] == {"nearby": [{"position": "before", "text": "사업별 매출 현황"},
+                                          {"position": "before", "text": "(단위: 억원)"}]}
+    amounts = {column["name"]: column.get("unit_state") for column in card["columns"]}
+    assert amounts["금액"] == "unconfirmed" and amounts["비중"] == "unconfirmed"
+
+    # the result of numbers of no unit keeps that text as its source for the answer, checked with the result view
+    target = element_ref(element).to_contract()
+    total = runner.call("query", {"tables": [{"alias": "t1", "target": target}],
+                                  "sql": 'select sum("금액") as total from t1', "interpretation": "금액 합계"})
+    assert total.result.outcome == ToolOutcome.OK
+    [item] = total.items
+    assert item.content["table_context"] == [{
+        "alias": "t1", "caption": None, "headers": [], "linked": [],
+        "nearby": [{"text": "사업별 매출 현황", "position": "before"},
+                   {"text": "(단위: 억원)", "position": "before"}],
+        "cell_notes": [], "cell_notes_scope": "values_read", "cell_notes_complete": True}]
+    shown = [assess.content for assess in item.assess if assess.evidence_kind.value == "table_value"]
+    assert any("(단위: 억원)" in str(value) for value in shown)
+
+
+def test_footnote_marks_of_the_values_read_come_with_cards_and_results(world):
+    """A mark on a value (`10*`) is a fact of the cell; what it means is in the footnote, which comes along. A
+    result gives the marks of the values of the rows and columns it read, or, when its lineage names no rows, the
+    table's marks as such."""
+    from indexer.contract.query import TableQuery
+    from indexer.tools.query import query_check_items
+    table = [["구분", "금액", "인원"], ["A", "10*", "3"], ["B", "15", "4†"], ["C", "20", "5"]]
+    document_id = world.upload(docx_bytes("사업별 현황", table=table)).document_id
+    world.run()
+    [element] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset"]
+    runner = Runner(world)
+    executor = world.agent.deps.executor
+    [card] = executor.table_cards(runner.scope(), [element_ref(element)], "A 금액")
+    assert card["cell_notes"] == ["*", "†"] and "cell_notes_complete" not in card
+    target = element_ref(element).to_contract()
+
+    def query(sql):
+        data = {"tables": [{"alias": "t1", "target": target}], "sql": sql, "interpretation": "test"}
+        called = runner.call("query", data)
+        assert called.result.outcome == ToolOutcome.OK
+        [item] = called.items  # the stored result rebuilds the same check items, its context included
+        assert query_check_items(executor.models, executor.datasets, TableQuery.model_validate(data),
+                                 called.result.output) == item.assess
+        [context] = item.content["table_context"]
+        return context
+
+    marked = query('select "구분", "금액" from t1 where "구분" = \'A\' order by _row')
+    assert (marked["cell_notes"], marked["cell_notes_scope"]) == (["*"], "values_read")
+    other_column = query('select "금액" from t1 where "구분" = \'B\' order by _row')  # 인원's † is not read
+    assert other_column["cell_notes"] == []
+    whole = query('select distinct "구분", "금액" from t1 where "구분" = \'B\' order by 1')  # table lineage
+    assert (whole["cell_notes"], whole["cell_notes_scope"]) == (["*", "†"], "table")
+
+
+def _two_header_docx() -> bytes:
+    """구분 | 매출액(억원) over 국내 · 해외, both header rows repeated (declared) and the upper one merged (a cross
+    table of periods would put the upper header in its column-head values, which `row_headers` give)."""
+    import io
+
+    from docx import Document
+    from docx.oxml import OxmlElement
+    document = Document()
+    document.add_paragraph("현황")
+    rows = [["구분", "매출액(억원)", ""], ["", "국내", "해외"], ["A", "10", "11"], ["B", "15", "16"]]
+    grid = document.add_table(rows=len(rows), cols=3)
+    for row_index, row in enumerate(rows):
+        for column, value in enumerate(row):
+            grid.cell(row_index, column).text = value
+    grid.cell(0, 1).merge(grid.cell(0, 2))
+    grid.cell(0, 0).merge(grid.cell(1, 0))
+    for row in grid.rows[:2]:
+        row._tr.get_or_add_trPr().append(OxmlElement("w:tblHeader"))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def test_a_result_gives_the_upper_headers_of_the_columns_it_names(world):
+    document_id = world.upload(_two_header_docx()).document_id
+    world.run()
+    [element] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset"]
+    runner = Runner(world)
+    [card] = world.agent.deps.executor.table_cards(runner.scope(), [element_ref(element)], "A")
+    names = [column["name"] for column in card["columns"]]
+    amount = next(name for name in names if "국내" in name)
+    called = runner.call("query", {"tables": [{"alias": "t1", "target": element_ref(element).to_contract()}],
+                                   "sql": f'select sum("{amount}") as total from t1', "interpretation": "test"})
+    [context] = called.items[0].content["table_context"]
+    assert context["headers"] == [{"column": amount, "header_path": ["매출액(억원)", "국내"]}]
+    assert called.result.output["columns"][0]["unit_state"] == "unconfirmed"  # the upper header's unit

@@ -5,6 +5,7 @@ Appendix A cases: 1 (User `sensitive` → held, no extract; Admin → published)
 `cancel`), 37 (pause/resume reuses finished work), 38 (late results after cancel are rejected).
 """
 import io
+import logging
 import zipfile
 
 import pytest
@@ -205,7 +206,7 @@ def test_cancel_after_publication_hides_the_document(world):
     assert error.value.code == "DOCUMENT_NOT_FOUND"
 
 
-def test_failed_document_can_be_retried(world):
+def test_failed_document_can_be_retried(world, caplog):
     broken = docx_bytes("본문").replace(b"word/document.xml", b"word/documenX.xml")
     with pytest.raises(IngestionError):  # the package marker is checked at upload
         world.upload(broken)
@@ -214,9 +215,14 @@ def test_failed_document_can_be_retried(world):
         archive.writestr("[Content_Types].xml", "<Types/>")
         archive.writestr("word/document.xml", "not xml")
     document_id = world.upload(buffer.getvalue(), name="broken.docx").document_id
-    world.run()
+    with caplog.at_level(logging.INFO, logger="indexer.ingestion.worker"):
+        world.run()
     state = world.stores.documents.get_processing_state(document_id)
     assert state.phase == "failed" and state.failure.reason == "corrupted"
+    # The worker log names the failed job, its document and the error code.
+    failed = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any(document_id in message and "reason=corrupted" in message
+               and f"code={state.failure.error.code}" in message for message in failed)
     view = world.ingestion.control.status(context(USER), document_id)
     assert view.failure.user_action == "convert_format"
     with pytest.raises(IngestionError) as error:
@@ -227,6 +233,25 @@ def test_failed_document_can_be_retried(world):
     world.run()
     assert world.phase(document_id) == "failed"
     assert [kind for kind, _ in world.jobs(document_id)].count("inspect") == 2
+
+
+def test_a_parser_refusal_keeps_its_code_and_message(world, monkeypatch, caplog):
+    """A leaf reader's or parser's `IndexerError` reaches the job and the document with its own code and message
+    (e.g. a parser's HTTP 401), not as `INTERNAL_ERROR`."""
+    from indexer.contracts import IndexerError
+    from indexer.ingestion.scheduler import runner
+
+    def refuse(ctx):
+        raise IndexerError("PARSER_HTTP_ERROR", "파서 서버가 요청을 거부했습니다 (HTTP 401).", 401)
+
+    monkeypatch.setitem(runner.HANDLERS, JobKind.EXTRACT, refuse)
+    document_id = world.upload(docx_bytes("본문")).document_id
+    with caplog.at_level(logging.INFO, logger="indexer.ingestion.worker"):
+        world.run()
+    state = world.stores.documents.get_processing_state(document_id)
+    assert state.phase == "failed" and state.failure.error.code == "PARSER_HTTP_ERROR"
+    assert state.failure.reason == "provider_unavailable" and "401" in state.failure.error.message
+    assert any("code=PARSER_HTTP_ERROR" in record.getMessage() for record in caplog.records)
 
 
 def test_duplicate_upload_is_limited_to_visible_documents(world):
