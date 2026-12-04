@@ -105,6 +105,7 @@ TASK_MODEL_REQUIREMENTS: dict[TaskType, tuple[frozenset[ModelType], frozenset[Mo
     TaskType.SEMANTIC_RELATION_EXTRACTION: (frozenset({ModelType.LLM}), frozenset({
         ModelCapability.TEXT_GENERATION, ModelCapability.STRUCTURED_OUTPUT})),
     TaskType.TABLE_STRUCTURE_INFERENCE: (frozenset({ModelType.LLM}), frozenset({ModelCapability.STRUCTURED_OUTPUT})),
+    TaskType.DOCUMENT_SUMMARIZATION: (frozenset({ModelType.LLM}), frozenset({ModelCapability.TEXT_GENERATION})),
     TaskType.EMBEDDING: (frozenset({ModelType.EMBEDDING}),
                          frozenset({ModelCapability.DOCUMENT_EMBEDDING, ModelCapability.QUERY_EMBEDDING})),
     TaskType.RERANKING: (frozenset({ModelType.RERANKER}), frozenset({ModelCapability.RERANKING})),

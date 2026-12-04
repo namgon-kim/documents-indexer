@@ -59,15 +59,16 @@ def page_numbers(element: Element) -> list[int] | None:
 
 def representation(document_id: DocumentId, kind: RepresentationKind, element_ids: Sequence[ElementId], text: str,
                    element_type: ElementType | str, section_element_id: ElementId | None,
-                   pages: list[int] | None, excluded: bool) -> Representation:
+                   pages: list[int] | None, excluded: bool, *, version: str = REPRESENTATION_VERSION) -> Representation:
+    """`version`: the rule version; a generated representation's carries the digest of its input (search.overview)."""
     fields = {"document_id": document_id, "element_ids": list(element_ids), "kind": RepresentationKind(kind),
-              "text": text, "representation_version": REPRESENTATION_VERSION, "element_type": element_type,
+              "text": text, "representation_version": version, "element_type": element_type,
               "section_element_id": section_element_id, "excluded_from_fact_search": excluded}
     if pages:
         fields["page_numbers"] = pages
     return Representation(
         representation_id=RepresentationId(canonical_hash(fields)),
-        content_hash=canonical_hash({"text": text, "kind": kind, "representation_version": REPRESENTATION_VERSION}),
+        content_hash=canonical_hash({"text": text, "kind": kind, "representation_version": version}),
         **fields)
 
 

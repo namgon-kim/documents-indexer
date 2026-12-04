@@ -2,8 +2,9 @@
 `publish` worker).
 
 `represent` → lexical channel → dense channel per embedding space, all into the `preparing` publication:
-- Representations come from the type bundles (`element_types.represent`); memberships carry the generation's
-  element refs and quality and the document's validity.
+- Representations come from the type bundles (`element_types.represent`), plus the generated section summaries
+  and document overview (`search.overview`, never fact evidence); memberships carry the generation's element refs
+  and quality and the document's validity.
 - Lexical (required channel, C-4: basic publication on BM25): one entry per representation; verified by counting
   the stored entries of the publication's representations.
 - Dense (optional channels): every embedding space decided for the document (contract 1.10 rule 5: the
@@ -37,6 +38,7 @@ from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
 from indexer.search.embedding import embedding_parts, length_error, record_hash, smaller_limit, space_limit
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
+from indexer.search.overview import GENERATED_KINDS, OverviewWriter
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
@@ -92,6 +94,7 @@ class IndexWriter:
     gateway: Any = None  # model_gateway.ModelGateway (decide_embeddings, embedding_contract, run)
     clock: Callable[[], datetime] | None = None
     registry: BundleRegistry | None = None
+    checkpoint: Callable[[], object] | None = None  # renews the job lease between generation calls
 
     def _now(self) -> datetime:
         from indexer.store.base import utc_now
@@ -106,6 +109,8 @@ class IndexWriter:
         elements = generation_elements(self.models, manifest.document_id, manifest.generation)
         registry = self.registry or default_registry()
         representations = represent_elements(elements, registry.get)
+        representations += OverviewWriter(self.gateway, lambda: self._generated(manifest),
+                                          self.checkpoint).write(document, elements)
         by_id = {element.element_id: element for element in elements}
         memberships = [RepresentationMembership(
             publication_id=manifest.publication_id, representation_id=item.representation_id,
@@ -116,6 +121,19 @@ class IndexWriter:
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
                                                     memberships[start:start + 500], fence)
         return representations
+
+    def _generated(self, manifest: PublicationManifest) -> list[Representation]:
+        """Generated representations already made for the document: by a retried job in this publication, or in
+        its earlier publications (reused by their input digest, `search.overview`)."""
+        found: list[Representation] = []
+        listed = self.publication.list_for_document(manifest.document_id)  # in generation order
+        publications = ([item for item in listed if item.publication_id == manifest.publication_id]
+                        + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
+        for publication in publications:
+            ids = [item.representation_id for item in self.publication.list_memberships(publication.publication_id)]
+            found += [item for item in self.publication.get_representations(ids).values()
+                      if item.kind in GENERATED_KINDS]
+        return found
 
     def index_lexical(self, manifest: PublicationManifest, representations: list[Representation],
                       fence: JobFence) -> PublicationManifest:

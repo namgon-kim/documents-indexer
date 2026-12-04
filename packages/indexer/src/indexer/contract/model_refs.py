@@ -24,6 +24,9 @@ class TaskType(StrEnum):
     FORM_RECOGNITION = "form_recognition"
     SEMANTIC_RELATION_EXTRACTION = "semantic_relation_extraction"
     TABLE_STRUCTURE_INFERENCE = "table_structure_inference"
+    # Beyond the 1.10 table: the generated representations of a publication (`section_summary`,
+    # `document_overview`, 5.1), set by the operator like the other processing tasks users do not choose.
+    DOCUMENT_SUMMARIZATION = "document_summarization"
     EMBEDDING = "embedding"
     RERANKING = "reranking"
 

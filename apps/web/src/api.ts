@@ -416,13 +416,13 @@ export const QUESTION_TASKS = ["answer_generation", "agent_reasoning", "query_re
 export const MULTI_MODEL_TASKS = new Set<string>(["embedding"]);
 export const ALL_TASKS = ["agent_reasoning", "answer_generation", "query_rewrite", "security_assessment", "layout_analysis", "ocr",
   "table_recognition", "chart_recognition", "diagram_recognition", "formula_recognition", "image_description", "form_recognition",
-  "semantic_relation_extraction", "table_structure_inference", "embedding", "reranking"] as const;
+  "semantic_relation_extraction", "table_structure_inference", "document_summarization", "embedding", "reranking"] as const;
 export const TASK_LABELS: Record<string, string> = {
   layout_analysis: "문서 파서", ocr: "OCR", embedding: "임베딩", answer_generation: "답변 모델", agent_reasoning: "추론 모델",
   query_rewrite: "질의 재작성", reranking: "재순위", security_assessment: "보안 판별", table_recognition: "표 인식",
   chart_recognition: "차트 인식", diagram_recognition: "도식 인식", formula_recognition: "수식 인식",
   image_description: "이미지 설명", form_recognition: "서식 인식", semantic_relation_extraction: "의미 관계 추출",
-  table_structure_inference: "표 구조 추론",
+  table_structure_inference: "표 구조 추론", document_summarization: "문서 개요 생성",
 };
 
 export function formatBytes(value: number) {
