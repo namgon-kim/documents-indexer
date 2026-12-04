@@ -139,7 +139,7 @@ function App() {
     <span className="context-text"><b>{current.actor.user_id}</b><small>{current.actor.role}{current.development ? " · 개발 문맥" : ""}</small></span>
   </div>;
   const brand = <a className="brand-home" href="./" aria-label="문서 마트 홈">
-    <span className="brand-mark" aria-hidden="true"/>
+    <span className="brand-mark" aria-hidden="true">K</span>
     <span className="brand-title"><strong>문서 마트</strong><small>DOCUMENT MART</small></span>
   </a>;
 
