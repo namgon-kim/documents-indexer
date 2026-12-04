@@ -44,11 +44,14 @@ export function ModelChoice({ task, label, options, value, onChange }: {
     <select value={value[0] ?? ""} onChange={event => onChange(event.target.value ? [event.target.value] : [])}>
       <option value="">{fallback}</option>
       {missing.map(id => <option key={id} value={id}>{id} (현재 선택 불가)</option>)}
-      {options?.models.map(item => <option key={item.model_id} value={item.model_id}>{item.display_name}</option>)}
+      {/* The default model is the first choice already; choosing it by name would list it twice. */}
+      {options?.models.filter(item => item.model_id !== options.default_model_id || value.includes(item.model_id))
+        .map(item => <option key={item.model_id} value={item.model_id}>{item.display_name}</option>)}
     </select></label>;
   return <fieldset className="model-multi"><legend>{label} <small>{value.length ? `${value.length}개 선택` : fallback}</small></legend>
     {options?.models.map(item => <label key={item.model_id} className="check"><input type="checkbox" checked={value.includes(item.model_id)}
-      onChange={event => onChange(event.target.checked ? [...value, item.model_id] : value.filter(id => id !== item.model_id))}/> {item.display_name}</label>)}
+      onChange={event => onChange(event.target.checked ? [...value, item.model_id] : value.filter(id => id !== item.model_id))}/> {item.display_name}
+      {item.model_id === options.default_model_id && <span className="tag-chip">기본</span>}</label>)}
     {missing.map(id => <label key={id} className="check"><input type="checkbox" checked onChange={() => onChange(value.filter(item => item !== id))}/> {id} (현재 선택 불가 · 해제 가능)</label>)}
     {options && !options.models.length && <p className="hint">고를 수 있는 모델이 없습니다.</p>}
   </fieldset>;
