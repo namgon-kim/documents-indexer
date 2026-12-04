@@ -22,7 +22,7 @@ from indexer.tables.grid import GridCell, TableGrid
 from indexer.tables.structure import Column, TableStructure, Unit, parsed
 from indexer.tables.values import EMPTY, Parsed
 
-LAYERS_RULES_VERSION = "tables-layers-2"
+LAYERS_RULES_VERSION = "tables-layers-3"
 _NOT_WORD = re.compile(r"[\W_]+")
 MAX_PLACES = 18
 MAX_INTEGER_DIGITS = 20
@@ -189,7 +189,7 @@ def convert(spec: ColumnSpec, value: Parsed, text: str) -> Any:
             return None
         number = value.value
         if spec.value_type == "percent" and value.kind == "number":
-            if spec.unit_scope in ("column_header", "caption", "note") or spec.unit == "%":
+            if spec.unit_scope == "column_header" or spec.unit == "%":
                 number = number / 100
             else:
                 return None
@@ -312,17 +312,13 @@ def _row_flags(grid: TableGrid, structure: TableStructure, anchors, row: int) ->
     return hidden, quality
 
 
-def _column_unit(structure: TableStructure, column: Column) -> Unit | None:
-    return column.unit or structure.caption_unit
-
-
 def _wide(grid, structure, anchors, *, key_value: bool) -> tuple[tuple[ColumnSpec, ...], tuple[tuple, ...]]:
     used = _used_columns(grid, structure, anchors)
     names = ["항목", "값"] if key_value else [column.name for column in used]
     drafts = [ColumnSpec(f"c{index}", names[index] if index < len(names) else column.name, "VARCHAR",
                          _role(column, key_value, index), path=column.path, src_cols=(column.col,), kind=column.kind)
               for index, column in enumerate(used)]
-    units = [None if key_value else _column_unit(structure, column) for column in used]
+    units = [None if key_value else column.unit for column in used]
     rows = structure.data_rows
     profiler = Profiler(len(used))
     for r in rows:
@@ -368,7 +364,7 @@ def _long(grid, structure, anchors) -> tuple[tuple[ColumnSpec, ...], tuple[tuple
         head_profiler.add([_value_at(anchors, structure, r, column.col)[:2] for column in heads])
         for column in measures:
             value, text, _ = _value_at(anchors, structure, r, column.col)
-            unit = _cell_unit(value, column, structure, r)
+            unit = _cell_unit(value, column)
             if unit is not None and unit.unit == "%" and value.kind == "number" and isinstance(value.value, Decimal):
                 value = Parsed("percent", value.value / 100, value.places + 2)
             value_profiler.add([(value, text)])
@@ -416,13 +412,14 @@ def _long(grid, structure, anchors) -> tuple[tuple[ColumnSpec, ...], tuple[tuple
     return columns, tuple(records)
 
 
-def _cell_unit(value: Parsed, column: Column, structure: TableStructure, row: int) -> Unit | None:
-    """Contract 1.6: the narrowest scope wins — cell, column header, row header, caption and notes."""
+def _cell_unit(value: Parsed, column: Column) -> Unit | None:
+    """A confirmed unit: the cell's own, else its column's lowest header. Row labels, the caption and unit columns
+    are evidence the agent judges, not a unit of the number (`structure` module)."""
     if value.kind == "percent":
         return Unit("%", Decimal(1), "cell")
     if value.unit:
         return Unit(value.unit, value.scale or Decimal(1), "cell")
-    return column.unit or structure.row_units.get(row) or structure.caption_unit
+    return column.unit
 
 
 def cell_rows(grid: TableGrid, structure: TableStructure, anchors=None) -> Iterator[tuple]:
@@ -433,7 +430,7 @@ def cell_rows(grid: TableGrid, structure: TableStructure, anchors=None) -> Itera
     for cell in grid.cells:
         value = parsed(cell)
         column = structure.columns[cell.col] if cell.col < len(structure.columns) else None
-        unit = _cell_unit(value, column, structure, cell.row) if value.is_number and column else None
+        unit = _cell_unit(value, column) if value.is_number and column else None
         number = value.value if value.is_number and isinstance(value.value, Decimal) else None
         if number is not None:
             if abs(number) >= Decimal(10) ** (38 - CELL_NUM_PLACES):

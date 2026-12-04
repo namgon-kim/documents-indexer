@@ -54,7 +54,6 @@ class GridSignals:
     totals_rows: int = 0                    # totals rows the source declares at the bottom (Excel table)
     hidden_rows: frozenset[int] = frozenset()
     hidden_cols: frozenset[int] = frozenset()
-    unit_notes: tuple[str, ...] = ()        # unit statements near the table (`단위: 천원`)
 
 
 @dataclass(frozen=True, kw_only=True)

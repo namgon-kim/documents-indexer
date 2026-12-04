@@ -63,7 +63,6 @@ def test_header_inferred_from_type_change_and_title_row():
                                         ["토목", "10", "13"], ["건축", "5", "-"], ["합계", "15", "13"]]))
     assert structure.row_kinds == ("title", "header", "data", "data", "total")
     assert structure.caption == "학생 현황 (단위: 천명)"
-    assert (structure.caption_unit.unit, structure.caption_unit.scale) == ("명", Decimal(1000))
     assert structure.state == "inferred" and structure.row_header_cols == [0]
 
 
@@ -127,15 +126,27 @@ def test_mostly_numeric_columns_hold_numbers_and_count_the_rest():
     assert build_layers(fewer, analyze(fewer)).content_columns[1].sql_type == "VARCHAR"
 
 
-def test_long_layer_keeps_units_per_row():
+def test_long_layer_keeps_row_label_units_as_written():
+    """Row labels of several units make a cross table, but a label's unit is evidence, not the unit of its
+    numbers: only a unit the cell itself states is confirmed."""
     grid = grid_from_rows([["항목", "2019", "2020"], ["매출액(억원)", "10", "12.5"], ["비율(%)", "10", "12"],
                            ["직원수", "100명", "120명"]])
     layers = build_layers(grid, analyze(grid))
     assert layers.layout == "long"
-    values = [(record[7], record[8], record[9], record[10], record[11]) for record in layers.records]
-    assert values[0] == ("매출액(억원)", "2019", Decimal("10.00"), "원", Decimal(100_000_000))
-    assert values[2][2:4] == (Decimal("0.10"), "%")
-    assert values[5] == ("직원수", "2020", Decimal("120.00"), "명", None)
+    values = [(record[7], record[8], record[9], record[10], record[11], record[12]) for record in layers.records]
+    assert values[0] == ("매출액(억원)", "2019", Decimal("10.00"), None, None, "unconfirmed")
+    assert values[2] == ("비율(%)", "2019", Decimal("10.00"), None, None, "unconfirmed")
+    assert values[5] == ("직원수", "2020", Decimal("120.00"), "명", None, "confirmed")
+
+
+def test_only_the_lowest_header_and_the_cell_confirm_a_unit():
+    """An upper header and the caption may not apply to every number under them (비중 under 매출액(억원))."""
+    grid = grid_from_rows([["구분", "매출액(억원)", "매출액(억원)", "인원(명)"], ["구분", "금액", "비중", "인원(명)"],
+                           ["A", "10", "40", "3"], ["B", "15", "60", "4"]], header_rows=2,
+                          caption="매출 현황 (단위: 억원)")
+    structure = analyze(grid)
+    units = {column.name: column.unit.unit if column.unit else None for column in structure.columns}
+    assert units == {"구분": None, "매출액(억원) > 금액": None, "매출액(억원) > 비중": None, "인원(명)": "명"}
 
 
 def test_key_value_layer():

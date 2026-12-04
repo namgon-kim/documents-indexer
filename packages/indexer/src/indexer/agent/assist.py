@@ -75,8 +75,16 @@ You help a document search agent with semantic decisions it cannot make by code.
 - proposed_actions: only for the listed open checks. A structured_query check takes a `query` input
   {"tables": [{"alias": "t1", "target": <the element_ref of a card in `tables`, copied as given>}],
    "sql": "<one DuckDB SELECT>", "interpretation": "<what the SQL computes, with every assumption>"}.
-  SQL rules: read only the views of the aliases — `t1` (data rows and rows that may be totals; numbers in the
-  column's base unit), `t1__all` (every row with `_kind` data/total/uncertain_total) and `t1__cells` (source cells:
+  Units, before writing SQL: a card's `unit` with `unit_state` confirmed is stated by the cell or the column's own
+  header (the views give it in its base unit). Any other unit is for you to judge from the card: the caption, a
+  column's `header_path` (an upper header may cover columns it does not apply to), a unit column, `context.linked`
+  (elements linked to the table) and `context.nearby` (text near the table, not established as related). A unit
+  usually applies to amounts, not to a ratio, a year or a code column. Never add, compare or average numbers of
+  different or unjudged units, and never convert units (no multiplying by a unit's scale): report numbers in the
+  unit the table states. Write each unit you judged and where you read it in the interpretation (`금액: 억원, from
+  the caption`); with no evidence for a unit, say the unit is unknown.
+  SQL rules: read only the views of the aliases — `t1` (data rows and rows that may be totals; numbers with a
+  confirmed unit in its base unit), `t1__all` (every row with `_kind` data/total/uncertain_total) and `t1__cells` (source cells:
   _row, col, text, value_type, num, header). Name columns exactly as the card lists them, in double quotes. `_row`
   is the source row (ORDER BY _row keeps the table's order) and `_hidden` marks hidden rows (kept unless the question
   excludes them). Compare text with the stored values the card lists (`matching_values`, `examples`); a value that
@@ -87,9 +95,9 @@ You help a document search agent with semantic decisions it cannot make by code.
   or {"source": {"query_result": {"run_id": ..., "tool_call_id": ...}, "row": 0, "column": "<result column>"}}.
 - A query result shows its SQL and interpretation: judge whether that SQL states the requirement's conditions.
   When its numbers have no confirmed unit it lists `row_headers`: the labels, unit-column values and column heads
-  of the rows it read. Judge from them what the numbers are and in which unit (a unit column's value applies to
-  the amounts of its row, not to a ratio, a year or a code column); select the unit column with the values when
-  rows of several units are read, and never add amounts of different units.
+  of the rows it read. Check against them the units judged before the query (a unit column's value applies to the
+  amounts of its row, not to a ratio, a year or a code column); a result that added amounts of different units is
+  wrong: propose the query again, selecting the unit column with the values.
 - rejected_proposals (when present): your earlier proposals the code refused, with the reason; correct the input
   and propose the action again.
 - proposed_terms: other search queries when the evidence found so far does not answer a requirement.

@@ -5,7 +5,10 @@ is inferred from where the column types change below text rows, or, for a table 
 distinct labels that do not repeat below (`inferred`). Total rows are labelled (합계, 소계, total, ...) and then
 checked by arithmetic against the rows above them or, for a total placed above its rows, the rows below:
 verified rows are `total`, labelled rows that do not add up either way are `uncertain_total`.
-Units follow contract 1.6: the narrowest scope wins (cell > column header > row header > caption and notes).
+A unit is confirmed only where it names the number itself: the cell, or the column's own (lowest) header. A unit
+in an upper header, a row label, the caption or a unit column is kept as written and judged by the agent when it
+matters (it can name only some of the numbers it seems to cover: a 비중 column under `매출액(억원)`). Row-label units
+still tell the table's shape (rows of several units make a cross table).
 """
 import re
 import unicodedata
@@ -21,20 +24,19 @@ Shape = Literal["records", "cross_tab", "key_value", "irregular"]
 State = Literal["source", "inferred", "unresolved"]
 RowKind = Literal["data", "total", "uncertain_total", "header", "title", "blank", "repeated_header"]
 
-STRUCTURE_RULES_VERSION = "tables-structure-1"
+STRUCTURE_RULES_VERSION = "tables-structure-2"
 MAX_HEADER_ROWS = 5
 MAX_ROW_HEADER_COLS = 3
 NUMERIC_SHARE = Decimal("0.95")
 _TOTAL = re.compile(r"^(?:총?합계|총계|계|소계|누계|전체|total|subtotal|sub-total|grandtotal)$")
 _HEADER_UNIT = re.compile(r"[(\[]\s*(?:단위\s*[:：]?\s*)?([^()\[\]]{1,8}?)\s*[)\]]\s*$")
-_NOTE_UNIT = re.compile(r"단위\s*[:：]?\s*([^\s,;)\]]{1,8})")
 
 
 @dataclass(frozen=True)
 class Unit:
     unit: str
     scale: Decimal
-    scope: Literal["cell", "column_header", "row_header", "caption", "note"]
+    scope: Literal["cell", "column_header", "row_header"]
 
 
 @dataclass(frozen=True)
@@ -42,7 +44,7 @@ class Column:
     col: int                       # grid column
     path: tuple[str, ...]          # header texts from top to bottom
     name: str                      # unique display name
-    unit: Unit | None
+    unit: Unit | None              # the unit its lowest header states (confirmed)
     row_header: bool = False
     kind: Literal["data", "total", "uncertain_total"] = "data"   # cross tables: total columns
 
@@ -56,8 +58,8 @@ class TableStructure:
     columns: tuple[Column, ...]
     row_kinds: tuple[RowKind, ...]                 # one per grid row
     caption: str | None
-    caption_unit: Unit | None
-    row_units: dict[int, Unit] = field(default_factory=dict)    # grid row → unit of its row-header label
+    # grid row → unit its row-header label states: a shape signal and evidence, never applied to its numbers
+    row_units: dict[int, Unit] = field(default_factory=dict)
     reasons: tuple[str, ...] = ()
     rules_version: str = STRUCTURE_RULES_VERSION
 
@@ -80,8 +82,8 @@ def label(text: str) -> str:
     return re.sub(r"\s+", " ", normalize(text)).strip()
 
 
-def unit_of(text: str, *, scope: Literal["column_header", "row_header", "caption", "note"]) -> Unit | None:
-    match = (_HEADER_UNIT if scope in ("column_header", "row_header") else _NOTE_UNIT).search(normalize(text))
+def unit_of(text: str, *, scope: Literal["column_header", "row_header"]) -> Unit | None:
+    match = _HEADER_UNIT.search(normalize(text))
     if not match:
         return None
     found = UNITS.get(match.group(1).strip())
@@ -119,9 +121,6 @@ def analyze(grid: TableGrid) -> TableStructure:
         if kinds[r] == "data" and band and _repeats_header(anchors[r], leaves):
             kinds[r] = "repeated_header"
     row_headers = _row_header_columns(grid, anchors, values, kinds, numeric_cols)
-    caption_unit = None
-    for text in [caption or "", *grid.signals.unit_notes]:
-        caption_unit = caption_unit or unit_of(text, scope="note" if text != caption else "caption")
     names = _unique_names(paths)
     columns = [Column(col=c, path=paths[c], name=names[c],
                       unit=_column_unit(paths[c]), row_header=c in row_headers) for c in range(grid.cols)]
@@ -144,7 +143,7 @@ def analyze(grid: TableGrid) -> TableStructure:
         reasons.append("no_data_rows")
     return TableStructure(shape=shape, state=state, header_rows=tuple(band), header_source=source,
                           columns=tuple(columns), row_kinds=tuple(kinds), caption=caption,
-                          caption_unit=caption_unit, row_units=row_units, reasons=tuple(reasons))
+                          row_units=row_units, reasons=tuple(reasons))
 
 
 def _first_content_row(kinds: Sequence[RowKind]) -> int | None:
@@ -327,11 +326,8 @@ def _row_header_columns(grid, anchors, values, kinds, numeric_cols) -> set[int]:
 
 
 def _column_unit(path: Sequence[str]) -> Unit | None:
-    for text in reversed(path):
-        unit = unit_of(text, scope="column_header")
-        if unit:
-            return unit
-    return None
+    """The unit the lowest header states; an upper header spans columns it may not all apply to."""
+    return unit_of(path[-1], scope="column_header") if path else None
 
 
 def _row_unit(row: Sequence[GridCell | None], row_headers: set[int]) -> Unit | None:

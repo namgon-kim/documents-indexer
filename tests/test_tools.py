@@ -259,3 +259,19 @@ def test_content_that_fails_the_pre_provision_check_leaves_no_trace(world):
     executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
     assert executed.items == [] and executed.result.outcome == ToolOutcome.EMPTY
     assert executed.result.output["hits"]["items"] == []
+
+
+def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world):
+    """A unit outside the cell and the column's own header is not confirmed; the card carries what the agent judges
+    it from: the caption, upper headers and the text just around the table (reference context)."""
+    table = [["구분", "금액", "비중"], ["A", "10", "40"], ["B", "15", "60"]]
+    document_id = world.upload(docx_bytes("사업별 매출 현황", "(단위: 억원)", table=table)).document_id
+    world.run()
+    [element] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset"]
+    runner = Runner(world)
+    [card] = world.agent.deps.executor.table_cards(runner.scope(), [element_ref(element)], "A 금액")
+    assert card["context"] == {"nearby": [{"position": "before", "text": "사업별 매출 현황"},
+                                          {"position": "before", "text": "(단위: 억원)"}]}
+    amounts = {column["name"]: column.get("unit_state") for column in card["columns"]}
+    assert amounts["금액"] == "unconfirmed" and amounts["비중"] == "unconfirmed"
