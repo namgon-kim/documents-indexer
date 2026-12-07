@@ -401,30 +401,29 @@ class OverviewWriter:
         return [combined]
 
     def _chunks(self, unit: _Unit, chains: dict, reserved: int) -> list[tuple[str, frozenset[str]]]:
-        """The unit's lines in consecutive chunks that fit one call after its label, with the parts each holds. An
-        element too long for a chunk is cut into pieces (`id#i/n`). A chunk that begins inside a sub-section of the
-        unit opens with that sub-section's heading path, so what it holds keeps its heading (it can decide what the
-        content means); the headings are not repeated in every chunk."""
+        """The unit's lines in consecutive chunks that fit one call after its label, with the parts each holds. Every
+        line — content or sub-heading — follows the same rules: one too long for a chunk is cut into pieces
+        (`id#i/n` for content; a heading is no part of the content), and a chunk opens with the heading path of the
+        sub-sections above its first line, so what it holds keeps its headings (they can decide what the content
+        means) without repeating them in every chunk."""
         budget = INPUT_CHARS - reserved - LABEL_CHARS
         room = budget - HEADING_CHARS - 4  # a piece leaves room for the heading path that may open its chunk
-        segments: list[tuple[str, frozenset[str], str, bool]] = []
+        segments: list[tuple[str, frozenset[str], str]] = []
         for element in unit.elements:
             line = _line(element)
             if not line:
                 continue
-            path = self._inner_path(element, unit, chains)
-            heading = element.element_type == ElementType.SECTION
-            if heading or len(line) + 1 <= room:
-                segments.append((line, frozenset() if heading else frozenset({element.element_id}), path, heading))
-                continue
-            pieces = _split(line, room)
+            path = self._inner_path(element, unit, chains)  # for a heading: the sub-sections above it
+            name = element.element_id if _content(element) else None
+            pieces = [line] if len(line) + 1 <= room else _split(line, room)
             for index, piece in enumerate(pieces, 1):
-                segments.append((piece, frozenset({f"{element.element_id}#{index}/{len(pieces)}"}), path, False))
+                part = name if len(pieces) == 1 else f"{name}#{index}/{len(pieces)}"
+                segments.append((piece, frozenset({part}) if name else frozenset(), path))
         chunks: list[tuple[list[str], set[str]]] = []
         size = 0
-        for line, parts, path, heading in segments:
+        for line, parts, path in segments:
             if not chunks or size + len(line) + 1 > budget:
-                opening = f"## {path}" if path and not heading else ""
+                opening = f"## {path}" if path else ""
                 chunks.append(([opening] if opening else [], set()))
                 size = len(opening) + 1 if opening else 0
             chunks[-1][0].append(line)
@@ -494,7 +493,7 @@ class OverviewWriter:
         if not parts:
             return None
         outline = [" ".join(section.element.text.split()) for section in top]
-        head = f"제목: {title}\n" if title else ""
+        head = f"제목: {heading_of([title])}\n" if title else ""
         listing = "목차:\n" + "\n".join(f"- {item}" for item in outline) + "\n" if outline else ""
         if len(listing) > INPUT_CHARS // 4:  # a very long outline: its first entries and the count
             shown = []
@@ -530,6 +529,12 @@ class OverviewWriter:
         (its `representation_version`; the heading `prefix` it was recorded with is taken off). None after a failed
         call, once `MAX_FAILURES` calls in a row failed, or past `MAX_CALLS`."""
         source = prefix + text
+        if len(source) > INPUT_CHARS:
+            # Never sent: the splitting keeps every input within the size, so this is a fault; its content stays
+            # covered by no summary, and the overview read lists it for direct reading.
+            LOG.error("document %s: a %s input of %d characters exceeds the input size; not sent",
+                      self._context["document_id"], kind.value, len(source))
+            return None
         digest = canonical_hash({"prompt": PROMPT_VERSION, "kind": kind.value, "model": self._context["model"],
                                  "input": source})
         version = f"{PROMPT_VERSION}+{digest.split(':', 1)[-1][:24]}"

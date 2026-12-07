@@ -491,3 +491,35 @@ def test_a_chunk_starting_inside_a_sub_section_carries_that_sub_section_path():
     with_b = [user for system, user in gateway.inputs if "B 기업" in user and "section" in system]
     assert with_b and all("제외 대상" in user for user in with_b)  # the model sees B 기업 under 제외 대상
     assert max(len(user) for _, user in gateway.inputs) <= INPUT_CHARS
+
+
+# R14-2 / R13-1 --------------------------------------------------------------------------------------------------
+
+def test_a_chunk_starting_at_a_nested_heading_carries_the_headings_above_it():
+    from indexer.search.overview import LABEL_CHARS
+
+    intro = "이 정책의 개요와 적용 원칙을 설명한다. " * 40
+    budget = INPUT_CHARS - len("지원 정책\n") - LABEL_CHARS
+    filler = ("공통 본문 문장이다. " * 1000)[:budget - (len(intro) + 1) - (len("## 지원 제외") + 1) - 4]
+    elements = [_element("s1", "지원 정책", kind="section"),
+                _element("p0", intro, parent="s1", order=0),
+                _element("s11", "지원 제외", parent="s1", order=1, kind="section"),
+                _element("p1", filler, parent="s11", order=0),  # fills the first chunk to the last few characters
+                _element("s111", "기업", parent="s11", order=1, kind="section"),  # so the second chunk starts here
+                _element("p2", "B 기업은 대기업 계열사이다. " * 200, parent="s111", order=0)]
+    gateway = _Scripted(lambda system, user: "요약")
+    OverviewWriter(gateway, list).write(_document(), elements)
+    with_b = [user for system, user in gateway.inputs if "B 기업" in user and "section" in system]
+    assert with_b and all("지원 제외" in user and "기업" in user for user in with_b)
+
+
+def test_a_heading_longer_than_a_call_never_makes_an_input_exceed_the_size(caplog):
+    elements = [_element("s1", "지원 정책", kind="section"),
+                _element("p0", "이 정책의 개요와 적용 원칙을 설명한다. " * 40, parent="s1", order=0),
+                _element("s11", "제목으로 잘못 분류된 긴 본문 " * 560, parent="s1", order=1, kind="section"),  # ≈ 9,000
+                _element("p1", "본문 문장이다. " * 300, parent="s11", order=0)]
+    gateway = _Scripted(lambda system, user: "요약")
+    made = OverviewWriter(gateway, list).write(_document(), elements)
+    assert gateway.inputs and max(len(user) for _, user in gateway.inputs) <= INPUT_CHARS
+    assert "exceeds the input size" not in caplog.text  # split as it should be, not refused by the last check
+    assert {"p0", "p1"} <= {element_id for item in made for element_id in item.element_ids}  # and all covered
