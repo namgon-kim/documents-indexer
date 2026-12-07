@@ -85,25 +85,23 @@ def _entries(w, document_id):
 # R06 ------------------------------------------------------------------------------------------------------------
 
 def test_combining_summaries_that_only_fit_one_by_one_ends_and_never_sends_more_than_one_call():
-    writer = OverviewWriter(gateway=object(), previous=list)
-    sent: list[str] = []
+    from indexer.search.overview import Summary
 
-    def generate(kind, system, source, prefix=""):
-        sent.append(source)
-        return "합친 요약"
-
-    writer._generate = generate
+    gateway = _Scripted(lambda system, user: "합친 요약")
+    writer = OverviewWriter(gateway, list)
+    writer._context = {"decision": None, "call": None, "document_id": "d1", "model": ["sum-1", 1], "known": {}}
     prefix = "목" * 2300  # a long title and outline
-    pieces = [("가" * 3000, []), ("나" * 3000, [])]  # 8,300 characters with the prefix
+    pieces = [Summary("가" * 3000, frozenset({"a"})), Summary("나" * 3000, frozenset({"b"}))]  # 8,300 with the prefix
     result: list = []
     worker = threading.Thread(target=lambda: result.append(writer._combine(
         pieces, prefix, OVERVIEW_SYSTEM, RepresentationKind.DOCUMENT_OVERVIEW)), daemon=True)
     worker.start()
     worker.join(5)
     assert not worker.is_alive()  # it ended
-    assert result and result[0] is not None and result[0][0] == "합친 요약"
-    assert all(len(source) <= INPUT_CHARS for source in sent)
-    assert not any(source.startswith(prefix) for source in sent[:-1])  # no title and outline in between
+    assert result and result[0] is not None and result[0].text == "합친 요약" and result[0].parts == {"a", "b"}
+    sent = [user for _, user in gateway.inputs]
+    assert all(len(user) <= INPUT_CHARS for user in sent)
+    assert not any(user.startswith(prefix) for user in sent[:-1])  # no title and outline in between
 
 
 # R07 ------------------------------------------------------------------------------------------------------------
@@ -392,3 +390,104 @@ def test_sub_headings_inside_a_unit_keep_their_place_before_their_content(world)
                          and "각 부분:" not in text)
     order = [section_input.index(word) for word in ("지원 대상", "A 기업", "제외 대상", "B 기업")]
     assert order == sorted(order)  # each heading stays right before what it heads
+
+
+# R08-2 / R08-3 / R14-1 (unit level, the writer with a scripted model) --------------------------------------------
+
+class _Scripted:
+    """A stand-in gateway: `decide` gives a model; every call's input is recorded and answered by `reply`."""
+
+    def __init__(self, reply):
+        self.reply, self.inputs = reply, []
+
+    def decide(self, call):
+        from types import SimpleNamespace
+        return SimpleNamespace(model=SimpleNamespace(model_id="sum-1", model_version=1))
+
+    def run(self, decision, call, operation):
+        from types import SimpleNamespace
+        payload = {}
+
+        class Adapter:
+            def complete(self, data, timeout):
+                payload.update(data)
+                return {}
+
+        operation(Adapter())
+        system, user = payload["messages"][0]["content"], payload["messages"][1]["content"]
+        self.inputs.append((system, user))
+        text = self.reply(system, user)
+        if text is None:
+            raise RuntimeError("call failed")
+        return SimpleNamespace(value={"choices": [{"message": {"content": text}}]})
+
+
+def _element(element_id, text, parent=None, order=0, kind="text"):
+    from indexer.contract.model import Element
+
+    return Element.model_validate({
+        "document_id": "d1", "generation": 1, "element_id": element_id, "element_type": kind,
+        "text_role": "body" if kind == "text" else None, "parent_element_id": parent, "order": order, "text": text,
+        "source_locations": [{"document_id": "d1", "source_unit_id": "u1", "unit_kind": "whole_file"}],
+        "provenance": {"origin": "source", "confidence": None}, "quality_status": "accepted",
+        "known_type": True, "extension": None, "region_ids": []})
+
+
+def _document():
+    from types import SimpleNamespace
+    return SimpleNamespace(document_id="d1", data_policy=None)
+
+
+def test_a_piece_dropped_while_combining_takes_its_content_out_of_the_coverage():
+    # One long element in three pieces; every piece summary succeeds, then the round combining pieces 1 and 2
+    # fails, and the final summary rests on piece 3 alone: the element is not covered.
+    long_text = ("가" * 7000 + "\n") + ("나" * 7000 + "\n") + ("다" * 7000)
+
+    def reply(system, user):
+        if "combine" in system and "가요약" in user:
+            return None
+        return ("가요약" if user.rstrip().endswith("가") else "나요약" if user.rstrip().endswith("나")
+                else "다요약" if user.rstrip().endswith("다") else "합친요약") + " " + "x" * 2900
+
+    gateway = _Scripted(reply)
+    elements = [_element("s1", "본문", kind="section"), _element("a", long_text, parent="s1")]
+    made = OverviewWriter(gateway, list).write(_document(), elements)
+    assert not any("a" in item.element_ids for item in made)  # nothing claims the element
+
+
+def test_a_retry_does_not_reuse_a_summary_made_from_part_of_the_content_as_a_whole():
+    # First attempt: B's chunk fails, the unit summary rests on A only. Retry: B succeeds — the unit summary must be
+    # made again from A and B, not reused with both claimed.
+    paragraphs = [_element("s1", "본문", kind="section")]
+    paragraphs += [_element(f"a{index}", "에이 문단 " * 350, parent="s1", order=index) for index in range(3)]  # chunk 1
+    paragraphs += [_element(f"b{index}", "비 문단 " * 350, parent="s1", order=10 + index) for index in range(2)]  # chunk 2
+    fail_b = {"on": True}
+
+    def reply(system, user):
+        if fail_b["on"] and "비 문단" in user and "combine" not in system:
+            return None
+        return "요약: " + ("에이" if "에이" in user else "") + ("비" if "비" in user else "")
+
+    gateway = _Scripted(reply)
+    first = OverviewWriter(gateway, list).write(_document(), paragraphs)
+    fail_b["on"] = False
+    retry = OverviewWriter(gateway, lambda: first).write(_document(), paragraphs)
+    for item in retry:
+        if item.kind == RepresentationKind.SECTION_SUMMARY and {"b0", "b1"} <= set(item.element_ids):
+            assert "비" in item.text  # whatever claims B was made with B
+
+
+def test_a_chunk_starting_inside_a_sub_section_carries_that_sub_section_path():
+    # The policy section has text of its own, so it is one unit with its sub-sections inside; that unit needs chunks.
+    elements = [_element("s1", "1. 지원 정책", kind="section"),
+                _element("p0", "이 정책의 개요와 적용 원칙을 설명한다. " * 40, parent="s1", order=0),
+                _element("s11", "1.1. 지원 대상", parent="s1", order=1, kind="section"),
+                _element("p1", "공통 본문 문장이다. " * 180, parent="s11", order=0),
+                _element("s12", "1.2. 제외 대상", parent="s1", order=2, kind="section"),
+                _element("p2", "공통 본문 문장이다. " * 500, parent="s12", order=0),  # fills the first chunk
+                _element("p3", "B 기업은 대기업 계열사이다. " * 200, parent="s12", order=1)]  # starts the second
+    gateway = _Scripted(lambda system, user: "요약")
+    OverviewWriter(gateway, list).write(_document(), elements)
+    with_b = [user for system, user in gateway.inputs if "B 기업" in user and "section" in system]
+    assert with_b and all("제외 대상" in user for user in with_b)  # the model sees B 기업 under 제외 대상
+    assert max(len(user) for _, user in gateway.inputs) <= INPUT_CHARS

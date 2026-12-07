@@ -8,8 +8,9 @@ of content the document holds reaches the overview; nothing is cut to a fixed le
   document or the depth of its headings). Content outside those sections (a document without sections, text before
   the first heading, short sections under a large parent) forms parts of consecutive elements. A unit too small for
   a summary of its own goes into the overview as it is.
-- A unit that does not fit one call is split at element boundaries into chunks; each chunk gets a summary of its
-  own and the unit's summary combines them (map and reduce, never truncation).
+- A unit that does not fit one call is split into chunks (an element too long for a chunk into pieces); each chunk
+  gets a summary of its own and the unit's summary combines them (map and reduce, never truncation). A chunk that
+  begins inside a sub-section opens with that sub-section's heading path; sub-headings inside a unit stay in place.
 - The overview combines the title, the top-level outline and every unit summary; inputs larger than one call are
   combined in rounds first.
 Every summary is a `section_summary` that points at the elements it was made from (the section, or the elements of
@@ -24,9 +25,12 @@ No model decided (none set, or none the document's data policy allows) makes non
 summary, and after `MAX_FAILURES` failed calls in a row the rest is not attempted (the publication goes on:
 generated kinds are an optional capability). Each call renews the job lease, and each representation is recorded
 as soon as it is made, so a job stopped during the calls keeps what was made.
-Reuse (principle 5, no paid call twice for the same input): `representation_version` carries a digest of the prompt
-version, the model version and the input text; a generated representation with the same digest in an earlier
-publication of the document, or already recorded in this one by a retried job, is reused instead of a call.
+Three rules hold throughout (`Summary`): a summary carries the parts of the content it rests on, and a combination
+rests only on the inputs that went into it, so a failed call anywhere leaves its content uncovered; a content element
+counts as covered only when it, or every piece of it, is among those parts; and the one reuse key is the exact model
+input (principle 5, no paid call twice for the same input): `representation_version` is a digest of the prompt
+version, the model version and that input, and a representation with the same digest in an earlier publication of
+the document, or recorded in this one by a retried job, is reused instead of a call.
 """
 import logging
 import re
@@ -92,7 +96,31 @@ class _Section:
     content: tuple[Element, ...] = ()  # the content elements and sub-headings under it, in reading order
 
 
-Piece = tuple[str, list[Element]]  # a summary (or a short text as it is) and the content elements it covers
+@dataclass(frozen=True)
+class Summary:
+    """A summary (or a short text taken as it is) and the parts of the content it rests on: content element ids,
+    or `id#i/n` for the i-th of n pieces of an element too long for one call. A combined summary rests on the parts
+    of the inputs that actually went into it, nothing else. `version` names the exact model input it was made from
+    (the reuse key); None for text taken as it is and for intermediate combinations, which are not recorded."""
+    text: str
+    parts: frozenset[str]
+    version: str | None = None
+
+
+def covered(parts: frozenset[str], content: Sequence[Element]) -> list[Element]:
+    """The content elements `parts` cover whole: an element itself, or every piece of it."""
+    pieces: dict[str, set[str]] = {}
+    for part in parts:
+        if "#" in part:
+            element_id, piece = part.split("#", 1)
+            pieces.setdefault(element_id, set()).add(piece)
+    found = []
+    for element in content:
+        names = pieces.get(element.element_id, set())
+        total = next((int(name.split("/")[1]) for name in names), 0)
+        if element.element_id in parts or (total and len(names) == total):
+            found.append(element)
+    return found
 
 
 @dataclass
@@ -173,10 +201,8 @@ def _chains(elements: Sequence[Element]) -> dict[str, list[Element]]:
     return found
 
 
-def sections_of(elements: Sequence[Element]) -> list[_Section]:
-    """Every section of the stored structure with the content under it, in document order."""
-    elements = document_order(elements)
-    chains = _chains(elements)
+def sections_of(elements: Sequence[Element], chains: dict[str, list[Element]]) -> list[_Section]:
+    """Every section of the stored structure with the content under it; `elements` in reading order."""
     texts: dict[str, list[str]] = {}
     content: dict[str, list[Element]] = {}
     own: dict[str, int] = {}
@@ -214,7 +240,7 @@ def chosen_sections(sections: Sequence[_Section]) -> list[_Section]:
     text is then a part)."""
     by_id = {section.element.element_id: section for section in sections}
 
-    def covered(section: _Section) -> bool:
+    def held_whole(section: _Section) -> bool:  # inside a section small enough to be one unit
         parent = by_id.get(section.parent_id) if section.parent_id else None
         while parent is not None:
             if MIN_SECTION_CHARS <= len(parent.text) <= WHOLE_SECTION_CHARS:
@@ -226,7 +252,7 @@ def chosen_sections(sections: Sequence[_Section]) -> list[_Section]:
         return len(section.text) > WHOLE_SECTION_CHARS and section.has_children and section.own < MIN_SECTION_CHARS
 
     picked = [section for section in sections
-              if len(section.text) >= MIN_SECTION_CHARS and not covered(section) and not split(section)]
+              if len(section.text) >= MIN_SECTION_CHARS and not held_whole(section) and not split(section)]
     # A chosen section inside another chosen one is not a unit of its own (the outer one holds its content).
     chosen = {section.element.element_id for section in picked}
     return [section for section in picked if not _inside(section, by_id, chosen)]
@@ -241,11 +267,9 @@ def _inside(section: _Section, by_id: dict, chosen: set[str]) -> bool:
     return False
 
 
-def units_of(elements: Sequence[Element]) -> list[_Unit]:
+def units_of(elements: Sequence[Element], chains: dict[str, list[Element]], sections: Sequence[_Section]
+             ) -> list[_Unit]:
     """The document's content as units without gaps or overlaps, in reading order (see the module text)."""
-    elements = document_order(elements)
-    chains = _chains(elements)
-    sections = sections_of(elements)
     chosen = {section.element.element_id: section for section in chosen_sections(sections)}
     paths = {section.element.element_id: section.path for section in sections}
     units: list[_Unit] = []
@@ -273,38 +297,18 @@ def units_of(elements: Sequence[Element]) -> list[_Unit]:
     return units
 
 
-def _chunks(elements: Sequence[Element], budget: int) -> list[list[Element]]:
-    """Consecutive elements in groups whose text fits `budget` (an element longer than that is a group of its own
-    and is summarized in pieces by `_pieces`)."""
-    groups: list[list[Element]] = []
-    size = 0
-    for element in elements:
-        length = len(_line(element)) + 1
-        if not groups or size + length > budget:
-            groups.append([])
-            size = 0
-        groups[-1].append(element)
-        size += length
-    return groups
-
-
-def _pieces(text: str, budget: int) -> list[str]:
-    """A text longer than `budget`, split at line ends (or anywhere, for one very long line) into pieces of at most
-    `budget` characters."""
-    pieces, current = [], ""
-    for line in text.splitlines(keepends=True):
-        while len(current) + len(line) > budget and len(line) > budget - len(current):
-            if current:
-                pieces.append(current)
-                current = ""
-                continue
-            pieces.append(line[:budget])
-            line = line[budget:]
-        if len(current) + len(line) > budget:
-            pieces.append(current)
-            current = ""
-        current += line
-    return [piece for piece in [*pieces, current] if piece.strip()]
+def _split(text: str, budget: int) -> list[str]:
+    """A line longer than `budget`, cut into pieces of at most `budget` characters, at a line or word end when one
+    is near."""
+    pieces, start = [], 0
+    while start < len(text):
+        end = min(len(text), start + budget)
+        if end < len(text):
+            cut = max(text.rfind("\n", start, end), text.rfind(" ", start, end))
+            end = cut + 1 if cut > start + budget // 2 else end
+        pieces.append(text[start:end])
+        start = end
+    return [piece for piece in pieces if piece.strip()]
 
 
 def _clip(text: str) -> str:
@@ -351,125 +355,144 @@ class OverviewWriter:
         self._context = {"decision": decision, "call": call, "document_id": document.document_id,
                          "model": [decision.model.model_id, decision.model.model_version],
                          "known": {item.representation_version: item for item in self.previous()}}
-        elements = document_order(elements)
+        elements = document_order(elements)  # the structure is read once, then shared
+        chains = _chains(elements)
+        sections = sections_of(elements, chains)
         made: list[Representation] = []
-        parts: list[Piece] = []  # the overview's input: unit summaries, small units as they are, with their content
-        for unit in units_of(elements):
+        parts: list[Summary] = []  # the overview's input: unit summaries, and small units as they are
+        for unit in units_of(elements, chains, sections):
             label = f"[{unit.heading}]\n" if unit.heading else ""
             if len(unit.text) < MIN_SECTION_CHARS:
-                parts.append((label + unit.text, unit.content))
+                parts.append(Summary(label + unit.text, frozenset(item.element_id for item in unit.content)))
                 continue
-            parts += [(label + text, covered) for text, covered in self._unit(unit, made)]
-        overview = self._overview(document, elements, parts, title)
+            parts += [Summary(label + item.text, item.parts) for item in self._unit(unit, chains, made)]
+        overview = self._overview(document, elements, [item for item in sections if item.parent_id is None], parts,
+                                  title)
         if overview is not None:
             made.append(self._keep(overview))
         return made
 
     # --- units ----------------------------------------------------------------------------------------------
 
-    def _unit(self, unit: _Unit, made: list[Representation]) -> list[Piece]:
-        """The summary of one unit, recorded, with the content it covers; a unit larger than one call is
-        summarized by chunks, then combined. When the combining fails, the chunk summaries themselves go on to the
-        overview. Every summary points at the content elements it covers (`element_ids`); its section stays its
-        `section_element_id`. Content whose summary failed is covered by no summary (the overview read lists it)."""
+    def _unit(self, unit: _Unit, chains: dict, made: list[Representation]) -> list[Summary]:
+        """The summary of one unit, recorded: one call when it fits, else one call per chunk and their combination.
+        When the combining fails, the chunk summaries go on to the overview themselves."""
         prefix = f"{unit.heading}\n" if unit.heading else ""
-        text = unit.text
-        if len(prefix) + len(text) <= INPUT_CHARS:
-            summary = self._generate(RepresentationKind.SECTION_SUMMARY, SECTION_SYSTEM, prefix + text, prefix)
-            result: Piece | None = (summary, unit.content) if summary is not None else None
-            pieces: list[Piece] = []
-        else:
-            pieces = []
-            groups = _chunks(unit.elements, INPUT_CHARS - len(prefix) - LABEL_CHARS)
-            for index, group in enumerate(groups, 1):
-                label = f"{unit.heading} ({index}/{len(groups)})" if unit.heading else f"({index}/{len(groups)})"
-                piece = self._group(group, f"{label}\n")
-                if piece is None:
-                    continue
+        if len(prefix) + len(unit.text) <= INPUT_CHARS:
+            whole = self._summary(SECTION_SYSTEM, prefix, unit.text,
+                                  frozenset(item.element_id for item in unit.content))
+            if whole is not None:
+                self._record(whole, prefix, unit, made)
+            return [whole] if whole is not None else []
+        chunks = self._chunks(unit, chains, len(prefix))
+        pieces = []
+        for index, (text, parts) in enumerate(chunks, 1):
+            label = f"{unit.heading} ({index}/{len(chunks)})\n" if unit.heading else f"({index}/{len(chunks)})\n"
+            piece = self._summary(SECTION_SYSTEM, label, text, parts)
+            if piece is not None:
                 pieces.append(piece)
-                if piece[1]:  # recorded only when it covers its content whole
-                    group_text = "\n".join(line for line in (_line(item) for item in group) if line)
-                    made.append(self._keep(self._representation(
-                        RepresentationKind.SECTION_SUMMARY, [item.element_id for item in piece[1]],
-                        f"{label}\n{piece[0]}", piece[1][0].element_type if len(piece[1]) == 1 else ElementType.SECTION,
-                        unit.section_id, _pages(group), f"{label}\n{group_text}")))
-            if not pieces:
-                return []
-            reused = self._reused(RepresentationKind.SECTION_SUMMARY, prefix + text, prefix)
-            covered = [item for _, items in pieces for item in items]
-            result = (reused, covered) if reused is not None else self._combine(pieces, prefix)
-        if result is None:
-            return pieces  # the combining failed: what the chunks say still reaches the overview
-        if result[1]:
-            made.append(self._keep(self._representation(
-                RepresentationKind.SECTION_SUMMARY, [item.element_id for item in result[1]], f"{prefix}{result[0]}",
-                ElementType.SECTION if unit.section else result[1][0].element_type, unit.section_id,
-                _pages(result[1]), prefix + text)))
-        return [result]
-
-    def _group(self, group: list[Element], prefix: str) -> Piece | None:
-        """The summary of one chunk, with the content it covers. A single element longer than one call is
-        summarized in pieces and combined; it counts as covered only when every piece was summarized."""
-        content = [item for item in group if _content(item)]
-        text = "\n".join(line for line in (_line(item) for item in group) if line)
-        if len(prefix) + len(text) <= INPUT_CHARS:
-            summary = self._generate(RepresentationKind.SECTION_SUMMARY, SECTION_SYSTEM, prefix + text, prefix)
-            return (summary, content) if summary is not None else None
-        pieces, complete = [], True
-        for piece in _pieces(text, INPUT_CHARS - len(prefix)):
-            summary = self._generate(RepresentationKind.SECTION_SUMMARY, SECTION_SYSTEM, prefix + piece, prefix)
-            if summary is None:
-                complete = False
-            else:
-                pieces.append((summary, content))
+                self._record(piece, label, unit, made)
         if not pieces:
-            return None
-        combined = self._combine(pieces, prefix) if len(pieces) > 1 else pieces[0]
+            return []
+        combined = self._combine(pieces, prefix)
         if combined is None:
-            return None
-        return combined[0], (content if complete else [])
+            return pieces
+        self._record(combined, prefix, unit, made)
+        return [combined]
 
-    def _combine(self, pieces: list[Piece], prefix: str, system: str = COMBINE_SYSTEM,
-                 kind: RepresentationKind = RepresentationKind.SECTION_SUMMARY) -> Piece | None:
-        """Summaries combined into one, with the content they cover. While they do not fit one call after `prefix`,
-        they are combined in rounds without it (an overview's title and outline are not repeated in intermediate
-        rounds). Every round must leave fewer summaries; a round that cannot (no two fit one call, every call
-        failed) ends the combining with None. A group whose call failed is left out, and so is its content."""
-        budget = INPUT_CHARS - len(prefix)
-        while sum(len(text) + 2 for text, _ in pieces) > budget:
-            if len(pieces) < 2:
+    def _chunks(self, unit: _Unit, chains: dict, reserved: int) -> list[tuple[str, frozenset[str]]]:
+        """The unit's lines in consecutive chunks that fit one call after its label, with the parts each holds. An
+        element too long for a chunk is cut into pieces (`id#i/n`). A chunk that begins inside a sub-section of the
+        unit opens with that sub-section's heading path, so what it holds keeps its heading (it can decide what the
+        content means); the headings are not repeated in every chunk."""
+        budget = INPUT_CHARS - reserved - LABEL_CHARS
+        room = budget - HEADING_CHARS - 4  # a piece leaves room for the heading path that may open its chunk
+        segments: list[tuple[str, frozenset[str], str, bool]] = []
+        for element in unit.elements:
+            line = _line(element)
+            if not line:
+                continue
+            path = self._inner_path(element, unit, chains)
+            heading = element.element_type == ElementType.SECTION
+            if heading or len(line) + 1 <= room:
+                segments.append((line, frozenset() if heading else frozenset({element.element_id}), path, heading))
+                continue
+            pieces = _split(line, room)
+            for index, piece in enumerate(pieces, 1):
+                segments.append((piece, frozenset({f"{element.element_id}#{index}/{len(pieces)}"}), path, False))
+        chunks: list[tuple[list[str], set[str]]] = []
+        size = 0
+        for line, parts, path, heading in segments:
+            if not chunks or size + len(line) + 1 > budget:
+                opening = f"## {path}" if path and not heading else ""
+                chunks.append(([opening] if opening else [], set()))
+                size = len(opening) + 1 if opening else 0
+            chunks[-1][0].append(line)
+            chunks[-1][1].update(parts)
+            size += len(line) + 1
+        return [("\n".join(lines), frozenset(parts)) for lines, parts in chunks]
+
+    @staticmethod
+    def _inner_path(element: Element, unit: _Unit, chains: dict) -> str:
+        """The heading path of the sub-sections between the unit's section and the element (empty for a part)."""
+        if unit.section is None:
+            return ""
+        inner = []
+        for section in chains.get(element.element_id, []):  # nearest first
+            if section.element_id == unit.section.element.element_id:
+                break
+            inner.append(section.text)
+        return heading_of(list(reversed(inner)))
+
+    def _combine(self, summaries: list[Summary], prefix: str, system: str = COMBINE_SYSTEM,
+                 kind: RepresentationKind = RepresentationKind.SECTION_SUMMARY) -> Summary | None:
+        """Summaries combined into one. While they do not fit one call after `prefix`, they are combined in rounds
+        without it (an overview's title and outline are not repeated in between). Every round must leave fewer
+        summaries, or the combining ends with None. A group whose call failed is left out with its parts, so the
+        result rests only on what went into it."""
+        while sum(len(item.text) + 2 for item in summaries) > INPUT_CHARS - len(prefix):
+            if len(summaries) < 2:
                 return None
-            rounds: list[list[Piece]] = [[]]
-            for piece in pieces:
-                if rounds[-1] and sum(len(text) + 2 for text, _ in [*rounds[-1], piece]) > INPUT_CHARS:
-                    rounds.append([])
-                rounds[-1].append(piece)
-            if all(len(group) == 1 for group in rounds):
-                return None  # nothing can be combined further
-            merged: list[Piece] = []
-            for group in rounds:
+            groups: list[list[Summary]] = [[]]
+            for item in summaries:
+                if groups[-1] and sum(len(other.text) + 2 for other in [*groups[-1], item]) > INPUT_CHARS:
+                    groups.append([])
+                groups[-1].append(item)
+            if all(len(group) == 1 for group in groups):
+                return None
+            merged = []
+            for group in groups:
                 if len(group) == 1:
                     merged.append(group[0])
                     continue
-                text = self._generate(RepresentationKind.SECTION_SUMMARY, COMBINE_SYSTEM,
-                                      "\n\n".join(text for text, _ in group))
-                if text is not None:
-                    merged.append((text, [item for _, items in group for item in items]))
-            if not merged or len(merged) >= len(pieces):
+                found = self._summary(COMBINE_SYSTEM, "", "\n\n".join(item.text for item in group),
+                                      frozenset().union(*(item.parts for item in group)))
+                if found is not None:
+                    merged.append(Summary(found.text, found.parts))  # intermediate: not recorded
+            if not merged or len(merged) >= len(summaries):
                 return None
-            pieces = merged
-        text = self._generate(kind, system, prefix + "\n\n".join(text for text, _ in pieces), prefix)
-        return (text, [item for _, items in pieces for item in items]) if text is not None else None
+            summaries = merged
+        return self._summary(system, prefix, "\n\n".join(item.text for item in summaries),
+                             frozenset().union(*(item.parts for item in summaries)), kind)
+
+    def _record(self, summary: Summary, prefix: str, unit: _Unit, made: list[Representation]) -> None:
+        """A section summary that covers at least one element whole, pointing at the elements it covers."""
+        elements = covered(summary.parts, unit.content)
+        if not elements or summary.version is None:
+            return
+        made.append(self._keep(representation(
+            self._context["document_id"], RepresentationKind.SECTION_SUMMARY, [item.element_id for item in elements],
+            prefix + summary.text, ElementType.SECTION if unit.section else elements[0].element_type,
+            unit.section_id, _pages(elements), True, version=summary.version)))
 
     # --- overview -------------------------------------------------------------------------------------------
 
-    def _overview(self, document, elements, parts: list[Piece], title: str | None):
-        """The document overview, pointing at every content element it covers (its `element_ids`, in reading
-        order); its pages are theirs. Content not covered (a failed summary, the call budget) is left out, so a
-        reader can tell what the overview does not say."""
+    def _overview(self, document, elements, top: list[_Section], parts: list[Summary], title: str | None):
+        """The document overview, pointing at every content element it covers (`element_ids`, in reading order);
+        its pages are theirs. Content not covered (a failed summary, the call budget) is left out, so a reader can
+        tell what the overview does not say."""
         if not parts:
             return None
-        top = [section for section in sections_of(elements) if section.parent_id is None]
         outline = [" ".join(section.element.text.split()) for section in top]
         head = f"제목: {title}\n" if title else ""
         listing = "목차:\n" + "\n".join(f"- {item}" for item in outline) + "\n" if outline else ""
@@ -481,59 +504,39 @@ class OverviewWriter:
                 shown.append(item)
             listing = "목차:\n" + "\n".join(f"- {item}" for item in shown) + f"\n(외 {len(outline) - len(shown)}개)\n"
         prefix = head + listing + "\n각 부분:\n"
-        source = prefix + "\n\n".join(text for text, _ in parts)
-        reused = self._reused(RepresentationKind.DOCUMENT_OVERVIEW, source, "")
-        if reused is not None:
-            result: Piece | None = (reused, [item for _, items in parts for item in items])
-        elif len(source) <= INPUT_CHARS:
-            text = self._generate(RepresentationKind.DOCUMENT_OVERVIEW, OVERVIEW_SYSTEM, source, "")
-            result = (text, [item for _, items in parts for item in items]) if text is not None else None
-        else:
-            result = self._combine(parts, prefix, OVERVIEW_SYSTEM, RepresentationKind.DOCUMENT_OVERVIEW)
-        if result is None or not result[1]:
+        result = self._combine(parts, prefix, OVERVIEW_SYSTEM, RepresentationKind.DOCUMENT_OVERVIEW)
+        content = [item for item in elements if _content(item)]
+        found = covered(result.parts, content) if result is not None else []
+        if result is None or not found or result.version is None:
             return None
-        text, covered = result
-        order = {element.element_id: index for index, element in enumerate(elements)}
-        ids = sorted({item.element_id for item in covered}, key=lambda element_id: order.get(element_id, 0))
-        missing = len([item for item in elements if _content(item)]) - len(ids)
-        if missing > 0:
+        if len(found) < len(content):
             LOG.warning("document %s: the overview leaves %d content elements uncovered (failed calls or budget)",
-                        document.document_id, missing)
-        first = next(item for item in elements if item.element_id == ids[0])
-        return self._representation(RepresentationKind.DOCUMENT_OVERVIEW, ids, text,
-                                    ElementType.SECTION if top else first.element_type, None,
-                                    _pages(item for item in elements if item.element_id in set(ids)), source)
+                        document.document_id, len(content) - len(found))
+        return representation(self._context["document_id"], RepresentationKind.DOCUMENT_OVERVIEW,
+                              [item.element_id for item in found], result.text,
+                              ElementType.SECTION if top else found[0].element_type, None, _pages(found), True,
+                              version=result.version)
 
-    # --- calls and representations ----------------------------------------------------------------------------
+    # --- calls ----------------------------------------------------------------------------------------------
 
     def _keep(self, item: Representation) -> Representation:
         if self.record is not None:
             self.record(item)
         return item
 
-    def _version(self, kind: RepresentationKind, source: str) -> str:
+    def _summary(self, system: str, prefix: str, text: str, parts: frozenset[str],
+                 kind: RepresentationKind = RepresentationKind.SECTION_SUMMARY) -> Summary | None:
+        """One model call on `prefix + text`, or the text of a recorded representation made from exactly that input
+        (its `representation_version`; the heading `prefix` it was recorded with is taken off). None after a failed
+        call, once `MAX_FAILURES` calls in a row failed, or past `MAX_CALLS`."""
+        source = prefix + text
         digest = canonical_hash({"prompt": PROMPT_VERSION, "kind": kind.value, "model": self._context["model"],
                                  "input": source})
-        return f"{PROMPT_VERSION}+{digest.split(':', 1)[-1][:24]}"
-
-    def _representation(self, kind, element_ids, text, element_type, section_id, pages, source) -> Representation:
-        return representation(self._context["document_id"], kind, element_ids, text, element_type, section_id, pages,
-                              True, version=self._version(kind, source))
-
-    def _reused(self, kind: RepresentationKind, source: str, prefix: str) -> str | None:
-        reused = self._context["known"].get(self._version(kind, source))
-        if reused is None:
-            return None
-        return reused.text[len(prefix):] if prefix and reused.text.startswith(prefix) else reused.text
-
-    def _generate(self, kind: RepresentationKind, system: str, source: str, prefix: str = "") -> str | None:
-        """One summary: reused from a representation of the same input (without its heading `prefix`), else from
-        one call. None after a failed call, once `MAX_FAILURES` calls in a row failed or past `MAX_CALLS`."""
-        if system == OVERVIEW_SYSTEM:
-            kind = RepresentationKind.DOCUMENT_OVERVIEW
-        reused = self._reused(kind, source, prefix)
+        version = f"{PROMPT_VERSION}+{digest.split(':', 1)[-1][:24]}"
+        reused = self._context["known"].get(version)
         if reused is not None:
-            return reused
+            found = reused.text[len(prefix):] if prefix and reused.text.startswith(prefix) else reused.text
+            return Summary(found, parts, version)
         if self.failures >= MAX_FAILURES or self.calls >= MAX_CALLS:
             return None
         if self.checkpoint is not None:
@@ -554,5 +557,5 @@ class OverviewWriter:
         self.failures = 0
         if isinstance(content, list):  # content parts of some providers
             content = "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
-        text = re.sub(r"\n{3,}", "\n\n", str(content or "").strip())
-        return _clip(text) or None
+        text = _clip(re.sub(r"\n{3,}", "\n\n", str(content or "").strip()))
+        return Summary(text, parts, version) if text else None
