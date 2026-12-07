@@ -57,6 +57,8 @@ OUTPUT_CHARS = 3000         # a reply longer than this is cut at its last senten
 MAX_CALLS = 200             # calls per document
 TIMEOUT_SECONDS = 90.0
 MAX_FAILURES = 3            # consecutive failed calls after which the rest of the document is not attempted
+HEADING_CHARS = 300         # a heading path longer than this is shortened (it is repeated before every piece)
+LABEL_CHARS = 12            # room for a chunk label such as " (12/34)" after the heading
 
 SECTION_SYSTEM = """[document_summarization: section]
 You summarize one part of a document for a search index. Write in the language of the text.
@@ -87,7 +89,7 @@ class _Section:
     pages: list[int] | None
     parent_id: str | None
     has_children: bool
-    content: tuple[Element, ...] = ()  # the content elements under it, in reading order
+    content: tuple[Element, ...] = ()  # the content elements and sub-headings under it, in reading order
 
 
 Piece = tuple[str, list[Element]]  # a summary (or a short text as it is) and the content elements it covers
@@ -103,7 +105,11 @@ class _Unit:
 
     @property
     def text(self) -> str:
-        return "\n".join(text for text in (_content(item) for item in self.elements) if text)
+        return "\n".join(line for line in (_line(item) for item in self.elements) if line)
+
+    @property
+    def content(self) -> list[Element]:
+        return [item for item in self.elements if _content(item)]
 
 
 def document_order(elements: Sequence[Element]) -> list[Element]:
@@ -135,9 +141,20 @@ def _content(element: Element) -> str:
     return (element.text or "").strip()
 
 
+def _line(element: Element) -> str:
+    """One element as a line of a unit's text: its content, or — a sub-section heading inside the unit — the heading
+    itself, so a heading stays right before what it heads (it can decide what the content means)."""
+    if element.element_type == ElementType.SECTION:
+        title = " ".join((element.text or "").split())
+        return f"## {title}" if title else ""
+    return _content(element)
+
+
 def heading_of(path: Sequence[str]) -> str:
-    """A section's heading path on one line (a title may hold line breaks; the summary text follows it)."""
-    return " > ".join(" ".join(part.split()) for part in path if part and part.strip())
+    """A section's heading path on one line (a title may hold line breaks; the summary text follows it), at most
+    `HEADING_CHARS` (the innermost titles kept)."""
+    text = " > ".join(" ".join(part.split()) for part in path if part and part.strip())
+    return text if len(text) <= HEADING_CHARS else "… " + text[-(HEADING_CHARS - 2):]
 
 
 def _chains(elements: Sequence[Element]) -> dict[str, list[Element]]:
@@ -175,6 +192,7 @@ def sections_of(elements: Sequence[Element]) -> list[_Section]:
         for section in chain:
             if text:
                 texts.setdefault(section.element_id, []).append(text)
+            if text or element.element_type == ElementType.SECTION:  # its content and its sub-headings, in order
                 content.setdefault(section.element_id, []).append(element)
             pages.setdefault(section.element_id, set()).update(page_numbers(element) or ())
     found = []
@@ -255,14 +273,14 @@ def units_of(elements: Sequence[Element]) -> list[_Unit]:
     return units
 
 
-def _chunks(elements: Sequence[Element]) -> list[list[Element]]:
-    """Consecutive elements in groups that fit one call (an element longer than a call is a group of its own and is
-    summarized in pieces by `_pieces`)."""
+def _chunks(elements: Sequence[Element], budget: int) -> list[list[Element]]:
+    """Consecutive elements in groups whose text fits `budget` (an element longer than that is a group of its own
+    and is summarized in pieces by `_pieces`)."""
     groups: list[list[Element]] = []
     size = 0
     for element in elements:
-        length = len(_content(element))
-        if not groups or size + length > INPUT_CHARS:
+        length = len(_line(element)) + 1
+        if not groups or size + length > budget:
             groups.append([])
             size = 0
         groups[-1].append(element)
@@ -270,14 +288,19 @@ def _chunks(elements: Sequence[Element]) -> list[list[Element]]:
     return groups
 
 
-def _pieces(text: str) -> list[str]:
-    """A text longer than one call, split at line ends (or anywhere, for one very long line)."""
+def _pieces(text: str, budget: int) -> list[str]:
+    """A text longer than `budget`, split at line ends (or anywhere, for one very long line) into pieces of at most
+    `budget` characters."""
     pieces, current = [], ""
     for line in text.splitlines(keepends=True):
-        while len(line) > INPUT_CHARS:
-            pieces.append(current + line[:INPUT_CHARS - len(current)])
-            line, current = line[INPUT_CHARS - len(current):], ""
-        if len(current) + len(line) > INPUT_CHARS:
+        while len(current) + len(line) > budget and len(line) > budget - len(current):
+            if current:
+                pieces.append(current)
+                current = ""
+                continue
+            pieces.append(line[:budget])
+            line = line[budget:]
+        if len(current) + len(line) > budget:
             pieces.append(current)
             current = ""
         current += line
@@ -334,7 +357,7 @@ class OverviewWriter:
         for unit in units_of(elements):
             label = f"[{unit.heading}]\n" if unit.heading else ""
             if len(unit.text) < MIN_SECTION_CHARS:
-                parts.append((label + unit.text, list(unit.elements)))
+                parts.append((label + unit.text, unit.content))
                 continue
             parts += [(label + text, covered) for text, covered in self._unit(unit, made)]
         overview = self._overview(document, elements, parts, title)
@@ -347,28 +370,29 @@ class OverviewWriter:
     def _unit(self, unit: _Unit, made: list[Representation]) -> list[Piece]:
         """The summary of one unit, recorded, with the content it covers; a unit larger than one call is
         summarized by chunks, then combined. When the combining fails, the chunk summaries themselves go on to the
-        overview. Content whose summary failed is covered by nothing (the overview read lists it)."""
+        overview. Every summary points at the content elements it covers (`element_ids`); its section stays its
+        `section_element_id`. Content whose summary failed is covered by no summary (the overview read lists it)."""
         prefix = f"{unit.heading}\n" if unit.heading else ""
-        anchor_ids = [unit.section.element.element_id] if unit.section else [item.element_id for item in unit.elements]
         text = unit.text
         if len(prefix) + len(text) <= INPUT_CHARS:
             summary = self._generate(RepresentationKind.SECTION_SUMMARY, SECTION_SYSTEM, prefix + text, prefix)
-            result: Piece | None = (summary, list(unit.elements)) if summary is not None else None
+            result: Piece | None = (summary, unit.content) if summary is not None else None
             pieces: list[Piece] = []
         else:
             pieces = []
-            groups = _chunks(unit.elements)
+            groups = _chunks(unit.elements, INPUT_CHARS - len(prefix) - LABEL_CHARS)
             for index, group in enumerate(groups, 1):
                 label = f"{unit.heading} ({index}/{len(groups)})" if unit.heading else f"({index}/{len(groups)})"
                 piece = self._group(group, f"{label}\n")
                 if piece is None:
                     continue
                 pieces.append(piece)
-                group_text = "\n".join(text for text in (_content(item) for item in group) if text)
-                made.append(self._keep(self._representation(
-                    RepresentationKind.SECTION_SUMMARY, [item.element_id for item in group], f"{label}\n{piece[0]}",
-                    group[0].element_type if len(group) == 1 else ElementType.SECTION, unit.section_id,
-                    _pages(group), f"{label}\n{group_text}")))
+                if piece[1]:  # recorded only when it covers its content whole
+                    group_text = "\n".join(line for line in (_line(item) for item in group) if line)
+                    made.append(self._keep(self._representation(
+                        RepresentationKind.SECTION_SUMMARY, [item.element_id for item in piece[1]],
+                        f"{label}\n{piece[0]}", piece[1][0].element_type if len(piece[1]) == 1 else ElementType.SECTION,
+                        unit.section_id, _pages(group), f"{label}\n{group_text}")))
             if not pieces:
                 return []
             reused = self._reused(RepresentationKind.SECTION_SUMMARY, prefix + text, prefix)
@@ -376,32 +400,34 @@ class OverviewWriter:
             result = (reused, covered) if reused is not None else self._combine(pieces, prefix)
         if result is None:
             return pieces  # the combining failed: what the chunks say still reaches the overview
-        made.append(self._keep(self._representation(
-            RepresentationKind.SECTION_SUMMARY, anchor_ids, f"{prefix}{result[0]}",
-            ElementType.SECTION if unit.section else unit.elements[0].element_type, unit.section_id,
-            (unit.section.pages if unit.section else _pages(unit.elements)), prefix + text)))
+        if result[1]:
+            made.append(self._keep(self._representation(
+                RepresentationKind.SECTION_SUMMARY, [item.element_id for item in result[1]], f"{prefix}{result[0]}",
+                ElementType.SECTION if unit.section else result[1][0].element_type, unit.section_id,
+                _pages(result[1]), prefix + text)))
         return [result]
 
     def _group(self, group: list[Element], prefix: str) -> Piece | None:
-        """The summary of one chunk. A single element longer than one call is summarized in pieces and combined;
-        it counts as covered only when every piece was summarized."""
-        text = "\n".join(text for text in (_content(item) for item in group) if text)
+        """The summary of one chunk, with the content it covers. A single element longer than one call is
+        summarized in pieces and combined; it counts as covered only when every piece was summarized."""
+        content = [item for item in group if _content(item)]
+        text = "\n".join(line for line in (_line(item) for item in group) if line)
         if len(prefix) + len(text) <= INPUT_CHARS:
             summary = self._generate(RepresentationKind.SECTION_SUMMARY, SECTION_SYSTEM, prefix + text, prefix)
-            return (summary, list(group)) if summary is not None else None
+            return (summary, content) if summary is not None else None
         pieces, complete = [], True
-        for piece in _pieces(text):
+        for piece in _pieces(text, INPUT_CHARS - len(prefix)):
             summary = self._generate(RepresentationKind.SECTION_SUMMARY, SECTION_SYSTEM, prefix + piece, prefix)
             if summary is None:
                 complete = False
             else:
-                pieces.append((summary, list(group)))
+                pieces.append((summary, content))
         if not pieces:
             return None
         combined = self._combine(pieces, prefix) if len(pieces) > 1 else pieces[0]
         if combined is None:
             return None
-        return combined[0], (list(group) if complete else [])
+        return combined[0], (content if complete else [])
 
     def _combine(self, pieces: list[Piece], prefix: str, system: str = COMBINE_SYSTEM,
                  kind: RepresentationKind = RepresentationKind.SECTION_SUMMARY) -> Piece | None:

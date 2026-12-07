@@ -72,8 +72,13 @@ def test_without_generated_summaries_the_overview_read_gives_the_outline(plain):
     run = read_overview(stores.models, stores.publication, _scope(plain),
                         ReadInput(mode="overview", document_ids=[document_id]))
     assert run.outcome == ToolOutcome.OK
-    assert [item.content["kind"] for item in run.items] == ["outline"]  # the document's top-level section
+    # The top-level outline for orientation, and every part of the document as sources to read (no summary needed).
+    assert [item.content["kind"] for item in run.items] == ["outline", "uncovered"]
     assert not any(item.generated for item in run.items) and all(item.context_only for item in run.items)
+    content = {item.element_id for item in stores.models.list_elements(document_id, 1, limit=500).items
+               if item.element_type.value != "section" and item.text.strip()}
+    sources = {source["element_id"] for entry in run.output["documents"][0]["entries"] for source in entry["sources"]}
+    assert sources == content
 
 
 def test_a_summary_goal_reads_the_overview_then_the_sources_it_points_at_and_cites_source_elements(world):

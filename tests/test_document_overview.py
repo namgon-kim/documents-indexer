@@ -87,7 +87,10 @@ def test_sections_with_enough_content_and_the_document_get_generated_representat
     assert headings == ["교육혁신 계획 > 세부 과제", "교육혁신 계획 > 추진 배경"]
     assert all(item.excluded_from_fact_search and item.representation_version.startswith("summary-2+")
                for item in generated)
-    assert all(item.section_element_id == item.element_ids[0] for item in sections)  # a hit leads to the section
+    # Each points at the content it covers and keeps its section (a hit leads to both).
+    stored = {item.element_id: item for item in world.stores.models.list_elements(document_id, 1, limit=500).items}
+    assert all(stored[item.section_element_id].element_type.value == "section" for item in sections)
+    assert all(stored[element_id].element_type.value != "section" for item in sections for element_id in item.element_ids)
     assert overviews[0].text.startswith("overview 요약")
 
     snapshot = world.ingestion.search.capture_snapshot(context())

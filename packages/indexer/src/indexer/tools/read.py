@@ -609,7 +609,8 @@ def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, gener
     else:
         evidence, assess = element_evidence(anchor, scope.snapshot_id), element_check_items(anchor, None)
     content = {"kind": entry["kind"], "document_id": document_id, "text": text[:EXCERPT_CHARS],
-               "section": anchor.element_id if anchor.element_type == ElementType.SECTION else None,
+               "section": entry.get("section") or (anchor.element_id if anchor.element_type == ElementType.SECTION
+                                                   else None),
                "sources": len(entry.get("sources", []))}
     return Item(evidence=evidence, content=content, assess=assess, generated=generated, context_only=True,
                 key=entry_key(entry))
@@ -653,8 +654,9 @@ def overview_entries(models: ModelStore, publication: PublicationStore, scope: R
     - the document overview, pointing at the content it carries as it is (short parts no summary was made for);
     - the section summaries in reading order, each pointing at the ranges of its own content that share the most
       words with it;
-    - the content no summary covers (a failed call, the call budget), when there is any, pointing at all of it;
-    - without anything generated, the top-level outline, each title pointing at its leading content.
+    - the content no summary covers (a failed call, the call budget, no summarization model at all), when there is
+      any, pointing at all of it — so the sources can be read whatever the summaries did;
+    - without anything generated, the top-level outline titles first, for orientation.
     None when the document is not in the snapshot."""
     from indexer.search.overview import _content, document_order
 
@@ -667,21 +669,21 @@ def overview_entries(models: ModelStore, publication: PublicationStore, scope: R
     content = [element for element in elements if _content(element)]
     under = _content_under(elements, {element.element_id for element in content})
     taken: set[tuple] = set()
+    entries = []
     if not generated:
         overview = models.get_overview(document_id, generation)
-        titles = []
         for element_id in overview.outline if overview is not None else []:
             element = next((item for item in elements if item.element_id == element_id), None)
             if element is not None:
-                titles.append({"kind": "outline", "representation_id": None, "anchor": element_id,
-                               "text": element.text, "sources": _sources([element_id], "", under, taken)})
-        return generation, titles
+                entries.append({"kind": "outline", "representation_id": None, "anchor": element_id,
+                                "text": element.text, "sources": []})
     overviews = [item for item in generated if item.kind.value == "document_overview"]
     summaries = sorted((item for item in generated if item.kind.value == "section_summary"),
                        key=lambda item: (order.get(item.element_ids[0], 0), -len(item.element_ids)))
+    # What a summary covers is the content its `element_ids` hold (the elements it was made from), never its section
+    # as a whole: a part of a section whose summary failed stays uncovered.
     summarized = {element.element_id for item in summaries for element_id in item.element_ids
                   for element in under.get(element_id, [])}
-    entries = []
     for item in overviews:
         own = [element_id for element_id in item.element_ids if element_id not in summarized]
         entries.append({"kind": "document_overview", "representation_id": item.representation_id,
@@ -689,7 +691,7 @@ def overview_entries(models: ModelStore, publication: PublicationStore, scope: R
                         "sources": _sources(own, "", under, taken, every=True)})
     for item in summaries:
         entries.append({"kind": "section_summary", "representation_id": item.representation_id,
-                        "anchor": item.element_ids[0], "text": item.text,
+                        "anchor": item.element_ids[0], "section": item.section_element_id, "text": item.text,
                         "sources": _sources(item.element_ids, item.text, under, taken)})
     covered = summarized | {element_id for item in overviews for element_id in item.element_ids}
     uncovered = [element.element_id for element in content if element.element_id not in covered]

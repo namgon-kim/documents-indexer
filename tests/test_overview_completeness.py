@@ -264,3 +264,131 @@ def test_every_document_the_user_names_is_read_five_per_read(world):
 
 def test_overview_module_has_no_fixed_section_or_outline_caps():
     assert not hasattr(overview_module, "MAX_SECTIONS") and not hasattr(overview_module, "OUTLINE_ITEMS")
+
+
+# R08-1 ----------------------------------------------------------------------------------------------------------
+
+def test_a_failed_chunk_inside_one_section_is_listed_as_uncovered(failing):
+    document = DocxDocument()
+    document.add_heading("교육혁신 계획", level=1)
+    document.add_heading("추진 배경", level=2)
+    for index in range(9):  # one section in three chunks of three paragraphs; only the middle chunk fails
+        word = "실패구간" if 3 <= index < 6 else f"정상{index}"
+        document.add_paragraph(f"{word} 문단: 교육과정 개편의 목표와 운영을 설명한다. " * 70)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    document_id = _publish(failing, buffer.getvalue())
+    elements = failing.stores.models.list_elements(document_id, 1, limit=500).items
+    failed = {item.element_id for item in elements if item.text.startswith("실패구간")}
+    _, entries = _entries(failing, document_id)
+    uncovered = next((entry for entry in entries if entry["kind"] == "uncovered"), {"sources": []})
+    assert failed == {source["element_id"] for source in uncovered["sources"]}  # the gap inside the section shows
+    claimed = {element_id for item in _generated(failing, document_id) for element_id in item.element_ids}
+    assert not failed & claimed  # no summary claims the failed chunk's elements
+
+
+# R09-1 ----------------------------------------------------------------------------------------------------------
+
+def _memo() -> bytes:
+    document = DocxDocument()
+    document.add_paragraph("공지: 다음 주 회의는 화요일 오후 두 시에 3층 회의실에서 연다.")
+    document.add_paragraph("준비물: 지난 분기 실적 자료와 개선 계획 초안.")
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+plain = implementations(memory=lambda request: agent_world(request, "memory"))
+all_failing = implementations(memory=lambda request: _world(request, TailSummarizer(fail_on="회의")))
+
+
+def test_without_any_summary_the_overview_read_still_points_at_every_part_of_a_document(plain):
+    document_id = _publish(plain, _memo(), name="memo.docx")  # no summarization model, no headings
+    _, entries = _entries(plain, document_id)
+    elements = plain.stores.models.list_elements(document_id, 1, limit=50).items
+    sources = {source["element_id"] for entry in entries for source in entry.get("sources", [])}
+    assert sources == {item.element_id for item in elements if item.text.strip()}
+
+
+def test_when_every_summary_fails_the_overview_read_still_points_at_every_part_of_a_document(all_failing):
+    document_id = _publish(all_failing, _memo(), name="memo.docx")
+    _, entries = _entries(all_failing, document_id)
+    elements = all_failing.stores.models.list_elements(document_id, 1, limit=50).items
+    sources = {source["element_id"] for entry in entries for source in entry.get("sources", [])}
+    assert sources == {item.element_id for item in elements if item.text.strip()}
+
+
+# R10-1 ----------------------------------------------------------------------------------------------------------
+
+def _summary_run_with_provision(w, monkeypatch, status: str):
+    from indexer.tools import read as read_module
+    from indexer.tools.executor import ToolExecutor
+
+    _publish(w, _docx(PARTS))
+    flag = {"overview": False}
+    original_read, original_assessed = read_module.read_overview, ToolExecutor._assessed
+
+    def read(*args, **kwargs):
+        flag["overview"] = True
+        return original_read(*args, **kwargs)
+
+    def assessed(self, scope, entries):
+        found = original_assessed(self, scope, entries)
+        if flag["overview"]:  # the overview read's first entry gets `status`
+            flag["overview"] = False
+            return {**found, 0: status}
+        return found
+
+    monkeypatch.setattr(read_module, "read_overview", read)
+    monkeypatch.setattr(ToolExecutor, "_assessed", assessed)
+    w.llm.analysis = {"goals": [goal("문서의 주요 내용", goal_type="summary", terms="문서 주요 내용")]}
+    w.llm.stance = lambda requirement, text: "supports"
+    run = ask(w, "이 문서는 무슨 내용이야?")
+    data = ledger(w, run.run_id)
+    return next(check for check in data["checks"] if check["check_type"] == "overview_read"), data
+
+
+def test_an_overview_entry_whose_provision_is_undetermined_does_not_count_as_read(world, monkeypatch):
+    overview, data = _summary_run_with_provision(world, monkeypatch, "incomplete")
+    assert overview["state"] != "completed"  # the undetermined entry is an unchecked range
+    assert overview["performed"]["unprocessed_ranges"]
+    assert data["requirements"][0]["coverage"]["execution"]["state"] != "complete"
+
+
+def test_an_overview_entry_withheld_by_policy_leaves_the_read_complete(world, monkeypatch):
+    overview, _ = _summary_run_with_provision(world, monkeypatch, "withheld")
+    assert overview["state"] == "completed"  # rightly not provided: nothing left to check
+
+
+# R13 ------------------------------------------------------------------------------------------------------------
+
+def test_no_model_input_exceeds_the_input_size_even_with_a_long_heading(world):
+    heading = "아주 긴 구역 제목 " * 30  # ≈ 300 characters
+    document = DocxDocument()
+    document.add_heading("교육혁신 계획", level=1)
+    document.add_heading(heading, level=2)
+    for index in range(40):
+        document.add_paragraph(f"{index}번 문단: 교육과정 개편의 목표와 운영 방식을 설명한다. " * 10)
+    document.add_paragraph("한 줄로 된 아주 긴 문단 " * 1500)  # one element longer than a call
+    buffer = io.BytesIO()
+    document.save(buffer)
+    _publish(world, buffer.getvalue())
+    assert world.summarizer.inputs and max(len(text) for text in world.summarizer.inputs) <= INPUT_CHARS
+
+
+# R14 ------------------------------------------------------------------------------------------------------------
+
+def test_sub_headings_inside_a_unit_keep_their_place_before_their_content(world):
+    document = DocxDocument()
+    document.add_heading("1. 지원 정책", level=1)
+    document.add_heading("1.1. 지원 대상", level=2)
+    document.add_paragraph("- A 기업은 중소 제조 기업이다. " * 8)
+    document.add_heading("1.2. 제외 대상", level=2)
+    document.add_paragraph("- B 기업은 대기업 계열사이다. " * 8)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    _publish(world, buffer.getvalue())
+    section_input = next(text for text in world.summarizer.inputs if "A 기업" in text and "B 기업" in text
+                         and "각 부분:" not in text)
+    order = [section_input.index(word) for word in ("지원 대상", "A 기업", "제외 대상", "B 기업")]
+    assert order == sorted(order)  # each heading stays right before what it heads

@@ -1371,8 +1371,11 @@ class RunExecution:
             performed = performed.model_copy(update={"exhaustive": False})
         outcome = result.outcome
         tool_input = dict(data)
-        if check.check_type == CheckType.OVERVIEW_READ and outcome == ToolOutcome.PARTIAL:
-            outcome = ToolOutcome.OK  # an entry withheld at provision is just not shown: the read itself is done
+        if check.check_type == CheckType.OVERVIEW_READ and outcome == ToolOutcome.PARTIAL \
+                and not performed.unprocessed_ranges:
+            # Entries withheld at provision (rightly not provided) are just not shown: the read itself is done. An
+            # entry whose provision could not be decided leaves an unprocessed range: the read is not done.
+            outcome = ToolOutcome.OK
         if outcome == ToolOutcome.UNSUPPORTED:
             state = CheckState.UNSUPPORTED
         elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):
