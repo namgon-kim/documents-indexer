@@ -221,3 +221,37 @@ def test_a_section_larger_than_one_call_is_summarized_by_chunks_then_combined(wo
     assert len(chunks) >= 2 and all(len(item.element_ids) >= 1 for item in chunks)
     assert any(text.startswith("교육혁신 계획 > 추진 배경\nsection 요약") for text in world.summarizer.inputs)  # combine
     assert all(len(text) <= 8100 for text in world.summarizer.inputs)  # no call above the input size
+
+
+def test_a_summary_recorded_before_a_stop_stays_indexed_after_a_retry_that_makes_none(world):
+    from indexer.contract.capabilities import SearchChannel
+
+    gateway = world.ingestion.runtime.gateway
+    holder: list[str] = []
+
+    def first_then_pause(request):  # the first summary is made, then the document is paused mid-publication
+        reply = world.summarizer(request)
+        world.ingestion.control.pause(context(USER), holder[0])
+        return reply
+
+    world.models.http.handlers["/chat/completions"] = first_then_pause
+    holder.append(world.upload(_docx([("추진 배경", LONG), ("세부 과제", LONG)]), name="plan.docx",
+                               actor=USER).document_id)
+    world.run()
+    document_id = holder[0]
+    assert world.stores.documents.get_processing_state(document_id).pause is not None
+    # The summarization model is gone when the job resumes: the retry makes no summary at all.
+    decide = gateway.decide
+    gateway.decide = lambda call: (_ for _ in ()).throw(LookupError("unset")) \
+        if call.task_type == TaskType.DOCUMENT_SUMMARIZATION else decide(call)
+    world.ingestion.control.resume(context(USER), document_id)
+    world.run()
+    assert world.stores.documents.get_processing_state(document_id).phase.value == "basic_published"
+    manifest = next(item for item in world.stores.publication.list_for_document(document_id)
+                    if item.status == PublicationStatus.ACTIVE)
+    members = world.stores.publication.list_memberships(manifest.publication_id)
+    kinds = {item.kind for item in world.stores.publication.get_representations(
+        [member.representation_id for member in members]).values()}
+    assert RepresentationKind.SECTION_SUMMARY in kinds  # recorded before the stop, still a member
+    channel = next(item for item in manifest.channels if item.channel == SearchChannel.LEXICAL)
+    assert channel.state == "ready" and channel.item_count == len(members)  # every member is indexed

@@ -128,6 +128,14 @@ class IndexWriter:
         for start in range(0, max(len(representations), 1), 500):
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
                                                     memberships[start:start + 500], fence)
+        # The publication's representation set is its memberships: what an interrupted earlier attempt recorded
+        # (generated summaries kept as they were made) stays a member, so it is indexed with the rest even when
+        # this attempt did not make it again (a model since unset, a failed call). Members are never dropped.
+        made = {item.representation_id for item in representations}
+        kept = [item.representation_id for item in self.publication.list_memberships(manifest.publication_id)
+                if item.representation_id not in made]
+        if kept:
+            representations += list(self.publication.get_representations(kept).values())
         return representations
 
     def _generated(self, manifest: PublicationManifest) -> list[Representation]:
@@ -150,7 +158,8 @@ class IndexWriter:
         with self.publication.write_guard(manifest.publication_id, fence):
             self.indexes.lexical.add([LexicalEntry.of(item) for item in representations])
         count = self.indexes.lexical.count([item.representation_id for item in representations])
-        ready = count == len(representations)
+        members = len(self.publication.list_memberships(manifest.publication_id))
+        ready = count == len(representations) == members  # every member of the publication is indexed
         return self.publication.record_channel(manifest.publication_id, ChannelPublication(
             channel=SearchChannel.LEXICAL, required=True, state="ready" if ready else "failed", item_count=count,
             verified_at=self._now(), **({} if ready else {"error": make_error(
