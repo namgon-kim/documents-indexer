@@ -29,9 +29,12 @@ from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
 
 from indexer.contracts import IndexerError
 from indexer.parsing.contracts import ParseRequest, ParseResult
+from indexer.parsing.visual import figure_reading
 
 NATIVE_FORMATS = frozenset({'xlsx', 'hwpx', 'hwp', 'pptx', 'docx'})
 IMAGE_FORMATS = {'png', 'jpg', 'jpeg'}
+# Images one document may send for analysis: count, bytes of one image, bytes of all.
+MAX_IMAGES, MAX_IMAGE_BYTES, MAX_IMAGES_BYTES = 100, 20 * 1024 * 1024, 100 * 1024 * 1024
 CONVERTIBLE_IMAGE_FORMATS = {'bmp', 'gif', 'webp', 'tif', 'tiff'}
 LOG = logging.getLogger(__name__)
 
@@ -141,9 +144,9 @@ class NativeExtractor:
 
     def image(self, data, suffix, location, layout=None, container=None, *, preview=False):
         suffix = suffix.lower().lstrip('.')
-        if len(self.visuals) >= 100:
+        if len(self.visuals) >= MAX_IMAGES:
             raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
-        if len(data) > 20 * 1024 * 1024 or sum(len(item[0]) for item in self.visuals) + len(data) > 100 * 1024 * 1024:
+        if len(data) > MAX_IMAGE_BYTES or sum(len(item[0]) for item in self.visuals) + len(data) > MAX_IMAGES_BYTES:
             raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지 크기가 직접 처리 범위를 넘습니다.', 413)
         asset_id = hashlib.sha256(data).hexdigest()
         if self.save_image:
@@ -220,19 +223,10 @@ class NativeExtractor:
                 if result.incomplete or result.unavailable or not result.elements:
                     self.warning('결과를 확인할 수 없는 이미지가 있습니다.')
                     continue
-                analyzed[image_index] = []
-                for item in result.elements:
-                    content = item.get('content') or {}
-                    if content.get('text') or content.get('html'):
-                        category = item.get('category', 'figure')
-                        if category == 'heading':
-                            # An image's internal title must not become the document section heading.
-                            category = 'paragraph'
-                            content = {**content, 'html': ''}
-                        analyzed[image_index].append({'id': f'visual-{image_index}', 'page': None,
-                            'category': category, 'content': content,
-                            'source_location': location, '_origin': 'visual_analysis',
-                            '_asset_id': digest})
+                analyzed[image_index] = figure_reading(
+                    result.elements, visual_id=f'image-{image_index}', asset_id=digest,
+                    place=lambda item, index=image_index, location=location: {
+                        'id': f'visual-{index}', 'page': None, 'source_location': location})
                 if not analyzed[image_index]:
                     self.warning('텍스트를 확인할 수 없는 이미지가 있습니다.')
         output = []
@@ -249,7 +243,6 @@ class NativeExtractor:
                            '_image_is_preview': element.get('_image_is_preview', False)})
             for item in analyzed.get(index, []):
                 item['_layout'], item['_container'] = element['_layout'], element['_container']
-                item['_visual_id'] = f'image-{index}'
                 output.append(item)
         self.elements = output
         if not self.elements:

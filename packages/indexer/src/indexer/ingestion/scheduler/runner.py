@@ -67,6 +67,7 @@ class IngestWorker:
         self.owner = owner or f"ingest-worker:{new_uuid7()}"
         self.handlers = dict(HANDLERS if handlers is None else handlers)
         self.kinds = frozenset(kinds) if kinds is not None else frozenset(self.handlers)
+        self.stopping = threading.Event()  # `run_forever`'s stop: a job waiting for an external call stops waiting
 
     def run_once(self) -> JobRecord | None:
         """Claim and run one job; None when nothing is eligible."""
@@ -74,7 +75,7 @@ class IngestWorker:
         if claimed is None:
             return None
         record, fence = claimed
-        ctx = JobContext(self.runtime, record, fence, self.owner)
+        ctx = JobContext(self.runtime, record, fence, self.owner, stopping=self.stopping)
         self._report_reprocess(record)
         job = record.job
         LOG.info("job %s started: kind=%s document=%s attempt=%s", record.job_id, job.job_kind.value,
@@ -146,6 +147,7 @@ class IngestWorker:
         return count
 
     def run_forever(self, stop: threading.Event, idle_seconds: float = 1.0) -> None:
+        self.stopping = stop
         last_cleanup = None
         while not stop.is_set():
             try:

@@ -1,7 +1,11 @@
 """`ingest-worker`: the ingestion job loop as a process (plan 2.3 진입점; group 1 I-05 step 3).
 
     ingest-worker --objects-root DIR --base-instructions FILE --quality-failure hold_for_review \
-        [--queues inspect,assess_security,extract,publish,delete_document] [--once]
+        [--queues inspect,assess_security,extract,publish,delete_document] [--workers N] [--once]
+
+`--workers` job loops run in the process, each claiming jobs on its own, so an extraction waiting for a parser does
+not hold back the jobs of other documents (deletions, publications). The layout route's limits (`--parser-timeout-
+seconds`, `--layout-call-deadline-seconds`, `--layout-range-pages`) default to `IngestionSettings`.
 
 The database is the operator setting `INDEXER_DATABASE_URL` (plan F-02); migrations are applied first.
 Models come from the model registry in that database; credentials by reference (environment, `--secrets-dir`).
@@ -40,6 +44,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--secrets-dir", type=Path, default=None)
     parser.add_argument("--qdrant-url", default=os.environ.get("INDEXER_QDRANT_URL", ""),
                         help="Qdrant server of the dense channels (default INDEXER_QDRANT_URL; none: lexical only)")
+    parser.add_argument("--workers", type=int, default=2, help="job loops in this process (default 2)")
+    parser.add_argument("--parser-timeout-seconds", type=float, default=None,
+                        help="read timeout of one parser call (default: the parser's own setting)")
+    parser.add_argument("--layout-call-deadline-seconds", type=float, default=None,
+                        help="how long a job waits for one parser call before it records the call as timed out")
+    parser.add_argument("--layout-range-pages", type=int, default=None,
+                        help="consecutive pages read whole by one parser call")
     parser.add_argument("--idle-seconds", type=float, default=1.0)
     parser.add_argument("--once", action="store_true", help="run until the queue is idle, then exit")
     return parser.parse_args(argv)
@@ -58,17 +69,28 @@ def main(argv: list[str] | None = None) -> int:
         gateway = build_gateway(PostgresModelRegistryStore(db), stores.documents, secrets_dir=args.secrets_dir)
         text = args.base_instructions.read_text(encoding="utf-8")
         base = BaseInstructions(version=hashlib.sha256(text.encode()).hexdigest()[:16], text=text)
+        layout = {name: value for name, value in (
+            ("parser_timeout_seconds", args.parser_timeout_seconds),
+            ("layout_call_deadline_seconds", args.layout_call_deadline_seconds),
+            ("layout_range_pages", args.layout_range_pages)) if value is not None}
         settings = IngestionSettings(quality=QualityPolicy(args.max_missing_unit_ratio, args.max_failed_region_ratio,
-                                                           args.quality_failure))
+                                                           args.quality_failure), **layout)
         ingestion = assemble(stores, settings, base, assessor=GatewayAssessor(gateway), gateway=gateway)
-        worker = ingestion.worker(kinds=[JobKind(name.strip()) for name in args.queues.split(",") if name.strip()])
+        kinds = [JobKind(name.strip()) for name in args.queues.split(",") if name.strip()]
+        workers = [ingestion.worker(kinds=kinds) for _ in range(max(1, args.workers))]
         if args.once:
-            worker.run_until_idle()
+            workers[0].run_until_idle()
             return 0
         stop = threading.Event()
         for signum in (signal.SIGINT, signal.SIGTERM):
             signal.signal(signum, lambda *_: stop.set())
-        worker.run_forever(stop, args.idle_seconds)
+        threads = [threading.Thread(target=worker.run_forever, args=(stop, args.idle_seconds), name=worker.owner)
+                   for worker in workers]
+        for thread in threads:
+            thread.start()
+        while any(thread.is_alive() for thread in threads):  # signals reach the main thread between the joins
+            for thread in threads:
+                thread.join(timeout=1.0)
         return 0
     finally:
         close_shared(stores)  # the query processes of table datasets

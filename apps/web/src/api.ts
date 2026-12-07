@@ -33,6 +33,20 @@ export interface DocumentStatusView {
   warnings: string[];
   updated_at: string;
   reprocess?: ReprocessStatus | null;
+  extraction?: ExtractionProgress | null;
+  // With `paused`: a running job still finishing its step, or nothing running any more.
+  pause_state?: "stopping" | "stopped" | null;
+}
+
+// The parser calls of an extraction in progress (counts only: a parser reports nothing inside one call).
+export interface ExtractionProgress {
+  units: number;
+  done: number;
+  failed: number;
+  waiting: number;
+  calling_since: string | null;
+  last_progress_at: string | null;
+  last_error: string | null;
 }
 
 export interface DocumentAttributes {

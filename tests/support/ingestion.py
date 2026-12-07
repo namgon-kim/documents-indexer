@@ -17,8 +17,8 @@ from indexer.parsing.contracts import ParseResult
 from indexer.security import AssessorReply, BaseInstructions
 from indexer.security.gateway_assessor import require_content
 from indexer.store.lease import RetryPolicy
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from tests.support.faults import FakeClock
 from tests.support.models import ModelWorld, make_world
@@ -30,7 +30,7 @@ ADMIN = Actor(actor_type="user", user_id="admin", role="admin")
 BASE = BaseInstructions(version="base-1", text="(base instructions)")
 SETTINGS = IngestionSettings(quality=QualityPolicy(0.5, 0.5, "hold_for_review"),
                              retry=RetryPolicy(base_delay=timedelta(seconds=1), max_attempts=3),
-                             lease_ttl=timedelta(minutes=5))
+                             lease_ttl=timedelta(minutes=5), control_poll_seconds=0.01)
 
 
 def context(actor: Actor = USER, *, collections=("c1",), policy="allowed") -> RequestContext:
@@ -59,23 +59,38 @@ class KeywordAssessor:
 
 @dataclass
 class FakeParserGateway:
-    """Stands in for the gateway's layout route: `invoke(call, operation)` hands a fake adapter whose parser
-    returns `pages` (page number → text) and fails the pages in `failed`."""
+    """Stands in for the gateway's layout route: `invoke(call, operation)` hands a fake adapter whose parser reads
+    the source pages a request covers (`ParseRequest.page_numbers`) from `pages` (page number → text) and fails the
+    pages in `failed`; an image request reads `figures` (page the image is drawn on → text). `requests` keeps what
+    was sent."""
     pages: dict[int, str] = field(default_factory=dict)
     failed: set[int] = field(default_factory=set)
+    figures: dict[int, str] = field(default_factory=dict)
     calls: list = field(default_factory=list)
+    requests: list = field(default_factory=list)
 
     def decide(self, call):  # a parser is always registered and usable
         return None
 
+    def _parse(self, request):
+        self.requests.append(request)
+        box = [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.2}, {"x": 0.1, "y": 0.2}]
+        if request.format in ("png", "jpg"):
+            text = next((self.figures[page] for page in request.page_numbers or (1,) if page in self.figures), "")
+            elements = [{"page": 1, "category": "paragraph", "content": {"text": text, "html": f"<p>{text}</p>"},
+                         "coordinates": box}] if text else []
+            return ParseResult("upstage", elements, {})
+        numbers = request.page_numbers or tuple(sorted(self.pages))
+        elements = [{"page": index, "category": "paragraph", "content": {"text": self.pages[page],
+                                                                          "html": f"<p>{self.pages[page]}</p>"},
+                     "coordinates": box}
+                    for index, page in enumerate(numbers, 1) if page in self.pages and page not in self.failed]
+        failed = {index for index, page in enumerate(numbers, 1) if page in self.failed}
+        return ParseResult("upstage", elements, {}, failed=failed)
+
     def invoke(self, call, operation):
         self.calls.append(call)
-        elements = [{"page": page, "category": "paragraph", "content": {"text": text, "html": f"<p>{text}</p>"},
-                     "coordinates": [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.2},
-                                     {"x": 0.1, "y": 0.2}]}
-                    for page, text in sorted(self.pages.items())]
-        parser = SimpleNamespace(parse=lambda request: ParseResult("upstage", elements, {}, failed=set(self.failed)))
-        value = operation(SimpleNamespace(parser=lambda: parser))
+        value = operation(SimpleNamespace(parser=lambda: SimpleNamespace(parse=self._parse)))
         usage = SimpleNamespace(to_contract=lambda: {"model": "fake-parser"})
         return SimpleNamespace(value=value, usage=usage)
 
@@ -180,3 +195,55 @@ def pdf_bytes(*pages: str) -> bytes:
     buffer = io.BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
+
+
+def _append_drawing(data: bytes, page_number: int, operators: bytes, xobjects: dict | None = None) -> bytes:
+    """`data` with `operators` drawn after the content of `page_number` (1-based), `xobjects` added to its
+    resources (name → stream builder taking the writer)."""
+    reader = PdfReader(io.BytesIO(data))
+    writer = PdfWriter(clone_from=reader)
+    page = writer.pages[page_number - 1]
+    if NameObject("/Resources") not in page:
+        page[NameObject("/Resources")] = DictionaryObject()
+    resources = page[NameObject("/Resources")].get_object()
+    if xobjects:
+        found = resources.get(NameObject("/XObject"))
+        objects = found.get_object() if found is not None else DictionaryObject()
+        for name, build in xobjects.items():
+            objects[NameObject(name)] = build(writer)
+        resources[NameObject("/XObject")] = objects
+    contents = page.get_contents()
+    stream = DecodedStreamObject()
+    stream.set_data((contents.get_data() if contents is not None else b"") + b"\n" + operators)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def _image(width: int, height: int, shade: int):
+    def build(writer):
+        image = DecodedStreamObject()
+        image.set_data(bytes([shade]) * (width * height))
+        image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                      NameObject("/Width"): NumberObject(width), NameObject("/Height"): NumberObject(height),
+                      NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+                      NameObject("/BitsPerComponent"): NumberObject(8)})
+        return writer._add_object(image)
+    return build
+
+
+def with_image(data: bytes, page_number: int, *, name: str = "/Im1", size: int = 32, shade: int = 128,
+               box: tuple[float, float, float, float] = (72, 500, 200, 100)) -> bytes:
+    """`data` with a gray `size`×`size` image drawn on `page_number` at `box` (x, y, width, height in points); the
+    same `shade` gives the same image content."""
+    x, y, width, height = box
+    return _append_drawing(data, page_number, f"q {width} 0 0 {height} {x} {y} cm {name} Do Q".encode(),
+                           {name: _image(size, size, shade)})
+
+
+def with_ruled_table(data: bytes, page_number: int, rows: int = 6) -> bytes:
+    """`data` with a ruled grid (horizontal and vertical lines) drawn on `page_number`."""
+    lines = [f"72 {300 + 20 * row} m 400 {300 + 20 * row} l" for row in range(rows + 1)]
+    lines += [f"{72 + 82 * column} 300 m {72 + 82 * column} {300 + 20 * rows} l" for column in range(5)]
+    return _append_drawing(data, page_number, (" ".join(lines) + " S").encode())

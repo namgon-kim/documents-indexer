@@ -40,6 +40,7 @@ API_CODES: dict[str, ErrorCategory] = {
     "PARSER_SYNC_TIMEOUT": ErrorCategory.TIMEOUT,
     "PARSER_REQUEST_REJECTED": ErrorCategory.INVALID_REQUEST,
     "PARSER_FORMAT_UNSUPPORTED": ErrorCategory.UNSUPPORTED,
+    "PARSER_INPUT_UNSUPPORTED": ErrorCategory.UNSUPPORTED,  # a part of the source no parser can take (an image)
     "PARSER_PAGE_LIMIT": ErrorCategory.LIMIT_EXCEEDED,
     "PARSE_REQUEST_TERMINATED": ErrorCategory.UNAVAILABLE,
     "PARSE_RESPONSE_INVALID": ErrorCategory.UNAVAILABLE,

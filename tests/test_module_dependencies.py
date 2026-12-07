@@ -55,10 +55,12 @@ ALLOWED = {
     "datasets": ("indexer.contract", "indexer.tables", "indexer.store", "indexer.deadline"),
     # Contract 11.2 ingestion.scheduler → workers → element_types, routes → model_gateway, security (upload
     # assessment), store.*; plus access (change requests and duplicate candidates, plan F-05) and the existing
-    # local readers reused as logic pieces (inspection, office_inspection, native extraction, parse request).
+    # local readers reused as logic pieces (inspection, office_inspection, native extraction, parse request, the
+    # reading of a parsed image).
     "ingestion": ("indexer.contract", "indexer.element_types", "indexer.store", "indexer.security",
                   "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
                   "indexer.parsing.native_documents", "indexer.parsing.xlsx_stream", "indexer.parsing.contracts",
+                  "indexer.parsing.visual",
                   "indexer.contracts",
                   "indexer.search", "indexer.xlsx_structure", "indexer.datasets", "indexer.tables"),
     # Contract 11.2 search → store.publication, store.model, access; model_gateway (query encoders, reranking,

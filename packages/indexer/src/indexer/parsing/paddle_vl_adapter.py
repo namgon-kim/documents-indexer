@@ -9,7 +9,7 @@ import httpx
 from bs4 import BeautifulSoup, NavigableString
 
 from indexer.contracts import IndexerError
-from indexer.parsing.contracts import ParseResult
+from indexer.parsing.contracts import ParseResult, call_timeout
 from indexer.parsing.normalization import parse_table_html
 
 
@@ -53,10 +53,12 @@ class PaddleVLParser:
         if not endpoint_path.startswith("/") or endpoint_path.startswith("//") or "?" in endpoint_path or "#" in endpoint_path:
             raise IndexerError("INVALID_SETTINGS", "파서 요청 경로를 확인해 주세요.", 422)
         try:
-            response = self.client.post(self.config.base_url.rstrip("/") + endpoint_path,
-                                        headers=headers, json=payload, timeout=request.timeout_seconds or self.config.sync_timeout)
+            response = self.client.post(self.config.base_url.rstrip("/") + endpoint_path, headers=headers, json=payload,
+                                        timeout=call_timeout(request.timeout_seconds, self.config.sync_timeout))
             response.raise_for_status()
             raw = response.json()
+        except (httpx.ConnectError, httpx.ConnectTimeout) as error:
+            raise IndexerError("PARSER_CONNECTION_FAILED", "파서에 연결하지 못했습니다. 파서 주소와 서버 상태를 확인해 주세요.", 503) from error
         except httpx.TimeoutException as error:
             raise IndexerError("PARSER_SYNC_TIMEOUT", "파서 응답 시간이 초과되었습니다. 서버 작업 상태를 확인한 뒤 다시 요청해 주세요.", 503) from error
         except httpx.HTTPStatusError as error:

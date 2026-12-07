@@ -175,7 +175,7 @@ LLM의 `reasoning_effort`와 `temperature`는 값을 넣은 경우에만 요청�
 | 작업 유형 | 모델 유형 | 없을 때 |
 |---|---|---|
 | `security_assessment` | `llm` | 모든 보안 판별이 실패하고 문서는 **승인 대기**로 남는다. 승인 권한자가 보안 승인 화면에서 결정하기 전에는 검색되지 않는다. |
-| `layout_analysis` | `document_parser` | 파서 없이 텍스트 층의 글자와 표만 추출한다. 이미지·스캔 쪽은 처리하지 않고 경고를 표시한다. |
+| `layout_analysis` | `document_parser` | PDF 텍스트 층의 글자만 사용한다. 그림·스캔 쪽은 읽지 않은 범위로 남기고 경고를 표시한다. |
 | `embedding` | `embedding` | 키워드 검색만 사용한다. Qdrant(`INDEXER_QDRANT_URL`)가 있어야 사용된다. |
 | `reranking` | `reranker` | 재순위를 생략한다. |
 | `agent_reasoning` | `llm` | 질문 실행이 실패한다. |
@@ -295,6 +295,10 @@ Qdrant를 쓰면 같은 시점에 `rep_`로 시작하는 컬렉션의 스냅샷�
 | `--once` | 둘 다 | 대기열이 빌 때까지 실행하고 종료 |
 | `--quality-failure`, `--max-missing-unit-ratio`, `--max-failed-region-ratio` | `ingest-worker`, 필수 | [품질 기준](#품질-기준) |
 | `--queues` | `ingest-worker` | 실행할 작업 종류(기본 `inspect,assess_security,extract,publish,delete_document`) |
+| `--workers N` | `ingest-worker` | 한 프로세스에서 도는 작업 루프 수(기본 2). 파서 응답을 기다리는 추출이 다른 문서의 삭제·게시를 막지 않는다. |
+| `--parser-timeout-seconds N` | `ingest-worker` | 파서 호출 한 번의 읽기 제한(기본: 파서 모델의 `sync_timeout`) |
+| `--layout-call-deadline-seconds N` | `ingest-worker` | 작업이 파서 호출 한 번을 기다리는 최대 시간(기본 600) |
+| `--layout-range-pages N` | `ingest-worker` | 통째로 읽는 연속 쪽을 한 번에 보내는 최대 쪽 수(기본 10) |
 
 두 워커 모두 환경 변수 `INDEXER_DATABASE_URL`이 필요하며 없으면 시작하지 않는다.
 

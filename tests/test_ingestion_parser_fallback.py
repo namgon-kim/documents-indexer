@@ -3,13 +3,10 @@ the source structure or the PDF text layer only, defers what needs the parser an
 `DocumentProcessingState.quality_warnings` and `DocumentStatusView.warnings` (4.9). Transient provider errors
 keep the retry path. Memory and PostgreSQL stores; the real gateway over a model registry with a mock transport.
 """
-import io
 
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.contract.model_refs import TaskType
 from indexer.contract.values import CoverageGapReason
-from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import (
@@ -20,6 +17,7 @@ from tests.support.ingestion import (
     pdf_bytes,
     postgres_world,
     registry_worlds,
+    with_image,
 )
 from tests.support.models import model, provider
 from tests.test_ingestion_flow import approve
@@ -101,12 +99,12 @@ def test_transient_parser_failure_still_retries_and_adds_no_warning(world):
     def invoke(call, operation):
         attempts.append(call)
         if len(attempts) == 1:
-            raise _Unavailable("DEADLINE_EXCEEDED")
+            raise _Unavailable("DEPENDENCY_UNAVAILABLE")
         return original(call, operation)
 
     world.parser.invoke = invoke
-    world.parser.pages = {1: "text"}
-    document_id = world.upload(pdf_bytes("text"), name="p.pdf").document_id
+    world.parser.pages = {2: "scanned text"}
+    document_id = world.upload(pdf_bytes("text", ""), name="p.pdf").document_id
     world.run()
     [extract] = [job for job in world.stores.jobs.list_for_document(document_id)
                  if job.job.job_kind == JobKind.EXTRACT]
@@ -141,27 +139,9 @@ def test_scan_only_document_with_a_usable_parser_has_no_parser_warning(world):
     assert world.ingestion.control.status(context(USER), document_id).warnings == []
 
 
-def _with_image(data: bytes, page_number: int) -> bytes:
-    """`data` with a 1×1 image object drawn on `page_number`."""
-    reader = PdfReader(io.BytesIO(data))
-    writer = PdfWriter(clone_from=reader)
-    image = DecodedStreamObject()
-    image.set_data(b"\x00")
-    image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
-                  NameObject("/Width"): NumberObject(1), NameObject("/Height"): NumberObject(1),
-                  NameObject("/ColorSpace"): NameObject("/DeviceGray"),
-                  NameObject("/BitsPerComponent"): NumberObject(8)})
-    page = writer.pages[page_number - 1]
-    resources = page[NameObject("/Resources")].get_object()
-    resources[NameObject("/XObject")] = DictionaryObject({NameObject("/Im1"): writer._add_object(image)})
-    buffer = io.BytesIO()
-    writer.write(buffer)
-    return buffer.getvalue()
-
-
 def test_images_on_text_pages_are_deferred_without_a_parser(no_parser):
     w = no_parser
-    data = _with_image(pdf_bytes("Alpha page", "Beta page", "Gamma page", "Delta page"), 2)
+    data = with_image(pdf_bytes("Alpha page", "Beta page", "Gamma page", "Delta page"), 2)
     document_id = w.upload(data, name="i.pdf").document_id
     w.run()
     assert w.phase(document_id) == "basic_published"

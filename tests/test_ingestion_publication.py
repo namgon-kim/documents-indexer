@@ -149,7 +149,7 @@ def test_provider_errors_retry_with_backoff_then_fail_the_document(world):
         raise _Unavailable()
 
     world.parser.invoke = invoke
-    document_id = world.upload(pdf_bytes("text"), name="p.pdf").document_id
+    document_id = world.upload(pdf_bytes("text", ""), name="p.pdf").document_id  # the scanned page needs a parser
     world.run()
     extract = [job for job in world.stores.jobs.list_for_document(document_id) if job.job.job_kind == JobKind.EXTRACT]
     assert extract[0].status == JobStatus.RETRY_WAIT and world.phase(document_id) == "extracting"

@@ -1,27 +1,58 @@
 """Layout analysis route (contract 3.6 `layout_analysis`): the registered document parser through the model
-gateway (`TaskType.layout_analysis`, decision rules and data policy of 1.10/1.7). The raw parser result is the
-attempt's raw output (3.8 `raw_output_key`); the caller stores it so a retried job does not call again.
+gateway (`TaskType.layout_analysis`, decision rules and data policy of 1.10/1.7), for the parts of a page document
+the local reading cannot carry.
+
+Plan (`plan_units`, from the pre-inspection units and the local reading of `routes.pdf_pages`)
+- A text page keeps its text layer; only the images it draws are read by the parser, one unit per distinct image
+  (by content digest: an image drawn on many pages is read once and placed on each).
+- A page the text layer cannot carry is read whole: a scan (pre-inspection `image` layer, or no text), a page whose
+  images cannot be placed, a page drawing more than `DRAWING_SEGMENTS` path segments (ruled tables, charts,
+  diagrams), an image covering `FULL_PAGE_SHARE` of the page (a scan with a text layer: reading both would repeat
+  the text) and a rotated page. Consecutive such pages form a range of at most `range_pages` pages, sent as one
+  PDF of those pages. A range that keeps failing is split into single pages (`split`).
+- PNG/JPEG documents are one unit: the file itself.
+Each unit is one gateway call (`read_unit`) whose result is normalized to source pages (`unit_result`): the page
+numbers of a range are mapped back to the source, an image's elements keep boxes relative to the image.
+
+Assembly (`assemble`): per page, the parser's elements where its range was read, else the local elements: text,
+then each drawn image with what the parser read inside it placed in the image's box (`parsing.visual`). What could
+not be read stays visible: a page or image left for a parser that cannot be used is `_deferred`, an image whose unit
+failed is `_failed`, a scanned page whose unit failed is a failed page.
 
 No usable parser (1.10 rule 4): no gateway, or the gateway's decision finds no model that passes rule 2 for the
 document (none registered or set as default, disabled or unfit, or an external one under `external_transfer =
-denied`) or the model cannot be built from its settings or credential. The first pass then reads text and
-tables only (`PARSER_UNAVAILABLE_WARNING`). A provider that exists but fails or times out
-(`DEPENDENCY_UNAVAILABLE`, `DEADLINE_EXCEEDED`) is transient, not this case.
+denied`) or the model cannot be built from its settings or credential. The units are then left unread
+(`PARSER_UNAVAILABLE_WARNING`). A provider that exists but fails or times out is transient, not this case.
 """
+import tempfile
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from indexer.contract.documents import Document
+from indexer.contract.documents import Document, DocumentFormat
+from indexer.contract.enums import SourceLayer
 from indexer.contract.model_refs import TaskType
+from indexer.contract.source_units import SourceUnitKind
+from indexer.contracts import IndexerError
+from indexer.ingestion.parser_output import UnitSpec, normalized_box
+from indexer.ingestion.routes.local import LocalContent
+from indexer.ingestion.routes.pdf_pages import PAGE_ERRORS, page_image, pages_pdf
 from indexer.ingestion.runtime import ModelInvoker
 from indexer.model_gateway import ModelCall
 from indexer.parsing.contracts import ParseRequest
+from indexer.parsing.native_documents import MAX_IMAGE_BYTES, MAX_IMAGES, image_for_analysis
+from indexer.parsing.visual import figure_reading
 
 # Stable, machine-readable warning in `DocumentProcessingState.quality_warnings` and `DocumentStatusView.warnings`.
 PARSER_UNAVAILABLE_WARNING = "parser_unavailable_text_and_tables_only"
 # Gateway error codes of a parser that cannot be used for the document (decision rules 2-4, model construction).
 NO_PARSER_CODES = frozenset({"MODEL_UNAVAILABLE", "MODEL_NOT_FOUND", "MODEL_TYPE_MISMATCH",
                              "EXTERNAL_PROCESSING_DISABLED"})
+DRAWING_SEGMENTS = 8
+FULL_PAGE_SHARE = 0.6
+IMAGE_FORMATS = {DocumentFormat.PNG: "png", DocumentFormat.JPEG: "jpg"}
+_WHOLE_PAGE = [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}]
 
 
 def layout_call(document: Document) -> ModelCall:
@@ -50,12 +81,217 @@ def parser_available(gateway: ModelInvoker | None, document: Document) -> bool:
     return True
 
 
-def parse_layout(gateway: ModelInvoker, document: Document, path: Path, page_count: int | None, *,
-                 timeout_seconds: float | None = None) -> dict[str, Any]:
-    request = ParseRequest(path, path.suffix.lstrip(".").lower(), page_count=page_count,
-                           timeout_seconds=timeout_seconds)
-    result = gateway.invoke(layout_call(document), lambda adapter: adapter.parser().parse(request))
-    parsed = result.value
-    return {"provider": parsed.provider, "elements": list(parsed.elements), "failed": sorted(parsed.failed),
-            "unavailable": sorted(set(parsed.unavailable) | set(parsed.terminal_unavailable)),
-            "incomplete": bool(parsed.incomplete), "model": result.usage.to_contract()}
+# --- plan ------------------------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class LayoutUnit:
+    """One parser call: source pages read whole, or one image (by digest) with the page and XObject it is taken
+    from."""
+    unit_id: str
+    pages: tuple[int, ...]
+    image: str | None = None
+    source_page: int | None = None
+    source_name: str | None = None
+
+    def to_json(self) -> dict[str, Any]:
+        return {"unit_id": self.unit_id, "pages": list(self.pages), "image": self.image,
+                "source_page": self.source_page, "source_name": self.source_name}
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> "LayoutUnit":
+        return cls(data["unit_id"], tuple(data["pages"]), data.get("image"), data.get("source_page"),
+                   data.get("source_name"))
+
+
+def _pages_unit(pages: Sequence[int]) -> LayoutUnit:
+    return LayoutUnit(f"pages-{pages[0]}-{pages[-1]}", tuple(pages))
+
+
+def split(unit: LayoutUnit) -> list[LayoutUnit]:
+    """A range read page by page (one bad page no longer takes its neighbours with it)."""
+    return [_pages_unit([page]) for page in unit.pages]
+
+
+def _area(element: Mapping[str, Any]) -> float:
+    box = normalized_box(element)
+    return (box.x1 - box.x0) * (box.y1 - box.y0) if box is not None else 0.0
+
+
+def _is_image(element: Mapping[str, Any]) -> bool:
+    return element.get("category") == "image" and bool(element.get("_pdf_image"))
+
+
+def whole_pages(specs: Sequence[UnitSpec], content: LocalContent) -> list[int]:
+    """The pages the layout route reads whole (module doc)."""
+    notes = {item["page"]: item for item in content.notes.get("pdf_pages", ())}
+    text = {element["page"] for element in content.elements if element.get("category") == "paragraph"}
+    full = {element["page"] for element in content.elements
+            if _is_image(element) and not element.get("_image_suppressed") and _area(element) >= FULL_PAGE_SHARE}
+    pages = []
+    for spec in specs:
+        if spec.unit_kind != SourceUnitKind.PAGE:
+            continue
+        page, found = spec.ordinal, notes.get(spec.ordinal)
+        if (spec.source_layer == SourceLayer.IMAGE or found is None or page not in text or page in full
+                or found["unplaced"] or found["rotated"] or found["drawing"] > DRAWING_SEGMENTS):
+            pages.append(page)
+    return pages
+
+
+def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], content: LocalContent,
+               range_pages: int) -> list[LayoutUnit]:
+    if document_format in IMAGE_FORMATS:
+        return [LayoutUnit("file", (1,))]
+    whole = whole_pages(specs, content)
+    units: list[LayoutUnit] = []
+    run: list[int] = []
+    for page in whole:
+        if run and (page != run[-1] + 1 or len(run) >= range_pages):
+            units.append(_pages_unit(run))
+            run = []
+        run.append(page)
+    if run:
+        units.append(_pages_unit(run))
+    images: dict[str, list[Mapping[str, Any]]] = {}
+    for element in content.elements:
+        if _is_image(element) and element["page"] not in whole and not element.get("_image_suppressed"):
+            images.setdefault(element["_asset_id"], []).append(element)
+    for digest, placements in list(images.items())[:MAX_IMAGES]:  # beyond the image limit: not sent
+        first = placements[0]
+        units.append(LayoutUnit(f"image-{digest[:16]}", tuple(sorted({item["page"] for item in placements})),
+                                digest, first["page"], first["_pdf_image"]))
+    return units
+
+
+# --- one unit --------------------------------------------------------------------------------------------------
+
+
+def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit) -> tuple[bytes, str]:
+    """What the unit sends (bytes and format). An image the parsers cannot take is `PARSER_INPUT_UNSUPPORTED`."""
+    if document_format in IMAGE_FORMATS:
+        return path.read_bytes(), IMAGE_FORMATS[document_format]
+    try:
+        if unit.image is None:
+            return pages_pdf(path, unit.pages), "pdf"
+        prepared = image_for_analysis(*page_image(path, unit.source_page, unit.source_name))
+    except PAGE_ERRORS as error:
+        raise IndexerError("PARSER_INPUT_UNSUPPORTED", "원본에서 이 부분을 꺼내지 못했습니다.", 422) from error
+    if prepared is None or len(prepared[0]) > MAX_IMAGE_BYTES:
+        raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석할 수 없는 형식이거나 너무 큰 그림입니다.", 422)
+    return prepared
+
+
+def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict[str, Any]:
+    """The parser's result on source pages: a range's page numbers mapped back; an image's elements as returned
+    (boxes relative to the image). A result that misses pages without saying why, or names pages outside the
+    unit, is `PARSE_RESPONSE_INVALID` (the unit is read again)."""
+    count = 1 if unit.image is not None else len(unit.pages)
+    if parsed.incomplete or parsed.unavailable or parsed.terminal_unavailable:
+        raise IndexerError("PARSE_RESPONSE_INVALID", "파서가 요청한 범위의 결과를 모두 돌려주지 않았습니다.", 502)
+    elements = []
+    for element in parsed.elements:
+        page = element.get("page", 1)
+        if type(page) is not int or not 1 <= page <= count:
+            raise IndexerError("PARSE_RESPONSE_INVALID", "파서 결과의 페이지가 요청한 범위를 벗어났습니다.", 502)
+        elements.append(element if unit.image is not None else {**element, "page": unit.pages[page - 1]})
+    failed = sorted(unit.pages[page - 1] for page in parsed.failed if 1 <= page <= count and unit.image is None)
+    return {"unit": unit.to_json(), "provider": parsed.provider, "model": dict(usage), "elements": elements,
+            "failed_pages": failed}
+
+
+def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data: bytes, suffix: str, *,
+              timeout_seconds: float) -> dict[str, Any]:
+    """One gateway call for the unit (raises the gateway's or the adapter's error). An image is read within the
+    parser's own image timeout when it has one (`image_timeout_seconds`, as for images of Office documents)."""
+    with tempfile.TemporaryDirectory(prefix="layout-unit-") as folder:
+        path = Path(folder) / f"unit.{suffix}"
+        path.write_bytes(data)
+
+        def parse(adapter):
+            parser = adapter.parser()
+            image_limit = getattr(parser, "image_timeout_seconds", None) if unit.image is not None else None
+            return parser.parse(ParseRequest(
+                path, suffix, page_count=1 if unit.image is not None else len(unit.pages),
+                timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds,
+                page_numbers=unit.pages))
+        result = gateway.invoke(layout_call(document), parse)
+    return unit_result(unit, result.value, result.usage.to_contract())
+
+
+# --- assembly --------------------------------------------------------------------------------------------------
+
+
+def _inside(outer, element: Mapping[str, Any]) -> list[dict[str, float]] | None:
+    inner = normalized_box(element)
+    if outer is None or inner is None:
+        return None
+    width, height = outer.x1 - outer.x0, outer.y1 - outer.y0
+    x0, x1 = outer.x0 + inner.x0 * width, outer.x0 + inner.x1 * width
+    y0, y1 = outer.y0 + inner.y0 * height, outer.y0 + inner.y1 * height
+    return [{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1}, {"x": x0, "y": y1}]
+
+
+def _read_image(placement: Mapping[str, Any], result: Mapping[str, Any], visual_id: str) -> list[dict[str, Any]]:
+    """What the parser read in the image, placed in this drawing of it (its box on its page)."""
+    outer = normalized_box(placement)
+
+    def place(item: Mapping[str, Any]) -> dict[str, Any]:
+        return {"page": placement["page"], "coordinates": _inside(outer, item) or placement["coordinates"]}
+    return figure_reading(result["elements"], visual_id=visual_id, asset_id=placement["_asset_id"], place=place)
+
+
+def _unread(element: Mapping[str, Any], failed: bool) -> dict[str, Any]:
+    return {**element, "_failed": True} if failed else {**element, "_deferred": "image"}
+
+
+def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int, done: Mapping[str, Mapping],
+             failed: Collection[str]) -> tuple[list[dict[str, Any]], set[int], str | None]:
+    """Elements of the document, its failed pages and the parser's provider (None when nothing was read). Units
+    neither done nor failed were left unread: no parser could be used for them."""
+    page_unit = {page: unit for unit in units if unit.image is None for page in unit.pages}
+    images = {unit.image: unit for unit in units if unit.image is not None}
+    notes = {item["page"]: item for item in content.notes.get("pdf_pages", ())}
+    local: dict[int, list[dict[str, Any]]] = {}
+    for element in content.elements:
+        local.setdefault(element.get("page") or 1, []).append(element)
+    elements: list[dict[str, Any]] = []
+    failed_pages: set[int] = set()
+    for page in range(1, page_count + 1):
+        unit = page_unit.get(page)
+        result = done.get(unit.unit_id) if unit is not None else None
+        if result is not None and page not in result["failed_pages"]:
+            elements += [element for element in result["elements"] if element["page"] == page]
+            continue
+        lost = unit is not None and (result is not None or unit.unit_id in failed)  # read and failed
+        here = local.get(page, [])
+        if unit is not None and not any(element.get("category") == "paragraph" for element in here):
+            if lost:
+                failed_pages.add(page)
+            else:
+                elements.append({"page": page, "category": "image", "content": {"text": "", "html": ""},
+                                 "coordinates": _WHOLE_PAGE, "_deferred": "page"})
+            continue
+        drawn = 0
+        for element in here:
+            if not _is_image(element) or element.get("_image_suppressed"):
+                elements.append(element)
+                continue
+            drawn += 1
+            if unit is not None:  # the page's own unit was to read its images
+                elements.append(_unread(element, lost))
+                continue
+            image = images.get(element["_asset_id"])
+            if image is None:  # beyond the image limit
+                elements.append(_unread(element, True))
+            elif image.unit_id in done:  # the image and what was read in it share one visual id
+                visual_id = f"p{page}-i{drawn}"
+                elements.append({**element, "_visual_id": visual_id})
+                elements += _read_image(element, done[image.unit_id], visual_id)
+            else:
+                elements.append(_unread(element, image.unit_id in failed))
+        if unit is not None and notes.get(page, {}).get("unplaced"):
+            elements.append(_unread({"page": page, "category": "image", "content": {"text": "", "html": ""}}, lost))
+    providers = [result["provider"] for result in done.values()]
+    return elements, failed_pages, providers[0] if providers else None
+

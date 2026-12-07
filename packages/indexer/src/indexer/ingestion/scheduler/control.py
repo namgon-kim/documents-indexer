@@ -57,6 +57,7 @@ from indexer.ingestion.scheduler.pipeline import (
     reprocess_status,
     retry_inspect,
 )
+from indexer.ingestion.workers.layout_run import extraction_progress
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError, store_error
@@ -93,8 +94,11 @@ class IngestionControl:
     def status(self, context: RequestContext, document_id: DocumentId) -> DocumentStatusView:
         """Progress-status path (4.9 관리 경로): `DOCUMENT_NOT_FOUND` when it does not allow the requester."""
         facts = self.facts(document_id)
-        view = build_status_view(context, facts, reprocess=self.reprocess_status(facts)) if facts is not None \
-            else None
+        view = None
+        if facts is not None:
+            jobs = self.runtime.stores.jobs.list_for_document(document_id)
+            view = build_status_view(context, facts, extraction=extraction_progress(jobs),
+                                     reprocess=reprocess_status(jobs, facts.document.security.approval_state))
         if view is None:
             raise IngestionError(not_found_error())
         return view

@@ -54,7 +54,13 @@ class IngestionSettings:
     lease_ttl: timedelta = timedelta(minutes=10)
     max_upload_bytes: int = MAX_UPLOAD_BYTES
     operator_policy: DataPolicy | None = None  # operator default data policy combined at upload (contract 1.7)
-    parser_timeout_seconds: float | None = None
+    # Layout route (`routes.layout`, `workers.layout_run`). Defaults until measured (issue: 분할 크기와 실행 제한).
+    parser_timeout_seconds: float | None = None  # read timeout of one parser call; None: the parser's own setting
+    layout_call_deadline_seconds: float = 600.0  # how long the job waits for one parser call, whatever it sends
+    layout_range_pages: int = 10  # consecutive pages read whole in one call
+    layout_unit_attempts: int = 2  # attempts of one unit before it is recorded as failed (a range is split first)
+    layout_retry_pages: int = 200  # pages one extraction may send again after failures
+    control_poll_seconds: float = 2.0  # how often a job waiting for a call checks pause, deletion and its lease
 
 
 @dataclass

@@ -134,9 +134,9 @@ def _sse(event_id: int, name: str, data: dict) -> str:
 
 
 def deliverable(context: RequestContext, facts: DocumentFacts, parent: DocumentFacts | None, name: str) -> bool:
-    """10.3 per-recipient filter: phase, control and reprocess progress for the progress-status path, security for the owner and
-    `document_approval`, regions for content access."""
-    if name in ("document.phase", "document.control", "document.reprocess"):
+    """10.3 per-recipient filter: phase, control, reprocess and extraction progress for the progress-status path,
+    security for the owner and `document_approval`, regions for content access."""
+    if name in ("document.phase", "document.control", "document.reprocess", "document.extraction"):
         return True  # the stream stops as soon as the progress-status path no longer allows the requester
     if name == "document.security":
         return _owner_or_approver(context, facts.document)

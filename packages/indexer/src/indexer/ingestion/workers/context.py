@@ -4,7 +4,15 @@
   job boundary (group 1 I-05 구현 결정) when the document was deleted (`cancelled`), paused (`paused`) or its
   approval became `pending`/`rejected` (`queued` again: it waits for the decision, contract 3.12 임대 조건).
 - `keep_alive()` renews the lease in the background while the handler runs (the runner wraps every handler), so
-  only a stopped or hung process loses it.
+  only a stopped or hung process loses it. The lease says the worker is alive, nothing more: how long one external
+  call may take is `await_call`'s deadline, and what the job has done is in its `progress`.
+- `await_call()` runs one external call in its own thread and waits for it, checking every `control_poll_seconds`
+  what makes its result useless: a lost lease or a deleted document end the wait at once; past the call's deadline
+  it ends with `CallTimedOut`. A pause, an approval hold or a worker shutdown waits for the call in flight (within
+  its deadline), so its result is kept and nothing is sent twice; the job then stops at its next checkpoint, which
+  also parks the job `queued` when the worker shuts down. A call left behind runs on to its own HTTP timeout, since
+  a synchronous provider cannot be told to stop; it keeps its provider slot (`ProviderLimiter`) until then, and
+  its result is dropped.
 - `put_object()` stores an output and removes it again when the document was deleted meanwhile.
 - `finish()` changes the processing phase, enqueues the successors and completes the job in one transaction,
   in the lock order of the stores (document rows, then job rows). Every write carries the fence.
@@ -13,17 +21,18 @@ and `failures.RetryLater` for transient conditions; the runner records both.
 """
 import tempfile
 import threading
-from collections.abc import Collection, Iterable, Iterator, Mapping
+import time
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeVar
 
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.documents import Document
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobStatus
-from indexer.ingestion.failures import JobStopped
+from indexer.ingestion.failures import CallTimedOut, JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.documents.interface import DocumentRecord
@@ -31,6 +40,7 @@ from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobFence, JobRecord, NewJob
 from indexer.store.objects.interface import CHUNK_SIZE
 
+T = TypeVar("T")
 
 @dataclass
 class JobContext:
@@ -38,6 +48,7 @@ class JobContext:
     record: JobRecord
     fence: JobFence
     owner: str
+    stopping: threading.Event | None = None  # set when the worker shuts down
 
     @property
     def document_id(self) -> DocumentId:
@@ -73,6 +84,8 @@ class JobContext:
         stores = self.runtime.stores
         stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)
         record = self.document()
+        if self.stopping is not None and self.stopping.is_set():  # the worker shuts down: another one resumes
+            raise JobStopped(JobStatus.QUEUED)
         processing = stores.documents.get_processing_state(self.document_id)
         if processing is not None and processing.pause is not None:
             raise JobStopped(JobStatus.PAUSED)
@@ -80,6 +93,38 @@ class JobContext:
                                                                          ApprovalState.REJECTED):
             raise JobStopped(JobStatus.QUEUED)
         return record
+
+    def update_progress(self, values: Mapping[str, Any]) -> None:
+        """Merge `values` into the job's `progress` under the fence (`STALE_WORKER` otherwise). The context keeps
+        the stored progress, so outputs confirmed earlier in the same attempt are kept."""
+        progress = {**(self.record.progress or {}), **values}
+        self.record = replace(self.record, progress=self.runtime.stores.jobs.save_progress(self.fence,
+                                                                                           progress).progress)
+
+    def await_call(self, operation: Callable[[], T], *, deadline_seconds: float) -> T:
+        """`operation()` in its own thread, waited for under the job's control (module doc)."""
+        outcome: dict[str, Any] = {}
+        finished = threading.Event()
+
+        def call() -> None:
+            try:
+                outcome["value"] = operation()
+            except BaseException as error:  # noqa: BLE001 - handed to the waiting job
+                outcome["error"] = error
+            finally:
+                finished.set()
+
+        threading.Thread(target=call, name=f"call-{self.record.job_id}", daemon=True).start()
+        limit = time.monotonic() + deadline_seconds
+        poll = self.runtime.settings.control_poll_seconds
+        while not finished.wait(max(0.0, min(poll, limit - time.monotonic()))):
+            self.runtime.stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)  # `STALE_WORKER` when lost
+            self.document()  # `cancelled` when deleted
+            if time.monotonic() >= limit:
+                raise CallTimedOut()
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["value"]
 
     def finish(self, result: Mapping[str, Any] | None = None, *, phase: ProcessingPhase | None = None,
                expected: Collection[ProcessingPhase] = (), next_jobs: Iterable[NewJob] = (),

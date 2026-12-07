@@ -43,6 +43,20 @@ class ReprocessStatus(ContractModel):
     updated_at: datetime
 
 
+class ExtractionProgress(ContractModel):
+    """The layout route of an extraction in progress (ahead of the contract text: an implementation field). Counts
+    of the parser calls the plan holds, read, recorded as failed and still to read; when the call in flight started;
+    the last progress and the last error code. A parser reports nothing inside one call, so no share of it is
+    estimated."""
+    units: int
+    done: int
+    failed: int
+    waiting: int
+    calling_since: datetime | None = None
+    last_progress_at: datetime | None = None
+    last_error: str | None = None
+
+
 class DocumentStatusView(ContractModel):
     document_id: DocumentId
     file_name: str
@@ -58,3 +72,8 @@ class DocumentStatusView(ContractModel):
     updated_at: datetime
     # Ahead of the contract text: the latest reprocess, None when the document was never reprocessed.
     reprocess: ReprocessStatus | None = None
+    # Ahead of the contract text: the parser calls of the extraction in progress, None when none runs.
+    extraction: ExtractionProgress | None = None
+    # Ahead of the contract text: with `paused`, whether a running job is still finishing its step (`stopping`) or
+    # nothing runs any more (`stopped`).
+    pause_state: Literal["stopping", "stopped"] | None = None

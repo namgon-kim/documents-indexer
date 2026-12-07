@@ -37,7 +37,7 @@ CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-
 # the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text) and the
 # state of the latest reprocess apart from the searchable active generation (3.12). A dataset table records how
 # its structure was read (table-datasets design §13, 2.5.2; the contract text follows on its own branch).
-ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra reprocess, warnings",
+ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reprocess, warnings",
                         "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra rerank_error",
                         "TableExtension: extra dataset_structure"]
 TS = "2026-11-30T01:02:03Z"

@@ -170,3 +170,19 @@ def test_f03_postgres_race_uses_two_connections(request):
         reader.start()
         reader.join()
     assert seen["other"] is None and pg.runs.get_run("r1") == run()
+
+
+def test_progress_event_appended_alone_does_not_deadlock_with_a_control_request(stores):
+    """A control request locks the document row and appends its event at commit; a worker's progress event
+    appended on its own meanwhile must wait for the row before it holds the event lock the request needs."""
+    register_document(stores.db, stores.documents, stores.security, meta("d1"))
+
+    def control():
+        stores.documents.lock_for_change("d1")
+        stores.documents.append_event("d1", "document.control", {"action": "pause"})
+
+    first, second = race(stores.db, control,
+                         lambda: stores.documents.append_event("d1", "document.extraction", {"done": 1}))
+    assert first[0] == second[0] == "ok", (first, second)
+    assert sorted(event.event for event in stores.documents.list_events("d1")) == [
+        "document.control", "document.extraction"]

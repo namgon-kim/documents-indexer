@@ -5,7 +5,7 @@ from ipaddress import ip_address
 import httpx
 
 from indexer.contracts import IndexerError
-from indexer.parsing.contracts import ParserConfig, ParseRequest, ParseResult
+from indexer.parsing.contracts import ParserConfig, ParseRequest, ParseResult, call_timeout
 
 
 class UpstageParser:
@@ -21,7 +21,7 @@ class UpstageParser:
     def parse(self, request: ParseRequest) -> ParseResult:
         if not self.config.api_key:
             raise ValueError("PARSER_API_KEY를 설정해 주세요")
-        if request.format.lower() not in {"pdf", "hwp", "hwpx", "xlsx", "pptx", "xls", "ppt"}:
+        if request.format.lower() not in {"pdf", "hwp", "hwpx", "xlsx", "pptx", "xls", "ppt", "png", "jpg", "jpeg"}:
             raise ValueError("지원하지 않는 문서 형식입니다")
         if request.ocr not in {"auto", "force"} or (request.dpi is not None and not 50 <= request.dpi <= 600):
             raise ValueError("OCR 또는 DPI 설정을 확인해 주세요")
@@ -37,7 +37,8 @@ class UpstageParser:
             with request.path.open("rb") as stream:
                 response = self.client.post(self.config.base_url + "/document-digitization",
                     headers={"Authorization": f"Bearer {self.config.api_key}"}, data=data,
-                    files={"document": (request.path.name, stream)}, timeout=self.config.sync_timeout)
+                    files={"document": (request.path.name, stream)},
+                    timeout=call_timeout(request.timeout_seconds, self.config.sync_timeout))
             response.raise_for_status()
         except httpx.TimeoutException as error:
             raise IndexerError("PARSER_SYNC_TIMEOUT", "문서 읽기 응답이 지연되었습니다. 접수 여부를 확인할 수 없으며 다시 요청하면 비용이 중복될 수 있습니다.", 503) from error

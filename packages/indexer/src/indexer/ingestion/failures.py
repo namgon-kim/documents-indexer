@@ -26,3 +26,9 @@ class RetryLater(Exception):
     def __init__(self, error: Error):
         super().__init__(error.code)
         self.error = error
+
+
+
+class CallTimedOut(Exception):
+    """An external call ran past the deadline the job gave it (`JobContext.await_call`). The job no longer waits;
+    the call may still run at the provider (a synchronous API cannot be told to stop) and its result is dropped."""

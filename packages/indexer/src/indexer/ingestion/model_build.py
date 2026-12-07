@@ -19,6 +19,8 @@ First-pass region outcome (implementation decision, contract 3.5, plan C-2): no 
 - Parser blocks the image policy suppressed → `excluded` (no element).
 - Placeholders for content a parser has to read when none could be used (`Block.deferred`: a page without a text
   layer, the images of a page) → `deferred` (1.10 rule 4; no element, the coverage reports the gap).
+- Images a parser was asked to read and could not (`Block.failed`) → `failed` (no element, the coverage reports
+  the gap).
 A validating route later moves regions to `accepted` through reprocessing (3.5 transitions).
 """
 import re
@@ -291,6 +293,8 @@ def _region(block: Block, output: ParserOutput, unit_id: SourceUnitId, key: str,
         status, verified, unverified = RegionStatus.EXCLUDED, [], []
     elif block.deferred:
         status, verified, unverified = RegionStatus.DEFERRED, [], []
+    elif block.failed:
+        status, verified, unverified = RegionStatus.FAILED, [], []
     elif block.origin == Origin.SOURCE:
         status = RegionStatus.ACCEPTED
         verified = [name for name in properties.produced if name not in properties.inferred]
@@ -440,7 +444,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
     unit_ids = {spec: source_unit_id(output.document_id, spec.unit_kind, spec.ordinal) for spec in specs}
     blocks = [block for block in all_blocks if _has_content(block)]
     items = _hierarchy(blocks, output)
-    kept = [block for block in blocks if not (block.excluded or block.deferred)]
+    kept = [block for block in blocks if not block.unread]
     captions, continues = _links(kept, items)
     footnotes = _footnotes(kept)
     split = set(continues) | set(continues.values())
@@ -471,7 +475,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
                          and kind not in evidence]
         regions[block.index] = _region(block, output, unit_id, region_key, region_id, bundle.properties(candidate),
                                        evidence, options)
-        if not (block.excluded or block.deferred):
+        if not block.unread:
             candidates[block.index] = candidate
 
     built = [block for block in blocks if block.index in candidates]

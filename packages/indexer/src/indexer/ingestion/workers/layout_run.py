@@ -1,0 +1,314 @@
+"""The layout route of one `extract` attempt (`routes.layout`): the plan's units read one at a time under the job's
+control, each result kept as it arrives.
+
+Progress (`JobRecord.progress["layout"]`, written under the fence: only an attempt that held the lease leaves what
+the next one reuses): the source digest and the plan, the stored result of each unit read, failed attempts per
+unit, the units recorded as failed, the unit being read and since when, the last progress and error, and the calls
+the job stopped waiting for. A later attempt (a retry, a resume after a pause, a worker that took over) reads only
+the units without a result. A plan made for another source is not reused.
+
+Per unit
+- read: its result is stored under the attempt's own key and confirmed in the progress;
+- the job has to stop: a pause, an approval hold or a worker shutdown lets the call in flight finish and keep its
+  result, and the job parks before the next unit; a deletion or a lost lease ends the wait at once (the result
+  could not be kept anyway);
+- the parser may still be running it (its timeout, the job's deadline for the call, or an attempt that ended inside
+  the call): as for images of Office documents, a request started and not seen completed is not sent again; the unit
+  is recorded as failed and a reprocess reads it;
+- the parser answered with an error (an invalid or incomplete result, an HTTP error): the attempt is counted; at
+  `layout_unit_attempts` a range is split into single pages and a page or image is recorded as failed, so the model
+  tells its gap and the other units go on. A refusal that will not change (an image no parser takes, a request the
+  gateway rejects) counts as the last attempt. Pages sent again are bounded by `layout_retry_pages`, images by the
+  limits of Office image analysis (`parsing.native_documents.MAX_IMAGES*`);
+- the provider cannot be reached: the attempt stops and the job retries later (`RetryLater`); nothing is counted
+  against the unit;
+- no parser can be used: the units not read stay unread (`PARSER_UNAVAILABLE_WARNING`).
+Units short of their attempts make the job retry once the other units ran, except on the job's last attempt, which
+records them as failed rather than failing the document.
+
+A synchronous parser has no request id, status or cancel: a call left behind may still run there. It is never sent
+again, and until it ends it keeps its slot in the provider's concurrency cap (`model_gateway.ProviderLimiter`).
+"""
+import copy
+import json
+import logging
+from collections.abc import Sequence
+from io import BytesIO
+from typing import Any
+
+from indexer.contract.access import ExtractionProgress
+from indexer.contract.errors import Error, ErrorCategory, make_error
+from indexer.contract.jobs import JobKind
+from indexer.contract.source_units import SourceUnitKind
+from indexer.contracts import IndexerError
+from indexer.ingestion.failures import CallTimedOut, JobStopped, RetryLater
+from indexer.ingestion.parser_output import UnitSpec
+from indexer.ingestion.routes.layout import (
+    NO_PARSER_CODES,
+    LayoutUnit,
+    assemble,
+    error_code,
+    plan_units,
+    read_unit,
+    split,
+    unit_input,
+)
+from indexer.ingestion.routes.local import LocalContent
+from indexer.ingestion.runtime import document_prefix
+from indexer.ingestion.workers.context import JobContext
+from indexer.parsing.native_documents import MAX_IMAGES_BYTES
+from indexer.store.documents.interface import DocumentRecord
+from indexer.store.errors import StoreError
+from indexer.store.jobs.interface import UNFINISHED, JobRecord
+
+LOG = logging.getLogger("indexer.ingestion.layout")
+PROGRESS_KEY = "layout"
+EVENT = "document.extraction"
+_KEPT_LEFT_BEHIND = 10
+
+
+class _NoParser(Exception):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+class _ProviderDown(Exception):
+    def __init__(self, error: Error):
+        super().__init__(error.code)
+        self.error = error
+
+
+class _CallFailed(Exception):
+    """An error raised by the parser call itself (never by the job's own checkpoint or stores)."""
+
+
+class _UnitFailed(Exception):
+    """`final`: not tried again; `unconfirmed`: the parser may still be running the request (never sent again)."""
+
+    def __init__(self, error: Error, *, final: bool, unconfirmed: bool = False):
+        super().__init__(error.code)
+        self.error, self.final, self.unconfirmed = error, final or unconfirmed, unconfirmed
+
+
+# Errors after which the parser may still be running the request: as for images of Office documents (a request
+# started but not seen completed), it is not sent again; the unit is recorded as failed and reprocessing reads it.
+_UNCONFIRMED = frozenset({"DEADLINE_EXCEEDED", "PARSER_SYNC_TIMEOUT", "PROVIDER_TIMEOUT",
+                          "REMOTE_SUBMISSION_UNKNOWN"})
+
+
+def _classify(error: Exception) -> Exception | None:
+    """What an error of the parser call or of the unit's input means for the run (module doc); None: not the
+    unit's or the provider's condition (the parser's settings or format), raised as it is."""
+    code = error_code(error)
+    if code is not None:
+        if code in NO_PARSER_CODES:
+            return _NoParser(code)
+        if code == "DEPENDENCY_UNAVAILABLE":
+            return _ProviderDown(error.error)
+        return _UnitFailed(error.error, final=code == "INVALID_REQUEST" or not error.error.retryable,
+                           unconfirmed=code in _UNCONFIRMED)
+    if isinstance(error, IndexerError):
+        transient = error.retryable or error.status >= 500
+        refused = make_error(error.code, error.message, category=ErrorCategory.UNAVAILABLE).model_copy(
+            update={"retryable": transient})
+        if error.code == "PARSER_CONNECTION_FAILED":
+            return _ProviderDown(refused)
+        if error.code == "PARSER_INPUT_UNSUPPORTED":
+            return _UnitFailed(refused, final=True)
+        if transient:
+            return _UnitFailed(refused, final=False, unconfirmed=error.code in _UNCONFIRMED)
+    return None
+
+
+def extraction_progress(jobs: Sequence[JobRecord]) -> ExtractionProgress | None:
+    """`DocumentStatusView.extraction`: the layout progress of the document's latest extraction while it is not
+    finished; None when there is none or it ended (its outcome is the phase and the warnings)."""
+    latest = next((job for job in reversed(jobs) if job.job.job_kind == JobKind.EXTRACT), None)
+    state = (latest.progress or {}).get(PROGRESS_KEY) if latest is not None else None
+    if not state or latest.status not in UNFINISHED:
+        return None
+    return ExtractionProgress.model_validate(summary(state))
+
+
+def summary(state: dict[str, Any]) -> dict[str, Any]:
+    """Counts of a layout progress (`DocumentStatusView.extraction`, the `document.extraction` event)."""
+    units = len(state.get("units", ()))
+    done, failed = len(state.get("results", {})), len(state.get("failed", ()))
+    running = state.get("running") or {}
+    return {"units": units, "done": done, "failed": failed, "waiting": units - done - failed,
+            "calling_since": running.get("since"), "last_progress_at": state.get("last_progress_at"),
+            "last_error": state.get("last_error")}
+
+
+class LayoutRun:
+    def __init__(self, ctx: JobContext, record: DocumentRecord, specs: list[UnitSpec], content: LocalContent):
+        self.ctx, self.record, self.content = ctx, record, content
+        self.settings = ctx.runtime.settings
+        self.page_count = sum(spec.unit_kind == SourceUnitKind.PAGE for spec in specs)
+        source = record.document.file.sha256
+        found = (ctx.record.progress or {}).get(PROGRESS_KEY)
+        if found and found.get("source") == source:
+            self.state = copy.deepcopy(found)  # changed here, stored only by `_save`
+        else:
+            units = plan_units(record.document.format, specs, content, self.settings.layout_range_pages)
+            self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
+                          "failures": {}, "failed": [], "running": None, "last_progress_at": None,
+                          "last_error": None, "left_behind": [], "sent_pages": [], "resent_pages": 0,
+                          "image_bytes": 0}
+
+    # --- state ---
+
+    def _units(self) -> list[LayoutUnit]:
+        return [LayoutUnit.from_json(item) for item in self.state["units"]]
+
+    def _now(self) -> str:
+        return self.ctx.runtime.clock().isoformat()
+
+    def _save(self) -> None:
+        self.ctx.update_progress({PROGRESS_KEY: copy.deepcopy(self.state)})
+        self.ctx.runtime.stores.documents.append_event(self.ctx.document_id, EVENT, summary(self.state))
+
+    def _left_behind(self, unit: LayoutUnit, reason: str) -> None:
+        running = self.state["running"] or {}
+        self.state["left_behind"] = (self.state["left_behind"] + [
+            {"unit_id": unit.unit_id, "since": running.get("since"), "until": self._now(), "reason": reason}
+        ])[-_KEPT_LEFT_BEHIND:]
+        self.state["running"] = None
+        LOG.warning("document %s: stopped waiting for layout unit %s (%s); the parser may still be running it",
+                    self.ctx.document_id, unit.unit_id, reason)
+
+    # --- one unit ---
+
+    def _read(self, unit: LayoutUnit, path) -> None:
+        self.state["running"] = {"unit_id": unit.unit_id, "since": self._now()}
+        self._save()
+        deadline = self.settings.layout_call_deadline_seconds
+        timeout = min(self.settings.parser_timeout_seconds or deadline, deadline)
+        gateway, document = self.ctx.runtime.gateway, self.ctx.processing_document(self.record)
+
+        def call() -> dict[str, Any]:
+            try:
+                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout)
+            except Exception as error:
+                raise _CallFailed() from error
+
+        try:
+            data, suffix = unit_input(path, self.record.document.format, unit)
+            self._count_sent(unit, data)
+            result = self.ctx.await_call(call, deadline_seconds=deadline)
+        except JobStopped as stop:
+            self._left_behind(unit, stop.status.value)
+            try:
+                self._save()
+            except StoreError:
+                pass  # the lease is gone: the next attempt starts from the last confirmed progress
+            raise
+        except CallTimedOut:
+            self._left_behind(unit, "deadline")
+            raise _UnitFailed(make_error("DEADLINE_EXCEEDED", "파서가 정한 시간 안에 응답하지 않았습니다."),
+                              final=True, unconfirmed=True) from None
+        except (_CallFailed, IndexerError) as failed:  # the call's own error, or the unit's input refused
+            error = failed.__cause__ if isinstance(failed, _CallFailed) else failed
+            self.state["running"] = None  # the call has ended: not a request left running
+            classified = _classify(error)
+            if classified is None:
+                self._save()
+                raise error from None
+            raise classified from error
+        key = self.ctx.put_object(
+            f"{document_prefix(self.ctx.document_id)}/raw/{self.ctx.record.job_id}/attempt-"
+            f"{self.ctx.fence.fencing_token}/{unit.unit_id}.json",
+            BytesIO(json.dumps(result, ensure_ascii=False, sort_keys=True).encode()))
+        self.state["results"][unit.unit_id] = key
+        self.state["running"], self.state["last_progress_at"] = None, self._now()
+        try:
+            self._save()
+        except StoreError:
+            self.ctx.runtime.stores.objects.delete(key)  # this attempt's own key: nobody else references it
+            raise
+
+    def _count_sent(self, unit: LayoutUnit, data: bytes) -> None:
+        """The limits on what one extraction sends: pages sent again after failures (`layout_retry_pages`) and
+        the bytes of all images (`MAX_IMAGES_BYTES`). Over a limit the unit is recorded as failed, unsent."""
+        if unit.image is not None:
+            if self.state["image_bytes"] + len(data) > MAX_IMAGES_BYTES:
+                raise _UnitFailed(make_error("PARSER_INPUT_UNSUPPORTED", "그림 합계 크기가 분석 한도를 넘었습니다.",
+                                             category=ErrorCategory.UNSUPPORTED), final=True)
+            self.state["image_bytes"] += len(data)
+            return
+        sent = set(self.state["sent_pages"])
+        again = [page for page in unit.pages if page in sent]
+        if again and self.state["resent_pages"] + len(again) > self.settings.layout_retry_pages:
+            raise _UnitFailed(make_error("PARSER_PAGE_LIMIT", "다시 읽을 수 있는 쪽 수를 넘었습니다.",
+                                         category=ErrorCategory.LIMIT_EXCEEDED), final=True)
+        self.state["resent_pages"] += len(again)
+        self.state["sent_pages"] = sorted(sent | set(unit.pages))
+
+    def _fail(self, unit: LayoutUnit, failure: _UnitFailed) -> None:
+        failures = self.state["failures"]
+        count = failures.pop(unit.unit_id, 0) + 1
+        self.state["running"], self.state["last_error"] = None, failure.error.code
+        LOG.warning("document %s: layout unit %s failed (attempt %s): %s", self.ctx.document_id, unit.unit_id, count,
+                    failure.error.code)
+        if failure.final or count >= self.settings.layout_unit_attempts:
+            if len(unit.pages) > 1 and unit.image is None and not failure.unconfirmed:
+                position = next(index for index, item in enumerate(self.state["units"])
+                                if item["unit_id"] == unit.unit_id)
+                self.state["units"][position:position + 1] = [part.to_json() for part in split(unit)]
+            else:
+                self.state["failed"].append(unit.unit_id)
+        else:
+            failures[unit.unit_id] = count
+        self._save()
+
+    # --- the run ---
+
+    def _settled(self, unit: LayoutUnit) -> bool:
+        return unit.unit_id in self.state["results"] or unit.unit_id in self.state["failed"]
+
+    def run(self) -> tuple[list[dict[str, Any]], set[int], str, str | None]:
+        """(elements, failed pages, provider, the cause when no parser could be used)."""
+        no_parser = "NO_GATEWAY" if self.ctx.runtime.gateway is None else None
+        tried: set[str] = set()
+        last_failure: Error | None = None
+        if running := self.state["running"]:  # an earlier attempt ended inside a call (a lost lease, a crash)
+            self.state["failed"].append(running["unit_id"])
+            self.state["last_error"], self.state["running"] = "REMOTE_SUBMISSION_UNKNOWN", None
+            self._save()
+        if no_parser is None and any(not self._settled(unit) for unit in self._units()):
+            with self.ctx.source_file(self.record) as path:
+                while (unit := next((item for item in self._units()
+                                     if not self._settled(item) and item.unit_id not in tried), None)) is not None:
+                    tried.add(unit.unit_id)
+                    self.ctx.checkpoint()
+                    try:
+                        self._read(unit, path)
+                    except _NoParser as stop:
+                        no_parser = stop.code
+                        self.state["running"], self.state["last_error"] = None, stop.code
+                        self._save()
+                        break
+                    except _ProviderDown as down:
+                        self.state["running"], self.state["last_error"] = None, down.error.code
+                        self._save()
+                        raise RetryLater(down.error) from down
+                    except _UnitFailed as failure:
+                        last_failure = failure.error
+                        self._fail(unit, failure)
+        pending = [unit for unit in self._units() if not self._settled(unit)]
+        if pending and no_parser is None:
+            last = self.settings.retry.next_available_at(self.ctx.record.job.attempt_count,
+                                                         self.ctx.runtime.clock()) is None
+            if not last:  # the units short of their attempts are read again after the backoff
+                raise RetryLater((last_failure or make_error("DEPENDENCY_UNAVAILABLE", "문서 일부를 읽지 못했습니다."))
+                                 .model_copy(update={"retryable": True}))
+            self.state["failed"] += [unit.unit_id for unit in pending]
+            self._save()
+        done = {}
+        for unit_id, key in self.state["results"].items():
+            with self.ctx.runtime.stores.objects.get(key) as stream:
+                done[unit_id] = json.loads(stream.read())
+        elements, failed_pages, provider = assemble(self.content, self._units(), self.page_count or 1, done,
+                                                    self.state["failed"])
+        return elements, failed_pages, provider or self.content.provider, no_parser
