@@ -65,6 +65,7 @@ class Item:
     confidence: float | None = None
     context_only: bool = False  # surrounding context of a read: shown to the model, not evidence of its own
     documents: list[str] = field(default_factory=list)  # further documents it rests on (a relation's endpoints)
+    key: str | None = None  # identity of the item in its tool's output, where an element ref alone is not unique
 
     def document_ids(self) -> list[str]:
         """Every document the item rests on: its evidence's, its own and those of its check items."""

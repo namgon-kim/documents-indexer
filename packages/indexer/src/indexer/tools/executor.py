@@ -654,17 +654,16 @@ def _filtered_output(tool: ToolName, output: dict[str, Any], items: list[Item]) 
                    if (element["document_id"], element["element_id"]) in refs]
         return {**output, "context_elements": context or None}
     if tool == ToolName.READ and "elements" in output and isinstance(output["elements"], list):
-        # an elements read: only the elements that passed
+        # an elements read: only the elements (or spans) that passed, each by its own key
+        passed = {item.key for item in items}
         return {**output, "elements": [ref for ref in output["elements"]
-                                       if (ref["document_id"], ref["element_id"]) in refs]}
+                                       if read_tool._ref_key(ElementRef.model_validate(ref)) in passed]}
     if tool == ToolName.READ and "documents" in output:
-        # an overview read: only the entries that passed (a withheld summary leaves no text in the stored result)
-        passed = {(item.evidence.element_ref.document_id, item.evidence.element_ref.element_id, item.content.get("kind"))
-                  for item in items if item.evidence is not None and item.evidence.element_ref is not None}
+        # an overview read: only the entries that passed, each by its own key (a withheld summary leaves no text)
+        passed = {item.key for item in items}
         documents = []
         for document in output["documents"]:
-            entries = [entry for entry in document.get("entries", [])
-                       if (document["document_id"], entry["anchor"], entry["kind"]) in passed]
+            entries = [entry for entry in document.get("entries", []) if read_tool.entry_key(entry) in passed]
             if entries:
                 documents.append({**document, "entries": entries})
         return {**output, "documents": documents}

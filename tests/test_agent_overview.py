@@ -88,10 +88,15 @@ def test_a_summary_goal_reads_the_overview_then_the_sources_it_points_at_and_cit
     reads = [check for check in checks if check["check_type"] == "content_read"
              and (check["parameters"].get("tool_input") or {}).get("mode") == "elements"]
     assert reads and all(check["state"] == "completed" for check in reads)
-    read_ids = {ref["element_id"] for check in reads for ref in check["parameters"]["tool_input"]["element_refs"]}
+    def span(ref):
+        found = (ref.get("range") or {}).get("char_span")
+        return (found["start"], found["end"]) if found else ()
+
+    read_ids = {(ref["element_id"], span(ref)) for check in reads
+                for ref in check["parameters"]["tool_input"]["element_refs"]}
     stored = world.agent.runs.get_tool_result(run.run_id, overview[0]["tool_call_ids"][0])
-    pointed = {element_id for document in stored["output"]["documents"] for entry in document["entries"]
-               for element_id in entry.get("sources", [])}
+    pointed = {(source["element_id"], tuple(source.get("char_span") or ())) for document in stored["output"]["documents"]
+               for entry in document["entries"] for source in entry.get("sources", [])}
     assert pointed and pointed == read_ids  # every source every summary points at was read, none left out
     assert not any(check["check_type"] == "ranked_search" and check["parameters"].get("scope") for check in checks)
     answer = stored_answer(world, run.run_id)

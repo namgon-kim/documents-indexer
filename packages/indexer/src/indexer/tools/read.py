@@ -587,15 +587,16 @@ def direct_refs(request: ReadInput) -> tuple[list[ElementRef], list[str]]:
 # --- overview (beyond 6.4) -------------------------------------------------------------------------------------
 
 
-def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, generation: int, kind: str,
-                    representation_id: str | None, anchor_id: str, text: str) -> Item | None:
-    """One entry of an overview read: a generated summary (context, never evidence: its anchor section leads to
-    the source) or, without one, a section title of the outline. The text is checked before provision like any
-    content of the document (4.9, 6.9)."""
-    anchor = models.get_element(document_id, generation, anchor_id)
+def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, generation: int, entry: dict) -> Item | None:
+    """One entry of an overview read: a generated summary (context, never evidence: its sources lead to the
+    content), a section title of the outline, or the content no summary covers. The text is checked before
+    provision like any content of the document (4.9, 6.9). `Item.key` names the entry itself (its representation),
+    so provision is decided per entry even when two entries point at the same element."""
+    anchor = models.get_element(document_id, generation, entry["anchor"])
     if anchor is None:
         return None
-    generated = representation_id is not None
+    text = entry["text"]
+    generated = entry.get("representation_id") is not None
     if generated:
         evidence = make_evidence(kind="element", document_ids=[document_id], element_ref=element_ref(anchor),
                                  snapshot_id=scope.snapshot_id, source_locations=list(anchor.source_locations),
@@ -607,17 +608,55 @@ def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, gener
                             assessment_value(EvidenceKind.BODY_TEXT, text=text))] if units else []
     else:
         evidence, assess = element_evidence(anchor, scope.snapshot_id), element_check_items(anchor, None)
-    content = {"kind": kind, "document_id": document_id, "text": text[:EXCERPT_CHARS],
-               "section": anchor.element_id if anchor.element_type == ElementType.SECTION else None}
-    return Item(evidence=evidence, content=content, assess=assess, generated=generated, context_only=True)
+    content = {"kind": entry["kind"], "document_id": document_id, "text": text[:EXCERPT_CHARS],
+               "section": anchor.element_id if anchor.element_type == ElementType.SECTION else None,
+               "sources": len(entry.get("sources", []))}
+    return Item(evidence=evidence, content=content, assess=assess, generated=generated, context_only=True,
+                key=entry_key(entry))
+
+
+def entry_key(entry: dict) -> str:
+    """The identity of one overview entry: its representation, or its kind and anchor when it has none."""
+    return entry.get("representation_id") or f"{entry['kind']}:{entry['anchor']}"
+
+
+SOURCES_PER_ENTRY = 3  # source ranges a summary entry points the reader at
+SPAN_CHARS = EXCERPT_CHARS  # a source range is never longer than what the evidence shows of it
+_WORD = re.compile(r"[^\W_]{2,}")
+
+
+def _spans(element: Element) -> list[dict]:
+    """The source ranges of one content element: the element itself, or — a long text element — consecutive
+    character spans of at most `SPAN_CHARS`, cut at a line or word end where one is near, so every part of it
+    can be read whole as evidence."""
+    text = element.text or ""
+    if len(text) <= SPAN_CHARS or element.element_type == ElementType.TABLE:
+        return [{"element_id": element.element_id, "text": text}]
+    spans, start = [], 0
+    while start < len(text):
+        end = min(len(text), start + SPAN_CHARS)
+        if end < len(text):
+            cut = max(text.rfind("\n", start, end), text.rfind(" ", start, end))
+            end = cut + 1 if cut > start + SPAN_CHARS // 2 else end
+        spans.append({"element_id": element.element_id, "char_span": [start, end], "text": text[start:end]})
+        start = end
+    return spans
+
+
+def _source(span: dict) -> dict:
+    return {key: value for key, value in span.items() if key != "text"}
 
 
 def overview_entries(models: ModelStore, publication: PublicationStore, scope: RunScope, document_id: str,
                      publication_id: str | None) -> tuple[int, list[dict]] | None:
-    """The overview entries of one document as the snapshot shows it: the generated document overview first, then
-    the section summaries in reading order; the top-level outline when nothing was generated. None when the
-    document is not in the snapshot."""
-    from indexer.search.overview import document_order
+    """The overview entries of one document as the snapshot shows it, each with the source ranges it points at:
+    - the document overview, pointing at the content it carries as it is (short parts no summary was made for);
+    - the section summaries in reading order, each pointing at the ranges of its own content that share the most
+      words with it;
+    - the content no summary covers (a failed call, the call budget), when there is any, pointing at all of it;
+    - without anything generated, the top-level outline, each title pointing at its leading content.
+    None when the document is not in the snapshot."""
+    from indexer.search.overview import _content, document_order
 
     generation = publication.visible_generation(scope.snapshot_id, document_id)
     if generation is None or publication_id is None:
@@ -625,39 +664,48 @@ def overview_entries(models: ModelStore, publication: PublicationStore, scope: R
     generated = publication.representations_of_kinds(publication_id, ["document_overview", "section_summary"])
     elements = document_order(models.list_elements(document_id, generation, limit=100_000).items)
     order = {element.element_id: index for index, element in enumerate(elements)}
-    under = _content_under(elements)
-    taken: set[str] = set()
-    if generated:
-        generated.sort(key=lambda item: (item.kind.value != "document_overview", order.get(item.element_ids[0], 0),
-                                         -len(item.element_ids)))
-        entries = []
-        for item in generated:
-            entry = {"kind": item.kind.value, "representation_id": item.representation_id,
-                     "anchor": item.element_ids[0], "text": item.text}
-            if item.kind.value == "section_summary":
-                entry["sources"] = _sources(item.element_ids, item.text, under, taken)
-            entries.append(entry)
-        return generation, entries
-    overview = models.get_overview(document_id, generation)
-    titles = []
-    for element_id in overview.outline if overview is not None else []:
-        element = next((item for item in elements if item.element_id == element_id), None)
-        if element is not None:
-            titles.append({"kind": "outline", "representation_id": None, "anchor": element_id, "text": element.text,
-                           "sources": _sources([element_id], "", under, taken)})
-    return generation, titles
+    content = [element for element in elements if _content(element)]
+    under = _content_under(elements, {element.element_id for element in content})
+    taken: set[tuple] = set()
+    if not generated:
+        overview = models.get_overview(document_id, generation)
+        titles = []
+        for element_id in overview.outline if overview is not None else []:
+            element = next((item for item in elements if item.element_id == element_id), None)
+            if element is not None:
+                titles.append({"kind": "outline", "representation_id": None, "anchor": element_id,
+                               "text": element.text, "sources": _sources([element_id], "", under, taken)})
+        return generation, titles
+    overviews = [item for item in generated if item.kind.value == "document_overview"]
+    summaries = sorted((item for item in generated if item.kind.value == "section_summary"),
+                       key=lambda item: (order.get(item.element_ids[0], 0), -len(item.element_ids)))
+    summarized = {element.element_id for item in summaries for element_id in item.element_ids
+                  for element in under.get(element_id, [])}
+    entries = []
+    for item in overviews:
+        own = [element_id for element_id in item.element_ids if element_id not in summarized]
+        entries.append({"kind": "document_overview", "representation_id": item.representation_id,
+                        "anchor": item.element_ids[0], "text": item.text,
+                        "sources": _sources(own, "", under, taken, every=True)})
+    for item in summaries:
+        entries.append({"kind": "section_summary", "representation_id": item.representation_id,
+                        "anchor": item.element_ids[0], "text": item.text,
+                        "sources": _sources(item.element_ids, item.text, under, taken)})
+    covered = summarized | {element_id for item in overviews for element_id in item.element_ids}
+    uncovered = [element.element_id for element in content if element.element_id not in covered]
+    if uncovered:
+        entries.append({"kind": "uncovered", "representation_id": None, "anchor": uncovered[0],
+                        "text": f"요약에 반영되지 않은 내용: 요소 {len(uncovered)}개",
+                        "sources": _sources(uncovered, "", under, taken, every=True)})
+    return generation, entries
 
 
-SOURCES_PER_ENTRY = 3  # source elements an overview entry points the reader at
-_WORD = re.compile(r"[^\W_]{2,}")
-
-
-def _content_under(elements: list[Element]) -> dict[str, list[Element]]:
+def _content_under(elements: list[Element], content: set[str]) -> dict[str, list[Element]]:
     """For every element, the content elements it holds (itself when it is content), in reading order."""
     by_id = {element.element_id: element for element in elements}
     found: dict[str, list[Element]] = {}
     for element in elements:
-        if element.element_type == ElementType.SECTION or not (element.text or "").strip():
+        if element.element_id not in content:
             continue
         found.setdefault(element.element_id, []).append(element)
         parent, seen = by_id.get(element.parent_element_id) if element.parent_element_id else None, set()
@@ -668,22 +716,28 @@ def _content_under(elements: list[Element]) -> dict[str, list[Element]]:
     return found
 
 
-def _sources(element_ids: list[str], summary: str, under: dict[str, list[Element]], taken: set[str]) -> list[str]:
-    """The source elements an entry points at: of the content its elements hold, those sharing the most words with
-    its summary (in reading order on ties; the leading ones for an outline entry without one), not already pointed
-    at by an earlier entry."""
+def _sources(element_ids: list[str], summary: str, under: dict[str, list[Element]], taken: set[tuple], *,
+             every: bool = False) -> list[dict]:
+    """The source ranges an entry points at: of the content its elements hold, split into ranges (`_spans`),
+    those sharing the most words with its summary (reading order on ties; the leading ones without a summary),
+    or all of them (`every`); never a range an earlier entry already points at."""
     candidates, seen = [], set()
     for element_id in element_ids:
         for element in under.get(element_id, []):
-            if element.element_id not in seen and element.element_id not in taken:
-                seen.add(element.element_id)
-                candidates.append(element)
-    words = set(_WORD.findall(summary.casefold()))
-    scored = sorted(enumerate(candidates), key=lambda pair: (
-        -len(words & set(_WORD.findall((pair[1].text or "").casefold()))) if words else 0, pair[0]))
-    chosen = [element.element_id for _, element in scored[:SOURCES_PER_ENTRY]]
-    taken.update(chosen)
-    return chosen
+            if element.element_id in seen:
+                continue
+            seen.add(element.element_id)
+            for span in _spans(element):
+                key = (span["element_id"], tuple(span.get("char_span") or ()))
+                if key not in taken:
+                    candidates.append((key, span))
+    if not every:
+        words = set(_WORD.findall(summary.casefold()))
+        ranked = sorted(enumerate(candidates), key=lambda pair: (
+            -len(words & set(_WORD.findall(pair[1][1]["text"].casefold()))) if words else 0, pair[0]))
+        candidates = [candidate for _, candidate in ranked[:SOURCES_PER_ENTRY]]
+    taken.update(key for key, _ in candidates)
+    return [_source(span) for _, span in candidates]
 
 
 def read_overview(models: ModelStore, publication: PublicationStore, scope: RunScope, request: ReadInput) -> ToolRun:
@@ -712,8 +766,7 @@ def overview_items(models: ModelStore, scope: RunScope, output: dict) -> list[It
     items = []
     for document in output.get("documents", []):
         for entry in document.get("entries", []):
-            item = _overview_entry(models, scope, document["document_id"], document["generation"], entry["kind"],
-                                   entry.get("representation_id"), entry["anchor"], entry["text"])
+            item = _overview_entry(models, scope, document["document_id"], document["generation"], entry)
             if item is not None:
                 items.append(item)
     return items
@@ -723,24 +776,35 @@ def overview_items(models: ModelStore, scope: RunScope, output: dict) -> list[It
 
 
 def element_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, refs: list[ElementRef]) -> list[Item]:
-    """Each element read whole as evidence of its own (checked before provision like a view's element)."""
+    """Each element, or the character span of it a reference names, read whole as evidence of its own (checked
+    before provision like a view's element); the evidence keeps the span it shows."""
     items = []
     for ref in refs:
         element = models.get_element(ref.document_id, ref.generation, ref.element_id)
         if element is None:
             continue
-        content = {"text": element.text[:EXCERPT_CHARS * 2]}
+        shown = _ranged(element, ref.range, datasets) if ref.range is not None else element
+        content = {"text": shown.text if ref.range is not None else shown.text[:EXCERPT_CHARS * 2]}
         structure = _structure(element, datasets)
-        if structure:
+        if structure and ref.range is None:
             content["structure"] = structure
-        items.append(Item(evidence=element_evidence(element, scope.snapshot_id), content=content,
-                          assess=element_check_items(element, datasets), confidence=element.provenance.confidence))
+        evidence = element_evidence(element, scope.snapshot_id, shown.text)
+        if ref.range is not None:
+            evidence = make_evidence(**{**evidence.model_dump(exclude={"content_hash"}),
+                                        "element_ref": element_ref(element).model_copy(update={"range": ref.range})})
+        items.append(Item(evidence=evidence, content=content, assess=element_check_items(element, datasets),
+                          confidence=element.provenance.confidence, key=_ref_key(ref)))
     return items
+
+
+def _ref_key(ref: ElementRef) -> str:
+    span = ref.range.char_span if ref.range is not None and ref.range.char_span is not None else None
+    return f"{ref.document_id}:{ref.element_id}:{span.start}-{span.end}" if span else f"{ref.document_id}:{ref.element_id}"
 
 
 def read_elements(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
                   request: ReadInput) -> ToolRun:
-    refs = [ref.model_copy(update={"range": None}) for ref in request.element_refs]
+    refs = list(request.element_refs)
     completed, unprocessed = [], []
     for ref in refs:
         scope.check_deadline()
