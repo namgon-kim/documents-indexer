@@ -198,8 +198,7 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
             parser = adapter.parser()
             image_limit = getattr(parser, "image_timeout_seconds", None) if unit.image is not None else None
             request = ParseRequest(path, suffix, page_count=1 if unit.image is not None else len(unit.pages),
-                                   timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds,
-                                   page_numbers=unit.pages)
+                                   timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds)
             gate.begin()
             return parser.parse(request)
         result = gateway.invoke(layout_call(document), parse)

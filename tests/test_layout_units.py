@@ -43,7 +43,8 @@ def _layout(w, document_id) -> dict:
 
 
 def _sent(w, kind="pdf"):
-    return [request.page_numbers for request in w.parser.requests if request.format == kind]
+    """Source pages of each PDF sent, or the gray shade of each image sent alone."""
+    return [held for sent_kind, held in w.parser.sent if sent_kind == kind]
 
 
 def _failing(w, error=BAD):
@@ -51,7 +52,7 @@ def _failing(w, error=BAD):
     sent = []
 
     def parse(request):
-        sent.append(request.page_numbers)
+        sent.append(w.parser.held(request)[1])
         raise error
 
     w.parser._parse = parse
@@ -74,11 +75,11 @@ def test_pages_are_read_by_the_parser_in_ranges_on_their_source_pages(world):
 
 def test_a_drawn_image_is_sent_alone_for_ocr_and_placed_in_its_box(world):
     world.parser.pages = {1: "Quarterly report", 2: "Annex"}
-    world.parser.figures = {1: "chart label"}
+    world.parser.figures = {128: "chart label"}  # the shade `with_image` draws
     data = with_image(pdf_bytes("Quarterly report", "Annex"), 1, box=(72, 400, 200, 100))
     document_id = world.upload(data, name="m.pdf").document_id
     world.run()
-    assert _sent(world) == [(1, 2)] and _sent(world, "png") == [(1,)]
+    assert _sent(world) == [(1, 2)] and _sent(world, "png") == [128]
     elements = _elements(world, document_id)
     assert [element.text for element in elements if element.text] == ["Quarterly report", "chart label", "Annex"]
     [figure] = [element for element in elements if element.text == "chart label"]
@@ -91,7 +92,7 @@ def test_a_drawn_image_is_sent_alone_for_ocr_and_placed_in_its_box(world):
 
 
 def test_a_figure_the_parser_found_takes_the_images_ocr_instead_of_repeating_it(world):
-    world.parser.figures = {1: "label read by ocr"}
+    world.parser.figures = {128: "label read by ocr"}
     original = world.parser._parse
     image_box = [{"x": 72 / 612, "y": 292 / 792}, {"x": 272 / 612, "y": 292 / 792},
                  {"x": 272 / 612, "y": 392 / 792}, {"x": 72 / 612, "y": 392 / 792}]
@@ -113,11 +114,11 @@ def test_a_figure_the_parser_found_takes_the_images_ocr_instead_of_repeating_it(
 
 
 def test_an_image_drawn_on_many_pages_is_read_once_and_placed_on_each(world):
-    world.parser.figures = {1: "company logo"}
+    world.parser.figures = {128: "company logo"}
     data = with_image(with_image(pdf_bytes("First", "Second"), 1), 2)
     document_id = world.upload(data, name="r.pdf").document_id
     world.run()
-    assert _sent(world, "png") == [(1, 2)]
+    assert _sent(world, "png") == [128]
     pages = [element.source_locations[0].page_number for element in _elements(world, document_id)
              if element.text == "company logo"]
     assert pages == [1, 2]
@@ -166,8 +167,9 @@ def test_a_range_that_keeps_failing_is_split_and_only_the_bad_page_is_lost(world
     original = world.parser._parse
 
     def parse(request):
-        if 3 in (request.page_numbers or ()):
-            world.parser.requests.append(request)
+        held = world.parser.held(request)
+        if 3 in held[1]:
+            world.parser.sent.append(held)
             raise BAD
         return original(request)
 
@@ -457,11 +459,11 @@ def test_an_image_is_read_within_the_parsers_image_timeout(world):
 def test_images_beyond_the_image_limit_are_not_sent_alone(world, monkeypatch):
     from indexer.ingestion.routes import layout
     monkeypatch.setattr(layout, "MAX_IMAGES", 1)
-    world.parser.figures = {1: "first figure", 2: "second figure"}
+    world.parser.figures = {10: "first figure", 200: "second figure"}
     data = with_image(with_image(pdf_bytes("one", "two"), 1, shade=10), 2, shade=200)  # two distinct images
     document_id = world.upload(data, name="p.pdf").document_id
     world.run()
-    assert _sent(world, "png") == [(1,)]
+    assert _sent(world, "png") == [10]
     assert "first figure" in _texts(world, document_id) and "second figure" not in _texts(world, document_id)
 
 

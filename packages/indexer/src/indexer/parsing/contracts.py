@@ -33,9 +33,6 @@ class ParseRequest:
     persist: Callable[[str, dict], None] | None = field(default=None, repr=False, compare=False)
     progress: Callable[[int, int | None], None] | None = field(default=None, repr=False, compare=False)
     timeout_seconds: float | None = None
-    # Source pages the file holds, in order, when it is a part of the document (a layout unit); its own page n is
-    # source page page_numbers[n-1]. None: the file is the whole document.
-    page_numbers: tuple[int, ...] | None = None
 
 
 @dataclass(frozen=True)

@@ -17,6 +17,7 @@ from indexer.parsing.contracts import ParseResult
 from indexer.security import AssessorReply, BaseInstructions
 from indexer.security.gateway_assessor import require_content
 from indexer.store.lease import RetryPolicy
+from PIL import Image
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
@@ -60,32 +61,43 @@ class KeywordAssessor:
 @dataclass
 class FakeParserGateway:
     """Stands in for the gateway's layout route: `invoke(call, operation)` hands a fake adapter whose parser reads
-    the source pages a request covers (`ParseRequest.page_numbers`) from `pages` (page number → text) and fails the
-    pages in `failed`; an image request reads `figures` (page the image is drawn on → text). `requests` keeps what
-    was sent."""
+    the source pages a request PDF holds (each page of a test PDF carries its number, `pdf_bytes`) from `pages`
+    (page number → text) and fails the pages in `failed`; an image request reads `figures` (the gray shade of the
+    image, `with_image` → text). `requests` keeps the requests, `sent` what each one held (`("pdf", pages)` or
+    `("png", shade)`)."""
     pages: dict[int, str] = field(default_factory=dict)
     failed: set[int] = field(default_factory=set)
     figures: dict[int, str] = field(default_factory=dict)
     calls: list = field(default_factory=list)
     requests: list = field(default_factory=list)
+    sent: list = field(default_factory=list)
 
     def decide(self, call):  # a parser is always registered and usable
         return None
 
+    @staticmethod
+    def held(request) -> tuple:
+        """What a request holds, read while its file exists: `("pdf", source pages)` or `("png", gray shade)`."""
+        if request.format == "pdf":
+            return "pdf", tuple(int(page[NameObject("/TestSourcePage")]) for page in PdfReader(request.path).pages)
+        with Image.open(request.path) as image:
+            return "png", image.getpixel((0, 0))
+
     def _parse(self, request):
         self.requests.append(request)
+        kind, held = self.held(request)
+        self.sent.append((kind, held))
         box = [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.2}, {"x": 0.1, "y": 0.2}]
-        if request.format in ("png", "jpg"):
-            text = next((self.figures[page] for page in request.page_numbers or (1,) if page in self.figures), "")
+        if kind == "png":
+            text = self.figures.get(held, "")
             elements = [{"page": 1, "category": "paragraph", "content": {"text": text, "html": f"<p>{text}</p>"},
                          "coordinates": box}] if text else []
             return ParseResult("upstage", elements, {})
-        numbers = request.page_numbers or tuple(sorted(self.pages))
         elements = [{"page": index, "category": "paragraph", "content": {"text": self.pages[page],
                                                                           "html": f"<p>{self.pages[page]}</p>"},
                      "coordinates": box}
-                    for index, page in enumerate(numbers, 1) if page in self.pages and page not in self.failed]
-        failed = {index for index, page in enumerate(numbers, 1) if page in self.failed}
+                    for index, page in enumerate(held, 1) if page in self.pages and page not in self.failed]
+        failed = {index for index, page in enumerate(held, 1) if page in self.failed}
         return ParseResult("upstage", elements, {}, failed=failed)
 
     def invoke(self, call, operation):
@@ -178,10 +190,11 @@ def docx_bytes(*paragraphs: str, table: list[list[str]] | None = None) -> bytes:
 
 
 def pdf_bytes(*pages: str) -> bytes:
-    """A PDF whose pages carry the given text layer (an empty string makes an empty page)."""
+    """A PDF whose pages carry the given text layer (an empty string makes an empty page) and their number."""
     writer = PdfWriter()
-    for text in pages:
+    for number, text in enumerate(pages, 1):
         page = writer.add_blank_page(612, 792)
+        page[NameObject("/TestSourcePage")] = NumberObject(number)  # read back by `FakeParserGateway`
         if not text:
             continue
         font = writer._add_object(DictionaryObject({
