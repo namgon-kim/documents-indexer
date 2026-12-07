@@ -120,6 +120,8 @@ def default_method(tool: ToolName, data: Any) -> CheckType:
         return CheckType.EXACT_MATCH_SCAN
     if tool == ToolName.READ and isinstance(data, ReadInput) and data.mode == "scan":
         return CheckType.RANGE_SCAN
+    if tool == ToolName.READ and isinstance(data, ReadInput) and data.mode == "overview":
+        return CheckType.OVERVIEW_READ
     if tool == ToolName.LOOKUP_ENTITY and isinstance(data, LookupEntityInput) and data.mode == "occurrences":
         return CheckType.ENTITY_OCCURRENCE_SCAN
     return METHOD[ToolName(tool)]
@@ -256,6 +258,11 @@ class ToolExecutor:
             ref = view.element
             element = self.models.get_element(ref.document_id, ref.generation, ref.element_id)
             return read_tool.view_items(self.datasets, scope, view, element) if element else []
+        if tool == ToolName.READ and data.mode == "overview":
+            return read_tool.overview_items(self.models, scope, output)
+        if tool == ToolName.READ and data.mode == "elements":
+            refs = [ElementRef.model_validate(item) for item in output.get("elements", [])]
+            return read_tool.element_items(self.models, self.datasets, scope, refs)
         if tool == ToolName.READ:
             matches = [ScanMatch.model_validate(item) for item in output.get("items", [])]
             return read_tool.scan_items(self.models, self.datasets, scope, data, matches)
@@ -646,6 +653,20 @@ def _filtered_output(tool: ToolName, output: dict[str, Any], items: list[Item]) 
         context = [element for element in output.get("context_elements") or ()
                    if (element["document_id"], element["element_id"]) in refs]
         return {**output, "context_elements": context or None}
+    if tool == ToolName.READ and "elements" in output and isinstance(output["elements"], list):
+        # an elements read: only the elements (or spans) that passed, each by its own key
+        passed = {item.key for item in items}
+        return {**output, "elements": [ref for ref in output["elements"]
+                                       if read_tool._ref_key(ElementRef.model_validate(ref)) in passed]}
+    if tool == ToolName.READ and "documents" in output:
+        # an overview read: only the entries that passed, each by its own key (a withheld summary leaves no text)
+        passed = {item.key for item in items}
+        documents = []
+        for document in output["documents"]:
+            entries = [entry for entry in document.get("entries", []) if read_tool.entry_key(entry) in passed]
+            if entries:
+                documents.append({**document, "entries": entries})
+        return {**output, "documents": documents}
     if tool == ToolName.GET_RELATIONS and "items" in output:
         kept = {item.content.get("relation_id") for item in items}
         return {**output, "items": [relation for relation in output["items"] if relation["relation_id"] in kept],

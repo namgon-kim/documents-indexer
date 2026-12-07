@@ -102,6 +102,7 @@ from indexer.search.lexical_rules import (
     lexical_search,
     prioritize_identifiers,
 )
+from indexer.search.overview import GENERATED_KINDS
 from indexer.search.scope import Scope
 from indexer.security import assessment_value, make_item
 from indexer.store.base import decode_cursor, encode_cursor, utc_now
@@ -289,7 +290,9 @@ class SearchService:
             if search_filter and search_filter.page_range else None,
             quality_statuses=tuple(item.value for item in search_filter.quality_statuses)
             if search_filter and search_filter.quality_statuses else None,
-            section_element_ids=tuple(sorted(sections)) if sections is not None else None)
+            section_element_ids=tuple(sorted(sections)) if sections is not None else None,
+            # Generated kinds are kept out of fact search (5.1): only a request naming nothing but them reaches them.
+            include_excluded=bool(kinds) and set(kinds) <= {kind.value for kind in GENERATED_KINDS})
 
     def _section_tree(self, target: Target, section_id: str) -> set[str]:
         page = self.models.list_elements(target.document_id, target.generation, element_type=ElementType.SECTION,
@@ -502,7 +505,8 @@ class SearchService:
                 element_ref=entry["ref"], representation_id=item.representation_id, representation_kind=item.kind,
                 rank=rank, score=entry["score"],
                 matched_channels=sorted({SearchChannel(channel) for channel in entry["channels"]}),
-                excerpt=(entry.get("matched") or item.text)[:EXCERPT_CHARS * MATCHED_KEYS], generated=False,
+                excerpt=(entry.get("matched") or item.text)[:EXCERPT_CHARS * MATCHED_KEYS],
+                generated=any(representations[key].kind in GENERATED_KINDS for key in entry["keys"][:MATCHED_KEYS]),
                 source_locations=element.source_locations, provenance=element.provenance,
                 quality_status=element.quality_status))
         return SearchResponse(

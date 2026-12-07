@@ -2,8 +2,9 @@
 `publish` worker).
 
 `represent` → lexical channel → dense channel per embedding space, all into the `preparing` publication:
-- Representations come from the type bundles (`element_types.represent`); memberships carry the generation's
-  element refs and quality and the document's validity.
+- Representations come from the type bundles (`element_types.represent`), plus the generated section summaries
+  and document overview (`search.overview`, never fact evidence); memberships carry the generation's element refs
+  and quality and the document's validity.
 - Lexical (required channel, C-4: basic publication on BM25): one entry per representation; verified by counting
   the stored entries of the publication's representations.
 - Dense (optional channels): every embedding space decided for the document (contract 1.10 rule 5: the
@@ -37,6 +38,7 @@ from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
 from indexer.search.embedding import embedding_parts, length_error, record_hash, smaller_limit, space_limit
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
+from indexer.search.overview import GENERATED_KINDS, OverviewWriter
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
@@ -92,6 +94,7 @@ class IndexWriter:
     gateway: Any = None  # model_gateway.ModelGateway (decide_embeddings, embedding_contract, run)
     clock: Callable[[], datetime] | None = None
     registry: BundleRegistry | None = None
+    checkpoint: Callable[[], object] | None = None  # renews the job lease between generation calls
 
     def _now(self) -> datetime:
         from indexer.store.base import utc_now
@@ -105,17 +108,47 @@ class IndexWriter:
     def represent(self, manifest: PublicationManifest, document: Document, fence: JobFence) -> list[Representation]:
         elements = generation_elements(self.models, manifest.document_id, manifest.generation)
         registry = self.registry or default_registry()
-        representations = represent_elements(elements, registry.get)
         by_id = {element.element_id: element for element in elements}
-        memberships = [RepresentationMembership(
-            publication_id=manifest.publication_id, representation_id=item.representation_id,
-            element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
-            quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
-            effective_date=document.effective_date, semantic_type=None) for item in representations]
+
+        def membership(item: Representation) -> RepresentationMembership:
+            return RepresentationMembership(
+                publication_id=manifest.publication_id, representation_id=item.representation_id,
+                element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
+                quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
+                effective_date=document.effective_date, semantic_type=None)
+
+        def record(item: Representation) -> None:  # a generated one, kept at once (recording again is a no-op)
+            self.publication.record_representations(manifest.publication_id, [item], [membership(item)], fence)
+
+        overview = self.models.get_overview(manifest.document_id, manifest.generation)
+        representations = represent_elements(elements, registry.get)
+        representations += OverviewWriter(self.gateway, lambda: self._generated(manifest), self.checkpoint,
+                                          record).write(document, elements, overview.title if overview else None)
+        memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
                                                     memberships[start:start + 500], fence)
+        # The publication's representation set is its memberships: what an interrupted earlier attempt recorded
+        # (generated summaries kept as they were made) stays a member, so it is indexed with the rest even when
+        # this attempt did not make it again (a model since unset, a failed call). Members are never dropped.
+        made = {item.representation_id for item in representations}
+        kept = [item.representation_id for item in self.publication.list_memberships(manifest.publication_id)
+                if item.representation_id not in made]
+        if kept:
+            representations += list(self.publication.get_representations(kept).values())
         return representations
+
+    def _generated(self, manifest: PublicationManifest) -> list[Representation]:
+        """Generated representations already made for the document: by a retried job in this publication, or in
+        its earlier publications (reused by their input digest, `search.overview`)."""
+        found: list[Representation] = []
+        listed = self.publication.list_for_document(manifest.document_id)  # in generation order
+        publications = ([item for item in listed if item.publication_id == manifest.publication_id]
+                        + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
+        for publication in publications:
+            found += self.publication.representations_of_kinds(publication.publication_id,
+                                                               [kind.value for kind in GENERATED_KINDS])
+        return found
 
     def index_lexical(self, manifest: PublicationManifest, representations: list[Representation],
                       fence: JobFence) -> PublicationManifest:
@@ -125,7 +158,8 @@ class IndexWriter:
         with self.publication.write_guard(manifest.publication_id, fence):
             self.indexes.lexical.add([LexicalEntry.of(item) for item in representations])
         count = self.indexes.lexical.count([item.representation_id for item in representations])
-        ready = count == len(representations)
+        members = len(self.publication.list_memberships(manifest.publication_id))
+        ready = count == len(representations) == members  # every member of the publication is indexed
         return self.publication.record_channel(manifest.publication_id, ChannelPublication(
             channel=SearchChannel.LEXICAL, required=True, state="ready" if ready else "failed", item_count=count,
             verified_at=self._now(), **({} if ready else {"error": make_error(

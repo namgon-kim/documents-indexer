@@ -15,7 +15,7 @@ takes the first applicable rule, common rules first, then the tool rules:
 | 7 | `tool.query` | `structured_query` with a resolved plan |
 | 8 | `tool.calculate` | `calculation` with resolved operands |
 | 9 | `tool.get_relations` | `relation_lookup` with a start handle |
-| 10 | `tool.read` | `content_read`/`range_scan` with handles |
+| 10 | `tool.read` | `content_read`/`range_scan` with handles; `overview_read` of the resolved target documents |
 | 11 | `tool.ranked_search` | `ranked_search`, `target_identification` |
 
 The batch is sorted by (rule priority, goal order, requirement order, `Check.sequence`) and cut at
@@ -34,7 +34,7 @@ from indexer.contract.common import CheckId, RequestContext
 from indexer.contract.enums import CheckType
 from indexer.contract.runs import RunRequest
 from indexer.contract.search import ExactMatchCondition
-from indexer.contract.tools import ToolName
+from indexer.contract.tools import OVERVIEW_DOCUMENTS, ToolName
 
 RULES = ["common.continue_page", "common.retry", "common.resolve_prerequisite", "common.substitute",
          "tool.lookup_entity", "tool.exact_search", "tool.query", "tool.calculate", "tool.get_relations",
@@ -45,6 +45,7 @@ TOOL_RULE = {CheckType.EXACT_MATCH_SCAN: ("tool.exact_search", ToolName.SEARCH),
              CheckType.CALCULATION: ("tool.calculate", ToolName.CALCULATE),
              CheckType.RELATION_LOOKUP: ("tool.get_relations", ToolName.GET_RELATIONS),
              CheckType.CONTENT_READ: ("tool.read", ToolName.READ), CheckType.RANGE_SCAN: ("tool.read", ToolName.READ),
+             CheckType.OVERVIEW_READ: ("tool.read", ToolName.READ),
              CheckType.REVISION_LINEAGE: ("tool.get_relations", ToolName.GET_RELATIONS),
              CheckType.RANKED_SEARCH: ("tool.ranked_search", ToolName.SEARCH),
              CheckType.TARGET_IDENTIFICATION: ("tool.ranked_search", ToolName.SEARCH),
@@ -71,6 +72,7 @@ class Selection:
     shared: list[tuple[str, CheckId]] = field(default_factory=list)  # (succeeded action id, check id)
     needs: list[CheckId] = field(default_factory=list)  # checks waiting for a model decision
     exhausted_fingerprints: int = 0  # candidates dropped as repeats of finished failed actions (cycle)
+    exhausted_checks: list[CheckId] = field(default_factory=list)  # the checks of those candidates
 
 
 def search_filter(request: RunRequest, page_range: tuple[int, int] | None = None,
@@ -115,7 +117,7 @@ def page_range_of(check: Check) -> tuple[int, int] | None:
 
 def match_conditions(check: Check) -> list[str]:
     """The exact or value conditions of a check (JSON), without its page condition."""
-    return [text for text in check.parameters.conditions or () if not text.startswith("pages=")]
+    return [text for text in check.parameters.conditions or () if not text.startswith("pages=") and text != DISCOVERY]
 
 
 def substitute_scope(ledger: Ledger, check: Check) -> list | None:
@@ -158,6 +160,28 @@ def prerequisite_values(ledger: Ledger, check: Check) -> tuple[list[str], list[s
     return terms, evidence_ids, True
 
 
+DISCOVERY = "discover=document_overview"  # condition of the search that finds documents by their overviews
+def discovery(check: Check) -> bool:
+    """The document discovery search of a goal about whole documents (`runtime._discover_documents`)."""
+    return check.check_type == CheckType.RANKED_SEARCH and DISCOVERY in (check.parameters.conditions or ())
+
+
+def source_read(check: Check) -> bool:
+    """A direct read of the source elements an overview entry points at (`runtime._register_source_reads`)."""
+    return check.check_type == CheckType.CONTENT_READ and (check.parameters.tool_input or {}).get("mode") == "elements"
+
+
+def overview_targets(ledger: Ledger, check: Check, excluded: set[str]) -> list[str] | None:
+    """The documents an overview read covers when the requirement's resolved target documents are at most
+    `OVERVIEW_DOCUMENTS` (all of them). A larger scope is decided by the runtime from the documents found through
+    their overviews (`runtime._discover_documents`, which sets the read's input): None here."""
+    source = ledger.requirements[check.requirement_id].relevant_source
+    if source is None:
+        return None
+    targets = sorted({item.document_id for item in source.ranges} - set(excluded))
+    return targets if len(targets) <= OVERVIEW_DOCUMENTS else None
+
+
 def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excluded: set[str]
                ) -> tuple[dict | None, list[str]]:
     """The tool input a rule builds for a check (None when a model decision is needed or inputs are missing)."""
@@ -170,11 +194,21 @@ def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excl
         tables = check.check_type == CheckType.TARGET_IDENTIFICATION
         data = {"mode": "ranked", "query": query or "?", "limit": settings.search_limit, "rerank": True}
         found = search_filter(request, page_range_of(check), tables, documents)
+        if discovery(check):  # the document discovery path: the overviews, apart from fact search
+            data["representation_kinds"] = ["document_overview"]
+            data["rerank"] = False
         if found:
             data["filter"] = found
         if tables:
             data["representation_kinds"] = TABLE_KINDS
         return data, prerequisites
+    if check.check_type == CheckType.OVERVIEW_READ:
+        if check.parameters.tool_input is not None:  # a large scope: the documents found through their overviews
+            return dict(check.parameters.tool_input), prerequisites
+        targets = overview_targets(ledger, check, excluded)
+        if not targets:
+            return None, prerequisites
+        return {"mode": "overview", "document_ids": targets}, prerequisites
     if check.check_type == CheckType.EXACT_MATCH_SCAN:
         conditions = [ExactMatchCondition.model_validate_json(text).to_contract()
                       for text in match_conditions(check)]
@@ -274,6 +308,7 @@ def select(ledger: Ledger, request: RunRequest, settings, excluded: set[str]) ->
                     continue
                 if earlier.status == "failed" and earlier.attempt_count > retries:
                     selection.exhausted_fingerprints += 1
+                    selection.exhausted_checks.append(check.check_id)
                     continue
             _add(candidates, Selected(rule, tool, data, [check.check_id], mark, (PRIORITY[rule], *key_base)))
     ordered = sorted(candidates.values(), key=lambda item: item.sort_key)

@@ -1,0 +1,260 @@
+"""Generated representations of a publication (`section_summary`, `document_overview`; contract 5.1, 2.10) on the
+real model gateway with a fake summarization model: made from the document's own structure, never fact evidence,
+reused for the same input, and absent when no model is set."""
+import io
+import json
+
+import pytest
+from docx import Document as DocxDocument
+from indexer.contract.capabilities import RepresentationKind
+from indexer.contract.model_refs import TaskType
+from indexer.contract.publication import PublicationStatus
+from indexer.search.overview import GENERATED_KINDS, OverviewWriter
+
+from tests.support.contract_suite import implementations
+from tests.support.ingestion import ADMIN, USER, context
+from tests.support.models import model, provider
+from tests.support.search import ranked, search_world
+
+LONG = "교육과정 개편의 목표와 운영 방식을 설명한다. " * 100  # two of them exceed one summary of the whole
+
+
+class FakeSummarizer:
+    """`/chat/completions` of the summarization model: a summary naming the section it got; counts calls."""
+
+    def __init__(self):
+        self.inputs: list[str] = []
+
+    def __call__(self, request):
+        data = json.loads(request.content)
+        user = data["messages"][-1]["content"]
+        self.inputs.append(user)
+        first = user.splitlines()[0]
+        kind = "overview" if "overview" in data["messages"][0]["content"] else "section"
+        return 200, {"choices": [{"message": {"content": f"{kind} 요약: {first}"}, "finish_reason": "stop"}],
+                     "usage": {"total_tokens": 10}}
+
+
+def _with_summarizer(request, backend):
+    world = search_world(request, backend)
+    world.summarizer = FakeSummarizer()
+    world.models.http.handlers["/chat/completions"] = world.summarizer
+    world.models.service.put_provider(provider("sum", data_location="local"), credential=None)
+    world.models.service.put_model(model("sum-1", "sum", "llm", capabilities=["text_generation"]))
+    world.models.service.put_task_default(TaskType.DOCUMENT_SUMMARIZATION, "sum-1", [], ADMIN, None)
+    return world
+
+
+world = implementations(memory=lambda request: _with_summarizer(request, "memory"),
+                        postgres=lambda request: _with_summarizer(request, "postgres"))
+plain = implementations(memory=lambda request: search_world(request, "memory"),
+                        postgres=lambda request: search_world(request, "postgres"))
+
+
+def _docx(sections: list[tuple[str, str]]) -> bytes:
+    document = DocxDocument()
+    document.add_heading("교육혁신 계획", level=1)
+    for heading, text in sections:
+        document.add_heading(heading, level=2)
+        document.add_paragraph(text)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def _publish(w, data: bytes) -> str:
+    document_id = w.upload(data, name="plan.docx", actor=USER).document_id
+    w.run()
+    return document_id
+
+
+def _generated(w, document_id):
+    manifest = next(item for item in w.stores.publication.list_for_document(document_id)
+                    if item.status == PublicationStatus.ACTIVE)
+    ids = [item.representation_id for item in w.stores.publication.list_memberships(manifest.publication_id)]
+    return [item for item in w.stores.publication.get_representations(ids).values() if item.kind in GENERATED_KINDS]
+
+
+def test_sections_with_enough_content_and_the_document_get_generated_representations_kept_out_of_fact_search(world):
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG), ("붙임", "짧은 메모")]))
+    generated = _generated(world, document_id)
+    sections = [item for item in generated if item.kind == RepresentationKind.SECTION_SUMMARY]
+    overviews = [item for item in generated if item.kind == RepresentationKind.DOCUMENT_OVERVIEW]
+    assert len(overviews) == 1
+    # Chosen by the size of their content, not by a kind of document: the top section holds every sub-section and
+    # is too large to summarize whole, so its two long sub-sections are summarized and the short one is not.
+    headings = sorted(item.text.splitlines()[0] for item in sections)
+    assert headings == ["교육혁신 계획 > 세부 과제", "교육혁신 계획 > 추진 배경"]
+    assert all(item.excluded_from_fact_search and item.representation_version.startswith("summary-2+")
+               for item in generated)
+    # Each points at the content it covers and keeps its section (a hit leads to both).
+    stored = {item.element_id: item for item in world.stores.models.list_elements(document_id, 1, limit=500).items}
+    assert all(stored[item.section_element_id].element_type.value == "section" for item in sections)
+    assert all(stored[element_id].element_type.value != "section" for item in sections for element_id in item.element_ids)
+    assert overviews[0].text.startswith("overview 요약")
+
+    snapshot = world.ingestion.search.capture_snapshot(context())
+    default = world.ingestion.search.search(ranked(snapshot, "요약 추진 배경"))
+    assert not any(hit.generated for hit in default.hits.items)  # never in a fact search
+    asked = world.ingestion.search.search(ranked(snapshot, "요약 추진 배경", representation_kinds=[
+        "section_summary", "document_overview"]))
+    assert asked.hits.items and all(hit.generated for hit in asked.hits.items)
+    assert {hit.representation_kind for hit in asked.hits.items} <= GENERATED_KINDS
+
+
+def test_the_same_input_is_not_sent_to_the_model_again(world):
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    first = _generated(world, document_id)
+    calls = len(world.summarizer.inputs)
+    assert calls == len(first)
+    record = world.stores.documents.get_document(document_id).document
+    elements = world.stores.models.list_elements(document_id, 1, limit=500).items
+    title = world.stores.models.get_overview(document_id, 1).title  # as the index writer gives it
+    again = OverviewWriter(world.ingestion.runtime.gateway, lambda: first).write(record, elements, title)
+    assert len(world.summarizer.inputs) == calls  # every input already summarized: reused, no call
+    assert {item.representation_id for item in again} == {item.representation_id for item in first}
+
+
+def test_a_section_small_enough_is_summarized_whole(world):
+    document_id = _publish(world, _docx([("추진 배경", LONG[:600]), ("세부 과제", LONG[:600])]))
+    sections = [item for item in _generated(world, document_id) if item.kind == RepresentationKind.SECTION_SUMMARY]
+    assert [item.text.splitlines()[0] for item in sections] == ["교육혁신 계획"]
+
+
+def test_without_a_summarization_model_nothing_is_generated(plain):
+    document_id = _publish(plain, _docx([("추진 배경", LONG)]))
+    assert _generated(plain, document_id) == []
+
+
+def test_a_failing_call_skips_only_that_summary(world):
+    world.models.http.handlers["/chat/completions"] = lambda request: (400, {"error": {"message": "bad request"}})
+    document_id = _publish(world, _docx([("추진 배경", LONG)]))
+    assert _generated(world, document_id) == []
+    assert world.stores.documents.get_processing_state(document_id).phase.value == "basic_published"
+
+
+def test_generated_kinds_are_the_contract_kinds():
+    assert GENERATED_KINDS == {RepresentationKind.SECTION_SUMMARY, RepresentationKind.DOCUMENT_OVERVIEW}
+    with pytest.raises(ValueError):
+        RepresentationKind("summary")
+
+
+def test_a_title_with_line_breaks_is_one_heading_line_and_reuse_keeps_the_summary_as_it_was(world):
+    from indexer.search.overview import heading_of
+
+    assert heading_of(["Part one\ncontinued title", " 세부\t과제 "]) == "Part one continued title > 세부 과제"
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    first = _generated(world, document_id)
+    record = world.stores.documents.get_document(document_id).document
+    elements = world.stores.models.list_elements(document_id, 1, limit=500).items
+    title = world.stores.models.get_overview(document_id, 1).title
+    previous = first
+    for _ in range(3):  # each round reuses the one before: the texts never grow
+        previous = OverviewWriter(world.ingestion.runtime.gateway, lambda items=previous: items).write(
+            record, elements, title)
+    assert sorted(item.text for item in previous) == sorted(item.text for item in first)
+
+
+def test_what_was_made_before_a_stop_is_kept_and_reused(world):
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    record = world.stores.documents.get_document(document_id).document
+    elements = world.stores.models.list_elements(document_id, 1, limit=500).items
+    kept, calls = [], []
+
+    def checkpoint():  # the job stops before its second call (a pause, a lost lease)
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("stopped")
+
+    writer = OverviewWriter(world.ingestion.runtime.gateway, list, checkpoint, kept.append)
+    with pytest.raises(RuntimeError):
+        writer.write(record, elements)
+    assert len(kept) == 1  # recorded as soon as it was made
+    before = len(world.summarizer.inputs)
+    OverviewWriter(world.ingestion.runtime.gateway, lambda: kept).write(record, elements)
+    assert len(world.summarizer.inputs) == before + 2  # the kept summary is reused: one section and the overview
+
+
+def test_after_three_failed_calls_in_a_row_the_rest_is_not_attempted(world):
+    failed = []
+
+    def down(request):
+        failed.append(1)
+        return 400, {"error": {"message": "bad request"}}
+
+    world.models.http.handlers["/chat/completions"] = down
+    document_id = _publish(world, _docx([(f"구역 {index}", LONG) for index in range(5)]))
+    assert _generated(world, document_id) == []
+    assert len(failed) == 3  # five sections and an overview to make: three calls, then no more
+
+
+def _plain_docx(paragraphs: list[str]) -> bytes:
+    document = DocxDocument()
+    for text in paragraphs:
+        document.add_paragraph(text)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def test_a_document_without_sections_is_summarized_by_parts_and_none_of_its_text_is_left_out(world):
+    paragraphs = [f"{index}번째 문단은 교육과정의 {index}번 주제를 설명한다. " * 30 for index in range(12)]
+    document_id = _publish(world, _plain_docx(paragraphs))  # about 12 × 900 characters, no headings
+    generated = _generated(world, document_id)
+    parts = [item for item in generated if item.kind == RepresentationKind.SECTION_SUMMARY]
+    assert len(parts) >= 2  # split to fit the model input, never cut
+    covered = {element_id for item in parts for element_id in item.element_ids}
+    elements = world.stores.models.list_elements(document_id, 1, limit=500).items
+    assert {item.element_id for item in elements if item.text.strip()} <= covered  # every paragraph is in a part
+    overview_input = next(text for text in world.summarizer.inputs if "각 부분:" in text)
+    assert overview_input.count("section 요약") == len(parts)  # every part summary reached the overview
+
+
+def test_a_section_larger_than_one_call_is_summarized_by_chunks_then_combined(world):
+    document = DocxDocument()
+    document.add_heading("교육혁신 계획", level=1)
+    document.add_heading("추진 배경", level=2)
+    for index in range(40):  # ≈ 16,000 characters in 40 paragraphs
+        document.add_paragraph(f"{index}번: 교육과정 개편의 목표와 운영 방식을 설명한다. 실습 비중을 높인다. " * 10)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    document_id = _publish(world, buffer.getvalue())
+    sections = [item for item in _generated(world, document_id) if item.kind == RepresentationKind.SECTION_SUMMARY]
+    chunks = [item for item in sections if "(1/" in item.text or "(2/" in item.text]
+    assert len(chunks) >= 2 and all(len(item.element_ids) >= 1 for item in chunks)
+    assert any(text.startswith("교육혁신 계획 > 추진 배경\nsection 요약") for text in world.summarizer.inputs)  # combine
+    assert all(len(text) <= 8100 for text in world.summarizer.inputs)  # no call above the input size
+
+
+def test_a_summary_recorded_before_a_stop_stays_indexed_after_a_retry_that_makes_none(world):
+    from indexer.contract.capabilities import SearchChannel
+
+    gateway = world.ingestion.runtime.gateway
+    holder: list[str] = []
+
+    def first_then_pause(request):  # the first summary is made, then the document is paused mid-publication
+        reply = world.summarizer(request)
+        world.ingestion.control.pause(context(USER), holder[0])
+        return reply
+
+    world.models.http.handlers["/chat/completions"] = first_then_pause
+    holder.append(world.upload(_docx([("추진 배경", LONG), ("세부 과제", LONG)]), name="plan.docx",
+                               actor=USER).document_id)
+    world.run()
+    document_id = holder[0]
+    assert world.stores.documents.get_processing_state(document_id).pause is not None
+    # The summarization model is gone when the job resumes: the retry makes no summary at all.
+    decide = gateway.decide
+    gateway.decide = lambda call: (_ for _ in ()).throw(LookupError("unset")) \
+        if call.task_type == TaskType.DOCUMENT_SUMMARIZATION else decide(call)
+    world.ingestion.control.resume(context(USER), document_id)
+    world.run()
+    assert world.stores.documents.get_processing_state(document_id).phase.value == "basic_published"
+    manifest = next(item for item in world.stores.publication.list_for_document(document_id)
+                    if item.status == PublicationStatus.ACTIVE)
+    members = world.stores.publication.list_memberships(manifest.publication_id)
+    kinds = {item.kind for item in world.stores.publication.get_representations(
+        [member.representation_id for member in members]).values()}
+    assert RepresentationKind.SECTION_SUMMARY in kinds  # recorded before the stop, still a member
+    channel = next(item for item in manifest.channels if item.channel == SearchChannel.LEXICAL)
+    assert channel.state == "ready" and channel.item_count == len(members)  # every member is indexed

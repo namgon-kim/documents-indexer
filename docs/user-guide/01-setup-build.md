@@ -180,6 +180,7 @@ LLM의 `reasoning_effort`와 `temperature`는 값을 넣은 경우에만 요청�
 | `reranking` | `reranker` | 재순위를 생략한다. |
 | `agent_reasoning` | `llm` | 질문 실행이 실패한다. |
 | `answer_generation` | `llm` | 답변을 만들지 못한다. |
+| `document_summarization` | `llm` | 문서 개요·구역 요약을 만들지 않는다. 요약·비교 질문은 문서의 최상위 목차를 진입점으로 쓴다. 설정 화면의 **임베딩 및 색인**에 있다. |
 
 다른 작업 유형(`query_rewrite`, `ocr`, `table_recognition` 등)은 계약에 남아 있지만 현재 처리 경로에서 독립 호출하지 않으므로 Web 설정 및 사용자 모델 선택에 표시하지 않는다. 기존에 저장한 설정값은 자동 삭제하지 않는다. `external_transfer: denied`인 문서나 요청에는 데이터 위치가 `local`인 모델만 사용된다.
 

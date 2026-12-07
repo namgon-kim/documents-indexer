@@ -34,7 +34,7 @@ def run(ctx: JobContext) -> None:
     manifest = stores.publication.prepare(ctx.document_id, generation, components, ctx.fence)
     if manifest.status == PublicationStatus.PREPARING and stores.indexes is not None:
         writer = IndexWriter(stores.publication, stores.models, stores.indexes, ctx.runtime.gateway,
-                             ctx.runtime.clock)
+                             ctx.runtime.clock, checkpoint=ctx.checkpoint)
         manifest = writer.index(manifest, ctx.processing_document(ctx.document()), ctx.fence)
         ctx.checkpoint()
     if manifest.status != PublicationStatus.ACTIVE:

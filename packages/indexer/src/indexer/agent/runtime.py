@@ -64,13 +64,17 @@ from indexer.agent.llm import AgentModelError, ModelCaller
 from indexer.agent.redaction import redact
 from indexer.agent.result_view import full_content
 from indexer.agent.selector import (
+    DISCOVERY,
     MODEL_RESOLVED,
     Selected,
+    discovery,
     match_conditions,
+    overview_targets,
     page_range_of,
     prerequisite_values,
     rule_input,
     select,
+    source_read,
     substitute_scope,
 )
 from indexer.agent.settings import AgentSettings
@@ -94,8 +98,8 @@ from indexer.contract.common import CheckId, DocumentId, EvidenceId, GoalId, Too
 from indexer.contract.enums import EXHAUSTIVE_CHECK_TYPES, CheckType
 from indexer.contract.model_refs import TaskType
 from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopReason
-from indexer.contract.tools import ToolCall, ToolName, ToolOutcome
-from indexer.contract.values import Provenance, SourceRange
+from indexer.contract.tools import ELEMENT_READ_MAX, OVERVIEW_DOCUMENTS, ToolCall, ToolName, ToolOutcome
+from indexer.contract.values import CharSpan, ElementRange, ElementRef, Provenance, SourceRange
 from indexer.store.errors import StoreError
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools.common import Facts, accessible, make_evidence
@@ -148,6 +152,7 @@ class Pending:
     assist_candidates: dict = field(default_factory=dict)
 
 
+SETTLED_SEARCH = frozenset({CheckState.COMPLETED, CheckState.EXHAUSTED, CheckState.FAILED, CheckState.UNSUPPORTED})
 MAX_INPUT_CORRECTIONS = 2  # assist rounds that may correct refused proposals (`_assist_need`)
 _CORRECTABLE_QUERY_ERRORS = frozenset({"TOOL_INPUT_INVALID", "SQL_INVALID", "SQL_NOT_ALLOWED", "QUERY_LIMIT",
                                        "QUERY_TIMEOUT"})
@@ -647,8 +652,8 @@ class RunExecution:
         did not confirm (those wait for the model's judgment like candidates, 8.4)."""
         found: list[EvidenceId] = []
         for check in self.ledger.checks_of(requirement_id):
-            if check.check_type not in SEARCHING and (check.check_type not in STRUCTURED
-                                                       or check.state in UNSETTLED_CHECK):
+            if check.check_type not in SEARCHING and not source_read(check) and (
+                    check.check_type not in STRUCTURED or check.state in UNSETTLED_CHECK):
                 continue
             for call_id in check.tool_call_ids:
                 found += [item for item in self._evidence_of_call(call_id) if item not in found]
@@ -713,6 +718,125 @@ class RunExecution:
                                                   terms=check.parameters.terms, scope=scope),
                                   substitutes=check.check_id)
 
+    def _register_source_reads(self) -> None:
+        """After an overview read: read directly, as evidence, the source elements each listed entry points at
+        (the content of its summary's section, part or chunk that shares the most with the summary; the leading
+        content of an outline section), every entry of every document, in reads of at most `ELEMENT_READ_MAX`
+        elements. The overview guides what is read; the elements read are what the model judges. They run within
+        the run's execution limits; a read the limits leave undone stays open and marks the execution partial.
+        Registered once per overview read."""
+        for check in list(self.ledger.checks.values()):
+            if check.check_type != CheckType.OVERVIEW_READ or check.state != CheckState.COMPLETED:
+                continue
+            mark = f"sources_of={check.check_id}"
+            if any(mark in (item.parameters.conditions or ())
+                   for item in self.ledger.checks_of(check.requirement_id, CheckType.CONTENT_READ)):
+                continue
+            by_document: list[list[ElementRef]] = []
+            for call_id in check.tool_call_ids:
+                stored = self.deps.runs.get_tool_result(self.run.run_id, call_id) or {}
+                for document in (stored.get("output") or {}).get("documents", []):
+                    if document["document_id"] in self.excluded:
+                        continue
+                    refs = [self._source_ref(document, source) for entry in document.get("entries", [])
+                            for source in entry.get("sources", [])]
+                    by_document.append([ref for ref in refs if ref is not None])
+            ordered: list[ElementRef] = []
+            while any(by_document):  # the documents in turn, so every document's parts come early
+                for refs in by_document:
+                    if refs:
+                        ordered.append(refs.pop(0))
+            for start in range(0, len(ordered), ELEMENT_READ_MAX):
+                batch = ordered[start:start + ELEMENT_READ_MAX]
+                self.ledger.add_check(check.requirement_id, CheckType.CONTENT_READ, CheckParameters(
+                    terms=check.parameters.terms, conditions=[mark], tool_input={
+                        "mode": "elements", "element_refs": [ref.to_contract() for ref in batch]}))
+
+    def _source_ref(self, document: dict, source: dict) -> ElementRef | None:
+        """The reference of one source range an overview entry points at: an element, or a character span of it."""
+        element = self.deps.executor.models.get_element(document["document_id"], document["generation"],
+                                                         source["element_id"])
+        if element is None:
+            return None
+        span = source.get("char_span")
+        return ElementRef(document_id=element.document_id, generation=element.generation, element_id=element.element_id,
+                          element_type=element.element_type, range=ElementRange(
+                              kind="char_span", char_span=CharSpan(start=span[0], end=span[1])) if span else None)
+
+    def _discover_documents(self) -> None:
+        """A goal about whole documents over a large scope finds its documents through their overviews first: a
+        search of the `document_overview` representations (the document discovery path, apart from fact search)
+        whose results only choose the documents to read; they are context, never evidence. Once it settled, the
+        overview read gets its documents in rank order (those the plan's own search ranked when the overviews found
+        none); with none at all it is set aside."""
+        for check in list(self.ledger.checks.values()):
+            if check.check_type != CheckType.OVERVIEW_READ or check.necessity != "required" \
+                    or check.state != CheckState.PENDING or check.parameters.tool_input is not None:
+                continue
+            source = self.ledger.requirements[check.requirement_id].relevant_source
+            targets = sorted({item.document_id for item in source.ranges} - self.excluded) if source else []
+            if len(targets) <= OVERVIEW_DOCUMENTS:
+                continue
+            named = self.request.requested_scope.document_ids
+            if named is not None:
+                # Documents the user named are all read, in their order, `OVERVIEW_DOCUMENTS` per read (a limit of one
+                # tool call, not of the question); reads the run's limits leave undone stay open in the coverage.
+                ordered = [document_id for document_id in dict.fromkeys(named) if document_id in targets]
+                batches = [ordered[start:start + OVERVIEW_DOCUMENTS]
+                           for start in range(0, len(ordered), OVERVIEW_DOCUMENTS)]
+                self.ledger.checks[check.check_id] = check.model_copy(update={"parameters": check.parameters.model_copy(
+                    update={"tool_input": {"mode": "overview", "document_ids": batches[0]}})})
+                for batch in batches[1:]:
+                    self.ledger.add_check(check.requirement_id, CheckType.OVERVIEW_READ, CheckParameters(
+                        terms=check.parameters.terms, tool_input={"mode": "overview", "document_ids": batch}))
+                continue
+            searches = self.ledger.checks_of(check.requirement_id, CheckType.RANKED_SEARCH)
+            found = next((item for item in searches if discovery(item)), None)
+            planned = min((item for item in searches if not discovery(item)), key=lambda item: item.sequence,
+                          default=None)
+            if found is None:
+                terms = planned.parameters.terms if planned is not None else check.parameters.terms
+                self.ledger.add_check(check.requirement_id, CheckType.RANKED_SEARCH,
+                                      CheckParameters(terms=terms, conditions=[DISCOVERY]))
+                continue
+            if found.state not in SETTLED_SEARCH:
+                continue
+            documents = self._searched_documents(found, targets)
+            if not documents and planned is not None:
+                if planned.state not in SETTLED_SEARCH:
+                    continue
+                documents = self._searched_documents(planned, targets)
+            if documents:
+                self.ledger.checks[check.check_id] = check.model_copy(update={"parameters": check.parameters.model_copy(
+                    update={"tool_input": {"mode": "overview", "document_ids": documents[:OVERVIEW_DOCUMENTS]}})})
+            else:
+                self.ledger.checks[check.check_id] = check.model_copy(update={
+                    "necessity": "not_applicable", "not_applicable_reason": "no document found to read the overview of"})
+
+    def _searched_documents(self, check: Check, targets: list[str]) -> list[str]:
+        """The documents a search returned, in rank order, read from its saved results (the ledger keeps an element
+        under the call that brought it first, so it cannot tell the order of a later search)."""
+        documents: list[str] = []
+        for call_id in check.tool_call_ids:
+            stored = self.deps.runs.get_tool_result(self.run.run_id, call_id) or {}
+            for hit in ((stored.get("output") or {}).get("hits") or {}).get("items", []):
+                document_id = hit["element_ref"]["document_id"]
+                if document_id in targets and document_id not in documents:
+                    documents.append(document_id)
+        return documents
+
+    def _settle_overview_checks(self) -> None:
+        """An overview read with nothing to read (every target excluded) is set aside (`not_applicable`: there is
+        nothing to check). One that failed stays failed: what it was to open is not checked, and the execution
+        coverage says so."""
+        for check in list(self.ledger.checks.values()):
+            if check.check_type != CheckType.OVERVIEW_READ or check.necessity != "required":
+                continue
+            if check.state == CheckState.PENDING and check.parameters.tool_input is None \
+                    and overview_targets(self.ledger, check, self.excluded) == []:
+                self.ledger.checks[check.check_id] = check.model_copy(update={
+                    "necessity": "not_applicable", "not_applicable_reason": "no document to read the overview of"})
+
     def _covers(self, check: Check, performed) -> bool:
         """The substitute scan checked the replaced check's conditions over its whole range."""
         expected = sorted(json.dumps(json.loads(text), sort_keys=True) for text in match_conditions(check))
@@ -742,6 +866,9 @@ class RunExecution:
         for _ in range(len(self.ledger.actions) + 1):
             self._invalidate()
             self._register_substitutes()
+            self._discover_documents()
+            self._register_source_reads()
+            self._settle_overview_checks()
             self._maintain_judgment_checks(self._candidates())
             changed |= self._rejudge()
             if not self._drop_stale():
@@ -806,6 +933,13 @@ class RunExecution:
 
     def _select(self) -> str:
         selection = select(self.ledger, self.request, self.deps.settings, self.excluded)
+        for check_id in selection.exhausted_checks:
+            # A source read whose identical action already failed for good can never run: it is failed, so it does
+            # not keep its goal open (`judgment.exploring_document`) and still shows as unchecked in the coverage.
+            check = self.ledger.checks[check_id]
+            if source_read(check) and check.state == CheckState.PENDING:
+                # never run again, never set aside: it stays a failed check of the requirement (unchecked range)
+                self.ledger.checks[check_id] = check.model_copy(update={"state": CheckState.FAILED})
         reopened, self.reopened = set(self.reopened), set()
         if selection.shared:
             for action_id, check_id in selection.shared:
@@ -955,7 +1089,9 @@ class RunExecution:
             requirement = self.ledger.requirements[requirement_id]
             if not response.proposed_terms or requirement.status == RequirementStatus.SATISFIED:
                 continue
-            if len(self.ledger.checks_of(requirement_id, CheckType.RANKED_SEARCH)) >= 3:
+            # The document discovery search does not count: the model can still search with new terms.
+            if len([item for item in self.ledger.checks_of(requirement_id, CheckType.RANKED_SEARCH)
+                    if not discovery(item)]) >= 3:
                 continue
             self.ledger.add_check(requirement_id, CheckType.RANKED_SEARCH,
                                   CheckParameters(terms=[" ".join(response.proposed_terms)]))
@@ -1104,13 +1240,31 @@ class RunExecution:
         if self.no_progress >= self.deps.settings.no_progress_batches:
             self.stop_reason = StopReason.NO_PROGRESS
 
+    def _question_terms(self, requirement_id) -> set[str]:
+        """Terms the goal analysis wrote from the question: those of the requirement's first check of each
+        searching method. Terms the model proposed after reading evidence (assist) are left out."""
+        first: dict = {}
+        for check in self.ledger.checks_of(requirement_id):
+            if check.check_type in SEARCHING and check.check_type not in first:
+                first[check.check_type] = check
+        return {term for check in first.values() for term in (check.parameters.terms or [])}
+
     def _action_event(self, action_id: str) -> None:
         action = self.ledger.actions[action_id]
         summary = f"{action.tool if action.tool == 'internal' else action.tool.value} {action.status}"
         if action.internal_kind:
             summary += f" ({action.internal_kind})"
+        # What the action checks, so a screen can say it in the user's words: the check types and the search terms
+        # the goal analysis wrote from the question (`_question_terms`; never terms read from evidence), at most three.
+        checks = [self.ledger.checks[check_id] for check_id in action.check_ids if check_id in self.ledger.checks]
+        asked = {term for check in checks for term in self._question_terms(check.requirement_id)}
+        terms = list(dict.fromkeys(term for check in checks for term in (check.parameters.terms or [])
+                                   if term in asked))[:3]
         data = {"action_id": action_id, "tool": action.tool if action.tool == "internal" else action.tool.value,
                 "status": action.status, "summary": summary,
+                "check_types": sorted({check.check_type.value for check in checks}),
+                **({"internal_kind": action.internal_kind} if action.internal_kind else {}),
+                **({"terms": terms} if terms else {}),
                 **({"rule_id": action.rule_id} if action.rule_id else {})}
         self._event("run.action", data, f"action:{action_id}:{action.attempt_count}:{action.status}")
 
@@ -1217,6 +1371,11 @@ class RunExecution:
             performed = performed.model_copy(update={"exhaustive": False})
         outcome = result.outcome
         tool_input = dict(data)
+        if check.check_type == CheckType.OVERVIEW_READ and outcome == ToolOutcome.PARTIAL \
+                and not performed.unprocessed_ranges:
+            # Entries withheld at provision (rightly not provided) are just not shown: the read itself is done. An
+            # entry whose provision could not be decided leaves an unprocessed range: the read is not done.
+            outcome = ToolOutcome.OK
         if outcome == ToolOutcome.UNSUPPORTED:
             state = CheckState.UNSUPPORTED
         elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):
@@ -1247,6 +1406,13 @@ class RunExecution:
             evidence, _ = self.ledger.add_evidence(item.evidence, result.tool_call_id)
             if evidence.evidence_id not in produced:
                 produced.append(evidence.evidence_id)
+            if not item.context_only:
+                # The same content found before only as context (a lead: an overview hit, a view's neighbour) is now
+                # read for itself: the code's context judgment gives way, so the model judges it as a candidate.
+                current = [entry for entry in self.ledger.evidence[evidence.evidence_id].assessments
+                           if entry.requirement_id == requirement.requirement_id and entry.superseded_by is None]
+                if current and all(entry.judged_by == "code" and entry.stance == Stance.CONTEXT for entry in current):
+                    self.ledger.withdraw(evidence.evidence_id, requirement.requirement_id)
             if item.context_only:
                 self.ledger.assess(evidence.evidence_id, requirement.requirement_id, Stance.CONTEXT, "code",
                                    "surrounding context")

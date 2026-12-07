@@ -278,6 +278,15 @@ class PostgresPublicationStore:
         members = [RepresentationMembership.model_validate(row["record"]) for row in rows]
         return {(member.publication_id, member.representation_id): member for member in members}
 
+    def representations_of_kinds(self, publication_id: PublicationId, kinds: Collection[str]
+                                 ) -> list[Representation]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT r.record FROM {publication}.memberships m
+                JOIN {model}.representations r ON r.representation_id = m.representation_id
+                WHERE m.publication_id = %s AND r.kind = ANY(%s) ORDER BY r.representation_id""",
+                                (publication_id, [str(kind) for kind in kinds]))
+        return [Representation.model_validate(row["record"]) for row in rows]
+
     def get_representations(self, representation_ids: Collection[RepresentationId]
                             ) -> dict[RepresentationId, Representation]:
         with self._db.transaction() as conn:

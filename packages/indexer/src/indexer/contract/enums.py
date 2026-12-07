@@ -207,6 +207,9 @@ class CheckType(StrEnum):
     CALCULATION = "calculation"
     CANDIDATE_JUDGMENT = "candidate_judgment"
     REVISION_LINEAGE = "revision_lineage"
+    # Beyond the 7.4 list: reading the generated overview and section summaries of the target documents (the read
+    # tool's `overview` mode) — an entry point for goals about whole documents, never evidence of its own.
+    OVERVIEW_READ = "overview_read"
 
 
 # 7.4: methods whose completion needs the whole target set checked (exhaustive, nothing unprocessed).

@@ -1,16 +1,17 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
-  ANSWER_STATUS_LABELS, ApiError, CHECK_TYPE_LABELS, COMPLETENESS_LABELS, COVERAGE_GAP_LABELS, QUESTION_TASKS, RUN_STATUS_LABELS,
-  STOP_REASON_LABELS, TASK_LABELS, allPages, backoff, get, locationLabel, post, streamEvents,
+  ANSWER_STATUS_LABELS, ApiError, QUESTION_TASKS, RUN_STATUS_LABELS, TASK_LABELS, allPages, backoff, get, locationLabel, post, streamEvents,
 } from "./api";
 import type {
-  Answer, CheckedRange, Citation, Completeness, CoverageReport, DocumentListItem, ModelOptions, RequirementCoverage, RunResult,
+  Answer, Citation, DocumentListItem, ModelOptions, RequirementCoverage, RunResult,
   RunStatus, RunView, Session, StreamCursor,
 } from "./api";
 import { ElementView, ModelChoice, selectedModels } from "./Documents";
 import { createGeneration, createTargetOrder } from "./ordering";
 import { Pending } from "./Pending";
+import { actionLine, answerBasis, coverageGaps, stopNote } from "./answerBasis";
+import type { ActionEvent } from "./answerBasis";
 
 interface Turn {
   question: string; runId?: string; status?: RunStatus; actions: string[]; answer?: Answer | null; error?: string;
@@ -63,49 +64,30 @@ function forgetPending(conversation: string, runId: string) {
   try { if (loadPending(conversation)?.runId === runId) localStorage.removeItem(PENDING_KEY + conversation); } catch { /* storage may be unavailable */ }
 }
 
-function gaps(value: Completeness) {
-  return value.reasons.map(reason => COVERAGE_GAP_LABELS[reason] ?? reason).join(", ");
-}
-
-function completeness(name: string, value: Completeness) {
-  return `${name} ${COMPLETENESS_LABELS[value.state]}${value.reasons.length ? `(${gaps(value)})` : ""}`;
-}
-
-function coverageLine(coverage: RequirementCoverage) {
-  return [completeness("범위", coverage.scope), completeness("원본 처리", coverage.source_processing), completeness("실행", coverage.execution)].join(" · ");
-}
-
-function Coverage({ reports, names }: { reports: CoverageReport[]; names: Map<string, string> }) {
-  if (!reports.length) return <p className="hint">확인 범위 정보가 없습니다. 답변이 모든 범위를 확인했는지 알 수 없습니다.</p>;
-  const range = (value: CheckedRange) => {
-    const name = names.get(value.document_id) ?? "문서";
-    if ("element_id" in value) return `${name} · 요소 ${value.element_type}`;
-    const locations = value.source_locations?.map(locationLabel) ?? [];
-    return `${name}${locations.length ? ` · ${locations.join(", ")}` : value.source_unit_ids?.length ? ` · 원본 단위 ${value.source_unit_ids.length}개` : ""}`;
-  };
-  const incomplete = reports.some(report => report.unconfirmed.length || Object.values(report.coverage).some(item => item.state !== "complete"));
-  const checkedDocuments = new Set(reports.flatMap(report => report.checked_ranges.map(item => item.document_id)));
-  const unconfirmed = reports.reduce((sum, report) => sum + report.unconfirmed.length, 0);
-  return <details className="chat-coverage" open={incomplete}>
-    <summary>확인 범위 · 문서 {checkedDocuments.size}개 확인{unconfirmed ? ` · 확인하지 못한 곳 ${unconfirmed}곳` : ""}{incomplete ? " · 일부만 확인됨" : ""}</summary>
-    {reports.map(report => <div key={report.requirement_id} className="evidence">
-      <p className="hint">{coverageLine(report.coverage)}</p>
-      {report.checks.length > 0 && <p className="hint">확인 방법: {report.checks.map(check =>
-        `${CHECK_TYPE_LABELS[check.check_type] ?? check.check_type}${check.terms.length ? `(${check.terms.join(", ")})` : ""}`).join(" · ")}</p>}
-      {report.checked_ranges.length > 0 && <p className="hint">확인한 범위: {report.checked_ranges.map(range).join(" / ")}</p>}
-      {report.unconfirmed.map((item, index) => <p key={index} className="hint">확인하지 못함: {range(item.range)} — {COVERAGE_GAP_LABELS[item.reason] ?? item.reason}</p>)}
-      {(["scope", "source_processing", "execution"] as const).flatMap(name => report.coverage[name].unconfirmed_ranges ?? []).map((item, index) =>
-        <p key={`r${index}`} className="hint">확인하지 못함: {range(item)}</p>)}
-      {report.not_found_in_checked_range && <p className="hint">확인한 범위 안에서는 찾지 못했습니다.</p>}
-    </div>)}
+// The basis of an answer as one card: a headline, the steps taken in words, the documents read and what was left out.
+function AnswerBasisCard({ answer, names }: { answer: Answer; names: Map<string, string> }) {
+  const basis = answerBasis(answer, id => names.get(id) ?? "문서");
+  return <details className={"answer-basis is-" + basis.tone} open={basis.tone === "partial" || basis.tone === "unknown"}>
+    <summary>
+      <span className="answer-basis-icon" aria-hidden="true"><svg viewBox="0 0 20 20"><path d="M10 2.5l6 2.3v4.6c0 4-2.6 6.7-6 8.1-3.4-1.4-6-4.1-6-8.1V4.8z"/>
+        <path d="M7.2 10l2 2 3.8-4.2"/></svg></span>
+      <span className="answer-basis-head"><strong>{basis.headline}</strong><small>{basis.badge}</small></span>
+    </summary>
+    <div className="answer-basis-body">
+      {basis.steps.length > 0 && <ol className="answer-steps" aria-label="확인한 과정">{basis.steps.map(step => <li key={step}>{step}</li>)}</ol>}
+      {basis.documents.length > 0 && <div className="answer-docs"><span>읽은 문서</span>
+        {basis.documents.map((name, index) => <span key={index} className="answer-doc">{name}</span>)}</div>}
+      {basis.notes.map(note => <p key={note} className="answer-note">{note}</p>)}
+    </div>
   </details>;
 }
 
 function Steps({ answer }: { answer: Answer }) {
-  if (!answer.steps?.length) return null;
+  // Worth showing only when the answer was built from several goals or from calculated values.
+  if (!answer.steps?.length || (answer.steps.length < 2 && !answer.claims.some(claim => claim.derived_from))) return null;
   const goals = new Map(answer.goals.map(goal => [goal.goal_id, goal]));
   const claims = new Map(answer.claims.map(claim => [claim.claim_id, claim]));
-  return <details className="chat-coverage"><summary>계산·판단 단계 {answer.steps.length}개</summary>
+  return <details className="chat-coverage"><summary>판단 과정 · {answer.steps.length}단계</summary>
     <ol className="chat-steps">{answer.steps.map(step => <li key={step.goal_id}>
       <strong>{goals.get(step.goal_id)?.statement ?? step.goal_id}</strong>
       {step.claim_ids.map(id => claims.get(id)).filter(Boolean).map(claim => <p key={claim!.claim_id} className="hint">
@@ -299,7 +281,7 @@ export function Chat({ session, documents, collections, onError }: {
           const data = event.data as Record<string, unknown>;
           if (event.event === "run.status" && !FINISHED.has(data.status as RunStatus))
             update(both(alive, ticket(runId)), runId, turn => ({ ...turn, status: data.status as RunStatus, reconnecting: false }));
-          if (event.event === "run.action") update(alive, runId, turn => ({ ...turn, actions: [...turn.actions, String(data.summary ?? data.tool)].slice(-4) }));
+          if (event.event === "run.action") update(alive, runId, turn => ({ ...turn, actions: [...turn.actions, actionLine(data as ActionEvent)].slice(-4) }));
           if (event.event === "run.coverage") update(alive, runId, turn => ({ ...turn,
             coverage: { ...turn.coverage, [String(data.requirement_id)]: data.coverage as RequirementCoverage } }));
           // `answer.completed` only says the answer is ready: its body was made with the access of that moment and
@@ -459,26 +441,25 @@ export function Chat({ session, documents, collections, onError }: {
         <div className="chat-row assistant"><div className="chat-stack">
           {turn.error && <div className="chat-bubble">{turn.error}</div>}
           {turn.status && !FINISHED.has(turn.status) && <div className="chat-typing"><span className="chat-dots"><i/><i/><i/></span>
-            <span className="chat-typing-text">{turn.reconnecting ? "연결이 끊겨 다시 연결하는 중" : RUN_STATUS_LABELS[turn.status]}
-              {turn.actions.length ? ` · ${turn.actions[turn.actions.length - 1]}` : ""}</span>
+            <span className="chat-typing-text">{turn.reconnecting ? "연결이 끊겨 다시 연결하는 중"
+              : turn.actions.length ? turn.actions[turn.actions.length - 1] : RUN_STATUS_LABELS[turn.status]}</span>
             {turn.runId && <button className="link-button" onClick={() => void cancel(turn.runId!)}>검색 중단</button>}</div>}
           {turn.status === "queued" && !turn.reconnecting && <QueuedTooLong key={turn.runId} />}
           {turn.status && !FINISHED.has(turn.status) && Object.keys(turn.coverage).length > 0 &&
-            Object.entries(turn.coverage).map(([id, coverage]) => <p key={id} className="hint">확인 중인 범위: {coverageLine(coverage)}</p>)}
+            [...new Set(Object.values(turn.coverage).flatMap(coverageGaps))].map(line => <p key={line} className="hint">{line}</p>)}
           {turn.answer && answersConfirmed && <>
             <span className="pill">{ANSWER_STATUS_LABELS[turn.answer.answer_status]}</span>
             <div className="chat-bubble">{turn.answer.body || "표시할 답변이 없습니다."}</div>
             {turn.answer.clarifications.map(item => <p key={item.goal_id} className="hint">확인 필요: {item.question} {item.candidates.map(candidate => candidate.label).join(" · ")}</p>)}
             {turn.answer.goals.filter(goal => goal.missing.length).map(goal => <p key={goal.goal_id} className="hint">확인하지 못한 내용: {goal.missing.join(", ")}</p>)}
-            <Coverage reports={turn.answer.coverage ?? []} names={names}/>
+            <AnswerBasisCard answer={turn.answer} names={names}/>
             <Steps answer={turn.answer}/>
-            <p className="hint">멈춘 이유: {STOP_REASON_LABELS[turn.answer.stop_reason] ?? turn.answer.stop_reason}</p>
             <Sources turn={turn} session={session} begin={begin} onError={onError}
               onAnswer={answer => update(() => true, turn.runId!, current => ({ ...current, answer }))}/>
           </>}
           {turn.status && FINISHED.has(turn.status) && !turn.answer && !turn.error && <>
             <div className="chat-bubble">{turn.status === "cancelled" ? "검색을 중단했습니다. 확인된 답변이 없습니다." : turn.status === "failed" ? "답변을 만들지 못했습니다." : "표시할 수 있는 답변이 없습니다."}</div>
-            {turn.stopReason && <p className="hint">멈춘 이유: {STOP_REASON_LABELS[turn.stopReason] ?? turn.stopReason}</p>}
+            {stopNote(turn.stopReason) && <p className="hint">{stopNote(turn.stopReason)}</p>}
           </>}
         </div></div>
       </div>)}

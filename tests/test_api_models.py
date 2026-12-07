@@ -131,6 +131,7 @@ def test_configuration_catalog_matches_adapters_and_wired_tasks(api):
     tasks = {item["task_type"]: item for item in config["tasks"]}
     assert {key for key, item in tasks.items() if item["active"]} == {
         "layout_analysis", "embedding", "reranking", "agent_reasoning", "answer_generation", "security_assessment",
+        "document_summarization",
     }
     assert not tasks["embedding"]["fallback_supported"]
     assert not tasks["query_rewrite"]["active"]

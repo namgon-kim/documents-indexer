@@ -38,6 +38,7 @@ export const GROUPS: { label: string; pages: { page: Page; label: string }[] }[]
 export const TASKS: Record<string, { page: Page; label: string; description: string }> = {
   layout_analysis: { page: "ingestion", label: "문서 분석 모델", description: "페이지 레이아웃 분석 및 텍스트 추출에 사용합니다. 독립 OCR 모델은 현재 호출하지 않습니다." },
   embedding: { page: "embedding", label: "기본 임베딩 모델", description: "신규 문서의 색인에 사용하는 기본 모델입니다. 기존 색인의 검색은 해당 공간과 호환되는 질의 인코더를 사용합니다." },
+  document_summarization: { page: "embedding", label: "문서 개요 생성 모델", description: "색인할 때 문서 개요와 구역 요약을 만들어 넓은 질문의 탐색 진입점으로 씁니다. 답변의 근거로는 쓰지 않고 원문을 다시 확인합니다. 지정하지 않으면 만들지 않습니다." },
   reranking: { page: "search", label: "재순위 모델", description: "검색 후보의 관련도를 다시 평가합니다. 사용할 수 없는 경우 기존 검색 순위를 유지할 수 있습니다." },
   agent_reasoning: { page: "agent", label: "Agent 추론 모델", description: "목표 분석, 검색어 생성, 근거 판단 및 도구 선택에 사용합니다." },
   answer_generation: { page: "agent", label: "답변 생성 모델", description: "확보한 근거를 바탕으로 최종 답변을 작성합니다." },

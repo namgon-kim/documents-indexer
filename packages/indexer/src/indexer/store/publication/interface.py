@@ -277,6 +277,11 @@ class PublicationStore(Protocol):
     def memberships_of(self, pairs: Collection[tuple[PublicationId, RepresentationId]]
                        ) -> dict[tuple[PublicationId, RepresentationId], RepresentationMembership]: ...
 
+    def representations_of_kinds(self, publication_id: PublicationId, kinds: Collection[str]
+                                 ) -> list[Representation]:
+        """The publication's representations of the given kinds, by id (the generated summaries: few among
+        many, read without loading every membership)."""
+
     def get_representations(self, representation_ids: Collection[RepresentationId]
                             ) -> dict[RepresentationId, Representation]: ...
 
