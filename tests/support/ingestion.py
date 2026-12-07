@@ -62,11 +62,13 @@ class KeywordAssessor:
 class FakeParserGateway:
     """Stands in for the gateway's layout route: `invoke(call, operation)` hands a fake adapter whose parser reads
     the source pages a request PDF holds (each page of a test PDF carries its number, `pdf_bytes`) from `pages`
-    (page number → text) and fails the pages in `failed`; an image request reads `figures` (the gray shade of the
+    (page number → text), fails the pages in `failed` and leaves the pages in `unanswered` unconfirmed (as an
+    adapter reports a page it cannot confirm read); an image request reads `figures` (the gray shade of the
     image, `with_image` → text). `requests` keeps the requests, `sent` what each one held (`("pdf", pages)` or
     `("png", shade)`)."""
     pages: dict[int, str] = field(default_factory=dict)
     failed: set[int] = field(default_factory=set)
+    unanswered: set[int] = field(default_factory=set)
     figures: dict[int, str] = field(default_factory=dict)
     calls: list = field(default_factory=list)
     requests: list = field(default_factory=list)
@@ -96,9 +98,11 @@ class FakeParserGateway:
         elements = [{"page": index, "category": "paragraph", "content": {"text": self.pages[page],
                                                                           "html": f"<p>{self.pages[page]}</p>"},
                      "coordinates": box}
-                    for index, page in enumerate(held, 1) if page in self.pages and page not in self.failed]
+                    for index, page in enumerate(held, 1)
+                    if page in self.pages and page not in self.failed | self.unanswered]
         failed = {index for index, page in enumerate(held, 1) if page in self.failed}
-        return ParseResult("upstage", elements, {}, failed=failed)
+        unanswered = {index for index, page in enumerate(held, 1) if page in self.unanswered}
+        return ParseResult("upstage", elements, {}, failed=failed, unavailable=unanswered)
 
     def invoke(self, call, operation):
         self.calls.append(call)

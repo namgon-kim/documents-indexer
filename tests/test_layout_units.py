@@ -461,8 +461,8 @@ def test_an_image_is_read_within_the_parsers_image_timeout(world):
 
 
 def test_images_beyond_the_image_limit_are_not_sent_alone(world, monkeypatch):
-    from indexer.ingestion.routes import layout
-    monkeypatch.setattr(layout, "MAX_IMAGES", 1)
+    from indexer.ingestion.workers import layout_run
+    monkeypatch.setattr(layout_run, "MAX_IMAGES", 1)
     world.parser.pages = {1: "one", 2: "two"}
     world.parser.figures = {10: "first figure", 200: "second figure"}
     data = with_image(with_image(pdf_bytes("one", "two"), 1, shade=10), 2, shade=200)  # two distinct images
@@ -541,7 +541,8 @@ def _coverage(w, document_id, page, kind):
 
 
 def test_a_page_missing_from_the_parsers_answer_is_not_taken_as_read(world):
-    world.parser.pages = {1: "one"}  # the parser answers for page 1 only; page 2 has text, page 3 is blank
+    world.parser.pages = {1: "one"}
+    world.parser.unanswered = {2}  # the parser does not confirm page 2; page 3 it confirms empty
     document_id = world.upload(pdf_bytes("one", "two", ""), name="p.pdf").document_id
     for _ in range(3):
         world.run()
@@ -654,3 +655,99 @@ def test_sync_parsers_tell_unsent_from_unconfirmed_requests(tmp_path, parser, fa
     with httpx.Client(transport=httpx.MockTransport(respond)) as client, pytest.raises(IndexerError) as error:
         adapter(config, client).parse(ParseRequest(path, "pdf", page_count=1))
     assert error.value.code == code
+
+
+# --- review R01-1, R04-1, R05-1, R08-R10 -----------------------------------------------------------------------
+
+
+def test_upstage_does_not_confirm_a_page_it_returned_nothing_for(tmp_path):
+    path = tmp_path / "pages.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    answer = {}
+
+    def respond(request):
+        return httpx.Response(200, json=answer)
+
+    element = {"id": 0, "page": 1, "category": "paragraph", "content": {"text": "one", "html": ""}}
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        parser = UpstageParser(ParserConfig("upstage", "https://example.test/v1", "key"), client)
+        answer.update({"elements": [element]})  # page 2: nothing back, nothing said
+        assert parser.parse(ParseRequest(path, "pdf", page_count=2)).unavailable == {2}
+        answer.update({"usage": {"pages": 2}})  # it says it read both: page 2 is empty
+        assert parser.parse(ParseRequest(path, "pdf", page_count=2)).unavailable == set()
+
+
+def test_an_unsent_connection_failure_counts_nothing_against_the_limits(world):
+    _failing(world, IndexerError("PARSER_CONNECTION_FAILED", "refused", 503))  # raised after the call was cleared
+    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
+    world.run()
+    state = _layout(world, document_id)
+    assert (state["sent_pages"], state["resent_pages"], state["running"]) == ([], 0, None)
+
+
+def test_a_pause_that_lands_just_before_the_send_withdraws_the_call(world):
+    _settings(world, control_poll_seconds=30)  # the wait does not poll in between: only the send can see the pause
+    world.parser.pages = {1: "one"}
+    original = world.parser.invoke
+    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
+    _to_extract(world, document_id)
+
+    def pause_then_take_the_turn(call, operation):
+        world.ingestion.control.pause(context(USER), document_id)
+        return original(call, operation)
+
+    world.parser.invoke = pause_then_take_the_turn
+    world.ingestion.worker(owner="w").run_once()
+    assert world.parser.requests == [] and _extract(world, document_id).status == JobStatus.PAUSED
+
+
+def test_a_worker_dying_right_after_the_send_does_not_send_it_again(world):
+    world.parser.pages = {1: "one"}
+    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
+    _to_extract(world, document_id)
+    stores, settings = world.stores, world.ingestion.runtime.settings
+    record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
+    from indexer.ingestion.workers import extract
+    from indexer.ingestion.workers.context import JobContext
+
+    def die(request):  # at once: no poll of the waiting job comes in between
+        raise SystemExit()
+
+    world.parser._parse = die
+    with pytest.raises(SystemExit):
+        extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
+    world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
+    stores.jobs.reclaim_expired()
+    world.parser._parse = type(world.parser)._parse.__get__(world.parser)
+    world.run()
+    assert world.parser.requests == []  # it may have reached the parser: not sent again
+    assert _layout(world, document_id)["failed"] == ["pages-1-1"]
+
+
+def test_an_image_whose_ocr_failed_stays_as_a_failed_region_on_a_read_page(world):
+    world.parser.pages = {1: "Body"}  # the page read reports no figure
+    original = world.parser._parse
+
+    def parse(request):
+        if request.format == "png":
+            world.parser.sent.append(world.parser.held(request))
+            raise BAD
+        return original(request)
+
+    world.parser._parse = parse
+    document_id = world.upload(with_image(pdf_bytes("Body"), 1), name="p.pdf").document_id
+    for _ in range(3):
+        world.run()
+        world.clock.advance(minutes=1)
+    image_text = _coverage(world, document_id, 1, "image_text")
+    assert "failed" in image_text.extracted.reasons
+
+
+def test_a_provider_down_to_the_last_attempt_builds_from_what_was_read(world):
+    _failing(world, IndexerError("PARSER_CONNECTION_FAILED", "down", 503))
+    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
+    for _ in range(3):
+        world.run()
+        world.clock.advance(minutes=1)
+    assert world.phase(document_id) != "failed"
+    assert _layout(world, document_id)["failed"] == ["pages-1-1"]

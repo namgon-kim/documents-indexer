@@ -250,9 +250,13 @@ def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
     world.parser.invoke = parse
     world.run()
     assert world.phase(document_id) == "basic_published"
-    # The stale result is not reused. The old worker lost its lease before it could record the request as sent,
-    # so the new one reads the range again.
-    assert len(world.parser.calls) == 2
+    # The stale result is not reused, and the request, recorded as possibly received before it went out, is not
+    # sent again: the range is recorded as failed (its text layer is kept).
+    assert len(world.parser.calls) == 1
+    extract_job = next(job for job in world.stores.jobs.list_for_document(document_id)
+                       if job.job.job_kind == JobKind.EXTRACT)
+    layout = extract_job.progress["layout"]
+    assert layout["results"] == {} and layout["failed"] == ["pages-1-2"]
 
 
 def test_accepted_control_and_its_event_are_one_transaction(world, monkeypatch):

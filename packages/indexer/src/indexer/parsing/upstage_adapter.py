@@ -65,7 +65,21 @@ class UpstageParser:
             raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답 형식을 확인할 수 없습니다. 파서와 프록시 설정을 확인해 주세요.", 502) from error
         if not isinstance(result, dict) or not isinstance(result.get("elements"), list):
             raise IndexerError("PARSE_RESPONSE_INVALID", "파싱 응답에 문서 요소가 없습니다. 파서와 프록시 설정을 확인해 주세요.", 502)
-        return ParseResult(provider="upstage", elements=result["elements"], raw=result)
+        return ParseResult(provider="upstage", elements=result["elements"], raw=result,
+                           unavailable=self._unconfirmed(request, result))
+
+    @staticmethod
+    def _unconfirmed(request: ParseRequest, result: dict) -> set[int]:
+        """Pages of the request the answer neither returned elements for nor says it read. A synchronous answer lists
+        elements only; a page without any is empty only when the answer counts it among the pages it read
+        (`usage.pages`), else it is not known to have been read."""
+        if not request.page_count:
+            return set()
+        usage = result.get("usage")
+        if isinstance(usage, dict) and usage.get("pages") == request.page_count:
+            return set()
+        returned = {row.get("page") for row in result["elements"] if isinstance(row, dict)}
+        return set(range(1, request.page_count + 1)) - returned
 
     def _parse_long(self, request, data):
         deadline = time.monotonic() + self.job_timeout

@@ -41,7 +41,7 @@ from indexer.ingestion.routes.pdf_pages import PAGE_ERRORS, page_image, pages_pd
 from indexer.ingestion.runtime import ModelInvoker
 from indexer.model_gateway import ModelCall
 from indexer.parsing.contracts import ParseRequest
-from indexer.parsing.native_documents import MAX_IMAGE_BYTES, MAX_IMAGES, image_for_analysis
+from indexer.parsing.native_documents import MAX_IMAGE_BYTES, image_for_analysis
 from indexer.parsing.visual import figure_reading
 
 # Stable, machine-readable warning in `DocumentProcessingState.quality_warnings` and `DocumentStatusView.warnings`.
@@ -142,7 +142,7 @@ def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], conte
     for element in content.elements:
         if _is_image(element) and element["page"] in ocr and not element.get("_image_suppressed"):
             images.setdefault(element["_asset_id"], []).append(element)
-    for digest, placements in list(images.items())[:MAX_IMAGES]:  # beyond the image limit: not sent
+    for digest, placements in images.items():
         first = placements[0]
         units.append(LayoutUnit(f"image-{digest[:16]}", tuple(sorted({item["page"] for item in placements})),
                                 digest, first["page"], first["_pdf_image"]))
@@ -167,20 +167,12 @@ def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit) ->
     return prepared
 
 
-def content_pages(content: LocalContent) -> set[int]:
-    """Pages the local reading found something on (text, an image, an image it could not place): a parser's answer
-    must cover them. A page with nothing on it may come back empty."""
-    pages = {element["page"] for element in content.elements
-             if element.get("page") and not element.get("_image_suppressed")}
-    return pages | {item["page"] for item in content.notes.get("pdf_pages", ()) if item["unplaced"]}
-
-
-def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any], expected: Collection[int] = ()
-                ) -> dict[str, Any]:
+def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict[str, Any]:
     """The parser's result on source pages: a range's page numbers mapped back; an image's elements as returned
-    (boxes relative to the image). The answer must account for every page of `expected` (pages with content): each
-    has elements or is reported failed. A result that leaves such a page out, says it is incomplete, or names
-    pages outside the unit is `PARSE_RESPONSE_INVALID` (the unit is read again, then split)."""
+    (boxes relative to the image). Which pages were read is the adapter's to say (`ParseResult.unavailable`: pages
+    it cannot confirm, an empty page included only when the parser confirmed it); nothing is guessed from what the
+    local reading found. A result with unconfirmed pages, or naming pages outside the unit, is
+    `PARSE_RESPONSE_INVALID` (the unit is read again, then split)."""
     count = 1 if unit.image is not None else len(unit.pages)
     if parsed.incomplete or parsed.unavailable or parsed.terminal_unavailable:
         raise IndexerError("PARSE_RESPONSE_INVALID", "파서가 요청한 범위의 결과를 모두 돌려주지 않았습니다.", 502)
@@ -191,14 +183,12 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any], expecte
             raise IndexerError("PARSE_RESPONSE_INVALID", "파서 결과의 페이지가 요청한 범위를 벗어났습니다.", 502)
         elements.append(element if unit.image is not None else {**element, "page": unit.pages[page - 1]})
     failed = sorted(unit.pages[page - 1] for page in parsed.failed if 1 <= page <= count and unit.image is None)
-    if set(expected) - {element["page"] for element in elements} - set(failed):
-        raise IndexerError("PARSE_RESPONSE_INVALID", "파서 결과에 내용이 있는 쪽이 빠졌습니다.", 502)
     return {"unit": unit.to_json(), "provider": parsed.provider, "model": dict(usage), "elements": elements,
             "failed_pages": failed}
 
 
 def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data: bytes, suffix: str, *,
-              timeout_seconds: float, call: Any, expected: Collection[int] = ()) -> dict[str, Any]:
+              timeout_seconds: float, call: Any) -> dict[str, Any]:
     """One gateway call for the unit (raises the gateway's or the adapter's error). `call.send()` runs right
     before the request goes out (after the provider's concurrency cap let it through). An image is read within the
     parser's own image timeout when it has one (`image_timeout_seconds`, as for images of Office documents)."""
@@ -214,7 +204,7 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
             call.send()
             return parser.parse(request)
         result = gateway.invoke(layout_call(document), parse)
-    return unit_result(unit, result.value, result.usage.to_contract(), expected)
+    return unit_result(unit, result.value, result.usage.to_contract())
 
 
 # --- assembly --------------------------------------------------------------------------------------------------
@@ -258,41 +248,55 @@ def _unread(element: Mapping[str, Any], *, failed: bool, scope: str = "image") -
 _EMPTY = {"text": "", "html": ""}
 
 
-def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[Mapping[str, Any]], readings: Sequence[list],
-                 page: int) -> list[dict[str, Any]]:
-    """A page the parser read, with the OCR of its drawn images (`readings[i]`: what the OCR read in `drawn[i]`,
-    empty when it read nothing or was not run). A figure the parser found where an image is drawn takes the
-    image's OCR in place of its own text when the OCR read something; an image the parser did not report is added
-    with its OCR."""
-    elements, used = [], set()
+@dataclass(frozen=True)
+class _Drawn:
+    """An image a page draws and what its own OCR came to: `read` (`reading`: what it read, possibly nothing),
+    `failed`, `deferred` (left for a parser that cannot be used), or None (not sent alone: it goes with its page)."""
+    element: Mapping[str, Any]
+    visual_id: str
+    outcome: str | None
+    reading: list[dict[str, Any]]
+
+    def shown(self, figure: Mapping[str, Any]) -> list[dict[str, Any]]:
+        """`figure` (the image itself, or the parser's figure in its place) and the OCR, sharing one visual id."""
+        return [{**figure, "_visual_id": self.visual_id}, *self.reading]
+
+    def kept(self, *, page_lost: bool) -> list[dict[str, Any]]:
+        """The image on a page whose own reading does not report it."""
+        if self.outcome == "read":
+            return self.shown(self.element)
+        failed = self.outcome == "failed" or (self.outcome is None and page_lost)
+        return [_unread(self.element, failed=failed)]
+
+
+def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn]) -> list[dict[str, Any]]:
+    """A page the parser read. A figure the parser found where an image is drawn stands for that image: it takes the
+    image's OCR in place of its own text when the OCR read something, and keeps its own text otherwise (an OCR that
+    read nothing or failed takes nothing away). An image the parser did not report is kept with what its own OCR
+    came to (`_Drawn.kept`); one not sent alone is the page read's to report."""
+    elements, reported = [], set()
     for element in parsed:
-        share, index = max(((_overlap(element, placement), index) for index, placement in enumerate(drawn)
-                            if index not in used and readings[index]), default=(0.0, None))
+        share, index = max(((_overlap(element, image.element), index) for index, image in enumerate(drawn)
+                            if index not in reported), default=(0.0, None))
         if element.get("category") not in FIGURE_KINDS or share < 0.5:
             elements.append(element)
             continue
-        used.add(index)
-        elements += [{**element, "content": _EMPTY, "_visual_id": f"p{page}-i{index + 1}"}, *readings[index]]
-    for index, placement in enumerate(drawn):
-        if index not in used and readings[index]:
-            elements += [{**placement, "_visual_id": f"p{page}-i{index + 1}"}, *readings[index]]
+        reported.add(index)
+        image = drawn[index]
+        elements += image.shown({**element, "content": _EMPTY}) if image.reading else [element]
+    for index, image in enumerate(drawn):
+        if index not in reported and image.outcome is not None:
+            elements += image.kept(page_lost=False)
     return elements
 
 
-def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[Mapping[str, Any]], readings: Sequence[list],
-                unread: Sequence[bool | None], page: int) -> list[dict[str, Any]]:
-    """A page the parser did not read: its local reading, each drawn image with its OCR, or marked unread
-    (`unread[i]`: True failed, False deferred, None read)."""
+def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
+    """A page the parser did not read: its local reading, each drawn image kept with what its own OCR came to."""
+    by_element = {id(image.element): image for image in drawn}
     elements = []
     for element in here:
-        if element not in drawn:
-            elements.append(element)
-            continue
-        index = drawn.index(element)
-        if readings[index]:
-            elements += [{**element, "_visual_id": f"p{page}-i{index + 1}"}, *readings[index]]
-        else:
-            elements.append(element if unread[index] is None else _unread(element, failed=unread[index]))
+        image = by_element.get(id(element))
+        elements += image.kept(page_lost=lost) if image is not None else [element]
     return elements
 
 
@@ -311,20 +315,27 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
     local: dict[int, list[dict[str, Any]]] = {}
     for element in content.elements:
         local.setdefault(element.get("page") or 1, []).append(element)
+
+    def drawn_on(page: int) -> list[_Drawn]:
+        found = []
+        for element in local.get(page, []):
+            if not _is_image(element) or element.get("_image_suppressed"):
+                continue
+            unit, visual_id = images.get(element["_asset_id"]), f"p{page}-i{len(found) + 1}"
+            outcome = (None if unit is None else "read" if unit.unit_id in done else
+                       "failed" if unit.unit_id in failed else "deferred")
+            reading = _ocr(element, done[unit.unit_id], visual_id) if outcome == "read" else []
+            found.append(_Drawn(element, visual_id, outcome, reading))
+        return found
+
     elements: list[dict[str, Any]] = []
     failed_pages: set[int] = set()
     for page in range(1, page_count + 1):
         unit = page_unit.get(page)
         result = done.get(unit.unit_id) if unit is not None else None
-        here = local.get(page, [])
-        drawn = [element for element in here if _is_image(element) and not element.get("_image_suppressed")]
-        images_of = [images.get(element["_asset_id"]) for element in drawn]
-        readings = [_ocr(element, done[image.unit_id], f"p{page}-i{index + 1}")
-                    if image is not None and image.unit_id in done else []
-                    for index, (element, image) in enumerate(zip(drawn, images_of, strict=True))]
+        here, drawn = local.get(page, []), drawn_on(page)
         if result is not None and page not in result["failed_pages"]:
-            elements += _parsed_page([item for item in result["elements"] if item["page"] == page], drawn,
-                                     readings, page)
+            elements += _parsed_page([item for item in result["elements"] if item["page"] == page], drawn)
             continue
         lost = unit is not None and (result is not None or unit.unit_id in failed)  # asked for and failed
         whole = {"page": page, "category": "image", "content": _EMPTY, "coordinates": _WHOLE_PAGE}
@@ -334,12 +345,7 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
             elif unit is not None:
                 elements.append(_unread(whole, failed=False, scope="page"))
             continue
-        unread = [None if image is not None and image.unit_id in done  # read
-                  else True if image is not None and image.unit_id in failed  # its OCR failed
-                  else lost if image is None  # not sent alone: it goes with its page
-                  else False  # left for a parser that cannot be used
-                  for image in images_of]
-        elements += _local_page(here, drawn, readings, unread, page)
+        elements += _local_page(here, drawn, lost=lost)
         if lost:
             elements.append(_unread(whole, failed=True, scope="page"))
         elif unit is not None and notes.get(page, {}).get("unplaced"):

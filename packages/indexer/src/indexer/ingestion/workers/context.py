@@ -7,14 +7,16 @@
   only a stopped or hung process loses it. The lease says the worker is alive, nothing more: how long one external
   call may take is `await_call`'s deadline, and what the job has done is in its `progress`.
 - `await_call()` runs one external call in its own thread and waits for it under the job's control. The call
-  goes through two states (`ExternalCall`): queued (waiting for its turn under the provider's concurrency cap) and
-  sent (`ExternalCall.send`, right before its request goes out). While it is queued, every checkpoint condition
-  stops the wait and withdraws it, so nothing goes out after the job stopped (deletion, pause, approval, a lost
-  lease, the worker shutting down), and so does its deadline (`CallNotSent`). Once sent, only what makes its result
-  useless stops the wait (a lost lease, a deleted document); a pause, an approval hold or a shutdown waits for it,
-  so its result is kept and nothing is sent twice, and the job stops at its next checkpoint. Its deadline runs from
-  the send (`CallTimedOut`). A call left behind runs on to its own HTTP timeout, since a synchronous provider cannot
-  be told to stop; it keeps its provider slot (`ProviderLimiter`) until then, and its result is dropped.
+  (`ExternalCall`) is queued (waiting for its turn under the provider's concurrency cap) until its request is about
+  to go out; then `ExternalCall.send` hands the decision to the waiting job, which runs the checkpoint (deletion,
+  pause, approval, a lost lease, the worker shutting down) and records the request as possibly received
+  (`on_sending`) before it lets it go: nothing goes out after the job stopped, and a crash after the send never
+  finds the request unrecorded. While queued, the same checks run every `control_poll_seconds`, and the deadline
+  withdraws it (`CallNotSent`). Once sent, only what makes its result useless stops the wait (a lost lease, a
+  deleted document); a pause, an approval hold or a shutdown waits for it, so its result is kept and nothing is
+  sent twice, and the job stops at its next checkpoint. Its deadline runs from the send (`CallTimedOut`). A call
+  left behind runs on to its own HTTP timeout, since a synchronous provider cannot be told to stop; it keeps its
+  provider slot (`ProviderLimiter`) until then, and its result is dropped.
 - `put_object()` stores an output and removes it again when the document was deleted meanwhile.
 - `finish()` changes the processing phase, enqueues the successors and completes the job in one transaction,
   in the lock order of the stores (document rows, then job rows). Every write carries the fence.
@@ -45,28 +47,49 @@ from indexer.store.objects.interface import CHUNK_SIZE
 T = TypeVar("T")
 
 class ExternalCall:
-    """One external call as the waiting job sees it: queued until `send()` (right before its request goes out),
-    then sent; or withdrawn while still queued, after which `send()` refuses (`CallNotSent`)."""
+    """One external call between its thread and the job waiting for it: queued; asked to send (`send()`, called by
+    the call right before its request goes out, waits for the job's answer); sent or withdrawn; done."""
 
     def __init__(self):
-        self._lock = threading.Lock()
+        self._state = threading.Condition()
         self.sent_at: float | None = None
-        self.withdrawn = False
+        self.withdrawn = self.asking = self.done = False
 
     @property
     def sent(self) -> bool:
         return self.sent_at is not None
 
     def send(self) -> None:
-        with self._lock:
+        """In the call's thread: go out only once the waiting job cleared it (`CallNotSent` otherwise)."""
+        with self._state:
+            self.asking = True
+            self._state.notify_all()
+            self._state.wait_for(lambda: self.sent or self.withdrawn)
             if self.withdrawn:
                 raise CallNotSent()
+
+    def finished(self) -> None:
+        with self._state:
+            self.done = True
+            self._state.notify_all()
+
+    def next_event(self, timeout: float) -> str:
+        """In the waiting job: `done`, `asking` (cleared or withdrawn next) or `idle` after `timeout`."""
+        with self._state:
+            self._state.wait_for(lambda: self.done or (self.asking and not self.sent and not self.withdrawn), timeout)
+            return "done" if self.done else "asking" if self.asking and not self.sent and not self.withdrawn \
+                else "idle"
+
+    def clear(self) -> None:
+        with self._state:
             self.sent_at = time.monotonic()
+            self._state.notify_all()
 
     def withdraw(self) -> bool:
         """True when the request had not gone out (it never will)."""
-        with self._lock:
+        with self._state:
             self.withdrawn = self.sent_at is None
+            self._state.notify_all()
             return self.withdrawn
 
 
@@ -130,11 +153,10 @@ class JobContext:
                                                                                            progress).progress)
 
     def await_call(self, operation: Callable[[ExternalCall], T], call: ExternalCall, *, deadline_seconds: float,
-                   on_sent: Callable[[], None] = lambda: None) -> T:
-        """`operation(call)` in its own thread, waited for under the job's control (module doc). `on_sent` runs in
-        this thread once the request was seen going out."""
+                   on_sending: Callable[[], None] = lambda: None) -> T:
+        """`operation(call)` in its own thread, waited for under the job's control (module doc). `on_sending` runs
+        in this thread right before the request is let out; if it raises, the request does not go out."""
         outcome: dict[str, Any] = {}
-        finished = threading.Event()
 
         def run() -> None:
             try:
@@ -142,31 +164,27 @@ class JobContext:
             except BaseException as error:  # noqa: BLE001 - handed to the waiting job
                 outcome["error"] = error
             finally:
-                finished.set()
+                call.finished()
 
         threading.Thread(target=run, name=f"call-{self.record.job_id}", daemon=True).start()
-        queued_at, poll, told = time.monotonic(), self.runtime.settings.control_poll_seconds, False
+        queued_at, poll = time.monotonic(), self.runtime.settings.control_poll_seconds
         try:
-            while not finished.wait(poll):
-                if not call.sent:
-                    try:
-                        self.checkpoint()  # still queued: a stop withdraws it
-                    except JobStopped as stop:
-                        if stop.status == JobStatus.CANCELLED or call.withdraw():
-                            raise
-                        continue  # it went out meanwhile: a pause or hold waits for it like any sent call
-                    if time.monotonic() - queued_at >= deadline_seconds and call.withdraw():
+            while (event := call.next_event(poll)) != "done":
+                if not call.sent:  # queued, or asking to go out: any stop withdraws it
+                    self.checkpoint()
+                    if event == "asking":
+                        on_sending()
+                        call.clear()
+                    elif time.monotonic() - queued_at >= deadline_seconds:
+                        call.withdraw()
                         raise CallNotSent()
                     continue
-                if not told:
-                    told = True
-                    on_sent()
                 self.runtime.stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)  # `STALE_WORKER` if lost
                 self.document()  # `cancelled` when deleted
                 if time.monotonic() - call.sent_at >= deadline_seconds:
                     raise CallTimedOut()
         except BaseException:
-            call.withdraw()  # a queued call never goes out
+            call.withdraw()  # a call not yet sent never goes out
             raise
         if "error" in outcome:
             raise outcome["error"]
