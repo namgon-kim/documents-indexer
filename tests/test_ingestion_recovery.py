@@ -44,7 +44,6 @@ from tests.support.ingestion import (
     pdf_bytes,
     postgres_world,
     with_image,
-    with_ruled_table,
 )
 
 world = implementations(memory=memory_world, postgres=postgres_world)
@@ -175,9 +174,8 @@ def test_images_of_a_text_page_leave_the_page_unassessed(world):
 
 
 def test_content_the_parser_read_differently_is_not_counted_as_assessed(world):
-    world.parser.pages = {2: "Annex with more words"}  # page 2 draws a ruled table: the parser reads it whole
-    data = with_ruled_table(pdf_bytes("Quarterly report", "Annex"), 2)
-    document_id = world.upload(data, name="r.pdf").document_id
+    world.parser.pages = {1: "Quarterly report", 2: "Annex with more words"}
+    document_id = world.upload(pdf_bytes("Quarterly report", "Annex"), name="r.pdf").document_id
     run_jobs(world, 2)
     assert world.stores.security.get_state(document_id).assessment_coverage.state == "complete"
     world.run()
@@ -258,7 +256,7 @@ def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
     extract_job = next(job for job in world.stores.jobs.list_for_document(document_id)
                        if job.job.job_kind == JobKind.EXTRACT)
     layout = extract_job.progress["layout"]
-    assert layout["results"] == {} and layout["failed"] == ["pages-2-2"]
+    assert layout["results"] == {} and layout["failed"] == ["pages-1-2"]
 
 
 # --- R07 --------------------------------------------------------------------------------------------------
@@ -287,7 +285,8 @@ def test_accepted_control_and_its_event_are_one_transaction(world, monkeypatch):
 
 
 def test_parser_missing_an_image_keeps_the_page_unconfirmed(world):
-    world.parser.failed = {3}  # the parser reads nothing in the image and fails the scanned page
+    world.parser.pages = {1: "Quarterly report", 2: "Annex"}  # the parser reports no figure
+    world.parser.failed = {3}  # a scanned page the parser fails
     data = with_image(pdf_bytes("Quarterly report", "Annex", ""), 1)
     document_id = world.upload(data, name="r.pdf").document_id
     world.run()

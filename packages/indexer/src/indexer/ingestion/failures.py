@@ -29,6 +29,11 @@ class RetryLater(Exception):
 
 
 
+class CallNotSent(Exception):
+    """An external call that waited its whole deadline for its turn (the provider's concurrency cap) and was
+    withdrawn before it went out: nothing reached the provider, so it may be sent again later."""
+
+
 class CallTimedOut(Exception):
     """An external call ran past the deadline the job gave it (`JobContext.await_call`). The job no longer waits;
     the call may still run at the provider (a synchronous API cannot be told to stop) and its result is dropped."""

@@ -8,9 +8,8 @@ order the page draws them it gives
 - each image XObject the page draws itself: an `image` element at its box (normalized, top-left origin) with the
   digest of its stream (`_asset_id`) and its XObject name (`_pdf_image`). An image under `MIN_IMAGE_PIXELS` on a
   side cannot hold readable content and is marked `_image_suppressed`.
-Per readable page `notes.pdf_pages` says what the text layer cannot carry: the painted path segments (`drawing`:
-ruled tables, charts, diagrams), images whose place on the page is not known (`unplaced`: drawn inside a form
-XObject, inline images, or a box that cannot be read) and a rotation. Placed images are taken only from the page's
+Per readable page `notes.pdf_pages` says which images cannot be placed (`unplaced`: drawn inside a form XObject,
+inline images, or a box that cannot be read) and whether the page is rotated. Placed images are taken only from the page's
 own stream: pypdf restarts the matrix inside form XObjects, so their positions would be wrong. `notes.image_pages`
 lists the pages whose resources hold image objects (their content is not assessed at upload, 3.13).
 
@@ -33,8 +32,6 @@ from indexer.ingestion.failures import DocumentFailed
 
 LOG = logging.getLogger("indexer.ingestion.pdf_pages")
 MIN_IMAGE_PIXELS = 16
-_PATH_SEGMENTS = frozenset({b"l", b"c", b"v", b"y", b"re"})
-_PAINT = frozenset({b"S", b"s", b"f", b"F", b"f*", b"B", b"B*", b"b", b"b*"})
 # A page or image pypdf cannot read: a missing decoder (JBIG2, JPX), an unsupported filter, a decoding limit.
 PAGE_ERRORS = (PyPdfError, DependencyError, NotImplementedError, OSError, ValueError, KeyError, TypeError,
                AttributeError, IndexError)
@@ -89,7 +86,6 @@ class _PageReader:
         self.unplaced = any(item.get("/Subtype") == "/Form" and _holds_images(item) for item in xobjects.values())
         self.elements: list[dict[str, Any]] = []
         self.text: list[str] = []
-        self.segments = self.drawing = 0
 
     def _digest(self, image: DictionaryObject) -> str:
         reference = getattr(image.indirect_reference, "idnum", None)
@@ -109,14 +105,7 @@ class _PageReader:
                                   "_origin": "pdf_text_layer"})
 
     def _operator(self, operator: bytes, operands: list, matrix: list[float], _text_matrix) -> None:
-        if operator in _PATH_SEGMENTS:
-            self.segments += 1
-        elif operator in _PAINT:
-            self.drawing += self.segments
-            self.segments = 0
-        elif operator == b"n":  # a clipping path: nothing is painted
-            self.segments = 0
-        elif operator == b"INLINE IMAGE":
+        if operator == b"INLINE IMAGE":
             self.unplaced = True
         elif operator == b"Do" and operands and str(operands[0]) in self.images:
             name = str(operands[0])
@@ -138,8 +127,7 @@ class _PageReader:
                                visitor_text=lambda fragment, *_: self.text.append(fragment))
         self._flush()
         rotation = int(self.page.get("/Rotate", 0) or 0) % 360
-        return self.elements, {"page": self.number, "drawing": self.drawing, "unplaced": self.unplaced,
-                               "rotated": rotation != 0}
+        return self.elements, {"page": self.number, "unplaced": self.unplaced, "rotated": rotation != 0}
 
 
 def read_pdf(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:

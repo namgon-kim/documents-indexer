@@ -7,8 +7,11 @@
   only a stopped or hung process loses it. The lease says the worker is alive, nothing more: how long one external
   call may take is `await_call`'s deadline, and what the job has done is in its `progress`.
 - `await_call()` runs one external call in its own thread and waits for it, checking every `control_poll_seconds`
-  what makes its result useless: a lost lease or a deleted document end the wait at once; past the call's deadline
-  it ends with `CallTimedOut`. A pause, an approval hold or a worker shutdown waits for the call in flight (within
+  what makes its result useless: a lost lease or a deleted document end the wait at once. The call's deadline runs
+  from the moment its request goes out (`CallGate.begin`), not while it waits for its turn under the provider's
+  concurrency cap: past the deadline after sending it ends with `CallTimedOut`; a call still waiting for its turn
+  after the deadline is withdrawn unsent (`CallNotSent`), and any wait that ends early withdraws a call not yet
+  sent, so nothing goes out after the job stopped waiting. A pause, an approval hold or a worker shutdown waits for the call in flight (within
   its deadline), so its result is kept and nothing is sent twice; the job then stops at its next checkpoint, which
   also parks the job `queued` when the worker shuts down. A call left behind runs on to its own HTTP timeout, since
   a synchronous provider cannot be told to stop; it keeps its provider slot (`ProviderLimiter`) until then, and
@@ -32,7 +35,7 @@ from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.documents import Document
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobStatus
-from indexer.ingestion.failures import CallTimedOut, JobStopped
+from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.documents.interface import DocumentRecord
@@ -41,6 +44,28 @@ from indexer.store.jobs.interface import JobFence, JobRecord, NewJob
 from indexer.store.objects.interface import CHUNK_SIZE
 
 T = TypeVar("T")
+
+class CallGate:
+    """Handed to an external call: `begin()` right before its request goes out starts the call's deadline, and
+    refuses (`CallNotSent`) once the job withdrew the call."""
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self.sent_at: float | None = None
+        self.withdrawn = False
+
+    def begin(self) -> None:
+        with self._lock:
+            if self.withdrawn:
+                raise CallNotSent()
+            self.sent_at = time.monotonic()
+
+    def withdraw(self) -> bool:
+        """True when the request had not gone out (it never will)."""
+        with self._lock:
+            self.withdrawn = self.sent_at is None
+            return self.withdrawn
+
 
 @dataclass
 class JobContext:
@@ -101,27 +126,32 @@ class JobContext:
         self.record = replace(self.record, progress=self.runtime.stores.jobs.save_progress(self.fence,
                                                                                            progress).progress)
 
-    def await_call(self, operation: Callable[[], T], *, deadline_seconds: float) -> T:
-        """`operation()` in its own thread, waited for under the job's control (module doc)."""
+    def await_call(self, operation: Callable[[CallGate], T], *, deadline_seconds: float) -> T:
+        """`operation(gate)` in its own thread, waited for under the job's control (module doc)."""
         outcome: dict[str, Any] = {}
         finished = threading.Event()
+        gate = CallGate()
 
         def call() -> None:
             try:
-                outcome["value"] = operation()
+                outcome["value"] = operation(gate)
             except BaseException as error:  # noqa: BLE001 - handed to the waiting job
                 outcome["error"] = error
             finally:
                 finished.set()
 
         threading.Thread(target=call, name=f"call-{self.record.job_id}", daemon=True).start()
-        limit = time.monotonic() + deadline_seconds
-        poll = self.runtime.settings.control_poll_seconds
-        while not finished.wait(max(0.0, min(poll, limit - time.monotonic()))):
-            self.runtime.stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)  # `STALE_WORKER` when lost
-            self.document()  # `cancelled` when deleted
-            if time.monotonic() >= limit:
-                raise CallTimedOut()
+        queued_at, poll = time.monotonic(), self.runtime.settings.control_poll_seconds
+        try:
+            while not finished.wait(poll):
+                self.runtime.stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)  # `STALE_WORKER` if lost
+                self.document()  # `cancelled` when deleted
+                started = gate.sent_at if gate.sent_at is not None else queued_at
+                if time.monotonic() - started >= deadline_seconds:
+                    raise CallNotSent() if gate.withdraw() else CallTimedOut()
+        except BaseException:
+            gate.withdraw()  # a call still waiting for its turn never goes out
+            raise
         if "error" in outcome:
             raise outcome["error"]
         return outcome["value"]

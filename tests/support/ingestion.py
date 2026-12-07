@@ -241,9 +241,3 @@ def with_image(data: bytes, page_number: int, *, name: str = "/Im1", size: int =
     return _append_drawing(data, page_number, f"q {width} 0 0 {height} {x} {y} cm {name} Do Q".encode(),
                            {name: _image(size, size, shade)})
 
-
-def with_ruled_table(data: bytes, page_number: int, rows: int = 6) -> bytes:
-    """`data` with a ruled grid (horizontal and vertical lines) drawn on `page_number`."""
-    lines = [f"72 {300 + 20 * row} m 400 {300 + 20 * row} l" for row in range(rows + 1)]
-    lines += [f"{72 + 82 * column} 300 m {72 + 82 * column} {300 + 20 * rows} l" for column in range(5)]
-    return _append_drawing(data, page_number, (" ".join(lines) + " S").encode())

@@ -2,14 +2,16 @@
 group 1 I-09 minimal gate, plan P-02 model build).
 
 - Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`). Page formats
-  keep that local reading too (the PDF text layer and the images each page draws) and go through the layout route
-  only for what it cannot carry (`routes.layout`: the images of text pages, scanned or complex pages). The units
+  go through the layout route (`routes.layout`): the parser reads the pages in ranges, and each image a page draws
+  (located by that local reading) is sent alone for OCR; a page the parser could not read keeps the local reading.
+  The units
   are read one at a time under the job's control and each result is confirmed in the job's `progress` under the
   lease as it arrives (`workers.layout_run`), so a retried, resumed or reclaimed job reads only what is left, and a
   result written after the lease was lost is never reused (nor kept, when the document was deleted meanwhile).
 - No usable parser for the document (no gateway, or the gateway decides none under the document's policy and
-  settings; contract 1.10 rule 4): the model is built from the local reading, the pages and images a parser was to
-  read become `deferred` regions (3.5), and `PARSER_UNAVAILABLE_WARNING` is added to the quality warnings. A
+  settings; contract 1.10 rule 4): the model is built from the local reading (the text layer), the pages without
+  text and the images become `deferred` regions (3.5), and `PARSER_UNAVAILABLE_WARNING` is added to the quality
+  warnings. A
   provider that fails or times out is transient and retried as before; a page or image whose reading keeps failing
   is recorded as failed and told in the model.
 - Every attempt builds into a newly issued generation under that generation's lease (`ModelStore`), seals it

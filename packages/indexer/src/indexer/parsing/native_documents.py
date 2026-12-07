@@ -35,7 +35,7 @@ NATIVE_FORMATS = frozenset({'xlsx', 'hwpx', 'hwp', 'pptx', 'docx'})
 IMAGE_FORMATS = {'png', 'jpg', 'jpeg'}
 # Images one document may send for analysis: count, bytes of one image, bytes of all.
 MAX_IMAGES, MAX_IMAGE_BYTES, MAX_IMAGES_BYTES = 100, 20 * 1024 * 1024, 100 * 1024 * 1024
-CONVERTIBLE_IMAGE_FORMATS = {'bmp', 'gif', 'webp', 'tif', 'tiff'}
+CONVERTIBLE_IMAGE_FORMATS = {'bmp', 'gif', 'webp', 'tif', 'tiff', 'jp2', 'jpx'}  # JPEG 2000: PDF `JPXDecode`
 LOG = logging.getLogger(__name__)
 
 

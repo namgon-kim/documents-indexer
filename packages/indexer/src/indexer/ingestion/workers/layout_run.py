@@ -41,7 +41,7 @@ from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.jobs import JobKind
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
-from indexer.ingestion.failures import CallTimedOut, JobStopped, RetryLater
+from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, RetryLater
 from indexer.ingestion.parser_output import UnitSpec
 from indexer.ingestion.routes.layout import (
     NO_PARSER_CODES,
@@ -187,9 +187,9 @@ class LayoutRun:
         timeout = min(self.settings.parser_timeout_seconds or deadline, deadline)
         gateway, document = self.ctx.runtime.gateway, self.ctx.processing_document(self.record)
 
-        def call() -> dict[str, Any]:
+        def call(gate) -> dict[str, Any]:
             try:
-                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout)
+                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, gate=gate)
             except Exception as error:
                 raise _CallFailed() from error
 
@@ -204,6 +204,10 @@ class LayoutRun:
             except StoreError:
                 pass  # the lease is gone: the next attempt starts from the last confirmed progress
             raise
+        except CallNotSent:  # it waited for its turn and never went out: sent again later, not counted
+            self.state["running"] = None
+            raise _ProviderDown(make_error("DEPENDENCY_UNAVAILABLE",
+                                           "파서가 다른 요청을 처리하고 있어 보내지 못했습니다.")) from None
         except CallTimedOut:
             self._left_behind(unit, "deadline")
             raise _UnitFailed(make_error("DEADLINE_EXCEEDED", "파서가 정한 시간 안에 응답하지 않았습니다."),

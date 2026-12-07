@@ -48,13 +48,13 @@ const CALL_ERRORS: Record<string, string> = {
   PARSER_CONNECTION_FAILED: "파서에 연결하지 못해", DEPENDENCY_UNAVAILABLE: "파서가 응답하지 않아",
 };
 
-// What the extraction tells of its parser calls: the text comes from the file itself; only images and pages the
-// text cannot carry go to the parser, counted as they finish (no share of one call is made up).
+// What the extraction tells of its parser calls (page ranges, and images read alone for OCR), counted as they
+// finish (no share of one call is made up).
 function extractionActivity(status: DocumentStatusView): { detail: string; activity: string } | null {
   const progress = status.extraction;
   if (!progress || progress.units === 0) return null;
-  const parts = [`원본의 글자는 그대로 읽었고, 그림·스캔 쪽 ${progress.units}곳 중 ${progress.done}곳을 파서로 읽었어요.`];
-  if (progress.failed) parts.push(`${progress.failed}곳은 읽지 못해 결과에 빠진 부분으로 남겨요.`);
+  const parts = [`페이지와 그림을 나눠 파서로 읽고 있어요. ${progress.units}건 중 ${progress.done}건을 읽었어요.`];
+  if (progress.failed) parts.push(`${progress.failed}건은 읽지 못해 결과에 빠진 부분으로 남겨요.`);
   if (progress.last_error && progress.waiting && !progress.calling_since)
     parts.push(`${CALL_ERRORS[progress.last_error] ?? "파서 오류로"} 남은 곳을 잠시 후 다시 읽어요.`);
   else if (progress.calling_since) parts.push("파서의 응답을 기다리고 있어요.");

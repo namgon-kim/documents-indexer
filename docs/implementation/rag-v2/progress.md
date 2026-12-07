@@ -716,14 +716,14 @@
 
 ## fix/pdf-parsing-control (이슈 #50)
 
-PDF를 통째로 외부 파서에 보내던 경로를 바꿨다. 업로드 판별 때 읽은 로컬 내용을 그대로 쓰고, 텍스트 층이 담지 못하는 그림과 쪽만 실행 단위로 나눠 보낸다(`routes.pdf_pages`, `routes.layout`, `workers.layout_run`). main(PoC)의 Office 그림 분석 규칙을 그대로 옮겼다: 그림 분석 결과의 문서 요소 변환은 `parsing.visual.figure_reading`으로 공유하고, 완료를 확인하지 못한 요청은 다시 보내지 않으며, 그림 제한 시간·개수·크기 한도와 재요청 쪽 한도를 둔다. 자세한 경로는 [파서 설정](../05-processing-settings.md#pdf-처리-경로).
+PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위로 나눴다. 페이지는 기존처럼 파서가 읽되(제목·표·위치) 최대 10쪽 범위로 보내고, 쪽이 그리는 그림은 업로드 판별 때 읽은 위치와 함께 떼어 따로 OCR 요청한다(`routes.pdf_pages`, `routes.layout`, `workers.layout_run`). 파서가 찾은 그림의 글자는 따로 읽은 OCR로 대신하고, 파서가 찾지 못한 그림은 OCR과 함께 더한다. main(PoC)의 Office 그림 분석 규칙을 그대로 옮겼다: 그림 결과의 문서 요소 변환은 `parsing.visual.figure_reading`으로 공유하고, 완료를 확인하지 못한 요청은 다시 보내지 않으며, 그림 제한 시간·개수·크기 한도와 재요청 쪽 한도를 둔다. JPEG 2000 그림도 변환한다. 자세한 경로는 [파서 설정](../05-processing-settings.md#pdf-처리-경로).
 
-- 제어: `JobContext.await_call`이 외부 호출을 기다리며 일시정지·삭제·승인·리스·워커 종료와 호출 기한을 확인한다. 리스는 생존만 뜻하고 실행 제한은 호출 기한, 진척은 작업 진행 정보가 맡는다. 워커는 `--workers`(기본 2)개 루프로 돈다.
+- 제어: `JobContext.await_call`이 외부 호출을 기다리며 삭제·리스 상실이면 바로 끝내고, 일시정지·승인 대기·워커 종료는 진행 중인 호출을 마친 뒤 멈춘다. 호출 기한은 실제로 보낸 순간부터 재고, 차례를 기다리다 기한을 넘긴 요청은 보내지 않고 거둬들인다. 리스는 생존만 뜻하고 실행 제한은 호출 기한, 진척은 작업 진행 정보가 맡는다. 워커는 `--workers`(기본 2)개 루프로 돈다.
 - 상태: `DocumentStatusView.extraction`(단위 수·완료·실패·대기, 응답 대기 시작, 마지막 오류)과 `pause_state`(`stopping`/`stopped`), 이벤트 `document.extraction`. 웹 처리 진행 표시가 이를 보여 준다.
 - 어댑터: Upstage가 PNG·JPEG를 받는다. 두 어댑터 모두 연결(10초)과 읽기 제한을 나누고, 요청 제한 시간은 파서 설정을 넘지 않는다. PaddleOCR-VL은 연결 실패를 `PARSER_CONNECTION_FAILED`로 구분한다.
 - 모델: 끝내 읽지 못한 그림은 `failed` 영역(`Block.failed`)으로 남는다. 로컬 내용 버전 2(저장 키에 버전 포함).
 - 함께 고친 결함: (1) 진행 이벤트를 따로 쓰는 작업과 문서 행을 잠근 제어 요청 사이의 PostgreSQL 교착 — 이벤트 추가가 외래 키 잠금을 advisory 잠금보다 먼저 잡는다. (2) 같은 시도 안에서 진행 정보를 저장할 때 앞서 저장한 키를 덮어쓰던 문제 — `JobContext.update_progress`로 합쳐 저장한다.
-- 검증: `tests/test_layout_units.py`(보내는 범위, 부분 실패와 재시도, 범위 나누기, 일시정지·정지 직후 재개·삭제·워커 종료·호출 기한, 상태 표시, main 규칙), 교착 재현 테스트(수정 전 실패, 수정 후 통과), 메모리·PostgreSQL. 실제 파서로 확인하지는 않았다.
+- 검증: `tests/test_layout_units.py`(보내는 범위와 그림 OCR 배치, 부분 실패와 재시도, 범위 나누기, 일시정지·정지 직후 재개·삭제·워커 종료·호출 기한·차례 대기, 상태 표시, main 규칙), 교착 재현 테스트(수정 전 실패, 수정 후 통과), 메모리·PostgreSQL. 실제 파서로 확인하지는 않았다.
 - 남은 일: PaddleOCR 내부 정체 원인은 범위 밖. 일시정지·재개도 작업 시도 횟수를 하나 쓴다(기존 동작). 분할 크기·호출 기한·선 개수 기준값은 측정 전 기본값이다.
 
 ## Stacked branches summary

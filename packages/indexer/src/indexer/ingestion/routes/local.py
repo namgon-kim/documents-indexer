@@ -12,8 +12,8 @@
 - TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings.
 - PDF: the text layer and the images each page draws, in drawing order, with what the text layer cannot carry per
   page (`routes.pdf_pages`). The security assessment reads the text; the pages holding images
-  (`notes.image_pages`) stay unassessed. `extract` keeps the text of the pages the layout route does not read
-  whole and sends only the rest (images, scanned or complex pages) to a parser (`routes.layout`).
+  (`notes.image_pages`) stay unassessed. `extract` sends the pages to a parser and each drawn image alone for OCR
+  (`routes.layout`); a page the parser could not read keeps this text layer.
 - PNG/JPEG: nothing is read locally.
 Elements have the shape of the parsing adapters' `ParseResult.elements`, the input of `parser_output`.
 """

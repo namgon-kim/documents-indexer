@@ -138,8 +138,8 @@ test("an extraction tells its parser calls as counts, and the wait of the call i
     last_progress_at: "2026-12-04T00:00:50Z", last_error: null };
   const view = describeProgress(status({ phase: "extracting", approval_state: "not_required", extraction }));
   assert.equal(view.steps[3].detail, "파서 2/5");
-  assert.match(view.activity, /5곳 중 2곳/);
-  assert.match(view.activity, /1곳은 읽지 못해/);
+  assert.match(view.activity, /5건 중 2건/);
+  assert.match(view.activity, /1건은 읽지 못해/);
   assert.match(view.activity, /응답을 기다리고/);
   assert.equal(view.percent, null);  // calls differ in size: no share is made up
   assert.equal(view.waitingSince, "2026-12-04T00:01:00Z");
