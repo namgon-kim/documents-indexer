@@ -19,8 +19,8 @@ First-pass region outcome (implementation decision, contract 3.5, plan C-2): no 
 - Parser blocks the image policy suppressed → `excluded` (no element).
 - Placeholders for content a parser has to read when none could be used (`Block.deferred`: a page without a text
   layer, the images of a page) → `deferred` (1.10 rule 4; no element, the coverage reports the gap).
-- Images a parser was asked to read and could not (`Block.failed`) → `failed` (no element, the coverage reports
-  the gap).
+- Content a parser was asked to read and could not (`Block.failed`: an image, or the layout of a page whose text
+  layer was kept) → `failed` (no element, the coverage reports the gap).
 A validating route later moves regions to `accepted` through reprocessing (3.5 transitions).
 """
 import re
@@ -470,7 +470,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         evidence = list(bundle.evidence_kinds())
         if (extra := SUBTYPE_EVIDENCE.get(block.kind)) and extra not in evidence:
             evidence.append(extra)
-        if block.deferred == "page":  # anything the layout route reads on a page may be there
+        if "page" in (block.deferred, block.failed):  # anything the layout route reads on a page may be there
             evidence += [kind for kind in EvidenceKind if kind in DETECTED_KINDS[RouteId.LAYOUT_ANALYSIS]
                          and kind not in evidence]
         regions[block.index] = _region(block, output, unit_id, region_key, region_id, bundle.properties(candidate),

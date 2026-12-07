@@ -5,7 +5,13 @@ from ipaddress import ip_address
 import httpx
 
 from indexer.contracts import IndexerError
-from indexer.parsing.contracts import ParserConfig, ParseRequest, ParseResult, call_timeout
+from indexer.parsing.contracts import (
+    ParserConfig,
+    ParseRequest,
+    ParseResult,
+    call_timeout,
+    sync_transport_error,
+)
 
 
 class UpstageParser:
@@ -40,8 +46,8 @@ class UpstageParser:
                     files={"document": (request.path.name, stream)},
                     timeout=call_timeout(request.timeout_seconds, self.config.sync_timeout))
             response.raise_for_status()
-        except httpx.TimeoutException as error:
-            raise IndexerError("PARSER_SYNC_TIMEOUT", "문서 읽기 응답이 지연되었습니다. 접수 여부를 확인할 수 없으며 다시 요청하면 비용이 중복될 수 있습니다.", 503) from error
+        except httpx.TransportError as error:
+            raise sync_transport_error(error) from error
         except httpx.HTTPStatusError as error:
             code = error.response.status_code
             advice = ("파서 인증 정보를 확인해 주세요." if code in {401, 403} else
@@ -51,8 +57,8 @@ class UpstageParser:
                       "파서 또는 프록시의 오류를 확인해 주세요." if code >= 500 else
                       "문서 형식과 파서 설정을 확인해 주세요.")
             raise IndexerError("PARSER_HTTP_ERROR", f"문서 읽기 요청에 오류가 발생했습니다 (HTTP {code}). {advice}", 502) from error
-        except httpx.HTTPError as error:
-            raise IndexerError("PARSER_CONNECTION_FAILED", "파서 연결에 실패했습니다. 요청 접수 여부를 확인한 후 다시 요청해 주세요.", 503) from error
+        except httpx.HTTPError as error:  # neither transport nor status: the response could not be read
+            raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답을 확인할 수 없습니다.", 503) from error
         try:
             result = response.json()
         except ValueError as error:

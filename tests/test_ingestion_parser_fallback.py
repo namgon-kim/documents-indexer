@@ -103,7 +103,7 @@ def test_transient_parser_failure_still_retries_and_adds_no_warning(world):
         return original(call, operation)
 
     world.parser.invoke = invoke
-    world.parser.pages = {2: "scanned text"}
+    world.parser.pages = {1: "text", 2: "scanned text"}
     document_id = world.upload(pdf_bytes("text", ""), name="p.pdf").document_id
     world.run()
     [extract] = [job for job in world.stores.jobs.list_for_document(document_id)

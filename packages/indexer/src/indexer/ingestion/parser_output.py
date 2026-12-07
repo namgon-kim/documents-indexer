@@ -32,7 +32,7 @@ VISUAL_ORIGINS = {"visual_analysis", "visual_description"}
 FIGURE_KINDS = {"figure", "chart", "image"}
 # `_deferred` marks of a placeholder element: a whole page, or the images of a page, a parser has to read.
 DEFERRED_SCOPES = {"page", "image"}
-# `_failed` marks an image element whose reading by the parser failed for good: a region without an element.
+# `_failed` marks the same scopes when a parser was asked to read them and failed for good.
 _CELL = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")
 _HWPX_SECTION = re.compile(r"^Contents/section(\d+)\.xml$")
 _HEADING = re.compile(r"^h[1-6]$")
@@ -114,13 +114,13 @@ class Block:
     asset_id: str | None = None
     excluded: bool = False
     deferred: str | None = None  # `page` | `image`: content left for a parser that could not be used (3.5)
-    failed: bool = False  # an image a parser was asked to read and could not (3.5 `failed`)
+    failed: str | None = None  # `page` | `image`: content a parser was asked to read and could not (3.5 `failed`)
     input_hash: str = ""
 
     @property
     def unread(self) -> bool:
         """No element is built: excluded by the image policy, left for a parser, or failed by it."""
-        return self.excluded or self.deferred is not None or self.failed
+        return self.excluded or self.deferred is not None or self.failed is not None
 
 
 def normalized_box(raw: Mapping[str, Any]) -> BoundingBox | None:
@@ -300,7 +300,7 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
                 raw.get("_source_label"), str) else None,
             asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")),
             deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None,
-            failed=bool(raw.get("_failed")))
+            failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None)
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",
                                            "asset": asset_id})
         blocks.append(block)

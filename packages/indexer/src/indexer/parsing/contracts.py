@@ -5,6 +5,8 @@ from typing import Any, Protocol
 
 import httpx
 
+from indexer.contracts import IndexerError
+
 CONNECT_SECONDS = 10.0
 
 
@@ -58,3 +60,23 @@ def call_timeout(requested: float | None, limit: float) -> httpx.Timeout:
     (`limit`); connecting waits at most `CONNECT_SECONDS`, so an unreachable parser is told apart from a slow one."""
     seconds = min(requested, limit) if requested else limit
     return httpx.Timeout(seconds, connect=min(CONNECT_SECONDS, seconds))
+
+
+# Transport failures before the request left this process: nothing reached the parser.
+_UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError, httpx.UnsupportedProtocol)
+
+
+def sync_transport_error(error: httpx.TransportError) -> IndexerError:
+    """A synchronous parser call that failed in transport, by whether its request reached the parser:
+    - not sent (connecting, a pooled connection, the proxy): `PARSER_CONNECTION_FAILED`, it may be sent again;
+    - sent and not answered in time: `PARSER_SYNC_TIMEOUT`;
+    - sent and the connection broke: `REMOTE_SUBMISSION_UNKNOWN`.
+    The last two may still run at the parser: sending them again can run (and bill) the request twice."""
+    if isinstance(error, _UNSENT):
+        return IndexerError("PARSER_CONNECTION_FAILED", "파서에 연결하지 못해 요청을 보내지 않았습니다. 파서 주소와 서버 상태를 "
+                            "확인해 주세요.", 503)
+    if isinstance(error, httpx.TimeoutException):
+        return IndexerError("PARSER_SYNC_TIMEOUT", "파서 응답 시간이 초과되었습니다. 접수 여부를 확인할 수 없으며 다시 요청하면 "
+                            "비용이 중복될 수 있습니다.", 503)
+    return IndexerError("REMOTE_SUBMISSION_UNKNOWN", "요청을 보낸 뒤 연결이 끊겨 접수 여부를 확인할 수 없습니다. 다시 요청하면 "
+                        "비용이 중복될 수 있습니다.", 503)

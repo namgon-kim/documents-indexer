@@ -42,12 +42,13 @@ from indexer.contract.jobs import JobKind
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
 from indexer.ingestion.errors import refused_error
-from indexer.ingestion.failures import CallNotSent, CallTimedOut, RetryLater
+from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, RetryLater
 from indexer.ingestion.parser_output import UnitSpec
 from indexer.ingestion.routes.layout import (
     NO_PARSER_CODES,
     LayoutUnit,
     assemble,
+    content_pages,
     error_code,
     plan_units,
     read_unit,
@@ -56,7 +57,7 @@ from indexer.ingestion.routes.layout import (
 )
 from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.runtime import document_prefix
-from indexer.ingestion.workers.context import JobContext
+from indexer.ingestion.workers.context import ExternalCall, JobContext
 from indexer.parsing.native_documents import MAX_IMAGES_BYTES
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
@@ -146,6 +147,7 @@ class LayoutRun:
         self.ctx, self.record, self.content = ctx, record, content
         self.settings = ctx.runtime.settings
         self.page_count = sum(spec.unit_kind == SourceUnitKind.PAGE for spec in specs)
+        self.content_pages = content_pages(content)  # pages a parser's answer must cover
         source = record.document.file.sha256
         found = (ctx.record.progress or {}).get(PROGRESS_KEY)
         if found and found.get("source") == source:
@@ -181,23 +183,46 @@ class LayoutRun:
     # --- one unit ---
 
     def _read(self, unit: LayoutUnit, path) -> None:
-        self.state["running"] = {"unit_id": unit.unit_id, "since": self._now()}
-        self._save()
+        """Send the unit and keep its result (raises `_UnitFailed`, `_ProviderDown`, `_NoParser`, `JobStopped`)."""
+        try:
+            data, suffix = unit_input(path, self.record.document.format, unit)
+        except IndexerError as error:  # the source part cannot be taken out or sent
+            classified = _classify(error)
+            if classified is None:
+                raise
+            raise classified from error
+        self._within_limits(unit, data)
         deadline = self.settings.layout_call_deadline_seconds
         timeout = min(self.settings.parser_timeout_seconds or deadline, deadline)
         gateway, document = self.ctx.runtime.gateway, self.ctx.processing_document(self.record)
+        expected = set(unit.pages) & self.content_pages if unit.image is None else set()
 
-        def call(gate) -> dict[str, Any]:
+        def operation(call: ExternalCall) -> dict[str, Any]:
             try:
-                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, gate=gate)
+                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call,
+                                 expected=expected)
             except Exception as error:
                 raise _CallFailed() from error
 
+        call = ExternalCall()
+        self.state["running"] = {"unit_id": unit.unit_id, "since": self._now(), "sent": False}
+        self._save()
         try:
-            data, suffix = unit_input(path, self.record.document.format, unit)
-            self._count_sent(unit, data)
-            result = self.ctx.await_call(call, deadline_seconds=deadline)
-        except CallNotSent:  # it waited for its turn and never went out: sent again later, not counted
+            try:
+                result = self.ctx.await_call(operation, call, deadline_seconds=deadline,
+                                             on_sent=lambda: (self._sent(unit, data), self._save()))
+            finally:
+                if call.sent:
+                    self._sent(unit, data)
+        except JobStopped:  # a stop while it waited for its turn (it was withdrawn), or a deletion
+            if not call.sent:
+                self.state["running"] = None
+                try:
+                    self._save()
+                except StoreError:
+                    pass  # deleted or the lease is gone: nothing to keep
+            raise
+        except CallNotSent:  # it waited its whole deadline for its turn: sent again later, nothing counted
             self.state["running"] = None
             raise _ProviderDown(make_error("DEPENDENCY_UNAVAILABLE",
                                            "파서가 다른 요청을 처리하고 있어 보내지 못했습니다.")) from None
@@ -205,14 +230,13 @@ class LayoutRun:
             self._left_behind(unit, "deadline")
             raise _UnitFailed(make_error("DEADLINE_EXCEEDED", "파서가 정한 시간 안에 응답하지 않았습니다."),
                               final=True, unconfirmed=True) from None
-        except (_CallFailed, IndexerError) as failed:  # the call's own error, or the unit's input refused
-            error = failed.__cause__ if isinstance(failed, _CallFailed) else failed
-            self.state["running"] = None  # the call has ended: not a request left running
-            classified = _classify(error)
+        except _CallFailed as failed:  # the call ended with its own error
+            self.state["running"] = None
+            classified = _classify(failed.__cause__)
             if classified is None:
                 self._save()
-                raise error from None
-            raise classified from error
+                raise failed.__cause__ from None
+            raise classified from failed.__cause__
         key = self.ctx.put_object(
             f"{document_prefix(self.ctx.document_id)}/raw/{self.ctx.record.job_id}/attempt-"
             f"{self.ctx.fence.fencing_token}/{unit.unit_id}.json",
@@ -225,21 +249,32 @@ class LayoutRun:
             self.ctx.runtime.stores.objects.delete(key)  # this attempt's own key: nobody else references it
             raise
 
-    def _count_sent(self, unit: LayoutUnit, data: bytes) -> None:
-        """The limits on what one extraction sends: pages sent again after failures (`layout_retry_pages`) and
-        the bytes of all images (`MAX_IMAGES_BYTES`). Over a limit the unit is recorded as failed, unsent."""
+    def _within_limits(self, unit: LayoutUnit, data: bytes) -> None:
+        """The limits on what one extraction sends, checked before the unit is queued: pages sent again after
+        failures (`layout_retry_pages`) and the bytes of all images (`MAX_IMAGES_BYTES`). Over a limit the unit is
+        recorded as failed, unsent."""
         if unit.image is not None:
             if self.state["image_bytes"] + len(data) > MAX_IMAGES_BYTES:
                 raise _UnitFailed(make_error("PARSER_INPUT_UNSUPPORTED", "그림 합계 크기가 분석 한도를 넘었습니다.",
                                              category=ErrorCategory.UNSUPPORTED), final=True)
-            self.state["image_bytes"] += len(data)
             return
-        sent = set(self.state["sent_pages"])
-        again = [page for page in unit.pages if page in sent]
+        again = set(unit.pages) & set(self.state["sent_pages"])
         if again and self.state["resent_pages"] + len(again) > self.settings.layout_retry_pages:
             raise _UnitFailed(make_error("PARSER_PAGE_LIMIT", "다시 읽을 수 있는 쪽 수를 넘었습니다.",
                                          category=ErrorCategory.LIMIT_EXCEEDED), final=True)
-        self.state["resent_pages"] += len(again)
+
+    def _sent(self, unit: LayoutUnit, data: bytes) -> None:
+        """Count what went out, once per call: the request is now one the parser may be running (`running.sent`),
+        and its pages or image bytes count against the limits."""
+        running = self.state["running"]
+        if running is None or running.get("sent"):
+            return
+        running["sent"] = True
+        if unit.image is not None:
+            self.state["image_bytes"] += len(data)
+            return
+        sent = set(self.state["sent_pages"])
+        self.state["resent_pages"] += len(set(unit.pages) & sent)
         self.state["sent_pages"] = sorted(sent | set(unit.pages))
 
     def _fail(self, unit: LayoutUnit, failure: _UnitFailed) -> None:
@@ -270,8 +305,10 @@ class LayoutRun:
         tried: set[str] = set()
         last_failure: Error | None = None
         if running := self.state["running"]:  # an earlier attempt ended inside a call (a lost lease, a crash)
-            self.state["failed"].append(running["unit_id"])
-            self.state["last_error"], self.state["running"] = "REMOTE_SUBMISSION_UNKNOWN", None
+            if running.get("sent"):  # the parser may still be running it: not sent again
+                self.state["failed"].append(running["unit_id"])
+                self.state["last_error"] = "REMOTE_SUBMISSION_UNKNOWN"
+            self.state["running"] = None
             self._save()
         if no_parser is None and any(not self._settled(unit) for unit in self._units()):
             with self.ctx.source_file(self.record) as path:

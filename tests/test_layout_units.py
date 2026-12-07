@@ -114,6 +114,7 @@ def test_a_figure_the_parser_found_takes_the_images_ocr_instead_of_repeating_it(
 
 
 def test_an_image_drawn_on_many_pages_is_read_once_and_placed_on_each(world):
+    world.parser.pages = {1: "First", 2: "Second"}
     world.parser.figures = {128: "company logo"}
     data = with_image(with_image(pdf_bytes("First", "Second"), 1), 2)
     document_id = world.upload(data, name="r.pdf").document_id
@@ -192,10 +193,13 @@ def test_the_last_attempt_records_unread_units_as_failed_instead_of_failing_the_
         world.run()
         world.clock.advance(minutes=1)
     assert len(sent) == 6  # the page and the image, once per job attempt
-    assert world.phase(document_id) == "basic_published"  # published with the gaps, not failed
+    assert world.phase(document_id) == "held_for_review"  # built with its gaps (the quality gate holds it), not failed
     state = _layout(world, document_id)
     assert state["failed"][0] == "pages-1-1" and state["failed"][1].startswith("image-")
-    assert _texts(world, document_id) == ["Quarterly report"]  # the page's own text layer
+    generation = _extract(world, document_id).result["generation"]
+    texts = [element.text for element in world.stores.models.list_elements(document_id, generation).items
+             if element.text]
+    assert texts == ["Quarterly report"]  # the page's own text layer
 
 
 def test_an_unreachable_provider_is_retried_without_counting_against_the_units(world):
@@ -225,15 +229,16 @@ def test_an_attempt_that_ended_inside_a_call_does_not_send_it_again(world):
     from indexer.ingestion.workers import extract
     from indexer.ingestion.workers.context import JobContext
 
-    def crash(call, operation):  # the worker dies while the parser runs the request
+    def crash(request):  # the worker dies while the parser runs the request it received
+        threading.Event().wait(0.2)  # long enough for the job to record it as sent
         raise SystemExit()
 
-    world.parser.invoke = crash
+    world.parser._parse = crash
     with pytest.raises(SystemExit):
         extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
     world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
     stores.jobs.reclaim_expired()
-    world.parser.invoke = type(world.parser).invoke.__get__(world.parser)
+    world.parser._parse = type(world.parser)._parse.__get__(world.parser)
     world.run()
     assert world.parser.requests == []  # started, never seen completed: not sent again
     state = _layout(world, document_id)
@@ -321,7 +326,7 @@ def test_pause_lets_the_call_in_flight_finish_and_resume_never_sends_it_again(wo
 
 
 def test_pause_then_resume_while_the_call_runs_ends_with_the_document_processed(world):
-    world.parser.pages = {2: "scan two"}
+    world.parser.pages = {1: "one", 2: "scan two"}
     document_id = world.upload(pdf_bytes("one", ""), name="p.pdf").document_id
     _to_extract(world, document_id)
 
@@ -352,25 +357,24 @@ def test_delete_while_the_call_runs_leaves_nothing_and_drops_the_late_result(wor
 
 def test_a_stopping_worker_finishes_its_call_and_hands_the_job_back(world):
     _settings(world, layout_range_pages=2)
-    world.parser.pages = {2: "scan two", 4: "scan four", 6: "scan six"}
+    world.parser.pages = {1: "one", 2: "scan two", 3: "three", 4: "scan four", 5: "five", 6: "scan six"}
     document_id = world.upload(pdf_bytes("one", "", "three", "", "five", ""), name="p.pdf").document_id
     _to_extract(world, document_id)
-    original = world.parser.invoke
+    original = world.parser._parse
     worker = world.ingestion.worker(owner="stopping")
-    calls = []
 
-    def invoke(call, operation):
-        calls.append(call)
-        if len(calls) == 2:  # the process is told to stop while the second unit is read
+    def parse(request):
+        if len(world.parser.sent) == 1:  # the process is told to stop once the second unit reached the parser
             worker.stopping.set()
-        return original(call, operation)
+            threading.Event().wait(0.1)
+        return original(request)
 
-    world.parser.invoke = invoke
+    world.parser._parse = parse
     worker.run_once()
     assert _extract(world, document_id).status == JobStatus.QUEUED
     state = _layout(world, document_id)
     assert list(state["results"]) == ["pages-1-2", "pages-3-4"] and state["left_behind"] == []
-    world.parser.invoke = original
+    world.parser._parse = original
     world.run()
     assert world.phase(document_id) == "basic_published"
     assert _sent(world) == [(1, 2), (3, 4), (5, 6)]
@@ -415,7 +419,7 @@ def test_a_call_still_waiting_for_its_turn_is_withdrawn_unsent_and_sent_later(wo
 
 def test_the_status_tells_the_parser_calls_while_the_extraction_runs(world):
     _settings(world, layout_range_pages=2)
-    world.parser.pages = {2: "scan two", 4: "scan four"}
+    world.parser.pages = {1: "one", 2: "scan two", 3: "three", 4: "scan four"}
     document_id = world.upload(pdf_bytes("one", "", "three", ""), name="p.pdf").document_id
     _to_extract(world, document_id)
     original = world.parser.invoke
@@ -459,6 +463,7 @@ def test_an_image_is_read_within_the_parsers_image_timeout(world):
 def test_images_beyond_the_image_limit_are_not_sent_alone(world, monkeypatch):
     from indexer.ingestion.routes import layout
     monkeypatch.setattr(layout, "MAX_IMAGES", 1)
+    world.parser.pages = {1: "one", 2: "two"}
     world.parser.figures = {10: "first figure", 200: "second figure"}
     data = with_image(with_image(pdf_bytes("one", "two"), 1, shade=10), 2, shade=200)  # two distinct images
     document_id = world.upload(data, name="p.pdf").document_id
@@ -524,3 +529,128 @@ def test_the_gateway_limiter_does_not_send_a_timed_out_parser_call_again():
     with pytest.raises(IndexerError):
         ProviderLimiter(sleep=lambda seconds: None).run("parser", operation)
     assert calls == [1]  # adapters turn timeouts into their own error: one call, the job decides the retry
+
+
+# --- review R01-R07 --------------------------------------------------------------------------------------------
+
+
+def _coverage(w, document_id, page, kind):
+    generation = _extract(w, document_id).result["generation"]
+    [unit] = [unit for unit in w.stores.models.list_source_units(document_id, generation) if unit.ordinal == page]
+    return next(item for item in unit.evidence_coverage if item.evidence_kind == kind)
+
+
+def test_a_page_missing_from_the_parsers_answer_is_not_taken_as_read(world):
+    world.parser.pages = {1: "one"}  # the parser answers for page 1 only; page 2 has text, page 3 is blank
+    document_id = world.upload(pdf_bytes("one", "two", ""), name="p.pdf").document_id
+    for _ in range(3):
+        world.run()
+        world.clock.advance(minutes=1)
+    state = _layout(world, document_id)
+    assert state["failed"] == ["pages-2-2"] and sorted(state["results"]) == ["pages-1-1", "pages-3-3"]
+    assert _texts(world, document_id) == ["one", "two"]  # page 2 keeps its text layer
+    table = _coverage(world, document_id, 2, "table_structure")  # but its layout was not read
+    assert table.extracted.state != "complete" and "failed" in table.extracted.reasons
+
+
+def test_an_empty_ocr_keeps_the_figure_text_the_parser_read(world):
+    original = world.parser._parse
+    image_box = [{"x": 72 / 612, "y": 292 / 792}, {"x": 272 / 612, "y": 292 / 792},
+                 {"x": 272 / 612, "y": 392 / 792}, {"x": 72 / 612, "y": 392 / 792}]
+
+    def parse(request):
+        if request.format != "pdf":
+            return original(request)  # the OCR reads nothing (no `figures`)
+        world.parser.sent.append(world.parser.held(request))
+        return ParseResult("upstage", [
+            {"page": 1, "category": "paragraph", "content": {"text": "Body", "html": ""}},
+            {"page": 1, "category": "figure", "content": {"text": "label read by parser", "html": ""},
+             "coordinates": image_box}], {})
+
+    world.parser._parse = parse
+    document_id = world.upload(with_image(pdf_bytes("Body"), 1, box=(72, 400, 200, 100)), name="f.pdf").document_id
+    world.run()
+    assert _texts(world, document_id) == ["Body", "label read by parser"]
+
+
+def test_a_call_withdrawn_unsent_uses_nothing_of_the_resend_limits(world):
+    _settings(world, layout_call_deadline_seconds=0.05)
+    world.parser.pages = {1: "one"}
+    original = world.parser.invoke
+    turn = threading.Event()
+    world.parser.invoke = lambda call, operation: (turn.wait(10), original(call, operation))[1]
+    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
+    world.run()
+    turn.set()
+    state = _layout(world, document_id)
+    assert (state["sent_pages"], state["resent_pages"], state["image_bytes"]) == ([], 0, 0)
+
+
+def test_a_pause_while_a_call_waits_for_its_turn_sends_nothing(world):
+    world.parser.pages = {1: "one"}
+    original = world.parser.invoke
+    waiting, turn = threading.Event(), threading.Event()
+
+    def busy(call, operation):  # waits for the provider's concurrency cap
+        waiting.set()
+        turn.wait(10)
+        return original(call, operation)
+
+    world.parser.invoke = busy
+    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
+    _to_extract(world, document_id)
+    pauser = threading.Thread(target=lambda: (waiting.wait(10), world.ingestion.control.pause(context(USER),
+                                                                                               document_id)))
+    pauser.start()
+    world.ingestion.worker(owner="w").run_once()
+    pauser.join(10)
+    turn.set()
+    assert _extract(world, document_id).status == JobStatus.PAUSED and world.parser.requests == []
+    assert _layout(world, document_id)["running"] is None  # not a request left running
+    world.parser.invoke = original
+    world.ingestion.control.resume(context(USER), document_id)
+    world.run()
+    assert world.phase(document_id) == "basic_published" and _sent(world) == [(1,)]
+
+
+def test_images_with_the_same_stream_but_another_size_are_different_images(world):
+    from pypdf.generic import DecodedStreamObject, NameObject, NumberObject
+
+    from tests.support.ingestion import _append_drawing
+
+    def image(width, height):
+        def build(writer):
+            stream = DecodedStreamObject()
+            stream.set_data(bytes([90]) * 1024)  # the same bytes: 32x32 or 16x64 gray pixels
+            stream.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                           NameObject("/Width"): NumberObject(width), NameObject("/Height"): NumberObject(height),
+                           NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+                           NameObject("/BitsPerComponent"): NumberObject(8)})
+            return writer._add_object(stream)
+        return build
+
+    data = _append_drawing(pdf_bytes("one"), 1, b"q 100 0 0 100 72 500 cm /A Do Q q 50 0 0 100 300 500 cm /B Do Q",
+                           {"/A": image(32, 32), "/B": image(16, 64)})
+    world.upload(data, name="p.pdf")
+    world.run()
+    assert len(_sent(world, "png")) == 2  # two images, two OCR requests
+
+
+@pytest.mark.parametrize("parser", ["upstage", "paddle_vl"])
+@pytest.mark.parametrize(("failure", "code"), [
+    (httpx.ConnectTimeout, "PARSER_CONNECTION_FAILED"),  # nothing reached the parser: it may be sent again
+    (httpx.ReadTimeout, "PARSER_SYNC_TIMEOUT"),  # sent, no answer: never sent again
+    (httpx.RemoteProtocolError, "REMOTE_SUBMISSION_UNKNOWN"),  # sent, then the connection broke
+])
+def test_sync_parsers_tell_unsent_from_unconfirmed_requests(tmp_path, parser, failure, code):
+    path = tmp_path / "page.pdf"
+    path.write_bytes(b"%PDF-1.4")
+
+    def respond(request):
+        raise failure("failure", request=request)
+
+    config = ParserConfig(parser, "https://example.test/v1", "key")
+    adapter = UpstageParser if parser == "upstage" else PaddleVLParser
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client, pytest.raises(IndexerError) as error:
+        adapter(config, client).parse(ParseRequest(path, "pdf", page_count=1))
+    assert error.value.code == code

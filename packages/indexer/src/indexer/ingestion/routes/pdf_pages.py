@@ -5,8 +5,8 @@ sends out for the parts a parser has to read (`routes.layout`).
 order the page draws them it gives
 - the text layer: one `paragraph` element per stretch of text between two images drawn on the page
   (`pdf_text_layer`, as before one per page when the page draws no image);
-- each image XObject the page draws itself: an `image` element at its box (normalized, top-left origin) with the
-  digest of its stream (`_asset_id`) and its XObject name (`_pdf_image`). An image under `MIN_IMAGE_PIXELS` on a
+- each image XObject the page draws itself: an `image` element at its box (normalized, top-left origin) with its
+  identity (`_asset_id`, `image_identity`) and its XObject name (`_pdf_image`). An image under `MIN_IMAGE_PIXELS` on a
   side cannot hold readable content and is marked `_image_suppressed`.
 Per readable page `notes.pdf_pages` says which images cannot be placed (`unplaced`: drawn inside a form XObject,
 inline images, or a box that cannot be read) and whether the page is rotated. Placed images are taken only from the page's
@@ -18,13 +18,14 @@ not extents), and image boxes are the drawn image's own matrix.
 """
 import hashlib
 import io
+import json
 import logging
 from pathlib import Path
 from typing import Any
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import DependencyError, PdfReadError, PyPdfError
-from pypdf.generic import DictionaryObject
+from pypdf.generic import ArrayObject, DictionaryObject, StreamObject
 
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, UserAction
@@ -75,6 +76,36 @@ def _box(matrix: list[float], page_box) -> list[dict[str, float]] | None:
     return [{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1}, {"x": x0, "y": y1}]
 
 
+# The image dictionary entries that change the picture its stream decodes to.
+_DECODING_KEYS = ("/Width", "/Height", "/ColorSpace", "/BitsPerComponent", "/Decode", "/DecodeParms", "/Filter",
+                  "/ImageMask", "/Mask", "/SMask", "/Intent")
+
+
+def _canonical(value: Any, depth: int = 0) -> Any:
+    """A PDF value as plain data, indirect references followed: the same content gives the same value in any read
+    of the file (a reference's object number does not count). A stream counts by its stored bytes and dictionary."""
+    value = value.get_object() if hasattr(value, "get_object") else value
+    if depth > 8:
+        return "…"
+    if isinstance(value, StreamObject):
+        return {"stream": hashlib.sha256(value._data or b"").hexdigest(),
+                "entries": {str(key): _canonical(item, depth + 1) for key, item in value.items() if key != "/Length"}}
+    if isinstance(value, DictionaryObject):
+        return {str(key): _canonical(item, depth + 1) for key, item in value.items()}
+    if isinstance(value, ArrayObject):
+        return [_canonical(item, depth + 1) for item in value]
+    return str(value)
+
+
+def image_identity(image: StreamObject) -> str:
+    """What makes two image XObjects the same picture: their stored bytes (nothing is decoded at upload, so a scan's
+    JBIG2 image needs no decoder) and the entries that decide how those bytes decode (size, color space, depth,
+    decode array and parameters, filters, masks)."""
+    parts = {"stream": hashlib.sha256(image._data or b"").hexdigest(),
+             **{key: _canonical(image[key]) for key in _DECODING_KEYS if key in image}}
+    return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
 class _PageReader:
     """One page's elements and notes (module doc). `digests` is shared by the pages of a document, so an image
     drawn on many pages is hashed once."""
@@ -91,8 +122,7 @@ class _PageReader:
         reference = getattr(image.indirect_reference, "idnum", None)
         if reference is not None and reference in self.digests:
             return self.digests[reference]
-        # The stream as stored: nothing is decoded at upload (a scan's JBIG2 image needs no decoder to be hashed).
-        digest = hashlib.sha256(image._data or b"").hexdigest()
+        digest = image_identity(image)
         if reference is not None:
             self.digests[reference] = digest
         return digest

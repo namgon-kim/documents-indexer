@@ -230,7 +230,7 @@ def test_publication_commit_holds_the_security_state(request):
 
 
 def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
-    world.parser.pages = {2: "Quarterly report"}
+    world.parser.pages = {1: "Cover", 2: "Quarterly report"}
     document_id = world.upload(pdf_bytes("Cover", ""), name="r.pdf").document_id
     run_jobs(world, 2)
     stores, settings = world.stores, world.ingestion.runtime.settings
@@ -250,16 +250,9 @@ def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
     world.parser.invoke = parse
     world.run()
     assert world.phase(document_id) == "basic_published"
-    # The stale result is not reused, and a request whose completion was never recorded is not sent again (as for
-    # images of Office documents): the page is recorded as failed.
-    assert len(world.parser.calls) == 1
-    extract_job = next(job for job in world.stores.jobs.list_for_document(document_id)
-                       if job.job.job_kind == JobKind.EXTRACT)
-    layout = extract_job.progress["layout"]
-    assert layout["results"] == {} and layout["failed"] == ["pages-1-2"]
-
-
-# --- R07 --------------------------------------------------------------------------------------------------
+    # The stale result is not reused. The old worker lost its lease before it could record the request as sent,
+    # so the new one reads the range again.
+    assert len(world.parser.calls) == 2
 
 
 def test_accepted_control_and_its_event_are_one_transaction(world, monkeypatch):

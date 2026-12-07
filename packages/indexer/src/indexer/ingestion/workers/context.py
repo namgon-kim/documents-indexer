@@ -6,16 +6,15 @@
 - `keep_alive()` renews the lease in the background while the handler runs (the runner wraps every handler), so
   only a stopped or hung process loses it. The lease says the worker is alive, nothing more: how long one external
   call may take is `await_call`'s deadline, and what the job has done is in its `progress`.
-- `await_call()` runs one external call in its own thread and waits for it, checking every `control_poll_seconds`
-  what makes its result useless: a lost lease or a deleted document end the wait at once. The call's deadline runs
-  from the moment its request goes out (`CallGate.begin`), not while it waits for its turn under the provider's
-  concurrency cap: past the deadline after sending it ends with `CallTimedOut`; a call still waiting for its turn
-  after the deadline is withdrawn unsent (`CallNotSent`), and any wait that ends early withdraws a call not yet
-  sent, so nothing goes out after the job stopped waiting. A pause, an approval hold or a worker shutdown waits for the call in flight (within
-  its deadline), so its result is kept and nothing is sent twice; the job then stops at its next checkpoint, which
-  also parks the job `queued` when the worker shuts down. A call left behind runs on to its own HTTP timeout, since
-  a synchronous provider cannot be told to stop; it keeps its provider slot (`ProviderLimiter`) until then, and
-  its result is dropped.
+- `await_call()` runs one external call in its own thread and waits for it under the job's control. The call
+  goes through two states (`ExternalCall`): queued (waiting for its turn under the provider's concurrency cap) and
+  sent (`ExternalCall.send`, right before its request goes out). While it is queued, every checkpoint condition
+  stops the wait and withdraws it, so nothing goes out after the job stopped (deletion, pause, approval, a lost
+  lease, the worker shutting down), and so does its deadline (`CallNotSent`). Once sent, only what makes its result
+  useless stops the wait (a lost lease, a deleted document); a pause, an approval hold or a shutdown waits for it,
+  so its result is kept and nothing is sent twice, and the job stops at its next checkpoint. Its deadline runs from
+  the send (`CallTimedOut`). A call left behind runs on to its own HTTP timeout, since a synchronous provider cannot
+  be told to stop; it keeps its provider slot (`ProviderLimiter`) until then, and its result is dropped.
 - `put_object()` stores an output and removes it again when the document was deleted meanwhile.
 - `finish()` changes the processing phase, enqueues the successors and completes the job in one transaction,
   in the lock order of the stores (document rows, then job rows). Every write carries the fence.
@@ -45,16 +44,20 @@ from indexer.store.objects.interface import CHUNK_SIZE
 
 T = TypeVar("T")
 
-class CallGate:
-    """Handed to an external call: `begin()` right before its request goes out starts the call's deadline, and
-    refuses (`CallNotSent`) once the job withdrew the call."""
+class ExternalCall:
+    """One external call as the waiting job sees it: queued until `send()` (right before its request goes out),
+    then sent; or withdrawn while still queued, after which `send()` refuses (`CallNotSent`)."""
 
     def __init__(self):
         self._lock = threading.Lock()
         self.sent_at: float | None = None
         self.withdrawn = False
 
-    def begin(self) -> None:
+    @property
+    def sent(self) -> bool:
+        return self.sent_at is not None
+
+    def send(self) -> None:
         with self._lock:
             if self.withdrawn:
                 raise CallNotSent()
@@ -126,31 +129,44 @@ class JobContext:
         self.record = replace(self.record, progress=self.runtime.stores.jobs.save_progress(self.fence,
                                                                                            progress).progress)
 
-    def await_call(self, operation: Callable[[CallGate], T], *, deadline_seconds: float) -> T:
-        """`operation(gate)` in its own thread, waited for under the job's control (module doc)."""
+    def await_call(self, operation: Callable[[ExternalCall], T], call: ExternalCall, *, deadline_seconds: float,
+                   on_sent: Callable[[], None] = lambda: None) -> T:
+        """`operation(call)` in its own thread, waited for under the job's control (module doc). `on_sent` runs in
+        this thread once the request was seen going out."""
         outcome: dict[str, Any] = {}
         finished = threading.Event()
-        gate = CallGate()
 
-        def call() -> None:
+        def run() -> None:
             try:
-                outcome["value"] = operation(gate)
+                outcome["value"] = operation(call)
             except BaseException as error:  # noqa: BLE001 - handed to the waiting job
                 outcome["error"] = error
             finally:
                 finished.set()
 
-        threading.Thread(target=call, name=f"call-{self.record.job_id}", daemon=True).start()
-        queued_at, poll = time.monotonic(), self.runtime.settings.control_poll_seconds
+        threading.Thread(target=run, name=f"call-{self.record.job_id}", daemon=True).start()
+        queued_at, poll, told = time.monotonic(), self.runtime.settings.control_poll_seconds, False
         try:
             while not finished.wait(poll):
+                if not call.sent:
+                    try:
+                        self.checkpoint()  # still queued: a stop withdraws it
+                    except JobStopped as stop:
+                        if stop.status == JobStatus.CANCELLED or call.withdraw():
+                            raise
+                        continue  # it went out meanwhile: a pause or hold waits for it like any sent call
+                    if time.monotonic() - queued_at >= deadline_seconds and call.withdraw():
+                        raise CallNotSent()
+                    continue
+                if not told:
+                    told = True
+                    on_sent()
                 self.runtime.stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)  # `STALE_WORKER` if lost
                 self.document()  # `cancelled` when deleted
-                started = gate.sent_at if gate.sent_at is not None else queued_at
-                if time.monotonic() - started >= deadline_seconds:
-                    raise CallNotSent() if gate.withdraw() else CallTimedOut()
+                if time.monotonic() - call.sent_at >= deadline_seconds:
+                    raise CallTimedOut()
         except BaseException:
-            gate.withdraw()  # a call still waiting for its turn never goes out
+            call.withdraw()  # a queued call never goes out
             raise
         if "error" in outcome:
             raise outcome["error"]

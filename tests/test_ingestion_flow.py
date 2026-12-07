@@ -134,7 +134,7 @@ def test_nothing_readable_is_a_failed_assessment_that_needs_approval(world):
 
 
 def test_quality_gate_holds_a_document_with_missing_pages(world):
-    world.parser.failed = {2, 3}  # scanned pages: the parser reads them and fails
+    world.parser.pages, world.parser.failed = {1: "first page"}, {2, 3}  # scanned pages the parser fails
     document_id = world.upload(pdf_bytes("first page", "", ""), name="q.pdf").document_id
     world.run()
     assert world.phase(document_id) == "held_for_review"
