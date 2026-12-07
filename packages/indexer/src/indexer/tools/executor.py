@@ -260,6 +260,9 @@ class ToolExecutor:
             return read_tool.view_items(self.datasets, scope, view, element) if element else []
         if tool == ToolName.READ and data.mode == "overview":
             return read_tool.overview_items(self.models, scope, output)
+        if tool == ToolName.READ and data.mode == "elements":
+            refs = [ElementRef.model_validate(item) for item in output.get("elements", [])]
+            return read_tool.element_items(self.models, self.datasets, scope, refs)
         if tool == ToolName.READ:
             matches = [ScanMatch.model_validate(item) for item in output.get("items", [])]
             return read_tool.scan_items(self.models, self.datasets, scope, data, matches)
@@ -650,6 +653,10 @@ def _filtered_output(tool: ToolName, output: dict[str, Any], items: list[Item]) 
         context = [element for element in output.get("context_elements") or ()
                    if (element["document_id"], element["element_id"]) in refs]
         return {**output, "context_elements": context or None}
+    if tool == ToolName.READ and "elements" in output and isinstance(output["elements"], list):
+        # an elements read: only the elements that passed
+        return {**output, "elements": [ref for ref in output["elements"]
+                                       if (ref["document_id"], ref["element_id"]) in refs]}
     if tool == ToolName.READ and "documents" in output:
         # an overview read: only the entries that passed (a withheld summary leaves no text in the stored result)
         passed = {(item.evidence.element_ref.document_id, item.evidence.element_ref.element_id, item.content.get("kind"))

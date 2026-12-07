@@ -186,13 +186,17 @@ class ReadContext(ContractModel):
 
 
 OVERVIEW_DOCUMENTS = 5  # documents one overview read covers
+ELEMENT_READ_MAX = 40   # elements one `elements` read returns
 
 
 class ReadInput(ContractModel):
     # `overview` (beyond 6.4): the generated document overview and section summaries of `document_ids` in the
     # snapshot, or their top-level outline when none was generated. Generated text is context, never evidence.
-    mode: Literal["view", "scan", "overview"]
+    # `elements` (beyond 6.4): several stored elements read whole, each as evidence (the sources an overview entry
+    # points at, read directly instead of searched for).
+    mode: Literal["view", "scan", "overview", "elements"]
     document_ids: Annotated[list[DocumentId], Field(min_length=1, max_length=OVERVIEW_DOCUMENTS)] | None = None
+    element_refs: Annotated[list[ElementRef], Field(min_length=1, max_length=ELEMENT_READ_MAX)] | None = None
     element_ref: ElementRef | None = None
     context: ReadContext | None = None
     scan_scope: Annotated[list[Annotated[ElementRef | SourceRange, Field(union_mode="left_to_right")]],
@@ -209,6 +213,8 @@ class ReadInput(ContractModel):
             raise ValueError("scan needs scan_scope and scan_conditions (6.4)")
         if self.mode == "overview" and not self.document_ids:
             raise ValueError("overview needs document_ids")
+        if self.mode == "elements" and not self.element_refs:
+            raise ValueError("elements needs element_refs")
         return self
 
 

@@ -76,7 +76,7 @@ def test_without_generated_summaries_the_overview_read_gives_the_outline(plain):
     assert not any(item.generated for item in run.items) and all(item.context_only for item in run.items)
 
 
-def test_a_summary_goal_reads_the_overview_then_searches_each_section_and_cites_source_elements(world):
+def test_a_summary_goal_reads_the_overview_then_the_sources_it_points_at_and_cites_source_elements(world):
     _publish(world)
     world.llm.analysis = {"goals": [goal("문서의 주요 내용", goal_type="summary", terms="문서 주요 내용")]}
     world.llm.stance = lambda requirement, text: "supports"
@@ -85,8 +85,15 @@ def test_a_summary_goal_reads_the_overview_then_searches_each_section_and_cites_
     checks = ledger(world, run.run_id)["checks"]
     overview = [check for check in checks if check["check_type"] == "overview_read"]
     assert len(overview) == 1 and overview[0]["state"] == "completed"
-    inside = [check for check in checks if check["check_type"] == "ranked_search" and check["parameters"].get("scope")]
-    assert len(inside) == 3 and all(check["state"] == "completed" for check in inside)
+    reads = [check for check in checks if check["check_type"] == "content_read"
+             and (check["parameters"].get("tool_input") or {}).get("mode") == "elements"]
+    assert reads and all(check["state"] == "completed" for check in reads)
+    read_ids = {ref["element_id"] for check in reads for ref in check["parameters"]["tool_input"]["element_refs"]}
+    stored = world.agent.runs.get_tool_result(run.run_id, overview[0]["tool_call_ids"][0])
+    pointed = {element_id for document in stored["output"]["documents"] for entry in document["entries"]
+               for element_id in entry.get("sources", [])}
+    assert pointed and pointed == read_ids  # every source every summary points at was read, none left out
+    assert not any(check["check_type"] == "ranked_search" and check["parameters"].get("scope") for check in checks)
     answer = stored_answer(world, run.run_id)
     assert answer["answer_status"] == "answered" and answer["citations"]
     # The evidence is the source text: no citation rests on a generated summary.
@@ -104,26 +111,30 @@ def test_a_lookup_goal_does_not_read_the_overview(world):
     assert not any(check["parameters"].get("scope") for check in checks if check["check_type"] == "ranked_search")
 
 
-def test_a_large_scope_reads_the_overview_of_the_documents_its_search_ranked(world):
+def test_a_large_scope_finds_its_documents_through_their_overviews(world):
+    from indexer.agent.selector import DISCOVERY
     from indexer.contract.tools import OVERVIEW_DOCUMENTS
 
     for index in range(OVERVIEW_DOCUMENTS + 2):
         body = PARTS if index == 3 else [("메모", f"회의 메모 {index}번. " * 30)]
         world.upload(_docx(body), name=f"doc{index}.docx", actor=USER)
     world.run()
-    world.llm.analysis = {"goals": [goal("교육혁신 추진 배경", goal_type="summary", terms="교육혁신 추진 배경")]}
+    world.llm.analysis = {"goals": [goal("교육혁신 계획 요약", goal_type="summary", terms="교육혁신 계획")]}
     world.llm.stance = lambda requirement, text: "supports"
     run = ask(world, "교육혁신 계획 요약해 줘")
     data = ledger(world, run.run_id)
+    found = next(check for check in data["checks"] if DISCOVERY in (check["parameters"].get("conditions") or []))
+    assert found["parameters"]["tool_input"]["representation_kinds"] == ["document_overview"]
+    hits = [hit for call_id in found["tool_call_ids"]
+            for hit in world.agent.runs.get_tool_result(run.run_id, call_id)["output"]["hits"]["items"]]
+    assert hits and all(hit["generated"] and hit["representation_kind"] == "document_overview" for hit in hits)
+    ranked = list(dict.fromkeys(hit["element_ref"]["document_id"] for hit in hits))
     overview = next(check for check in data["checks"] if check["check_type"] == "overview_read")
     read = overview["parameters"]["tool_input"]["document_ids"]
-    found = {item["evidence_ref"]["document_ids"][0] for item in data["evidence"]
-             if item.get("tool_call_id") in next(check for check in data["checks"] if check["check_type"]
-                                                == "ranked_search" and not check["parameters"].get("scope"))["tool_call_ids"]}
-    assert read and set(read) <= found and len(read) <= OVERVIEW_DOCUMENTS  # what the search ranked, not by id
+    assert read == ranked[:OVERVIEW_DOCUMENTS]  # the documents found through their overviews, in rank order
 
 
-def test_section_searches_leave_room_for_the_models_own_terms_and_events_carry_only_question_terms(world):
+def test_the_models_own_terms_still_search_and_events_carry_only_question_terms(world):
     _publish(world)
     world.llm.analysis = {"goals": [goal("문서의 주요 내용", goal_type="summary", terms="문서 주요 내용")]}
     world.llm.stance = lambda requirement, text: "irrelevant"  # the overview path answers nothing
@@ -150,3 +161,22 @@ def test_a_withheld_overview_entry_leaves_no_text_in_the_stored_result(world):
     entries = stored["documents"][0]["entries"]
     assert [entry["kind"] for entry in entries] == ["document_overview"]
     assert all(entry["text"] not in str(stored) for entry in run.output["documents"][0]["entries"][1:])
+
+
+def test_sources_the_limits_leave_unread_stay_an_unconfirmed_part_of_the_answer(world):
+    from indexer.agent.settings import AgentSettings, default_limits
+
+    _publish(world)
+    world.agent.deps.settings = AgentSettings(limits=default_limits().model_copy(update={"max_tool_calls": 2}))
+    world.llm.analysis = {"goals": [goal("문서의 주요 내용", goal_type="summary", terms="문서 주요 내용")]}
+    world.llm.stance = lambda requirement, text: "supports"
+    run = ask(world, "이 문서는 무슨 내용이야?")
+    data = ledger(world, run.run_id)
+    reads = [check for check in data["checks"] if check["check_type"] == "content_read"
+             and (check["parameters"].get("tool_input") or {}).get("mode") == "elements"]
+    assert reads and all(check["state"] == "pending" for check in reads)  # the limits came before the reads
+    requirement = data["requirements"][0]
+    assert requirement["status"] != "satisfied"  # a search alone did not settle a goal about the whole document
+    assert requirement["coverage"]["execution"]["state"] != "complete"  # the unread sources show in the coverage
+    answer = stored_answer(world, run.run_id)
+    assert answer["stop_reason"] == "limit_exhausted"

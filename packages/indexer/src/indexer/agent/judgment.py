@@ -29,11 +29,14 @@ OPEN = frozenset({CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CO
 
 
 def exploring_document(required: list) -> bool:
-    """A goal about whole documents is still reading them: its overview read, or a search the runtime registered
-    inside a section after it, can still run. Its first supporting evidence does not settle it then (the evidence
-    should come from the document's parts, not from whatever the first search ranked highest)."""
-    return any(check.state in OPEN and (check.check_type == CheckType.OVERVIEW_READ or (
-        check.check_type == CheckType.RANKED_SEARCH and check.parameters.scope)) for check in required)
+    """A goal about whole documents is still reading them: its overview read, its document discovery search or a
+    read of the sources the overview points at can still run. Its first supporting evidence does not settle it then
+    (the evidence should come from the document's parts, not from whatever the first search ranked highest)."""
+    return any(check.state in OPEN and (
+        check.check_type == CheckType.OVERVIEW_READ
+        or (check.check_type == CheckType.RANKED_SEARCH and "discover=document_overview" in (check.parameters.conditions or ()))
+        or (check.check_type == CheckType.CONTENT_READ and (check.parameters.tool_input or {}).get("mode") == "elements"))
+        for check in required)
 
 
 def stances(ledger: Ledger, requirement: EvidenceRequirement, valid: set[EvidenceId],

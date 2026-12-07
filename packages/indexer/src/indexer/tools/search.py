@@ -169,8 +169,11 @@ def search_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, s
             cells = _dataset_item(datasets, element, values)
             if cells is not None:  # the header and the matched cells it points at
                 assess = [assessment_item(element), cells]
+        # A hit of a generated representation (an overview, a section summary) only points at its element: a lead,
+        # shown as context and never a candidate of its own.
         items.append(Item(evidence=element_evidence(element, scope.snapshot_id, excerpt), content=content,
-                          assess=assess, generated=hit.generated, confidence=hit.provenance.confidence))
+                          assess=assess, generated=hit.generated, confidence=hit.provenance.confidence,
+                          context_only=hit.generated))
     return items
 
 

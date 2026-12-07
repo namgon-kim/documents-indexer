@@ -56,13 +56,13 @@ test("a whole-range check makes the basis complete; gaps and stops are told in w
 test("an answer that read the overview first says the evidence came from each part", () => {
   const read = report({ checks: [{ check_type: "overview_read", state: "completed", terms: [] },
     { check_type: "ranked_search", state: "completed", terms: ["문서 주요 내용"] },
-    { check_type: "ranked_search", state: "completed", terms: ["문서 주요 내용"] }] });
+    { check_type: "content_read", state: "completed", terms: ["문서 주요 내용"] }] });
   const basis = answerBasis(answer({ coverage: [read] }), id => id);
   assert.equal(basis.badge, "개요와 구역별 원문 확인");
   assert.equal(basis.steps[0], "문서 개요와 구역 요약으로 구성을 살펴봤어요");
-  assert.match(basis.notes.join(" "), /개요 문장은 근거로 쓰지 않았어요/);
+  assert.match(basis.notes.join(" "), /요약 문장은 근거로 쓰지 않았어요/);
   assert.doesNotMatch(basis.notes.join(" "), /가장 관련 높은 부분만/);
-  // An overview with no search inside sections, or an answer citing nothing, does not claim the per-section path.
+  // An overview whose sources were not read, or an answer citing nothing, does not claim the per-section path.
   const alone = report({ checks: [{ check_type: "overview_read", state: "completed", terms: [] },
     { check_type: "ranked_search", state: "completed", terms: ["문서"] }] });
   assert.equal(answerBasis(answer({ coverage: [alone] }), id => id).badge, "검색한 부분만 확인");

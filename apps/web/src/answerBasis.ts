@@ -23,7 +23,7 @@ const PHRASES: Record<string, (terms: string) => [string, string]> = {
   entity_occurrence_scan: () => ["언급된 곳을 빠짐없이 훑는 중", "언급된 곳을 빠짐없이 훑었어요"],
   structured_query: () => ["표 데이터를 조회하는 중", "표 데이터를 조회했어요"],
   range_scan: () => ["정한 범위를 처음부터 끝까지 읽는 중", "정한 범위를 처음부터 끝까지 읽었어요"],
-  content_read: () => ["찾은 부분을 자세히 읽는 중", "찾은 부분을 자세히 읽었어요"],
+  content_read: () => ["원문을 직접 읽는 중", "원문을 직접 읽었어요"],
   relation_lookup: () => ["관련 항목을 이어서 확인하는 중", "관련 항목을 이어서 확인했어요"],
   calculation: () => ["근거 값으로 계산하는 중", "근거 값으로 계산했어요"],
   candidate_judgment: () => ["찾은 내용이 질문에 맞는지 판단하는 중", "찾은 내용이 질문에 맞는지 판단했어요"],
@@ -122,16 +122,16 @@ export function answerBasis(answer: Answer, documentName: (id: string) => string
   });
   const gaps = reports.flatMap(report => coverageGaps(report.coverage));
   const unconfirmed = reports.reduce((sum, report) => sum + report.unconfirmed.length, 0);
-  // The overview path counts only when searches inside sections followed it and the answer cites something.
+  // The overview path counts only when the sources it pointed at were read and the answer cites something.
   const overview = checks.some(check => check.check_type === "overview_read" && check.state === "completed")
-    && checks.filter(check => check.check_type === "ranked_search").length > 1 && cited > 0;
+    && checks.some(check => check.check_type === "content_read" && check.state === "completed") && cited > 0;
   const searchOnly = !overview && checks.some(check => check.check_type === "ranked_search")
     && !checks.some(check => WHOLE_RANGE.has(check.check_type));
   const notes = [...new Set(gaps)];
   if (unconfirmed) notes.push(`확인하지 못한 곳이 ${unconfirmed}곳 있어요.`);
   if (reports.some(report => report.not_found_in_checked_range)) notes.push("확인한 범위 안에서는 질문에 맞는 내용을 찾지 못했어요.");
   if (searchOnly && !gaps.length) notes.push("검색에서 가장 관련 높은 부분만 읽었어요. 문서 전체를 처음부터 끝까지 확인하지는 않았어요.");
-  if (overview && !gaps.length) notes.push("문서 개요로 구성을 파악한 뒤 구역마다 원문을 찾아 근거로 썼어요. 개요 문장은 근거로 쓰지 않았어요.");
+  if (overview && !gaps.length) notes.push("문서 개요와 구역 요약으로 구성을 파악하고, 요약이 가리키는 원문을 직접 읽어 근거로 썼어요. 요약 문장은 근거로 쓰지 않았어요.");
   const stop = stopNote(answer.stop_reason);
   if (stop) notes.push(stop);
 

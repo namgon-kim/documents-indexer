@@ -35,7 +35,6 @@ from indexer.contract.enums import CheckType
 from indexer.contract.runs import RunRequest
 from indexer.contract.search import ExactMatchCondition
 from indexer.contract.tools import OVERVIEW_DOCUMENTS, ToolName
-from indexer.contract.values import ElementRef
 
 RULES = ["common.continue_page", "common.retry", "common.resolve_prerequisite", "common.substitute",
          "tool.lookup_entity", "tool.exact_search", "tool.query", "tool.calculate", "tool.get_relations",
@@ -118,7 +117,7 @@ def page_range_of(check: Check) -> tuple[int, int] | None:
 
 def match_conditions(check: Check) -> list[str]:
     """The exact or value conditions of a check (JSON), without its page condition."""
-    return [text for text in check.parameters.conditions or () if not text.startswith("pages=")]
+    return [text for text in check.parameters.conditions or () if not text.startswith("pages=") and text != DISCOVERY]
 
 
 def substitute_scope(ledger: Ledger, check: Check) -> list | None:
@@ -161,31 +160,26 @@ def prerequisite_values(ledger: Ledger, check: Check) -> tuple[list[str], list[s
     return terms, evidence_ids, True
 
 
+DISCOVERY = "discover=document_overview"  # condition of the search that finds documents by their overviews
+def discovery(check: Check) -> bool:
+    """The document discovery search of a goal about whole documents (`runtime._discover_documents`)."""
+    return check.check_type == CheckType.RANKED_SEARCH and DISCOVERY in (check.parameters.conditions or ())
+
+
+def source_read(check: Check) -> bool:
+    """A direct read of the source elements an overview entry points at (`runtime._register_source_reads`)."""
+    return check.check_type == CheckType.CONTENT_READ and (check.parameters.tool_input or {}).get("mode") == "elements"
+
+
 def overview_targets(ledger: Ledger, check: Check, excluded: set[str]) -> list[str] | None:
-    """The documents an overview read covers: the requirement's resolved target documents when they are at most
-    `OVERVIEW_DOCUMENTS`; otherwise the documents its own search ranked, in rank order, once that search finished
-    (never an arbitrary few of a large scope). None: not decided yet (the scope or the search is still open); []:
-    there is nothing to read the overview of."""
+    """The documents an overview read covers when the requirement's resolved target documents are at most
+    `OVERVIEW_DOCUMENTS` (all of them). A larger scope is decided by the runtime from the documents found through
+    their overviews (`runtime._discover_documents`, which sets the read's input): None here."""
     source = ledger.requirements[check.requirement_id].relevant_source
     if source is None:
         return None
     targets = sorted({item.document_id for item in source.ranges} - set(excluded))
-    if len(targets) <= OVERVIEW_DOCUMENTS:
-        return targets
-    search = next((item for item in ledger.checks_of(check.requirement_id, CheckType.RANKED_SEARCH)
-                   if not item.parameters.scope), None)
-    if search is None:
-        return []
-    if search.state not in (CheckState.COMPLETED, CheckState.EXHAUSTED, CheckState.FAILED, CheckState.UNSUPPORTED):
-        return None
-    ranked: list[str] = []
-    calls = set(search.tool_call_ids)
-    for item in ledger.evidence.values():
-        if item.tool_call_id in calls:
-            for document_id in item.evidence_ref.document_ids:
-                if document_id in targets and document_id not in ranked:
-                    ranked.append(document_id)
-    return ranked[:OVERVIEW_DOCUMENTS]
+    return targets if len(targets) <= OVERVIEW_DOCUMENTS else None
 
 
 def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excluded: set[str]
@@ -200,16 +194,17 @@ def rule_input(ledger: Ledger, check: Check, request: RunRequest, settings, excl
         tables = check.check_type == CheckType.TARGET_IDENTIFICATION
         data = {"mode": "ranked", "query": query or "?", "limit": settings.search_limit, "rerank": True}
         found = search_filter(request, page_range_of(check), tables, documents)
-        # A search the code registered inside one section (after an overview read): its section's subtree only.
-        sections = [item.to_contract() for item in check.parameters.scope or () if isinstance(item, ElementRef)]
-        if sections:
-            found = {**(found or {}), "section_refs": sections}
+        if discovery(check):  # the document discovery path: the overviews, apart from fact search
+            data["representation_kinds"] = ["document_overview"]
+            data["rerank"] = False
         if found:
             data["filter"] = found
         if tables:
             data["representation_kinds"] = TABLE_KINDS
         return data, prerequisites
     if check.check_type == CheckType.OVERVIEW_READ:
+        if check.parameters.tool_input is not None:  # a large scope: the documents found through their overviews
+            return dict(check.parameters.tool_input), prerequisites
         targets = overview_targets(ledger, check, excluded)
         if not targets:
             return None, prerequisites
