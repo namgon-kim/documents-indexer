@@ -85,7 +85,7 @@ def test_sections_with_enough_content_and_the_document_get_generated_representat
     # is too large to summarize whole, so its two long sub-sections are summarized and the short one is not.
     headings = sorted(item.text.splitlines()[0] for item in sections)
     assert headings == ["교육혁신 계획 > 세부 과제", "교육혁신 계획 > 추진 배경"]
-    assert all(item.excluded_from_fact_search and item.representation_version.startswith("summary-1+")
+    assert all(item.excluded_from_fact_search and item.representation_version.startswith("summary-2+")
                for item in generated)
     assert all(item.section_element_id == item.element_ids[0] for item in sections)  # a hit leads to the section
     assert overviews[0].text.startswith("overview 요약")
@@ -183,3 +183,41 @@ def test_after_three_failed_calls_in_a_row_the_rest_is_not_attempted(world):
     document_id = _publish(world, _docx([(f"구역 {index}", LONG) for index in range(5)]))
     assert _generated(world, document_id) == []
     assert len(failed) == 3  # five sections and an overview to make: three calls, then no more
+
+
+def _plain_docx(paragraphs: list[str]) -> bytes:
+    document = DocxDocument()
+    for text in paragraphs:
+        document.add_paragraph(text)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def test_a_document_without_sections_is_summarized_by_parts_and_none_of_its_text_is_left_out(world):
+    paragraphs = [f"{index}번째 문단은 교육과정의 {index}번 주제를 설명한다. " * 30 for index in range(12)]
+    document_id = _publish(world, _plain_docx(paragraphs))  # about 12 × 900 characters, no headings
+    generated = _generated(world, document_id)
+    parts = [item for item in generated if item.kind == RepresentationKind.SECTION_SUMMARY]
+    assert len(parts) >= 2  # split to fit the model input, never cut
+    covered = {element_id for item in parts for element_id in item.element_ids}
+    elements = world.stores.models.list_elements(document_id, 1, limit=500).items
+    assert {item.element_id for item in elements if item.text.strip()} <= covered  # every paragraph is in a part
+    overview_input = next(text for text in world.summarizer.inputs if "각 부분:" in text)
+    assert overview_input.count("section 요약") == len(parts)  # every part summary reached the overview
+
+
+def test_a_section_larger_than_one_call_is_summarized_by_chunks_then_combined(world):
+    document = DocxDocument()
+    document.add_heading("교육혁신 계획", level=1)
+    document.add_heading("추진 배경", level=2)
+    for index in range(40):  # ≈ 16,000 characters in 40 paragraphs
+        document.add_paragraph(f"{index}번: 교육과정 개편의 목표와 운영 방식을 설명한다. 실습 비중을 높인다. " * 10)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    document_id = _publish(world, buffer.getvalue())
+    sections = [item for item in _generated(world, document_id) if item.kind == RepresentationKind.SECTION_SUMMARY]
+    chunks = [item for item in sections if "(1/" in item.text or "(2/" in item.text]
+    assert len(chunks) >= 2 and all(len(item.element_ids) >= 1 for item in chunks)
+    assert any(text.startswith("교육혁신 계획 > 추진 배경\nsection 요약") for text in world.summarizer.inputs)  # combine
+    assert all(len(text) <= 8100 for text in world.summarizer.inputs)  # no call above the input size
