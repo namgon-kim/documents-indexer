@@ -10,7 +10,7 @@
   `NativeExtractor` (on a copy of the package without the streamed sheets). A large sheet that is not a uniform
   data sheet fails the document as `extraction_limit_exceeded`, naming why.
 - TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings.
-- PDF: the text layer and the images each page draws, in drawing order, with what the text layer cannot carry per
+- PDF: the text layer and the images each page draws, in drawing order, with the placement notes of each
   page (`routes.pdf_pages`). The security assessment reads the text; the pages holding images
   (`notes.image_pages`) stay unassessed. `extract` sends the pages to a parser and each drawn image alone for OCR
   (`routes.layout`); a page the parser could not read keeps this text layer.

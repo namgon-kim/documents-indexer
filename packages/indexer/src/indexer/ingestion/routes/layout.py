@@ -1,6 +1,6 @@
 """Layout analysis route (contract 3.6 `layout_analysis`): the registered document parser through the model
-gateway (`TaskType.layout_analysis`, decision rules and data policy of 1.10/1.7), for the parts of a page document
-the local reading cannot carry.
+gateway (`TaskType.layout_analysis`, decision rules and data policy of 1.10/1.7): the pages of a page document in
+ranges, and each image a page draws alone for OCR.
 
 Plan (`plan_units`, from the pre-inspection units and the local reading of `routes.pdf_pages`)
 - Every page is read by the parser as before (headings, tables, positions), in ranges of at most `range_pages`
@@ -219,13 +219,16 @@ def _inside(outer, element: Mapping[str, Any]) -> list[dict[str, float]] | None:
     return [{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1}, {"x": x0, "y": y1}]
 
 
-def _read_image(placement: Mapping[str, Any], result: Mapping[str, Any], visual_id: str) -> list[dict[str, Any]]:
-    """What the parser read in the image, placed in this drawing of it (its box on its page)."""
+def _with_ocr(figure: Mapping[str, Any], placement: Mapping[str, Any], result: Mapping[str, Any],
+              visual_id: str) -> list[dict[str, Any]]:
+    """`figure` (the parser's figure or the drawn image itself) and what the OCR read in the image, placed in this
+    drawing of it (its box on its page); both share one visual id."""
     outer = normalized_box(placement)
 
     def place(item: Mapping[str, Any]) -> dict[str, Any]:
         return {"page": placement["page"], "coordinates": _inside(outer, item) or placement["coordinates"]}
-    return figure_reading(result["elements"], visual_id=visual_id, asset_id=placement["_asset_id"], place=place)
+    return [{**figure, "_visual_id": visual_id}, *figure_reading(
+        result["elements"], visual_id=visual_id, asset_id=placement["_asset_id"], place=place)]
 
 
 def _unread(element: Mapping[str, Any], failed: bool) -> dict[str, Any]:
@@ -274,14 +277,11 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
                     elements.append(element)
                     continue
                 used.add(index)  # the figure's text is the image's OCR (read once, not twice)
-                visual_id = f"p{page}-i{index + 1}"
-                elements.append({**element, "content": {"text": "", "html": ""}, "_visual_id": visual_id})
-                elements += _read_image(drawn[index], ocr(drawn[index]), visual_id)
+                elements += _with_ocr({**element, "content": {"text": "", "html": ""}}, drawn[index],
+                                      ocr(drawn[index]), f"p{page}-i{index + 1}")
             for index, placement in enumerate(drawn):  # images the parser did not report
                 if index not in used and (reading := ocr(placement)) is not None:
-                    visual_id = f"p{page}-i{index + 1}"
-                    elements.append({**placement, "_visual_id": visual_id})
-                    elements += _read_image(placement, reading, visual_id)
+                    elements += _with_ocr(placement, placement, reading, f"p{page}-i{index + 1}")
             continue
         lost = unit is not None and (result is not None or unit.unit_id in failed)  # read and failed
         if not any(element.get("category") == "paragraph" for element in here):
@@ -295,11 +295,8 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
             if not _is_image(element) or element.get("_image_suppressed"):
                 elements.append(element)
                 continue
-            index = drawn.index(element)
             if (reading := ocr(element)) is not None:
-                visual_id = f"p{page}-i{index + 1}"
-                elements.append({**element, "_visual_id": visual_id})
-                elements += _read_image(element, reading, visual_id)
+                elements += _with_ocr(element, element, reading, f"p{page}-i{drawn.index(element) + 1}")
             else:
                 image = images.get(element["_asset_id"])
                 elements.append(_unread(element, lost or image is None or image.unit_id in failed))

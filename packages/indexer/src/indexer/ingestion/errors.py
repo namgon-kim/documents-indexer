@@ -18,6 +18,12 @@ INGESTION_CODES: dict[str, ErrorCategory] = {
 }
 
 
+def refused_error(code: str, message: str, *, retryable: bool) -> Error:
+    """A leaf reader's or parser adapter's refusal (`IndexerError`) as the contract error: its own code and message,
+    so the operator and the user see why it failed."""
+    return make_error(code, message, category=ErrorCategory.UNAVAILABLE).model_copy(update={"retryable": retryable})
+
+
 def ingestion_error(code: str, message: str, **details) -> Error:
     category = INGESTION_CODES.get(code) or COMMON_CODES[code]
     return make_error(code, message, category=category, **({"details": details} if details else {}))

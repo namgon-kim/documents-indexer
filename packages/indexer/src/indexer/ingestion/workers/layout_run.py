@@ -41,7 +41,8 @@ from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.jobs import JobKind
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
-from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, RetryLater
+from indexer.ingestion.errors import refused_error
+from indexer.ingestion.failures import CallNotSent, CallTimedOut, RetryLater
 from indexer.ingestion.parser_output import UnitSpec
 from indexer.ingestion.routes.layout import (
     NO_PARSER_CODES,
@@ -110,8 +111,7 @@ def _classify(error: Exception) -> Exception | None:
                            unconfirmed=code in _UNCONFIRMED)
     if isinstance(error, IndexerError):
         transient = error.retryable or error.status >= 500
-        refused = make_error(error.code, error.message, category=ErrorCategory.UNAVAILABLE).model_copy(
-            update={"retryable": transient})
+        refused = refused_error(error.code, error.message, retryable=transient)
         if error.code == "PARSER_CONNECTION_FAILED":
             return _ProviderDown(refused)
         if error.code == "PARSER_INPUT_UNSUPPORTED":
@@ -197,13 +197,6 @@ class LayoutRun:
             data, suffix = unit_input(path, self.record.document.format, unit)
             self._count_sent(unit, data)
             result = self.ctx.await_call(call, deadline_seconds=deadline)
-        except JobStopped as stop:
-            self._left_behind(unit, stop.status.value)
-            try:
-                self._save()
-            except StoreError:
-                pass  # the lease is gone: the next attempt starts from the last confirmed progress
-            raise
         except CallNotSent:  # it waited for its turn and never went out: sent again later, not counted
             self.state["running"] = None
             raise _ProviderDown(make_error("DEPENDENCY_UNAVAILABLE",
