@@ -20,7 +20,8 @@ Per unit
   tells its gap and the other units go on. A refusal that will not change (an image no parser takes, a request the
   gateway rejects) counts as the last attempt. Pages sent again are bounded by `layout_retry_pages`, images by the
   limits of Office image analysis (`parsing.native_documents.MAX_IMAGES*`): images beyond the count are recorded
-  as failed when the plan is made, and a request counts against the limits once it may have reached the parser;
+  as failed when the plan is made, and a request's pages or bytes are reserved as it goes out, together with the
+  record that it may have been received, and given back only when the call says it never reached the parser;
 - the provider cannot be reached (or the call waited its whole deadline for its turn): the attempt stops and the job
   retries later (`RetryLater`); nothing is counted against the unit;
 - no parser can be used: the units not read stay unread (`PARSER_UNAVAILABLE_WARNING`).
@@ -54,6 +55,7 @@ from indexer.ingestion.routes.layout import (
     plan_units,
     read_unit,
     split,
+    text_pages,
     unit_input,
 )
 from indexer.ingestion.routes.local import LocalContent
@@ -153,6 +155,7 @@ class LayoutRun:
         self.ctx, self.record, self.content = ctx, record, content
         self.settings = ctx.runtime.settings
         self.page_count = sum(spec.unit_kind == SourceUnitKind.PAGE for spec in specs)
+        self.text_pages = text_pages(content)  # refutes a parser answer that confirms one of them empty
         source = record.document.file.sha256
         found = (ctx.record.progress or {}).get(PROGRESS_KEY)
         if found and found.get("source") == source:
@@ -204,12 +207,16 @@ class LayoutRun:
 
         def operation(call: ExternalCall) -> dict[str, Any]:
             try:
-                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call)
+                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call,
+                                 text=self.text_pages)
             except Exception as error:
                 raise _CallFailed() from error
 
-        def sending() -> None:  # recorded before the request goes out: a crash after it never resends it
-            self.state["running"]["sent"] = True
+        before = (self.state["sent_pages"], self.state["resent_pages"], self.state["image_bytes"])
+
+        def sending() -> None:  # recorded before the request goes out: a crash after it never resends it, and its
+            self.state["running"]["sent"] = True  # pages or bytes stay counted against the limits
+            self._count(unit, data)
             self._save()
 
         call = ExternalCall()
@@ -230,21 +237,19 @@ class LayoutRun:
             raise _ProviderDown(make_error("DEPENDENCY_UNAVAILABLE",
                                            "파서가 다른 요청을 처리하고 있어 보내지 못했습니다.")) from None
         except CallTimedOut:
-            self._count(unit, data)
             self._left_behind(unit, "deadline")
             raise _UnitFailed(make_error("DEADLINE_EXCEEDED", "파서가 정한 시간 안에 응답하지 않았습니다."),
                               final=True, unconfirmed=True) from None
         except _CallFailed as failed:  # the call ended with its own error
             error = failed.__cause__
-            if call.sent and not _unsent(error):
-                self._count(unit, data)
+            if call.sent and _unsent(error):  # it never reached the parser: its reservation is given back
+                self.state["sent_pages"], self.state["resent_pages"], self.state["image_bytes"] = before
             self.state["running"] = None
             classified = _classify(error)
             if classified is None:
                 self._save()
                 raise error from None
             raise classified from error
-        self._count(unit, data)
         key = self.ctx.put_object(
             f"{document_prefix(self.ctx.document_id)}/raw/{self.ctx.record.job_id}/attempt-"
             f"{self.ctx.fence.fencing_token}/{unit.unit_id}.json",
@@ -272,7 +277,8 @@ class LayoutRun:
                                          category=ErrorCategory.LIMIT_EXCEEDED), final=True)
 
     def _count(self, unit: LayoutUnit, data: bytes) -> None:
-        """Count a request that may have reached the parser against the limits (its pages or image bytes)."""
+        """Reserve a request's pages or image bytes against the limits as it goes out (given back only when the call
+        says it never reached the parser)."""
         if unit.image is not None:
             self.state["image_bytes"] += len(data)
             return

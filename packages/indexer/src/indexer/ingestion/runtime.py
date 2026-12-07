@@ -7,6 +7,7 @@ from typing import Any, Protocol
 
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.ingestion.quality import QualityPolicy
+from indexer.parsing.contracts import SYNC_PAGE_LIMIT
 from indexer.search.indexing import SearchIndexes
 from indexer.security import SecurityService
 from indexer.store.base import Clock, Transactional, utc_now
@@ -61,6 +62,10 @@ class IngestionSettings:
     layout_unit_attempts: int = 2  # attempts of one unit before it is recorded as failed (a range is split first)
     layout_retry_pages: int = 200  # pages one extraction may send again after failures
     control_poll_seconds: float = 2.0  # how often a job waiting for a call checks pause, deletion and its lease
+
+    def __post_init__(self):
+        if not 1 <= self.layout_range_pages <= SYNC_PAGE_LIMIT:  # a longer range would take an asynchronous API
+            raise ValueError(f"layout_range_pages must be 1-{SYNC_PAGE_LIMIT}")
 
 
 @dataclass

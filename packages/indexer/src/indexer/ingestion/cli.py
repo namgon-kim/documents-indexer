@@ -50,7 +50,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--layout-call-deadline-seconds", type=float, default=None,
                         help="how long a job waits for one parser call before it records the call as timed out")
     parser.add_argument("--layout-range-pages", type=int, default=None,
-                        help="consecutive pages read whole by one parser call")
+                        help="consecutive pages read by one parser call (1-100: the synchronous page limit)")
     parser.add_argument("--idle-seconds", type=float, default=1.0)
     parser.add_argument("--once", action="store_true", help="run until the queue is idle, then exit")
     return parser.parse_args(argv)

@@ -8,6 +8,9 @@ import httpx
 from indexer.contracts import IndexerError
 
 CONNECT_SECONDS = 10.0
+# Pages one synchronous parser request may hold: Upstage's synchronous limit (PaddleOCR-VL has none). A longer PDF
+# goes to Upstage's asynchronous API, whose request id the layout route does not keep.
+SYNC_PAGE_LIMIT = 100
 
 
 @dataclass(frozen=True)

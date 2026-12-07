@@ -6,6 +6,7 @@ import httpx
 
 from indexer.contracts import IndexerError
 from indexer.parsing.contracts import (
+    SYNC_PAGE_LIMIT,
     ParserConfig,
     ParseRequest,
     ParseResult,
@@ -37,7 +38,7 @@ class UpstageParser:
                 "output_formats": '["html","text"]', "coordinates": "true", **self.config.options}
         if request.dpi is not None:
             data["dpi"] = str(request.dpi)
-        if request.format.lower() in {"hwp", "hwpx"} or (request.format.lower() == "pdf" and request.page_count and request.page_count > 100):
+        if request.format.lower() in {"hwp", "hwpx"} or (request.format.lower() == "pdf" and request.page_count and request.page_count > SYNC_PAGE_LIMIT):
             return self._parse_long(request, data)
         try:
             with request.path.open("rb") as stream:
@@ -70,16 +71,23 @@ class UpstageParser:
 
     @staticmethod
     def _unconfirmed(request: ParseRequest, result: dict) -> set[int]:
-        """Pages of the request the answer neither returned elements for nor says it read. A synchronous answer lists
-        elements only; a page without any is empty only when the answer counts it among the pages it read
-        (`usage.pages`), else it is not known to have been read."""
+        """Pages of the request the answer does not account for. A synchronous answer lists elements only, so a page
+        without any counts as read (empty) only when `usage` says so: by the pages it lists per mode (`standard`,
+        `enhanced`) when it gives them, which must agree with its page count; by its page count alone otherwise
+        (older models). A `usage` that contradicts itself confirms nothing."""
         if not request.page_count:
             return set()
-        usage = result.get("usage")
-        if isinstance(usage, dict) and usage.get("pages") == request.page_count:
-            return set()
+        pages = set(range(1, request.page_count + 1))
         returned = {row.get("page") for row in result["elements"] if isinstance(row, dict)}
-        return set(range(1, request.page_count + 1)) - returned
+        usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        listed = [usage[mode] for mode in ("standard", "enhanced") if mode in usage]
+        if listed:
+            valid = all(isinstance(items, list) and all(type(page) is int for page in items) for items in listed)
+            read = set().union(*map(set, listed)) if valid else set()
+            confirmed = read if valid and usage.get("pages", len(read)) == len(read) else set()
+        else:
+            confirmed = pages if usage.get("pages") == request.page_count else set()
+        return pages - returned - confirmed
 
     def _parse_long(self, request, data):
         deadline = time.monotonic() + self.job_timeout

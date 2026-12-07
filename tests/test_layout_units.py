@@ -131,7 +131,8 @@ def test_a_scan_image_and_a_tiny_image_are_not_sent_alone(world):
     data = with_image(data, 2, size=4, box=(0, 0, 612, 792))  # a stretched 4px background
     document_id = world.upload(data, name="o.pdf").document_id
     world.run()
-    assert _sent(world) == [(1, 2)] and _sent(world, "png") == []
+    assert _sent(world) == [(1,), (2,)] and _sent(world, "png") == []  # the scan in its own range
+    assert [request.ocr for request in world.parser.requests] == ["force", "auto"]
     assert _texts(world, document_id) == ["scanned words", "page text"]
 
 
@@ -751,3 +752,82 @@ def test_a_provider_down_to_the_last_attempt_builds_from_what_was_read(world):
         world.clock.advance(minutes=1)
     assert world.phase(document_id) != "failed"
     assert _layout(world, document_id)["failed"] == ["pages-1-1"]
+
+
+# --- review R01-2, R09-1, R11-R13 ------------------------------------------------------------------------------
+
+
+def test_upstage_cross_checks_the_page_count_with_the_pages_it_lists(tmp_path):
+    path = tmp_path / "pages.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    answer = {"elements": [{"id": 0, "page": 1, "category": "paragraph", "content": {"text": "one", "html": ""}}]}
+    with httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(200, json=answer))) as client:
+        parser = UpstageParser(ParserConfig("upstage", "https://example.test/v1", "key"), client)
+        answer["usage"] = {"pages": 2, "standard": [1], "enhanced": []}  # the count and the list disagree
+        assert parser.parse(ParseRequest(path, "pdf", page_count=2)).unavailable == {2}
+        answer["usage"] = {"pages": 2, "standard": [1], "enhanced": [2]}  # both listed: page 2 is empty
+        assert parser.parse(ParseRequest(path, "pdf", page_count=2)).unavailable == set()
+
+
+def test_a_page_the_parser_confirms_empty_while_its_text_layer_has_text_is_not_taken_as_read(world):
+    world.parser.pages = {1: "one"}  # page 2 comes back empty, confirmed, though it has a text layer
+    document_id = world.upload(pdf_bytes("one", "two"), name="p.pdf").document_id
+    world.run()
+    assert _layout(world, document_id)["failures"] == {"pages-1-2": 1}
+
+
+def test_a_figure_the_parser_found_empty_whose_ocr_failed_keeps_the_failure(world):
+    image_box = [{"x": 72 / 612, "y": 292 / 792}, {"x": 272 / 612, "y": 292 / 792},
+                 {"x": 272 / 612, "y": 392 / 792}, {"x": 72 / 612, "y": 392 / 792}]
+
+    def parse(request):
+        world.parser.sent.append(world.parser.held(request))
+        if request.format == "png":
+            raise BAD
+        return ParseResult("upstage", [
+            {"page": 1, "category": "paragraph", "content": {"text": "Body", "html": ""}},
+            {"page": 1, "category": "figure", "content": {"text": "", "html": ""}, "coordinates": image_box}], {})
+
+    world.parser._parse = parse
+    document_id = world.upload(with_image(pdf_bytes("Body"), 1, box=(72, 400, 200, 100)), name="f.pdf").document_id
+    for _ in range(3):
+        world.run()
+        world.clock.advance(minutes=1)
+    assert "failed" in _coverage(world, document_id, 1, "image_text").extracted.reasons
+
+
+def test_scanned_pages_are_read_with_forced_ocr_in_their_own_ranges(world):
+    world.parser.pages = {1: "one", 2: "scan two", 3: "scan three", 4: "four"}
+    data = with_image(with_image(pdf_bytes("one", "", "", "four"), 2, box=(0, 0, 612, 792)), 3, box=(0, 0, 612, 792))
+    world.upload(data, name="m.pdf")
+    world.run()
+    sent = [(held, request.ocr) for (kind, held), request in zip(world.parser.sent, world.parser.requests)
+            if kind == "pdf"]
+    assert sent == [((1,), "auto"), ((2, 3), "force"), ((4,), "auto")]
+
+
+def test_a_worker_dying_right_after_sending_an_image_keeps_its_bytes_counted(world):
+    world.parser.pages = {1: "one"}
+    document_id = world.upload(with_image(pdf_bytes("one"), 1), name="p.pdf").document_id
+    _to_extract(world, document_id)
+    stores, settings = world.stores, world.ingestion.runtime.settings
+    record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
+    from indexer.ingestion.workers import extract
+    from indexer.ingestion.workers.context import JobContext
+    original = world.parser._parse
+
+    def die_on_the_image(request):
+        if request.format == "png":
+            raise SystemExit()
+        return original(request)
+
+    world.parser._parse = die_on_the_image
+    with pytest.raises(SystemExit):
+        extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
+    assert stores.jobs.get(record.job_id).progress["layout"]["image_bytes"] > 0
+
+
+def test_a_page_range_stays_within_the_synchronous_page_limit():
+    from indexer.ingestion.runtime import IngestionSettings
+    with pytest.raises(ValueError):
+        IngestionSettings(layout_range_pages=101)
