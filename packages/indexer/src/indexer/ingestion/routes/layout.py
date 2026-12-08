@@ -15,32 +15,36 @@ Each unit is one gateway call (`read_unit`) whose result is normalized to source
 numbers of a range are mapped back to the source, an image's elements keep boxes relative to the image.
 
 Results are kept per page, not per request (`unit_result`): a page an answer confirms keeps its elements; a page it
-leaves unconfirmed is read again on its own.
+leaves unconfirmed is read again on its own. Which pages an answer accounts for is the adapter's to say.
 
-Assembly (`assemble`): per confirmed page, every element the parser returned, with each drawn image and its own OCR
-(`parsing.visual`) added next to the element it lies in; the OCR adds to the parser's reading and never replaces
-it. A page no answer confirmed keeps the local reading instead: the text layer and each drawn image with its OCR.
-What could not be read stays visible: a page or image left for a parser that cannot be used is `_deferred`, an image
-whose OCR failed is `_failed`, a page asked for and not delivered is a failed page region (or a failed page when it
-has no text).
+Assembly (`assemble`) tells apart, for each page, whether a parser processed it, what content that yielded and how
+complete it is. A processed page keeps every element the parser returned; an image's OCR is that image's content
+there (one figure, never a second table), placed by where the image lies, and the text layer is kept too when the
+parser returned no content at all; how much of the text layer the parser's answer holds is measured
+(`ParserOutput.source_text_recall`). A page not processed keeps everything obtained for it: its text layer and the
+OCR its images have (`parsing.visual`). What could not be read stays visible: a page or image left for a parser that
+cannot be used is `_deferred`, an image whose OCR failed is `_failed`, a page asked for and not delivered gets a
+failed page region, and is a failed page when nothing at all was obtained for it.
 
 No usable parser (1.10 rule 4): no gateway, or the gateway's decision finds no model that passes rule 2 for the
 document (none registered or set as default, disabled or unfit, or an external one under `external_transfer =
 denied`) or the model cannot be built from its settings or credential. The units are then left unread
 (`PARSER_UNAVAILABLE_WARNING`). A provider that exists but fails or times out is transient, not this case.
 """
+import re
 import tempfile
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from indexer.contract.documents import Document, DocumentFormat
 from indexer.contract.enums import SourceLayer
 from indexer.contract.model_refs import TaskType
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
-from indexer.ingestion.parser_output import UnitSpec, normalized_box
+from indexer.ingestion.parser_output import UnitSpec, has_content, normalized_box, readable_text
 from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.routes.pdf_pages import PAGE_ERRORS, page_image, pages_pdf
 from indexer.ingestion.runtime import ModelInvoker
@@ -136,11 +140,6 @@ def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
             and (spec.source_layer == SourceLayer.IMAGE or spec.ordinal in full)}
 
 
-def text_pages(content: LocalContent) -> set[int]:
-    """Pages whose text layer holds text: a parser's answer that confirms one of them empty contradicts the file."""
-    return {element["page"] for element in content.elements if element.get("category") == "paragraph"}
-
-
 def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], content: LocalContent,
                range_pages: int) -> list[LayoutUnit]:
     """Ranges of consecutive pages that are all scanned or all not (at most `range_pages`), then one unit per
@@ -188,15 +187,11 @@ def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit) ->
     return prepared
 
 
-def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any], text: Collection[int] = ()
-                ) -> dict[str, Any]:
+def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict[str, Any]:
     """The parser's answer as the outcome of each page it was asked for (the request is not the unit of results):
-    - confirmed: the adapter vouches the page was read (`ParseResult.unavailable` does not name it: which pages a
-      provider's answer accounts for is the adapter's to say) and, when its text layer holds text (`text`), the
-      answer carries text on it. An element is not content: an answer that returns, say, an empty figure for a page
-      whose text layer has text has not read that page;
-    - failed: the parser reports it failed (`ParseResult.failed`);
-    - unconfirmed: anything else; it is read again on its own.
+    confirmed when the adapter vouches the page was processed, failed when the parser reports it failed, otherwise
+    unconfirmed and read again on its own. Which pages an answer accounts for is the adapter's to say
+    (`ParseResult.unavailable`); what a confirmed page holds, and how completely, is not decided here (`assemble`).
     Only confirmed pages keep their elements, on source page numbers. An image's elements are kept as returned
     (boxes relative to the image). An answer that confirms no page and fails none, or names pages outside the
     request, is `PARSE_RESPONSE_INVALID` (the unit is read again)."""
@@ -214,10 +209,8 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any], text: C
         return {**result, "elements": elements, "confirmed_pages": [], "unconfirmed_pages": [], "failed_pages": []}
     source = {number: page for number, page in enumerate(unit.pages, 1)}
     failed = {source[page] for page in parsed.failed if page in source}
-    unavailable = {source[page] for page in set(parsed.unavailable) | set(parsed.terminal_unavailable)
-                   if page in source}
-    voiced = {element["page"] for element in elements if (element.get("content") or {}).get("text", "").strip()}
-    unconfirmed = (unavailable | (set(text) & set(unit.pages)) - voiced) - failed
+    unconfirmed = {source[page] for page in set(parsed.unavailable) | set(parsed.terminal_unavailable)
+                   if page in source} - failed
     confirmed = set(unit.pages) - unconfirmed - failed
     if not confirmed and not failed:
         raise IndexerError("PARSE_RESPONSE_INVALID", "파서 결과로 확인된 쪽이 없습니다.", 502)
@@ -227,7 +220,7 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any], text: C
 
 
 def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data: bytes, suffix: str, *,
-              timeout_seconds: float, call: Any, text: Collection[int] = ()) -> dict[str, Any]:
+              timeout_seconds: float, call: Any) -> dict[str, Any]:
     """One gateway call for the unit (raises the gateway's or the adapter's error). `call.send()` runs right
     before the request goes out (after the provider's concurrency cap let it through). An image is read within the
     parser's own image timeout when it has one (`image_timeout_seconds`, as for images of Office documents)."""
@@ -244,7 +237,7 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
             call.send()
             return parser.parse(request)
         result = gateway.invoke(layout_call(document), parse)
-    return unit_result(unit, result.value, result.usage.to_contract(), text)
+    return unit_result(unit, result.value, result.usage.to_contract())
 
 
 # --- assembly --------------------------------------------------------------------------------------------------
@@ -260,14 +253,10 @@ def _inside(outer, element: Mapping[str, Any]) -> list[dict[str, float]] | None:
     return [{"x": x0, "y": y0}, {"x": x1, "y": y0}, {"x": x1, "y": y1}, {"x": x0, "y": y1}]
 
 
-def _ocr(placement: Mapping[str, Any], result: Mapping[str, Any], visual_id: str) -> list[dict[str, Any]]:
-    """What the OCR read in the image, placed in this drawing of it (its box on its page); empty when it read
-    nothing."""
-    outer = normalized_box(placement)
-
-    def place(item: Mapping[str, Any]) -> dict[str, Any]:
-        return {"page": placement["page"], "coordinates": _inside(outer, item) or placement["coordinates"]}
-    return figure_reading(result["elements"], visual_id=visual_id, asset_id=placement["_asset_id"], place=place)
+def _placed(placement: Mapping[str, Any], item: Mapping[str, Any]) -> dict[str, Any]:
+    """Page and box of what the OCR found inside an image, in this drawing of the image."""
+    return {"page": placement["page"],
+            "coordinates": _inside(normalized_box(placement), item) or placement["coordinates"]}
 
 
 def _overlap(first: Mapping[str, Any], second: Mapping[str, Any]) -> float:
@@ -290,63 +279,98 @@ _EMPTY = {"text": "", "html": ""}
 
 @dataclass(frozen=True)
 class _Drawn:
-    """An image a page draws and what its own OCR came to: `read` (`reading`: what it read, possibly nothing),
-    `failed`, `deferred` (left for a parser that cannot be used), or None (not sent alone: it goes with its page)."""
+    """An image a page draws and what its own OCR came to: `read` (`result`: the OCR's answer, which may hold
+    nothing), `failed`, `deferred` (left for a parser that cannot be used), or None (not sent alone: it goes with its
+    page)."""
     element: Mapping[str, Any]
     visual_id: str
     outcome: str | None
-    reading: list[dict[str, Any]]
+    result: Mapping[str, Any] | None = None
 
-    def shown(self, figure: Mapping[str, Any]) -> list[dict[str, Any]]:
-        """`figure` (the image itself, or the parser's figure in its place) and the OCR, sharing one visual id."""
-        return [{**figure, "_visual_id": self.visual_id}, *self.reading]
+    def elements(self, *, page_read: bool, page_lost: bool) -> list[dict[str, Any]]:
+        """The image as elements of its page: the image itself, then what its OCR read. On a page the parser read,
+        the parser's answer is what defines the page's elements, and the OCR is kept as the image's content: one
+        figure holding all it read, never a table or paragraph of its own (a table the page read also found must
+        not come twice, as two datasets). On a page nothing else read, the OCR's elements are the image's elements,
+        as for images of Office documents. Unread, the image is a failed or deferred image region."""
+        if self.outcome != "read":
+            failed = self.outcome == "failed" or (self.outcome is None and page_lost)
+            return [_unread(self.element, failed=failed)]
+        readings = figure_reading(self.result["elements"], visual_id=self.visual_id,
+                                  asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item))
+        image = {**self.element, "_visual_id": self.visual_id}
+        if not readings or not page_read:
+            return [image, *readings]
+        return [image, {"page": self.element["page"], "category": "figure",
+                        "coordinates": self.element["coordinates"],
+                        "content": {"text": "\n".join(item["content"].get("text") or "" for item in readings).strip(),
+                                    "html": "".join(item["content"].get("html") or "" for item in readings)},
+                        "_origin": "visual_analysis", "_asset_id": self.element["_asset_id"],
+                        "_visual_id": self.visual_id}]
 
-    def kept(self, *, page_lost: bool) -> list[dict[str, Any]]:
-        """The image on a page whose own reading does not report it."""
-        if self.outcome == "read":
-            return self.shown(self.element)
-        failed = self.outcome == "failed" or (self.outcome is None and page_lost)
-        return [_unread(self.element, failed=failed)]
 
-
-def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn]) -> list[dict[str, Any]]:
-    """A page the parser read: every element it returned, in its order, and each image the page draws added with
-    what its own OCR came to (`_Drawn.kept`), right after the parser element it lies in, or at the end. Where an
-    image lies decides only where its OCR goes: an overlap says nothing about two readings being the same content,
-    so nothing the parser read is replaced or dropped. An image not sent alone is the page read's to report."""
+def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], text: Sequence[Mapping[str, Any]]
+                 ) -> list[dict[str, Any]]:
+    """A page the parser processed: every element it returned, in its order, and each image the page draws with what
+    its OCR read (`_Drawn.elements`), right after the parser element it lies in, or at the end. Where an image lies
+    decides only where it goes: an overlap never makes two readings one, so nothing is replaced or dropped. When
+    nothing the parser returned holds content (`has_content`), the page's text layer (`text`) is kept as well: the
+    parser processed the page without reading its text, and what the file itself says is not dropped for that. An
+    image not sent alone is the page read's to report."""
     after: dict[int | None, list[dict[str, Any]]] = {}
     for image in drawn:
         if image.outcome is None:
             continue
         share, index = max(((_overlap(image.element, element), index) for index, element in enumerate(parsed)),
                            default=(0.0, None))
-        after.setdefault(index if share > 0 else None, []).extend(image.kept(page_lost=False))
+        after.setdefault(index if share > 0 else None, []).extend(image.elements(page_read=True, page_lost=False))
     elements = []
     for index, element in enumerate(parsed):
         elements += [element, *after.get(index, [])]
+    if not any(has_content(element) for element in parsed):
+        elements += text
     return elements + after.get(None, [])
 
 
 def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
-    """A page the parser did not read: its local reading, each drawn image kept with what its own OCR came to."""
+    """A page the parser did not read: its local reading, each drawn image with what its OCR came to."""
     by_element = {id(image.element): image for image in drawn}
     elements = []
     for element in here:
         image = by_element.get(id(element))
-        elements += image.kept(page_lost=lost) if image is not None else [element]
+        elements += image.elements(page_read=False, page_lost=lost) if image is not None else [element]
     return elements
 
 
-def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int, done: Mapping[str, Mapping],
-             failed: Collection[str]) -> tuple[list[dict[str, Any]], set[int], str | None]:
-    """Elements of the document, its failed pages and the parser's provider (None when nothing was read).
+def _words(text: str) -> Counter:
+    return Counter(re.findall(r"\w+", text.lower()))
 
-    A page is read when some answer confirmed it (`unit_result`), whichever request asked for it: its parser
-    elements with the OCR of its images (`_parsed_page`). Otherwise it keeps its local reading (`_local_page`), and
-    what happened is told apart: asked for and not delivered (an answer failed or left it, or the unit failed) — with
-    text of its own it gets a failed page region (its layout, tables and image text were not read), without any it
-    is a failed page; only ever left for a parser that cannot be used — a deferred page region when it has no
-    text."""
+
+def _recall(source: Counter, read: Counter) -> tuple[int, int]:
+    """Words of the text layer found in what was read, and words of the text layer."""
+    return sum(min(count, read[word]) for word, count in source.items()), sum(source.values())
+
+
+class Assembly(NamedTuple):
+    elements: list[dict[str, Any]]
+    failed_pages: set[int]
+    provider: str | None  # the parser's provider; None when nothing was read
+    text_recall: float | None  # `ParserOutput.source_text_recall`
+
+
+def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int, done: Mapping[str, Mapping],
+             failed: Collection[str]) -> Assembly:
+    """The elements of the document, page by page, with three things told apart for each page: whether a parser
+    processed it, what content it yielded, and how complete that is.
+
+    - Processed: some answer confirmed the page (`unit_result`), whichever request asked for it (`_parsed_page`).
+      Completeness is measured, not decided: the share of the text layer's words found in what the parser returned
+      (`text_recall`, reported by the quality gate).
+    - Not processed: the page keeps everything obtained for it, its local reading and the OCR its images have
+      (`_local_page`; an image read on another page carries its OCR here too). Asked for and not delivered (an answer
+      failed or left it, or its unit failed), it gets a failed page region (its layout, tables and image text were
+      not read); when nothing at all was obtained for it, it is a failed page. Only ever left for a parser that
+      cannot be used, it gets a deferred page region when it has no text of its own."""
     images = {unit.image: unit for unit in units if unit.image is not None}
     asked: dict[int, list[str]] = {}
     for unit in units:
@@ -367,33 +391,41 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
         for element in local.get(page, []):
             if not _is_image(element) or element.get("_image_suppressed"):
                 continue
-            unit, visual_id = images.get(element["_asset_id"]), f"p{page}-i{len(found) + 1}"
+            unit = images.get(element["_asset_id"])
             outcome = (None if unit is None else "read" if unit.unit_id in done else
                        "failed" if unit.unit_id in failed else "deferred")
-            reading = _ocr(element, done[unit.unit_id], visual_id) if outcome == "read" else []
-            found.append(_Drawn(element, visual_id, outcome, reading))
+            found.append(_Drawn(element, f"p{page}-i{len(found) + 1}", outcome,
+                                done[unit.unit_id] if outcome == "read" else None))
         return found
 
     elements: list[dict[str, Any]] = []
     failed_pages: set[int] = set()
+    found, words = 0, 0
     for page in range(1, page_count + 1):
         here, drawn = local.get(page, []), drawn_on(page)
+        text = [element for element in here if element.get("category") == "paragraph"]
         if (result := confirmed.get(page)) is not None:
-            elements += _parsed_page([item for item in result["elements"] if item["page"] == page], drawn)
+            parsed = [item for item in result["elements"] if item["page"] == page]
+            elements += _parsed_page(parsed, drawn, text)
+            source = sum((_words(readable_text(element)) for element in text), Counter())
+            if source:  # completeness of the parser's reading, measured against the text layer
+                hit, total = _recall(source, sum((_words(readable_text(element)) for element in parsed), Counter()))
+                found, words = found + hit, words + total
             continue
         requests = asked.get(page, [])
         lost = any(unit_id in done or unit_id in failed for unit_id in requests)  # asked for, not delivered
+        kept = _local_page(here, drawn, lost=lost)
+        elements += kept  # whatever happened to the page, what was obtained for it stays
         whole = {"page": page, "category": "image", "content": _EMPTY, "coordinates": _WHOLE_PAGE}
-        if not any(element.get("category") == "paragraph" for element in here):
-            if lost:
-                failed_pages.add(page)
-            elif requests:
-                elements.append(_unread(whole, failed=False, scope="page"))
-            continue
-        elements += _local_page(here, drawn, lost=lost)
-        if lost:
+        if lost and not any(has_content(element) for element in kept
+                            if not element.get("_failed") and not element.get("_deferred")):
+            failed_pages.add(page)  # nothing readable at all was obtained for it
+        elif lost:
             elements.append(_unread(whole, failed=True, scope="page"))
+        elif requests and not text:
+            elements.append(_unread(whole, failed=False, scope="page"))
         elif requests and notes.get(page, {}).get("unplaced"):
             elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
     providers = [result["provider"] for result in done.values()]
-    return elements, failed_pages, providers[0] if providers else None
+    return Assembly(elements, failed_pages, providers[0] if providers else None,
+                    found / words if words else None)

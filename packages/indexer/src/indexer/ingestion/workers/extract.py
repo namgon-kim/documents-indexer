@@ -95,10 +95,11 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     if document.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS:
         return ParserOutput(ctx.document_id, document.format, content.provider, content.elements, units=specs,
                             absent_kinds=frozenset(content.notes.get("absent_kinds", ()))), None
-    elements, failed, provider, no_parser = LayoutRun(ctx, record, specs, content).run()
-    return ParserOutput(ctx.document_id, document.format, provider, elements,
+    assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
+    return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
-                        failed_pages=frozenset(failed), units=specs), no_parser
+                        failed_pages=frozenset(assembly.failed_pages), units=specs,
+                        source_text_recall=assembly.text_recall), no_parser
 
 
 def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build) -> dict:
@@ -255,7 +256,7 @@ def run(ctx: JobContext) -> None:
     ctx.checkpoint()  # a worker that lost the job lease does not seal a generation
     models.seal_generation(ctx.document_id, generation, lease.fencing_token)
     models.generation_leases.release((ctx.document_id, generation), lease.fencing_token)
-    report = evaluate(build, ctx.runtime.settings.quality)
+    report = evaluate(build, ctx.runtime.settings.quality, output.source_text_recall)
     warnings = ([PARSER_UNAVAILABLE_WARNING] if no_parser else []) + list(report.warnings)
     if any(item.dataset.status == "failed" for item in datasets.values()):
         warnings.append(TABLE_DATASET_FAILED)  # those tables keep their grid; structured queries are unavailable

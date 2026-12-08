@@ -51,13 +51,13 @@ from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, Re
 from indexer.ingestion.parser_output import UnitSpec
 from indexer.ingestion.routes.layout import (
     NO_PARSER_CODES,
+    Assembly,
     LayoutUnit,
     assemble,
     error_code,
     plan_units,
     read_unit,
     split,
-    text_pages,
     unit_input,
 )
 from indexer.ingestion.routes.local import LocalContent
@@ -157,7 +157,6 @@ class LayoutRun:
         self.ctx, self.record, self.content = ctx, record, content
         self.settings = ctx.runtime.settings
         self.page_count = sum(spec.unit_kind == SourceUnitKind.PAGE for spec in specs)
-        self.text_pages = text_pages(content)  # refutes a parser answer that confirms one of them empty
         source = record.document.file.sha256
         found = (ctx.record.progress or {}).get(PROGRESS_KEY)
         if found and found.get("source") == source:
@@ -209,8 +208,7 @@ class LayoutRun:
 
         def operation(call: ExternalCall) -> dict[str, Any]:
             try:
-                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call,
-                                 text=self.text_pages)
+                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call)
             except Exception as error:
                 raise _CallFailed() from error
 
@@ -326,8 +324,8 @@ class LayoutRun:
     def _settled(self, unit: LayoutUnit) -> bool:
         return unit.unit_id in self.state["results"] or unit.unit_id in self.state["failed"]
 
-    def run(self) -> tuple[list[dict[str, Any]], set[int], str, str | None]:
-        """(elements, failed pages, provider, the cause when no parser could be used)."""
+    def run(self) -> tuple[Assembly, str | None]:
+        """The assembled reading of the document, and the cause when no parser could be used."""
         no_parser = "NO_GATEWAY" if self.ctx.runtime.gateway is None else None
         tried: set[str] = set()
         last_failure: Error | None = None
@@ -374,6 +372,4 @@ class LayoutRun:
         for unit_id, key in self.state["results"].items():
             with self.ctx.runtime.stores.objects.get(key) as stream:
                 done[unit_id] = json.loads(stream.read())
-        elements, failed_pages, provider = assemble(self.content, self._units(), self.page_count or 1, done,
-                                                    self.state["failed"])
-        return elements, failed_pages, provider or self.content.provider, no_parser
+        return assemble(self.content, self._units(), self.page_count or 1, done, self.state["failed"]), no_parser

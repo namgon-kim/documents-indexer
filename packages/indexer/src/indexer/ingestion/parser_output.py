@@ -79,6 +79,9 @@ class ParserOutput:
     # Evidence kinds the source file structurally cannot hold (`routes.local.absent_kinds`): their coverage is
     # `may_contain = no` instead of undecided.
     absent_kinds: frozenset[str] = frozenset()
+    # How much of the text layer of the pages a parser read is in what it returned (words found / words, 0-1); None
+    # when no such page has a text layer. A measure of completeness, not a condition of success (quality report).
+    source_text_recall: float | None = None
 
     @classmethod
     def from_result(cls, document_id: DocumentId, document_format: DocumentFormat, result: Any, *,
@@ -181,6 +184,24 @@ def _content(raw: Mapping[str, Any]) -> tuple[str, str, str, int | None, bool]:
     if kind == "table" and first_table(html) is None and not text.strip():
         text = provider_text.strip()
     return kind, text.strip(), html, None, False
+
+
+def readable_text(raw: Mapping[str, Any]) -> str:
+    """A parser element's text as every block reads it (`_content`: from its markup or its text; a table's cells)."""
+    try:
+        return _content(raw)[1]
+    except TypeError:
+        return ""
+
+
+def has_content(raw: Mapping[str, Any]) -> bool:
+    """Whether a parser element carries content once read like every block. A figure without text carries none: it
+    says an image is there, not what it holds."""
+    try:
+        kind, text, html, _, _ = _content(raw)
+    except TypeError:
+        return False
+    return bool(text) or (kind == "table" and first_table(html) is not None)
 
 
 class _Units:

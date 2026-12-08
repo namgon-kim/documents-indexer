@@ -85,10 +85,8 @@ def test_a_drawn_image_is_sent_alone_for_ocr_and_placed_in_its_box(world):
     [figure] = [element for element in elements if element.text == "chart label"]
     location = figure.source_locations[0]
     assert location.page_number == 1
-    # The OCR's box inside the image (0.1-0.9 × 0.1-0.2) placed in the image's box on the page.
-    left, top = 72 / 612, (792 - 500) / 792
-    assert location.bbox.x0 == pytest.approx(left + 0.1 * 200 / 612)
-    assert location.bbox.y0 == pytest.approx(top + 0.1 * 100 / 792)
+    # On a page the parser read, the OCR is the image's content: one figure in the image's box on the page.
+    assert (location.bbox.x0, location.bbox.y0) == (pytest.approx(72 / 612), pytest.approx((792 - 500) / 792))
 
 
 def test_a_figure_the_parser_found_keeps_its_text_and_the_ocr_is_added_next_to_it(world):
@@ -772,12 +770,14 @@ def test_upstage_cross_checks_the_page_count_with_the_pages_it_lists(tmp_path):
         assert parser.parse(ParseRequest(path, "pdf", page_count=2)).unavailable == set()
 
 
-def test_a_page_the_parser_confirms_empty_while_its_text_layer_has_text_is_not_taken_as_read(world):
+def test_a_processed_page_without_content_keeps_its_text_layer_and_the_gap_is_measured(world):
     world.parser.pages = {1: "one"}  # page 2 comes back empty, confirmed, though it has a text layer
     document_id = world.upload(pdf_bytes("one", "two"), name="p.pdf").document_id
     world.run()
     state = _layout(world, document_id)
-    assert list(state["results"]) == ["pages-1-2"] and state["failures"] == {"pages-2-2": 1}
+    assert list(state["results"]) == ["pages-1-2"] and state["failures"] == {}  # processed: not read again
+    assert _texts(world, document_id) == ["one", "two"]  # what the file says is not dropped
+    assert _extract(world, document_id).result["source_text_recall"] == 0.5  # completeness, measured
 
 
 def test_a_figure_the_parser_found_empty_whose_ocr_failed_keeps_the_failure(world):
@@ -887,11 +887,8 @@ def test_an_empty_figure_is_not_the_content_of_a_page_with_text(world):
     for _ in range(3):
         world.run()
         world.clock.advance(minutes=1)
-    generation = _extract(world, document_id).result["generation"]
-    texts = [element.text for element in world.stores.models.list_elements(document_id, generation).items
-             if element.text]
-    assert texts == ["Body"]  # the text layer is kept
-    assert "failed" in _coverage(world, document_id, 1, "table_structure").extracted.reasons  # layout not read
+    assert _texts(world, document_id) == ["Body"]  # an empty figure is not content: the text layer is kept
+    assert _extract(world, document_id).result["source_text_recall"] == 0.0  # and the parser read none of it
 
 
 def test_operator_options_never_replace_what_the_request_needs(tmp_path):
@@ -907,3 +904,62 @@ def test_operator_options_never_replace_what_the_request_needs(tmp_path):
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         UpstageParser(config, client).parse(ParseRequest(path, "pdf", ocr="force", page_count=1))
     assert 'name="ocr"\r\n\r\nforce' in seen["body"] and 'name="language"' in seen["body"]
+
+
+# --- review: logical elements, page outcome, what a failed page keeps ------------------------------------------
+
+
+def _table_answer(world, ocr_table: bool):
+    """The page read returns a table; the image's OCR returns the same table (or nothing)."""
+    table = {"category": "table", "content": {"text": "", "html": "<table><tr><td>Sales</td><td>100</td></tr></table>"}}
+    box = [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.5}, {"x": 0.1, "y": 0.5}]
+
+    def parse(request):
+        world.parser.requests.append(request)
+        world.parser.sent.append(world.parser.held(request))
+        if request.format == "png":
+            return ParseResult("upstage", [{**table, "page": 1, "coordinates": box}] if ocr_table else [], {})
+        return ParseResult("upstage", [{**table, "page": 1, "coordinates": box}], {})
+
+    world.parser._parse = parse
+
+
+def test_a_table_read_by_the_page_and_by_the_images_ocr_is_one_table(world):
+    _table_answer(world, ocr_table=True)
+    document_id = world.upload(with_image(pdf_bytes("Sales 100"), 1, box=(72, 400, 400, 300)), name="t.pdf").document_id
+    world.run()
+    tables = [element for element in _elements(world, document_id) if element.element_type == "table"]
+    assert len(tables) == 1  # the OCR is kept as the image's content, not as a second table
+
+
+def test_a_page_answered_with_an_html_only_table_is_read(world):
+    _table_answer(world, ocr_table=False)
+    document_id = world.upload(pdf_bytes("Sales 100"), name="h.pdf").document_id
+    world.run()
+    state = _layout(world, document_id)
+    assert list(state["results"]) == ["pages-1-1"] and state["failures"] == {}
+    assert [element.element_type for element in _elements(world, document_id)].count("table") == 1
+
+
+def test_a_failed_page_keeps_the_ocr_its_image_already_has(world):
+    _settings(world, layout_range_pages=1)
+    world.parser.pages = {1: "one"}
+    world.parser.figures = {128: "company logo"}
+    original = world.parser._parse
+
+    def parse(request):
+        if request.format == "pdf" and world.parser.held(request)[1] == (2,):
+            world.parser.sent.append(world.parser.held(request))
+            raise BAD
+        return original(request)
+
+    world.parser._parse = parse
+    data = with_image(with_image(pdf_bytes("one", ""), 1), 2)  # page 2: the same image, no text layer
+    document_id = world.upload(data, name="p.pdf").document_id
+    for _ in range(3):
+        world.run()
+        world.clock.advance(minutes=1)
+    generation = _extract(world, document_id).result["generation"]
+    pages = [element.source_locations[0].page_number for element in world.stores.models.list_elements(
+        document_id, generation).items if element.text == "company logo"]
+    assert 2 in pages

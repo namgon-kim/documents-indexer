@@ -50,7 +50,9 @@ def _missing(build: ModelBuild) -> int:
     return missing
 
 
-def evaluate(build: ModelBuild, policy: QualityPolicy) -> QualityReport:
+def evaluate(build: ModelBuild, policy: QualityPolicy, source_text_recall: float | None = None) -> QualityReport:
+    """The gate over the built model. `source_text_recall` (`ParserOutput.source_text_recall`) is reported, not
+    gated: the policy has no threshold for it."""
     units = len(build.source_units)
     missing = _missing(build)
     regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED]
@@ -65,5 +67,5 @@ def evaluate(build: ModelBuild, policy: QualityPolicy) -> QualityReport:
     if not build.elements:
         warnings.append("추출한 내용이 없습니다.")
     passed = not warnings
-    return QualityReport(missing_ratio, failed_ratio, None, passed, tuple(warnings),
+    return QualityReport(missing_ratio, failed_ratio, source_text_recall, passed, tuple(warnings),
                          held=not passed and policy.on_failure == "hold_for_review")
