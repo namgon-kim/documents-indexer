@@ -262,9 +262,13 @@ def _inside(outer, element: Mapping[str, Any]) -> list[dict[str, float]] | None:
 
 
 def _placed(placement: Mapping[str, Any], item: Mapping[str, Any]) -> dict[str, Any]:
-    """Page and box of what the OCR found inside an image, in this drawing of the image."""
-    return {"page": placement["page"],
-            "coordinates": _inside(normalized_box(placement), item) or placement["coordinates"]}
+    """Page and box of what the OCR found inside an image, in this drawing of the image. An element the OCR gave no
+    box is shown at the whole image, marked `_box_of: image`: that box says where to show it, not where it was
+    read, so it never counts as the element's place (`_covers_same_area`)."""
+    inner = _inside(normalized_box(placement), item)
+    if inner is not None:
+        return {"page": placement["page"], "coordinates": inner}
+    return {"page": placement["page"], "coordinates": placement["coordinates"], "_box_of": "image"}
 
 
 def _overlap(first: Mapping[str, Any], second: Mapping[str, Any]) -> float:
@@ -286,22 +290,28 @@ _EMPTY = {"text": "", "html": ""}
 
 
 def _content_key(element: Mapping[str, Any]) -> tuple | None:
-    """What an element holds, structure included: a table by its cells on the normalized grid (position, span,
-    header, text), anything else by its text in the shared form (`_compact`). None when that cannot be told (a table
-    whose markup cannot be placed on a grid)."""
-    if element.get("category") == "table":
+    """Everything the model reads from an element, for telling whether one reading holds anything the other does
+    not: a table by its caption and every field of its cells on the normalized grid (position, span, header, header
+    direction, text), anything else by its kind and its text in the shared form (`_compact`). None when that cannot
+    be told (a table whose markup cannot be placed on a grid)."""
+    kind = element.get("category")
+    if kind == "table":
         table = first_table((element.get("content") or {}).get("html") or "")
         cells = grid_cells(table) if table is not None else []
         if not cells:
             return None
-        return ("table", tuple((cell.row, cell.column, cell.rows, cell.columns, cell.header, _compact(cell.text))
-                               for cell in cells))
-    return "text", _compact(readable_text(element))
+        caption = table.find("caption")
+        return ("table", _compact(caption.get_text(" ")) if caption is not None else "",
+                tuple((cell.row, cell.column, cell.rows, cell.columns, cell.header, cell.scope, _compact(cell.text))
+                      for cell in cells))
+    return kind, _compact(readable_text(element))
 
 
 def _covers_same_area(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
-    """Two readings cover the same area of the page: each box holds the other's center. False when either has no
-    box (where it is cannot be told)."""
+    """Two readings cover the same area of the page: each box holds the other's center. False when either has no box
+    of its own (none, or one only shown at its image: where it was read cannot be told)."""
+    if first.get("_box_of") or second.get("_box_of"):
+        return False
     boxes = normalized_box(first), normalized_box(second)
     if None in boxes:
         return False
@@ -314,9 +324,9 @@ def _covers_same_area(first: Mapping[str, Any], second: Mapping[str, Any]) -> bo
 
 def _same_element(reading: Mapping[str, Any], element: Mapping[str, Any]) -> bool:
     """An OCR element is the parser element itself read again only when both hold: the same place in the source
-    (`_covers_same_area`) and the same content, structure included (`_content_key`). Neither alone is enough: two
-    tables with the same values in different places are two tables, and a table found in the same place with other
-    cells is another reading worth keeping."""
+    (`_covers_same_area`, own boxes only) and the same content, everything the model reads from it included
+    (`_content_key`). Neither alone is enough: two tables with the same values in different places are two tables,
+    and a reading in the same place with anything more (a caption, a header direction, another kind) is kept."""
     key = _content_key(reading)
     return key is not None and key == _content_key(element) and _covers_same_area(reading, element)
 

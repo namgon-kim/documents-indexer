@@ -1173,3 +1173,35 @@ def test_a_hyphen_that_carries_meaning_is_not_dropped_to_match():
     parsed = [{"page": 1, "category": "paragraph", "content": {"text": "Period 2025 next", "html": ""}}]
     kept, found, total = _source_lines(text, parsed)
     assert [item["content"]["text"] for item in kept] == ["Period 2025-"] and found < total
+
+
+# --- review: substituted boxes, everything a table reading holds ------------------------------------------------
+
+
+def test_ocr_text_without_its_own_box_is_never_judged_a_repeat(world):
+    same = {"category": "paragraph", "content": {"text": "Sales up", "html": ""}}
+    page_text = {**same, "coordinates": _TOP}  # read where the image is drawn
+    _answers(world, [_BODY, page_text], [same])  # the OCR gives no box: it is shown at the image
+    document_id = world.upload(with_image(pdf_bytes("Report body"), 1, box=_IMAGE_AT_TOP), name="o.pdf").document_id
+    world.run()
+    assert _texts(world, document_id).count("Sales up") == 2
+
+
+def test_a_table_reading_with_a_caption_the_page_read_lacks_is_kept(world):
+    captioned = {**_TABLE, "content": {"text": "", "html": "<table><caption>(단위: 억원)</caption>"
+                                                          "<tr><td>Sales</td><td>100</td></tr></table>"}}
+    _ocr_table_in(world, {**_TABLE, "coordinates": _TOP}, captioned)
+    document_id = world.upload(with_image(pdf_bytes("Report body"), 1, box=_IMAGE_AT_TOP), name="t.pdf").document_id
+    world.run()
+    assert _tables(world, document_id) == 2
+
+
+def test_a_table_reading_with_another_header_direction_is_kept(world):
+    by_column = {**_TABLE, "content": {"text": "", "html": '<table><tr><th scope="col">Sales</th>'
+                                                           '<td>100</td></tr></table>'}}
+    by_row = {**_TABLE, "content": {"text": "", "html": '<table><tr><th scope="row">Sales</th>'
+                                                        '<td>100</td></tr></table>'}}
+    _ocr_table_in(world, {**by_column, "coordinates": _TOP}, by_row)
+    document_id = world.upload(with_image(pdf_bytes("Report body"), 1, box=_IMAGE_AT_TOP), name="t.pdf").document_id
+    world.run()
+    assert _tables(world, document_id) == 2
