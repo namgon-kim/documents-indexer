@@ -35,7 +35,7 @@ from indexer.element_types.identity import source_unit_id
 from indexer.ingestion.failures import JobStopped, RetryLater
 from indexer.ingestion.parser_output import ParserOutput, read_blocks
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_available
-from indexer.ingestion.routes.local import LocalContent, read_local
+from indexer.ingestion.routes.local import LOCAL_CONTENT_VERSION, LocalContent, read_local
 from indexer.ingestion.runtime import IngestionRuntime, document_prefix
 from indexer.ingestion.scheduler.pipeline import extract_after
 from indexer.ingestion.workers.context import JobContext
@@ -49,7 +49,8 @@ _FIGURES = {"figure", "chart", "image"}
 
 
 def local_content_key(document: Document) -> str:
-    return f"{document_prefix(document.document_id)}/extract/local-{document.file.sha256}.json"
+    """Immutable per source and reader version: content an earlier reader stored is not reused."""
+    return f"{document_prefix(document.document_id)}/extract/local-v{LOCAL_CONTENT_VERSION}-{document.file.sha256}.json"
 
 
 _LOCAL_PROGRESS = "local_content_key"
@@ -88,7 +89,7 @@ def _reprocess_local_content(ctx: JobContext, record: DocumentRecord) -> LocalCo
                          f"attempt-{ctx.fence.fencing_token}.json",
                          BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
     try:
-        ctx.runtime.stores.jobs.save_progress(ctx.fence, progress | {_LOCAL_PROGRESS: key})
+        ctx.update_progress({_LOCAL_PROGRESS: key})
     except StoreError:
         ctx.runtime.stores.objects.delete(key)  # this attempt's own key: nobody else references it
         raise
@@ -153,7 +154,7 @@ def refresh_coverage(ctx: JobContext, output: ParserOutput) -> Completeness:
     units without an assessed item, units with figures, and pages the parser failed or could not read."""
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     items, unconfirmed = content_items(ctx.document_id, units, output)
-    unread_pages = set(output.failed_pages) | set(output.unavailable_pages)
+    unread_pages = set(output.failed_pages)
     unreadable = [unit.source_unit_id for unit in unconfirmed] + [
         unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in unread_pages]
     state = ctx.runtime.security.refresh_coverage(ctx.document_id, [unit.source_unit_id for unit in units], items,

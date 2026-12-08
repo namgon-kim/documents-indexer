@@ -1,16 +1,19 @@
 """`extract` job: first-pass extraction, model construction and the quality gate (contract 3.1 `extracting`;
 group 1 I-09 minimal gate, plan P-02 model build).
 
-- Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`); page formats
-  go through the layout route (`routes.layout`, model gateway). The raw parser result is stored under the
-  attempt's own key and confirmed in the job's `progress` under the lease before the model is built, so a retried
-  job does not call the parser again, and a result written after the lease was lost is never reused (nor kept,
-  when the document was deleted meanwhile).
+- Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`). Page formats
+  go through the layout route (`routes.layout`): the parser reads the pages in ranges, and each image a page draws
+  (located by that local reading) is sent alone for OCR; a page the parser could not read keeps the local reading.
+  The units
+  are read one at a time under the job's control and each result is confirmed in the job's `progress` under the
+  lease as it arrives (`workers.layout_run`), so a retried, resumed or reclaimed job reads only what is left, and a
+  result written after the lease was lost is never reused (nor kept, when the document was deleted meanwhile).
 - No usable parser for the document (no gateway, or the gateway decides none under the document's policy and
-  settings; contract 1.10 rule 4): the model is built from the same local content (PDF text layer; nothing for
-  images), pages without a text layer and the images of text pages become `deferred` regions (3.5), and
-  `PARSER_UNAVAILABLE_WARNING` is added to the quality warnings. A provider that fails or times out is
-  transient and retried as before.
+  settings; contract 1.10 rule 4): the model is built from the local reading (the text layer), the pages without
+  text and the images become `deferred` regions (3.5), and `PARSER_UNAVAILABLE_WARNING` is added to the quality
+  warnings. A
+  provider that fails or times out is transient and retried as before; a page or image whose reading keeps failing
+  is recorded as failed and told in the model.
 - Every attempt builds into a newly issued generation under that generation's lease (`ModelStore`), seals it
   and only then completes the job; an abandoned attempt leaves a `preparing` generation nobody publishes.
 - `assessment_coverage` is set from the extracted content: units whose content was not assessed with the same
@@ -22,17 +25,13 @@ group 1 I-09 minimal gate, plan P-02 model build).
 - Quality gate: a failed gate either holds the document for review (`held_for_review`, no publication) or
   publishes with `quality_warnings`, as the operator's policy says.
 """
-import json
 import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
 from functools import partial
-from io import BytesIO
-from typing import Any
 
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
-from indexer.contract.documents import DocumentFormat
 from indexer.contract.enums import ElementType, RelationType
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
@@ -46,92 +45,20 @@ from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
 from indexer.ingestion.model_build import BuildOptions, build_model, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
-from indexer.ingestion.routes.layout import (
-    NO_PARSER_CODES,
-    PARSER_UNAVAILABLE_WARNING,
-    error_code,
-    parse_layout,
-)
-from indexer.ingestion.routes.local import pdf_image_pages
-from indexer.ingestion.runtime import document_prefix
+from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
 from indexer.ingestion.scheduler.pipeline import publish_after
 from indexer.ingestion.workers.assess import content_items, load_local_content, refresh_coverage
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
+from indexer.ingestion.workers.layout_run import LayoutRun
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
-from indexer.store.errors import StoreError
 from indexer.tables.grid import merge_grids
 from indexer.tables.sources import a1, grid_from_element, grid_from_xlsx_region
 
 LOG = logging.getLogger("indexer.ingestion.extract")
 
-# Gateway error that ends the document's first pass: a request the gateway cannot take at all.
-_PERMANENT_MODEL_ERRORS = {"INVALID_REQUEST"}
-_WHOLE_PAGE = [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}]
-
-
-_RAW_PROGRESS = "layout_raw_key"
 TABLE_DATASET_FAILED = "table_dataset_failed"  # quality warning: a table's dataset could not be built
-
-
-def _attempt_raw_key(ctx: JobContext) -> str:
-    """Immutable key of this attempt's raw parser result (one per fencing token: attempts never share a key)."""
-    return f"{document_prefix(ctx.document_id)}/raw/{ctx.record.job_id}/attempt-{ctx.fence.fencing_token}/layout.json"
-
-
-def _layout_output(ctx: JobContext, record: DocumentRecord, page_count: int) -> dict[str, Any] | str:
-    """The confirmed or new raw parser result, or the gateway's cause (a code) when no parser can be used.
-
-    A result is reused only through the job's `progress`, which an attempt writes under its fence after storing
-    the result: the output of an attempt whose lease was reclaimed is never picked up by the next one."""
-    objects, progress = ctx.runtime.stores.objects, ctx.record.progress or {}
-    if confirmed := progress.get(_RAW_PROGRESS):
-        with objects.get(confirmed) as stream:
-            return json.loads(stream.read())
-    if ctx.runtime.gateway is None:
-        return "NO_GATEWAY"
-    with ctx.source_file(record) as path:
-        try:
-            raw = parse_layout(ctx.runtime.gateway, ctx.processing_document(record), path, page_count,
-                               timeout_seconds=ctx.runtime.settings.parser_timeout_seconds)
-        except Exception as error:  # gateway errors carry the contract `Error` (model_gateway, 1.8)
-            code = error_code(error)
-            if code is None:
-                raise
-            if code in NO_PARSER_CODES:
-                return code
-            if code in _PERMANENT_MODEL_ERRORS:
-                raise DocumentFailed(FailureReason.PROVIDER_UNAVAILABLE, error.error,
-                                     UserAction.CONTACT_OPERATOR) from error
-            raise RetryLater(error.error) from error
-    key = ctx.put_object(_attempt_raw_key(ctx), BytesIO(json.dumps(raw, ensure_ascii=False, sort_keys=True).encode()))
-    try:
-        ctx.runtime.stores.jobs.save_progress(ctx.fence, progress | {_RAW_PROGRESS: key})
-    except StoreError:
-        objects.delete(key)  # this attempt's own key: nobody else references it
-        raise
-    return raw
-
-
-def _without_parser(ctx: JobContext, record: DocumentRecord, pages: list[int]) -> tuple[str, list[dict]]:
-    """Text-layer elements plus `deferred` placeholders: each page without text, and the images of text pages."""
-    content = load_local_content(ctx, record)
-    text_pages = {element.get("page") for element in content.elements}
-    image_pages: set[int] = set()
-    if record.document.format == DocumentFormat.PDF:
-        with ctx.source_file(record) as path:
-            image_pages = pdf_image_pages(path)
-    elements = list(content.elements)
-    for page in pages:
-        if page not in text_pages:
-            elements.append({"page": page, "category": "image", "content": {"text": "", "html": ""},
-                             "coordinates": _WHOLE_PAGE, "_deferred": "page"})
-        elif page in image_pages:
-            elements.append({"page": page, "category": "image", "content": {"text": "", "html": ""},
-                             "_deferred": "image"})
-    elements.sort(key=lambda element: element["page"])  # stable: text-layer order within a page
-    return content.provider, elements
 
 
 def _assess_changes(ctx: JobContext, record: DocumentRecord, output: ParserOutput) -> None:
@@ -164,19 +91,16 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     document = record.document
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     specs = specs_of(units)
+    content = load_local_content(ctx, record)
     if document.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS:
-        content = load_local_content(ctx, record)
         return ParserOutput(ctx.document_id, document.format, content.provider, content.elements, units=specs,
                             absent_kinds=frozenset(content.notes.get("absent_kinds", ()))), None
-    pages = sorted(unit.ordinal for unit in units if unit.unit_kind == SourceUnitKind.PAGE)
-    raw = _layout_output(ctx, record, len(pages))
-    if isinstance(raw, str):
-        provider, elements = _without_parser(ctx, record, pages)
-        return ParserOutput(ctx.document_id, document.format, provider, elements, page_count=len(pages),
-                            units=specs), raw
-    return ParserOutput(ctx.document_id, document.format, raw["provider"], raw["elements"], page_count=len(pages),
-                        failed_pages=frozenset(raw.get("failed", ())),
-                        unavailable_pages=frozenset(raw.get("unavailable", ())), units=specs), None
+    assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
+    return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
+                        page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
+                        failed_pages=frozenset(assembly.failed_pages), units=specs,
+                        source_text_recall=assembly.text_recall,
+                        incomplete_pages=frozenset(assembly.incomplete_pages)), no_parser
 
 
 def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build) -> dict:
@@ -333,7 +257,7 @@ def run(ctx: JobContext) -> None:
     ctx.checkpoint()  # a worker that lost the job lease does not seal a generation
     models.seal_generation(ctx.document_id, generation, lease.fencing_token)
     models.generation_leases.release((ctx.document_id, generation), lease.fencing_token)
-    report = evaluate(build, ctx.runtime.settings.quality)
+    report = evaluate(build, ctx.runtime.settings.quality, output.source_text_recall)
     warnings = ([PARSER_UNAVAILABLE_WARNING] if no_parser else []) + list(report.warnings)
     if any(item.dataset.status == "failed" for item in datasets.values()):
         warnings.append(TABLE_DATASET_FAILED)  # those tables keep their grid; structured queries are unavailable

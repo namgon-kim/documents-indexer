@@ -2,9 +2,11 @@
 `quality_warnings`).
 
 Measured from the built model of the first pass:
-- missing source units: units whose content could not be extracted at all (failed or unavailable pages);
+- missing source units: units whose content could not be extracted at all (failed pages);
 - failed regions: regions the route could not process, over the regions with content;
-- source text recall: not measurable without a second text source, so it is `None`, never 0 (I-09 완료 확인).
+- source text recall: how much of the digital text layer of the pages a parser read is in its answer
+  (`ParserOutput.source_text_recall`); `None` when there is no such text to compare with, never 0 for that. It is
+  reported, not gated.
 The thresholds and what a failure does are the operator's policy; there is no product default (I-09 확인 필요),
 so the runtime cannot be built without one.
 """
@@ -50,7 +52,9 @@ def _missing(build: ModelBuild) -> int:
     return missing
 
 
-def evaluate(build: ModelBuild, policy: QualityPolicy) -> QualityReport:
+def evaluate(build: ModelBuild, policy: QualityPolicy, source_text_recall: float | None = None) -> QualityReport:
+    """The gate over the built model. `source_text_recall` (`ParserOutput.source_text_recall`) is reported, not
+    gated: the policy has no threshold for it."""
     units = len(build.source_units)
     missing = _missing(build)
     regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED]
@@ -65,5 +69,5 @@ def evaluate(build: ModelBuild, policy: QualityPolicy) -> QualityReport:
     if not build.elements:
         warnings.append("추출한 내용이 없습니다.")
     passed = not warnings
-    return QualityReport(missing_ratio, failed_ratio, None, passed, tuple(warnings),
+    return QualityReport(missing_ratio, failed_ratio, source_text_recall, passed, tuple(warnings),
                          held=not passed and policy.on_failure == "hold_for_review")

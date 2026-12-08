@@ -4,7 +4,19 @@
   job boundary (group 1 I-05 구현 결정) when the document was deleted (`cancelled`), paused (`paused`) or its
   approval became `pending`/`rejected` (`queued` again: it waits for the decision, contract 3.12 임대 조건).
 - `keep_alive()` renews the lease in the background while the handler runs (the runner wraps every handler), so
-  only a stopped or hung process loses it.
+  only a stopped or hung process loses it. The lease says the worker is alive, nothing more: how long one external
+  call may take is `await_call`'s deadline, and what the job has done is in its `progress`.
+- `await_call()` runs one external call in its own thread and waits for it under the job's control. The call
+  (`ExternalCall`) is queued (waiting for its turn under the provider's concurrency cap) until its request is about
+  to go out; then `ExternalCall.send` hands the decision to the waiting job, which runs the checkpoint (deletion,
+  pause, approval, a lost lease, the worker shutting down) and records the request as possibly received
+  (`on_sending`) before it lets it go: nothing goes out after the job stopped, and a crash after the send never
+  finds the request unrecorded. While queued, the same checks run every `control_poll_seconds`, and the deadline
+  withdraws it (`CallNotSent`). Once sent, only what makes its result useless stops the wait (a lost lease, a
+  deleted document); a pause, an approval hold or a shutdown waits for it, so its result is kept and nothing is
+  sent twice, and the job stops at its next checkpoint. Its deadline runs from the send (`CallTimedOut`). A call
+  left behind runs on to its own HTTP timeout, since a synchronous provider cannot be told to stop; it keeps its
+  provider slot (`ProviderLimiter`) until then, and its result is dropped.
 - `put_object()` stores an output and removes it again when the document was deleted meanwhile.
 - `finish()` changes the processing phase, enqueues the successors and completes the job in one transaction,
   in the lock order of the stores (document rows, then job rows). Every write carries the fence.
@@ -13,23 +25,72 @@ and `failures.RetryLater` for transient conditions; the runner records both.
 """
 import tempfile
 import threading
-from collections.abc import Collection, Iterable, Iterator, Mapping
+import time
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, TypeVar
 
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.documents import Document
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobStatus
-from indexer.ingestion.failures import JobStopped
+from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobFence, JobRecord, NewJob
 from indexer.store.objects.interface import CHUNK_SIZE
+
+T = TypeVar("T")
+
+class ExternalCall:
+    """One external call between its thread and the job waiting for it: queued; asked to send (`send()`, called by
+    the call right before its request goes out, waits for the job's answer); sent or withdrawn; done."""
+
+    def __init__(self):
+        self._state = threading.Condition()
+        self.sent_at: float | None = None
+        self.withdrawn = self.asking = self.done = False
+
+    @property
+    def sent(self) -> bool:
+        return self.sent_at is not None
+
+    def send(self) -> None:
+        """In the call's thread: go out only once the waiting job cleared it (`CallNotSent` otherwise)."""
+        with self._state:
+            self.asking = True
+            self._state.notify_all()
+            self._state.wait_for(lambda: self.sent or self.withdrawn)
+            if self.withdrawn:
+                raise CallNotSent()
+
+    def finished(self) -> None:
+        with self._state:
+            self.done = True
+            self._state.notify_all()
+
+    def next_event(self, timeout: float) -> str:
+        """In the waiting job: `done`, `asking` (cleared or withdrawn next) or `idle` after `timeout`."""
+        with self._state:
+            self._state.wait_for(lambda: self.done or (self.asking and not self.sent and not self.withdrawn), timeout)
+            return "done" if self.done else "asking" if self.asking and not self.sent and not self.withdrawn \
+                else "idle"
+
+    def clear(self) -> None:
+        with self._state:
+            self.sent_at = time.monotonic()
+            self._state.notify_all()
+
+    def withdraw(self) -> bool:
+        """True when the request had not gone out (it never will)."""
+        with self._state:
+            self.withdrawn = self.sent_at is None
+            self._state.notify_all()
+            return self.withdrawn
 
 
 @dataclass
@@ -38,6 +99,7 @@ class JobContext:
     record: JobRecord
     fence: JobFence
     owner: str
+    stopping: threading.Event | None = None  # set when the worker shuts down
 
     @property
     def document_id(self) -> DocumentId:
@@ -73,6 +135,8 @@ class JobContext:
         stores = self.runtime.stores
         stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)
         record = self.document()
+        if self.stopping is not None and self.stopping.is_set():  # the worker shuts down: another one resumes
+            raise JobStopped(JobStatus.QUEUED)
         processing = stores.documents.get_processing_state(self.document_id)
         if processing is not None and processing.pause is not None:
             raise JobStopped(JobStatus.PAUSED)
@@ -80,6 +144,51 @@ class JobContext:
                                                                          ApprovalState.REJECTED):
             raise JobStopped(JobStatus.QUEUED)
         return record
+
+    def update_progress(self, values: Mapping[str, Any]) -> None:
+        """Merge `values` into the job's `progress` under the fence (`STALE_WORKER` otherwise). The context keeps
+        the stored progress, so outputs confirmed earlier in the same attempt are kept."""
+        progress = {**(self.record.progress or {}), **values}
+        self.record = replace(self.record, progress=self.runtime.stores.jobs.save_progress(self.fence,
+                                                                                           progress).progress)
+
+    def await_call(self, operation: Callable[[ExternalCall], T], call: ExternalCall, *, deadline_seconds: float,
+                   on_sending: Callable[[], None] = lambda: None) -> T:
+        """`operation(call)` in its own thread, waited for under the job's control (module doc). `on_sending` runs
+        in this thread right before the request is let out; if it raises, the request does not go out."""
+        outcome: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                outcome["value"] = operation(call)
+            except BaseException as error:  # noqa: BLE001 - handed to the waiting job
+                outcome["error"] = error
+            finally:
+                call.finished()
+
+        threading.Thread(target=run, name=f"call-{self.record.job_id}", daemon=True).start()
+        queued_at, poll = time.monotonic(), self.runtime.settings.control_poll_seconds
+        try:
+            while (event := call.next_event(poll)) != "done":
+                if not call.sent:  # queued, or asking to go out: any stop withdraws it
+                    self.checkpoint()
+                    if event == "asking":
+                        on_sending()
+                        call.clear()
+                    elif time.monotonic() - queued_at >= deadline_seconds:
+                        call.withdraw()
+                        raise CallNotSent()
+                    continue
+                self.runtime.stores.jobs.renew(self.fence, self.runtime.settings.lease_ttl)  # `STALE_WORKER` if lost
+                self.document()  # `cancelled` when deleted
+                if time.monotonic() - call.sent_at >= deadline_seconds:
+                    raise CallTimedOut()
+        except BaseException:
+            call.withdraw()  # a call not yet sent never goes out
+            raise
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["value"]
 
     def finish(self, result: Mapping[str, Any] | None = None, *, phase: ProcessingPhase | None = None,
                expected: Collection[ProcessingPhase] = (), next_jobs: Iterable[NewJob] = (),

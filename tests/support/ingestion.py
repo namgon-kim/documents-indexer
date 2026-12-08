@@ -17,8 +17,9 @@ from indexer.parsing.contracts import ParseResult
 from indexer.security import AssessorReply, BaseInstructions
 from indexer.security.gateway_assessor import require_content
 from indexer.store.lease import RetryPolicy
-from pypdf import PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject
+from PIL import Image
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from tests.support.faults import FakeClock
 from tests.support.models import ModelWorld, make_world
@@ -30,7 +31,7 @@ ADMIN = Actor(actor_type="user", user_id="admin", role="admin")
 BASE = BaseInstructions(version="base-1", text="(base instructions)")
 SETTINGS = IngestionSettings(quality=QualityPolicy(0.5, 0.5, "hold_for_review"),
                              retry=RetryPolicy(base_delay=timedelta(seconds=1), max_attempts=3),
-                             lease_ttl=timedelta(minutes=5))
+                             lease_ttl=timedelta(minutes=5), control_poll_seconds=0.01)
 
 
 def context(actor: Actor = USER, *, collections=("c1",), policy="allowed") -> RequestContext:
@@ -59,23 +60,53 @@ class KeywordAssessor:
 
 @dataclass
 class FakeParserGateway:
-    """Stands in for the gateway's layout route: `invoke(call, operation)` hands a fake adapter whose parser
-    returns `pages` (page number → text) and fails the pages in `failed`."""
+    """Stands in for the gateway's layout route: `invoke(call, operation)` hands a fake adapter whose parser reads
+    the source pages a request PDF holds (each page of a test PDF carries its number, `pdf_bytes`) from `pages`
+    (page number → text), fails the pages in `failed` and leaves the pages in `unanswered` unconfirmed (as an
+    adapter reports a page it cannot confirm read); an image request reads `figures` (the gray shade of the
+    image, `with_image` → text). `requests` keeps the requests, `sent` what each one held (`("pdf", pages)` or
+    `("png", shade)`)."""
     pages: dict[int, str] = field(default_factory=dict)
     failed: set[int] = field(default_factory=set)
+    unanswered: set[int] = field(default_factory=set)
+    figures: dict[int, str] = field(default_factory=dict)
     calls: list = field(default_factory=list)
+    requests: list = field(default_factory=list)
+    sent: list = field(default_factory=list)
 
     def decide(self, call):  # a parser is always registered and usable
         return None
 
+    @staticmethod
+    def held(request) -> tuple:
+        """What a request holds, read while its file exists: `("pdf", source pages)` or `("png", gray shade)`."""
+        if request.format == "pdf":
+            return "pdf", tuple(int(page[NameObject("/TestSourcePage")]) for page in PdfReader(request.path).pages)
+        with Image.open(request.path) as image:
+            return "png", image.getpixel((0, 0))
+
+    def _parse(self, request):
+        self.requests.append(request)
+        kind, held = self.held(request)
+        self.sent.append((kind, held))
+        box = [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.2}, {"x": 0.1, "y": 0.2}]
+        if kind == "png":
+            text = self.figures.get(held, "")
+            elements = [{"page": 1, "category": "paragraph", "content": {"text": text, "html": f"<p>{text}</p>"},
+                         "coordinates": box}] if text else []
+            return ParseResult("upstage", elements, {})
+        elements = [{"page": index, "category": "paragraph", "content": {"text": self.pages[page],
+                                                                          "html": f"<p>{self.pages[page]}</p>"},
+                     "coordinates": box}
+                    for index, page in enumerate(held, 1)
+                    if page in self.pages and page not in self.failed | self.unanswered]
+        failed = {index for index, page in enumerate(held, 1) if page in self.failed}
+        unanswered = {index for index, page in enumerate(held, 1) if page in self.unanswered}
+        return ParseResult("upstage", elements, {}, failed=failed, unavailable=unanswered)
+
     def invoke(self, call, operation):
         self.calls.append(call)
-        elements = [{"page": page, "category": "paragraph", "content": {"text": text, "html": f"<p>{text}</p>"},
-                     "coordinates": [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.2},
-                                     {"x": 0.1, "y": 0.2}]}
-                    for page, text in sorted(self.pages.items())]
-        parser = SimpleNamespace(parse=lambda request: ParseResult("upstage", elements, {}, failed=set(self.failed)))
-        value = operation(SimpleNamespace(parser=lambda: parser))
+        value = operation(SimpleNamespace(parser=lambda: SimpleNamespace(parse=self._parse)))
         usage = SimpleNamespace(to_contract=lambda: {"model": "fake-parser"})
         return SimpleNamespace(value=value, usage=usage)
 
@@ -163,10 +194,11 @@ def docx_bytes(*paragraphs: str, table: list[list[str]] | None = None) -> bytes:
 
 
 def pdf_bytes(*pages: str) -> bytes:
-    """A PDF whose pages carry the given text layer (an empty string makes an empty page)."""
+    """A PDF whose pages carry the given text layer (an empty string makes an empty page) and their number."""
     writer = PdfWriter()
-    for text in pages:
+    for number, text in enumerate(pages, 1):
         page = writer.add_blank_page(612, 792)
+        page[NameObject("/TestSourcePage")] = NumberObject(number)  # read back by `FakeParserGateway`
         if not text:
             continue
         font = writer._add_object(DictionaryObject({
@@ -180,3 +212,49 @@ def pdf_bytes(*pages: str) -> bytes:
     buffer = io.BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
+
+
+def _append_drawing(data: bytes, page_number: int, operators: bytes, xobjects: dict | None = None) -> bytes:
+    """`data` with `operators` drawn after the content of `page_number` (1-based), `xobjects` added to its
+    resources (name → stream builder taking the writer)."""
+    reader = PdfReader(io.BytesIO(data))
+    writer = PdfWriter(clone_from=reader)
+    page = writer.pages[page_number - 1]
+    if NameObject("/Resources") not in page:
+        page[NameObject("/Resources")] = DictionaryObject()
+    resources = page[NameObject("/Resources")].get_object()
+    if xobjects:
+        found = resources.get(NameObject("/XObject"))
+        objects = found.get_object() if found is not None else DictionaryObject()
+        for name, build in xobjects.items():
+            objects[NameObject(name)] = build(writer)
+        resources[NameObject("/XObject")] = objects
+    contents = page.get_contents()
+    stream = DecodedStreamObject()
+    stream.set_data((contents.get_data() if contents is not None else b"") + b"\n" + operators)
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def _image(width: int, height: int, shade: int):
+    def build(writer):
+        image = DecodedStreamObject()
+        image.set_data(bytes([shade]) * (width * height))
+        image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                      NameObject("/Width"): NumberObject(width), NameObject("/Height"): NumberObject(height),
+                      NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+                      NameObject("/BitsPerComponent"): NumberObject(8)})
+        return writer._add_object(image)
+    return build
+
+
+def with_image(data: bytes, page_number: int, *, name: str = "/Im1", size: int = 32, shade: int = 128,
+               box: tuple[float, float, float, float] = (72, 500, 200, 100)) -> bytes:
+    """`data` with a gray `size`×`size` image drawn on `page_number` at `box` (x, y, width, height in points); the
+    same `shade` gives the same image content."""
+    x, y, width, height = box
+    return _append_drawing(data, page_number, f"q {width} 0 0 {height} {x} {y} cm {name} Do Q".encode(),
+                           {name: _image(size, size, shade)})
+

@@ -10,9 +10,10 @@
   `NativeExtractor` (on a copy of the package without the streamed sheets). A large sheet that is not a uniform
   data sheet fails the document as `extraction_limit_exceeded`, naming why.
 - TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings.
-- PDF: the text layer per page (`pypdf`), for the security assessment, and the pages drawing images
-  (`notes.image_pages`: their images are not assessed); the model comes from the layout route, or from this text
-  layer when no parser can be used (`extract`, contract 1.10 rule 4).
+- PDF: the text layer and the images each page draws, in drawing order, with the placement notes of each
+  page (`routes.pdf_pages`). The security assessment reads the text; the pages holding images
+  (`notes.image_pages`) stay unassessed. `extract` sends the pages to a parser and each drawn image alone for OCR
+  (`routes.layout`); a page the parser could not read keeps this text layer.
 - PNG/JPEG: nothing is read locally.
 Elements have the shape of the parsing adapters' `ParseResult.elements`, the input of `parser_output`.
 """
@@ -26,19 +27,17 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
 
-from pypdf import PdfReader
-from pypdf.errors import PdfReadError
-
 from indexer.contract.documents import DocumentFormat
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, UserAction
 from indexer.contracts import IndexerError
 from indexer.ingestion.failures import DocumentFailed
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
+from indexer.ingestion.routes.pdf_pages import read_pdf
 from indexer.parsing.native_documents import NativeExtractor
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "1"
+LOCAL_CONTENT_VERSION = "3"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
@@ -147,44 +146,10 @@ def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
                         {"absent_kinds": absent_kinds(path, document_format)})
 
 
-def _pdf_text_layer(path: Path) -> LocalContent:
-    elements = []
-    try:
-        with path.open("rb") as stream:
-            for number, page in enumerate(PdfReader(stream).pages, 1):
-                try:
-                    text = (page.extract_text() or "").strip()
-                except (PdfReadError, ValueError, KeyError, TypeError):
-                    continue  # the page stays unassessed (coverage partial)
-                if text:
-                    elements.append({"page": number, "category": "paragraph", "content": {"text": text, "html": ""},
-                                     "_origin": "pdf_text_layer"})
-    except (PdfReadError, OSError, ValueError) as error:
-        raise DocumentFailed(FailureReason.CORRUPTED,
-                             make_error("INVALID_DOCUMENT", "PDF를 읽을 수 없습니다.",
-                                        category=ErrorCategory.INVALID_REQUEST),
-                             UserAction.CONVERT_FORMAT) from error
-    return LocalContent("pdf_text_layer", elements, False, {"image_pages": sorted(pdf_image_pages(path))})
-
-
-def pdf_image_pages(path: Path) -> set[int]:
-    """Pages that draw image objects (`/XObject` of `/Subtype /Image` in the page resources): their image content
-    needs a parser or VLM. Unreadable pages or files give no pages (the text layer read reports those)."""
-    pages: set[int] = set()
-    try:
-        with path.open("rb") as stream:
-            for number, page in enumerate(PdfReader(stream).pages, 1):
-                try:
-                    resources = page.get("/Resources")
-                    objects = resources.get_object().get("/XObject") if resources is not None else None
-                    if objects is not None and any(item.get_object().get("/Subtype") == "/Image"
-                                                   for item in objects.get_object().values()):
-                        pages.add(number)
-                except (PdfReadError, ValueError, KeyError, TypeError, AttributeError):
-                    continue
-    except (PdfReadError, OSError, ValueError):
-        return set()
-    return pages
+def _pdf(path: Path) -> LocalContent:
+    """The text layer and the drawn images of each page, in drawing order (`routes.pdf_pages`)."""
+    elements, notes = read_pdf(path)
+    return LocalContent("pdf_text_layer", elements, False, notes)
 
 
 def _limit_failure(code: str, message: str) -> DocumentFailed:
@@ -311,7 +276,7 @@ def read_local(path: Path, document_format: DocumentFormat) -> LocalContent:
     if document_format in PLAIN_TEXT_FORMATS:
         return _plain(path, document_format)
     if document_format == DocumentFormat.PDF:
-        return _pdf_text_layer(path)
+        return _pdf(path)
     return LocalContent("none", [], False)
 
 

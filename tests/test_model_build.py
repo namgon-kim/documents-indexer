@@ -223,19 +223,12 @@ def test_paddle_pixel_boxes_are_normalized():
     assert (bbox.x0, bbox.y0, bbox.x1, bbox.y1) == (0.1, 0.1, 0.5, 0.2)
 
 
-def test_parser_output_is_not_mutated_and_from_result():
+def test_parser_output_is_not_mutated_and_a_failed_page_is_reported():
     elements = pdf_elements()
     snapshot = copy.deepcopy(elements)
-    build_model(pdf(elements), OPTIONS)
+    build = build_model(pdf(elements), OPTIONS)
     assert elements == snapshot
-
-    class Result:
-        provider, elements, failed, unavailable, terminal_unavailable = "upstage", snapshot, {14}, set(), {11}
-
-    output = ParserOutput.from_result("d1", "pdf", Result(), page_count=14)
-    assert output.failed_pages == {14} and output.unavailable_pages == {11}
-    unavailable = coverage(build_model(output, OPTIONS), 11, EvidenceKind.BODY_TEXT)
-    assert unavailable.extracted.reasons == ["unprocessed"]
+    assert coverage(build, 14, EvidenceKind.BODY_TEXT).extracted.reasons == ["failed"]
 
 
 def test_footnotes_are_linked_to_their_table_by_structure_only():

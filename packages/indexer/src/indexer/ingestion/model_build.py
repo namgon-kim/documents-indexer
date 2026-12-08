@@ -19,6 +19,8 @@ First-pass region outcome (implementation decision, contract 3.5, plan C-2): no 
 - Parser blocks the image policy suppressed → `excluded` (no element).
 - Placeholders for content a parser has to read when none could be used (`Block.deferred`: a page without a text
   layer, the images of a page) → `deferred` (1.10 rule 4; no element, the coverage reports the gap).
+- Content a parser was asked to read and could not (`Block.failed`: an image, or the layout of a page whose text
+  layer was kept) → `failed` (no element, the coverage reports the gap).
 A validating route later moves regions to `accepted` through reprocessing (3.5 transitions).
 """
 import re
@@ -291,6 +293,8 @@ def _region(block: Block, output: ParserOutput, unit_id: SourceUnitId, key: str,
         status, verified, unverified = RegionStatus.EXCLUDED, [], []
     elif block.deferred:
         status, verified, unverified = RegionStatus.DEFERRED, [], []
+    elif block.failed:
+        status, verified, unverified = RegionStatus.FAILED, [], []
     elif block.origin == Origin.SOURCE:
         status = RegionStatus.ACCEPTED
         verified = [name for name in properties.produced if name not in properties.inferred]
@@ -328,18 +332,29 @@ def _completeness(ok: int, total: int, reasons: set[CoverageGapReason], ranges: 
     return Completeness(state="partial" if ok else "unknown", reasons=ordered, unconfirmed_ranges=ranges)
 
 
+def _read_incompletely(item: EvidenceCoverage, whole: list[SourceRange]) -> EvidenceCoverage:
+    """The coverage of a kind on a page whose reading did not hold all its text (`ParserOutput.incomplete_pages`):
+    what was found stays, but nothing is complete — absent from an incomplete reading is not absent from the page.
+    A kind the file cannot hold at all stays `no`."""
+    if item.may_contain == "no":
+        return item
+    state = "partial" if item.may_contain == "yes" else "unknown"
+    gap = Completeness(state=state, reasons=[CoverageGapReason.METHOD_INCOMPLETE], unconfirmed_ranges=whole)
+    return item.model_copy(update={
+        "extracted": gap if item.extracted.state == "complete" else item.extracted,
+        "validated": gap if item.validated.state == "complete" else item.validated})
+
+
 def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, regions: list[Region],
                    kinds: list[EvidenceKind], route: RouteId, generation: Generation,
                    kind_properties: Mapping[EvidenceKind, set[str]]) -> list[EvidenceCoverage]:
     whole = [SourceRange(document_id=output.document_id, source_unit_ids=[unit_id])]
     result = []
     page_failed = spec.unit_kind.value == "page" and spec.ordinal in output.failed_pages
-    page_missing = spec.unit_kind.value == "page" and spec.ordinal in output.unavailable_pages
     for kind in kinds:
         base = {"generation": generation, "evidence_kind": kind, "indexed": []}
-        if page_failed or page_missing:
-            reason = CoverageGapReason.FAILED if page_failed else CoverageGapReason.UNPROCESSED
-            gap = Completeness(state="unknown", reasons=[reason], unconfirmed_ranges=whole)
+        if page_failed:
+            gap = Completeness(state="unknown", reasons=[CoverageGapReason.FAILED], unconfirmed_ranges=whole)
             result.append(EvidenceCoverage(**base, may_contain="unknown", extracted=gap, validated=gap,
                                            unverified_properties=[]))
             continue
@@ -387,6 +402,8 @@ def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, 
             extracted=_completeness(len(extracted_ok), len(holders), extract_gaps, ranges(extracted_ok)),
             validated=_completeness(len(validated_ok), len(holders), validate_gaps, ranges(validated_ok)),
             unverified_properties=sorted(unverified)))
+    if spec.unit_kind.value == "page" and spec.ordinal in output.incomplete_pages:
+        result = [_read_incompletely(item, whole) for item in result]
     return result
 
 
@@ -440,7 +457,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
     unit_ids = {spec: source_unit_id(output.document_id, spec.unit_kind, spec.ordinal) for spec in specs}
     blocks = [block for block in all_blocks if _has_content(block)]
     items = _hierarchy(blocks, output)
-    kept = [block for block in blocks if not (block.excluded or block.deferred)]
+    kept = [block for block in blocks if not block.unread]
     captions, continues = _links(kept, items)
     footnotes = _footnotes(kept)
     split = set(continues) | set(continues.values())
@@ -466,12 +483,12 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         evidence = list(bundle.evidence_kinds())
         if (extra := SUBTYPE_EVIDENCE.get(block.kind)) and extra not in evidence:
             evidence.append(extra)
-        if block.deferred == "page":  # anything the layout route reads on a page may be there
+        if "page" in (block.deferred, block.failed):  # anything the layout route reads on a page may be there
             evidence += [kind for kind in EvidenceKind if kind in DETECTED_KINDS[RouteId.LAYOUT_ANALYSIS]
                          and kind not in evidence]
         regions[block.index] = _region(block, output, unit_id, region_key, region_id, bundle.properties(candidate),
                                        evidence, options)
-        if not (block.excluded or block.deferred):
+        if not block.unread:
             candidates[block.index] = candidate
 
     built = [block for block in blocks if block.index in candidates]

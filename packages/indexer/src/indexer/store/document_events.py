@@ -80,13 +80,16 @@ def append_postgres(db, conn, document_id: DocumentId, event: str, data: dict[st
     locks (processing, security state, change events), so the per-document id is serialized by a
     transaction-scoped advisory lock. Taken last, after every row lock of the transaction, that lock never
     waits for a row lock while held: it adds no lock cycle to the row-lock order (document → processing →
-    security state → jobs), whatever the transaction locks before it."""
+    security state → jobs), whatever the transaction locks before it. The insert's foreign key takes a key share
+    lock on the document row, so that lock is taken first: a producer appending alone (a worker's progress event)
+    waits for a control request holding the document row before it holds the advisory lock that request needs."""
     from indexer.store.db import jsonb
 
     if data is None:
         return
 
     def append(conn) -> None:
+        db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR KEY SHARE", (document_id,))
         db.run(conn, "SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"document-events:{document_id}",))
         row = db.one(conn, "SELECT coalesce(max(event_id), 0) + 1 AS next FROM {documents}.events "
                            "WHERE document_id = %s", (document_id,))

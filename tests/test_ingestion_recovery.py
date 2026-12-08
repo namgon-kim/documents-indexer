@@ -33,11 +33,18 @@ from indexer.ingestion.workers import assess, extract
 from indexer.ingestion.workers.context import JobContext
 from indexer.security.gateway_assessor import GatewayAssessor, require_content
 from indexer.store.errors import StoreError
-from pypdf import PdfReader, PdfWriter
-from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from tests.support.contract_suite import implementations
-from tests.support.ingestion import ADMIN, USER, context, docx_bytes, memory_world, pdf_bytes, postgres_world
+from tests.support.ingestion import (
+    ADMIN,
+    USER,
+    context,
+    docx_bytes,
+    memory_world,
+    pdf_bytes,
+    postgres_world,
+    with_image,
+)
 
 world = implementations(memory=memory_world, postgres=postgres_world)
 
@@ -151,26 +158,6 @@ def test_query_time_assessment_failure_stays_final():
 # --- R03 --------------------------------------------------------------------------------------------------
 
 
-def _with_image(data: bytes, page_number: int) -> bytes:
-    """The PDF with a 1x1 image object drawn on `page_number` (1-based)."""
-    reader = PdfReader(io.BytesIO(data))
-    writer = PdfWriter()
-    for page in reader.pages:
-        writer.add_page(page)
-    image = DecodedStreamObject()
-    image.set_data(b"\x00\x00\x00")
-    image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
-                  NameObject("/Width"): NumberObject(1), NameObject("/Height"): NumberObject(1),
-                  NameObject("/ColorSpace"): NameObject("/DeviceRGB"),
-                  NameObject("/BitsPerComponent"): NumberObject(8)})
-    page = writer.pages[page_number - 1]
-    resources = page[NameObject("/Resources")].get_object()
-    resources[NameObject("/XObject")] = DictionaryObject({NameObject("/Im1"): writer._add_object(image)})
-    buffer = io.BytesIO()
-    writer.write(buffer)
-    return buffer.getvalue()
-
-
 def _unconfirmed_pages(w, document_id) -> set[int]:
     coverage = w.stores.security.get_state(document_id).assessment_coverage
     units = {unit.source_unit_id: unit.ordinal for unit in w.stores.documents.list_source_units(document_id)}
@@ -179,7 +166,7 @@ def _unconfirmed_pages(w, document_id) -> set[int]:
 
 def test_images_of_a_text_page_leave_the_page_unassessed(world):
     world.parser.pages = {1: "Quarterly report", 2: "Annex"}
-    data = _with_image(pdf_bytes("Quarterly report", "Annex"), 1)
+    data = with_image(pdf_bytes("Quarterly report", "Annex"), 1)
     document_id = world.upload(data, name="r.pdf").document_id
     run_jobs(world, 2)  # inspect, assess
     coverage = world.stores.security.get_state(document_id).assessment_coverage
@@ -243,8 +230,8 @@ def test_publication_commit_holds_the_security_state(request):
 
 
 def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
-    world.parser.pages = {1: "Quarterly report"}
-    document_id = world.upload(pdf_bytes("Quarterly report"), name="r.pdf").document_id
+    world.parser.pages = {1: "Cover", 2: "Quarterly report"}
+    document_id = world.upload(pdf_bytes("Cover", ""), name="r.pdf").document_id
     run_jobs(world, 2)
     stores, settings = world.stores, world.ingestion.runtime.settings
     record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
@@ -263,10 +250,13 @@ def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
     world.parser.invoke = parse
     world.run()
     assert world.phase(document_id) == "basic_published"
-    assert len(world.parser.calls) == 2  # the new worker parsed again
-
-
-# --- R07 --------------------------------------------------------------------------------------------------
+    # The stale result is not reused, and the request, recorded as possibly received before it went out, is not
+    # sent again: the range is recorded as failed (its text layer is kept).
+    assert len(world.parser.calls) == 1
+    extract_job = next(job for job in world.stores.jobs.list_for_document(document_id)
+                       if job.job.job_kind == JobKind.EXTRACT)
+    layout = extract_job.progress["layout"]
+    assert layout["results"] == {} and layout["failed"] == ["pages-1-2"]
 
 
 def test_accepted_control_and_its_event_are_one_transaction(world, monkeypatch):
@@ -292,9 +282,9 @@ def test_accepted_control_and_its_event_are_one_transaction(world, monkeypatch):
 
 
 def test_parser_missing_an_image_keeps_the_page_unconfirmed(world):
-    world.parser.pages = {1: "Quarterly report", 2: "Annex", 3: "Budget"}  # the parser reports no figure
-    world.parser.failed = {3}
-    data = _with_image(pdf_bytes("Quarterly report", "Annex", "Budget"), 1)
+    world.parser.pages = {1: "Quarterly report", 2: "Annex"}  # the parser reports no figure
+    world.parser.failed = {3}  # a scanned page the parser fails
+    data = with_image(pdf_bytes("Quarterly report", "Annex", ""), 1)
     document_id = world.upload(data, name="r.pdf").document_id
     world.run()
     assert _unconfirmed_pages(world, document_id) == {1, 3}  # the image page stays, the failed page is added
@@ -416,22 +406,25 @@ def test_concurrent_retries_enqueue_one_inspect(request):
 
 
 def test_parser_result_written_after_deletion_is_removed(world):
-    world.parser.pages = {1: "Quarterly report"}
-    document_id = world.upload(pdf_bytes("Quarterly report"), name="r.pdf").document_id
+    world.parser.pages = {2: "Quarterly report"}
+    document_id = world.upload(pdf_bytes("Cover", ""), name="r.pdf").document_id
     run_jobs(world, 2)
     stores, settings = world.stores, world.ingestion.runtime.settings
     record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
     parse = world.parser.invoke
+    deleted = threading.Event()
 
     def parse_while_deleted(call, operation):  # the user deletes and the delete job finishes meanwhile
         world.ingestion.control.cancel(context(USER), document_id)
         world.ingestion.worker(owner="deleter").run_until_idle()
         assert world.phase(document_id) == "deleted"
+        deleted.set()
         return parse(call, operation)
 
     world.parser.invoke = parse_while_deleted
-    with pytest.raises((StoreError, JobStopped)):
+    with pytest.raises((StoreError, JobStopped)):  # the job stops waiting as soon as its lease is revoked
         extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
+    assert deleted.wait(10)  # the call it left behind ends; its result is never written
     assert stores.objects.list_keys(f"documents/{document_id}") == []
 
 

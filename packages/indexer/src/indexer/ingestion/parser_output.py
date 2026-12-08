@@ -8,7 +8,7 @@ follows the location kinds those adapters emit (`page`/`coordinates`, `source_lo
 `xlsx_range`, `pptx_slide`, `hwpx_section`, `hwp_paragraph`, `docx_block`).
 
 Source units (3.2) must be complete. When the caller (pre-inspection) passes `units`, that list is used and
-blocks are placed on it; otherwise units are derived from the page count, the failed/unavailable pages and the
+blocks are placed on it; otherwise units are derived from the page count, the failed pages and the
 units the blocks name, which cannot see sheets or slides without content.
 """
 import re
@@ -32,6 +32,7 @@ VISUAL_ORIGINS = {"visual_analysis", "visual_description"}
 FIGURE_KINDS = {"figure", "chart", "image"}
 # `_deferred` marks of a placeholder element: a whole page, or the images of a page, a parser has to read.
 DEFERRED_SCOPES = {"page", "image"}
+# `_failed` marks the same scopes when a parser was asked to read them and failed for good.
 _CELL = re.compile(r"^[A-Z]{1,3}[1-9][0-9]{0,6}$")
 _HWPX_SECTION = re.compile(r"^Contents/section(\d+)\.xml$")
 _HEADING = re.compile(r"^h[1-6]$")
@@ -73,20 +74,16 @@ class ParserOutput:
     elements: Sequence[Mapping[str, Any]]
     page_count: int | None = None
     failed_pages: frozenset[int] = frozenset()
-    unavailable_pages: frozenset[int] = frozenset()
     units: Sequence[UnitSpec] | None = None
     # Evidence kinds the source file structurally cannot hold (`routes.local.absent_kinds`): their coverage is
     # `may_contain = no` instead of undecided.
     absent_kinds: frozenset[str] = frozenset()
-
-    @classmethod
-    def from_result(cls, document_id: DocumentId, document_format: DocumentFormat, result: Any, *,
-                    page_count: int | None = None, units: Sequence[UnitSpec] | None = None) -> "ParserOutput":
-        """From a `parsing.contracts.ParseResult`-shaped object (`provider`, `elements`, `failed`,
-        `unavailable`, `terminal_unavailable`)."""
-        unavailable = set(getattr(result, "unavailable", ())) | set(getattr(result, "terminal_unavailable", ()))
-        return cls(document_id, DocumentFormat(document_format), result.provider, list(result.elements),
-                   page_count, frozenset(getattr(result, "failed", ())), frozenset(unavailable), units)
+    # How much of the digital text layer of the pages a parser read is in what it returned (characters, 0-1); None
+    # when no such page has a digital text layer. A measure of completeness, not a condition of success (quality report).
+    source_text_recall: float | None = None
+    # Pages a parser processed whose answer does not hold all of their text layer: read, but not completely. Their
+    # evidence is never complete (a table the answer does not show may still be there).
+    incomplete_pages: frozenset[int] = frozenset()
 
 
 @dataclass
@@ -113,10 +110,16 @@ class Block:
     asset_id: str | None = None
     excluded: bool = False
     deferred: str | None = None  # `page` | `image`: content left for a parser that could not be used (3.5)
+    failed: str | None = None  # `page` | `image`: content a parser was asked to read and could not (3.5 `failed`)
     input_hash: str = ""
 
+    @property
+    def unread(self) -> bool:
+        """No element is built: excluded by the image policy, left for a parser, or failed by it."""
+        return self.excluded or self.deferred is not None or self.failed is not None
 
-def _bbox(raw: Mapping[str, Any]) -> BoundingBox | None:
+
+def normalized_box(raw: Mapping[str, Any]) -> BoundingBox | None:
     """Normalized box from Upstage-style relative points or PaddleOCR-VL pixel boxes with the page size."""
     coordinates = raw.get("coordinates")
     try:
@@ -176,6 +179,24 @@ def _content(raw: Mapping[str, Any]) -> tuple[str, str, str, int | None, bool]:
     return kind, text.strip(), html, None, False
 
 
+def readable_text(raw: Mapping[str, Any]) -> str:
+    """A parser element's text as every block reads it (`_content`: from its markup or its text; a table's cells)."""
+    try:
+        return _content(raw)[1]
+    except TypeError:
+        return ""
+
+
+def has_content(raw: Mapping[str, Any]) -> bool:
+    """Whether a parser element carries content once read like every block. A figure without text carries none: it
+    says an image is there, not what it holds."""
+    try:
+        kind, text, html, _, _ = _content(raw)
+    except TypeError:
+        return False
+    return bool(text) or (kind == "table" and first_table(html) is not None)
+
+
 class _Units:
     """Unit placement: the given unit list, or units derived from the blocks in source order."""
 
@@ -209,7 +230,7 @@ class _Units:
                                                                spec.ordinal))
         if self.output.format in PAGE_FORMATS:
             pages = set(range(1, (self.output.page_count or 0) + 1))
-            pages |= set(self.output.failed_pages) | set(self.output.unavailable_pages)
+            pages |= set(self.output.failed_pages)
             for page in pages:
                 self.unit(SourceUnitKind.PAGE, page)
         return sorted(self.derived.values(), key=lambda spec: (list(SourceUnitKind).index(spec.unit_kind),
@@ -271,7 +292,7 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
                                    else SourceUnitKind.WHOLE_FILE, 1)}
         kind, text, html, level, explicit = _content(raw)
         origin, route = _origin(raw)
-        bbox = _bbox(raw)
+        bbox = normalized_box(raw)
         asset_id = raw.get("_asset_id") if isinstance(raw.get("_asset_id"), str) else None
         if bbox is not None:
             position = bbox_position(bbox)
@@ -292,7 +313,8 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
             heading_explicit=explicit, parser_label=raw.get("_source_label") if isinstance(
                 raw.get("_source_label"), str) else None,
             asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")),
-            deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None)
+            deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None,
+            failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None)
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",
                                            "asset": asset_id})
         blocks.append(block)

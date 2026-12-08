@@ -19,6 +19,7 @@ export interface ProgressView {
   running: boolean;        // work is being done right now (not waiting, paused or finished)
   label: string;           // the state in a few words
   activity: string;        // what is happening now, or what happens next, in one sentence
+  waitingSince?: string;   // a parser call in flight since then (its wait is told with a local timer)
 }
 
 export const STEPS = [
@@ -40,6 +41,25 @@ const REPROCESS_ACTIVITY: Record<string, string> = {
   publishing: "새 결과를 검색에 반영하고 있어요.", approval_required: "새 결과가 보안 승인을 기다리고 있어요.",
   paused: "재처리를 멈췄어요. 재개하면 이어서 처리합니다.",
 };
+
+// Why a parser call of the extraction last failed, in a few words (codes from the server).
+const CALL_ERRORS: Record<string, string> = {
+  DEADLINE_EXCEEDED: "응답이 제한 시간을 넘어", PARSER_SYNC_TIMEOUT: "응답이 제한 시간을 넘어",
+  PARSER_CONNECTION_FAILED: "파서에 연결하지 못해", DEPENDENCY_UNAVAILABLE: "파서가 응답하지 않아",
+};
+
+// What the extraction tells of its parser calls (page ranges, and images read alone for OCR), counted as they
+// finish (no share of one call is made up).
+function extractionActivity(status: DocumentStatusView): { detail: string; activity: string } | null {
+  const progress = status.extraction;
+  if (!progress || progress.units === 0) return null;
+  const parts = [`페이지와 그림을 나눠 파서로 읽고 있어요. ${progress.units}건 중 ${progress.done}건을 읽었어요.`];
+  if (progress.failed) parts.push(`${progress.failed}건은 읽지 못해 결과에 빠진 부분으로 남겨요.`);
+  if (progress.last_error && progress.waiting && !progress.calling_since)
+    parts.push(`${CALL_ERRORS[progress.last_error] ?? "파서 오류로"} 남은 곳을 잠시 후 다시 읽어요.`);
+  else if (progress.calling_since) parts.push("파서의 응답을 기다리고 있어요.");
+  return { detail: `파서 ${progress.done}/${progress.units}`, activity: parts.join(" ") };
+}
 
 export function describeProgress(status: DocumentStatusView): ProgressView {
   const steps: ProgressView["steps"] = STEPS.map(() => ({ state: "upcoming", detail: "" }));
@@ -104,8 +124,10 @@ export function describeProgress(status: DocumentStatusView): ProgressView {
     view = { ...view, label: "검색 반영 대기", activity: "처리를 마쳤어요. 아직 검색되지 않습니다." };
   } else {
     const [label, activity] = RUNNING[phase] ?? [phase, ""];
-    steps[current] = { state: "active", detail: "진행 중" };
-    view = { ...view, label, activity };
+    const parser = phase === "extracting" ? extractionActivity(status) : null;
+    steps[current] = { state: "active", detail: parser?.detail ?? "진행 중" };
+    view = { ...view, label, activity: parser?.activity ?? activity,
+      waitingSince: parser && status.extraction?.calling_since ? status.extraction.calling_since : undefined };
   }
 
   // Extraction goes on while the approval is pending; only the publishing waits for the decision.
@@ -116,9 +138,15 @@ export function describeProgress(status: DocumentStatusView): ProgressView {
       activity: working ? "처리는 계속하고 있어요. 보안 승인을 받기 전에는 검색되지 않습니다."
         : "보안 담당자의 승인을 기다리고 있어요. 승인되기 전에는 검색되지 않습니다." };
   }
-  if (status.paused) {
+  if (status.paused && status.pause_state === "stopping") {
+    // The request is in, the running step has not parked yet: a parser call is no longer waited for.
+    steps[current] = { state: "paused", detail: "멈추는 중" };
+    view = { ...view, tone: "neutral", running: false, waitingSince: undefined, label: "멈추는 중",
+      activity: "진행 중인 단계를 멈추고 있어요. 이미 읽은 부분은 남기고, 재개하면 남은 부분부터 읽습니다." };
+  } else if (status.paused) {
     steps[current] = { state: "paused", detail: "일시 중단" };
-    view = { ...view, tone: "neutral", running: false, label: "일시 중단", activity: "처리를 멈췄어요. 재개하면 멈춘 단계부터 이어서 처리합니다." };
+    view = { ...view, tone: "neutral", running: false, waitingSince: undefined, label: "일시 중단",
+      activity: "처리를 멈췄어요. 재개하면 멈춘 단계부터 이어서 처리합니다." };
   }
   return view;
 }
@@ -198,6 +226,7 @@ export function ProcessProgress({ status, children }: { status: DocumentStatusVi
   const view = describeProgress(status);
   const moving = view.running || view.tone === "run";
   const elapsed = useElapsed(status.updated_at, moving);
+  const waited = useElapsed(view.waitingSince ?? "", Boolean(view.waitingSince));
   if (view.layout === "compact") return <div className="pp is-compact" data-tone={view.tone}>
     <ProgressDial fraction={view.tone === "done" ? 1 : null} running={view.running} done={view.tone === "done"} size="sm"/>
     <div className="pp-say"><span className="pp-stage" role="status">{view.label}</span><span className="pp-activity">{view.activity}</span></div>
@@ -212,7 +241,8 @@ export function ProcessProgress({ status, children }: { status: DocumentStatusVi
       <ProgressDial fraction={fraction} running={view.running}
         text={view.percent !== null ? <>{view.percent}<small>%</small></> : view.stage !== null ? <>{view.stage}<small>/{STEPS.length}</small></> : undefined}/>
       <div className="pp-say"><span className="pp-stage" role="status">{view.label}</span><span className="pp-activity">{view.activity}</span></div>
-      {elapsed && moving && <span className="pp-elapsed" title="지금 상태가 된 뒤 지난 시간">{elapsed}째</span>}
+      {waited ? <span className="pp-elapsed" title="파서에 보낸 요청의 응답을 기다린 시간">응답 대기 {waited}째</span>
+        : elapsed && moving && <span className="pp-elapsed" title="지금 상태가 된 뒤 지난 시간">{elapsed}째</span>}
     </div>
     <div className="pp-track"><span className="pp-line" aria-hidden="true" style={{ "--f": reached / (STEPS.length - 1) } as CSSProperties}/>
       <ol className="pp-steps" aria-label="처리 단계">

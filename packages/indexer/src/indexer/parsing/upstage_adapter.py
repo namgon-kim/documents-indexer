@@ -5,7 +5,14 @@ from ipaddress import ip_address
 import httpx
 
 from indexer.contracts import IndexerError
-from indexer.parsing.contracts import ParserConfig, ParseRequest, ParseResult
+from indexer.parsing.contracts import (
+    SYNC_PAGE_LIMIT,
+    ParserConfig,
+    ParseRequest,
+    ParseResult,
+    call_timeout,
+    sync_transport_error,
+)
 
 
 class UpstageParser:
@@ -21,26 +28,30 @@ class UpstageParser:
     def parse(self, request: ParseRequest) -> ParseResult:
         if not self.config.api_key:
             raise ValueError("PARSER_API_KEY를 설정해 주세요")
-        if request.format.lower() not in {"pdf", "hwp", "hwpx", "xlsx", "pptx", "xls", "ppt"}:
+        if request.format.lower() not in {"pdf", "hwp", "hwpx", "xlsx", "pptx", "xls", "ppt", "png", "jpg", "jpeg"}:
             raise ValueError("지원하지 않는 문서 형식입니다")
         if request.ocr not in {"auto", "force"} or (request.dpi is not None and not 50 <= request.dpi <= 600):
             raise ValueError("OCR 또는 DPI 설정을 확인해 주세요")
         if request.format.lower() == "pdf" and request.page_count and request.page_count > self.max_pdf_pages:
             raise ValueError("문서 페이지가 파서의 처리 범위를 초과했습니다")
-        data = {"model": self.config.model, "mode": self.config.mode, "ocr": request.ocr,
-                "output_formats": '["html","text"]', "coordinates": "true", **self.config.options}
+        # The operator's options add to the request; they never replace what processing depends on: the model and
+        # mode of the registered parser, the OCR the request asks for (forced for scanned pages), and the outputs
+        # and coordinates the result is normalized from.
+        data = {**self.config.options, "model": self.config.model, "mode": self.config.mode, "ocr": request.ocr,
+                "output_formats": '["html","text"]', "coordinates": "true"}
         if request.dpi is not None:
             data["dpi"] = str(request.dpi)
-        if request.format.lower() in {"hwp", "hwpx"} or (request.format.lower() == "pdf" and request.page_count and request.page_count > 100):
+        if request.format.lower() in {"hwp", "hwpx"} or (request.format.lower() == "pdf" and request.page_count and request.page_count > SYNC_PAGE_LIMIT):
             return self._parse_long(request, data)
         try:
             with request.path.open("rb") as stream:
                 response = self.client.post(self.config.base_url + "/document-digitization",
                     headers={"Authorization": f"Bearer {self.config.api_key}"}, data=data,
-                    files={"document": (request.path.name, stream)}, timeout=self.config.sync_timeout)
+                    files={"document": (request.path.name, stream)},
+                    timeout=call_timeout(request.timeout_seconds, self.config.sync_timeout))
             response.raise_for_status()
-        except httpx.TimeoutException as error:
-            raise IndexerError("PARSER_SYNC_TIMEOUT", "문서 읽기 응답이 지연되었습니다. 접수 여부를 확인할 수 없으며 다시 요청하면 비용이 중복될 수 있습니다.", 503) from error
+        except httpx.TransportError as error:
+            raise sync_transport_error(error) from error
         except httpx.HTTPStatusError as error:
             code = error.response.status_code
             advice = ("파서 인증 정보를 확인해 주세요." if code in {401, 403} else
@@ -50,15 +61,36 @@ class UpstageParser:
                       "파서 또는 프록시의 오류를 확인해 주세요." if code >= 500 else
                       "문서 형식과 파서 설정을 확인해 주세요.")
             raise IndexerError("PARSER_HTTP_ERROR", f"문서 읽기 요청에 오류가 발생했습니다 (HTTP {code}). {advice}", 502) from error
-        except httpx.HTTPError as error:
-            raise IndexerError("PARSER_CONNECTION_FAILED", "파서 연결에 실패했습니다. 요청 접수 여부를 확인한 후 다시 요청해 주세요.", 503) from error
+        except httpx.HTTPError as error:  # neither transport nor status: the response could not be read
+            raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답을 확인할 수 없습니다.", 503) from error
         try:
             result = response.json()
         except ValueError as error:
             raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답 형식을 확인할 수 없습니다. 파서와 프록시 설정을 확인해 주세요.", 502) from error
         if not isinstance(result, dict) or not isinstance(result.get("elements"), list):
             raise IndexerError("PARSE_RESPONSE_INVALID", "파싱 응답에 문서 요소가 없습니다. 파서와 프록시 설정을 확인해 주세요.", 502)
-        return ParseResult(provider="upstage", elements=result["elements"], raw=result)
+        return ParseResult(provider="upstage", elements=result["elements"], raw=result,
+                           unavailable=self._unconfirmed(request, result))
+
+    @staticmethod
+    def _unconfirmed(request: ParseRequest, result: dict) -> set[int]:
+        """Pages of the request the answer does not account for. A synchronous answer lists elements only, so a page
+        without any counts as read (empty) only when `usage` says so: by the pages it lists per mode (`standard`,
+        `enhanced`) when it gives them, which must agree with its page count; by its page count alone otherwise
+        (older models). A `usage` that contradicts itself confirms nothing."""
+        if not request.page_count:
+            return set()
+        pages = set(range(1, request.page_count + 1))
+        returned = {row.get("page") for row in result["elements"] if isinstance(row, dict)}
+        usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+        listed = [usage[mode] for mode in ("standard", "enhanced") if mode in usage]
+        if listed:
+            valid = all(isinstance(items, list) and all(type(page) is int for page in items) for items in listed)
+            read = set().union(*map(set, listed)) if valid else set()
+            confirmed = read if valid and usage.get("pages", len(read)) == len(read) else set()
+        else:
+            confirmed = pages if usage.get("pages") == request.page_count else set()
+        return pages - returned - confirmed
 
     def _parse_long(self, request, data):
         deadline = time.monotonic() + self.job_timeout

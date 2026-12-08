@@ -132,3 +132,34 @@ test("without a measure the bar tells the step, not a percent; with one it carri
   const refining = renderToStaticMarkup(<ProcessProgress status={status({ phase: "refining", searchable: true, refinement_progress: .42 })}/>);
   assert.match(refining, /aria-valuenow="42"/);
 });
+
+test("an extraction tells its parser calls as counts, and the wait of the call in flight", () => {
+  const extraction = { units: 5, done: 2, failed: 1, waiting: 2, calling_since: "2026-12-04T00:01:00Z",
+    last_progress_at: "2026-12-04T00:00:50Z", last_error: null };
+  const view = describeProgress(status({ phase: "extracting", approval_state: "not_required", extraction }));
+  assert.equal(view.steps[3].detail, "파서 2/5");
+  assert.match(view.activity, /5건 중 2건/);
+  assert.match(view.activity, /1건은 읽지 못해/);
+  assert.match(view.activity, /응답을 기다리고/);
+  assert.equal(view.percent, null);  // calls differ in size: no share is made up
+  assert.equal(view.waitingSince, "2026-12-04T00:01:00Z");
+  const retry = describeProgress(status({ phase: "extracting", approval_state: "not_required",
+    extraction: { ...extraction, failed: 0, calling_since: null, last_error: "DEADLINE_EXCEEDED" } }));
+  assert.match(retry.activity, /제한 시간을 넘어 남은 곳을 잠시 후 다시 읽어요/);
+  assert.equal(retry.waitingSince, undefined);
+  // A text PDF sends nothing: the generic sentence stays.
+  const local = describeProgress(status({ phase: "extracting", approval_state: "not_required",
+    extraction: { ...extraction, units: 0, done: 0, failed: 0, waiting: 0, calling_since: null } }));
+  assert.match(local.activity, /글자·표·그림/);
+});
+
+test("a pause still finishing its step is told apart from a stopped one", () => {
+  const stopping = describeProgress(status({ phase: "extracting", paused: true, pause_state: "stopping",
+    extraction: { units: 3, done: 1, failed: 0, waiting: 2, calling_since: "2026-12-04T00:01:00Z",
+      last_progress_at: null, last_error: null } }));
+  assert.equal(stopping.label, "멈추는 중");
+  assert.equal(stopping.steps[3].detail, "멈추는 중");
+  assert.equal(stopping.waitingSince, undefined);
+  const stopped = describeProgress(status({ phase: "extracting", paused: true, pause_state: "stopped" }));
+  assert.equal(stopped.label, "일시 중단");
+});
