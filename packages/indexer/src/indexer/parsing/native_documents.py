@@ -72,6 +72,7 @@ class NativeExtractor:
         self.save_image = save_image
         self.elements, self.warnings, self.limitations, self.visuals = [], [], [], []
         self.visual_count = 0
+        self.unlocated_attachments = False
         self.xlsx_sheets = []
         self.xlsx_metadata = {}
         self.xlsx_notices = []
@@ -270,6 +271,7 @@ class NativeExtractor:
         return ParseResult('native_' + kind, self.elements,
                            {'provider': 'native_' + kind, 'mode': self.mode,
                             'warnings': self.warnings, 'limitations': self.limitations, 'visual_count': visual_count,
+                            'unlocated_attachments': self.unlocated_attachments,
                             **({'xlsx_sheets': self.xlsx_sheets, 'xlsx_notices': self.xlsx_notices, **self.xlsx_metadata} if kind == 'xlsx' else {})},
                            incomplete=any(message not in self.xlsx_notices for message in self.warnings))
 

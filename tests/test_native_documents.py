@@ -180,13 +180,20 @@ def test_hwp_picture_with_unknown_extension_is_an_unread_image():
 
 
 @pytest.mark.parametrize(('count', 'size'), [(101, 1), (1, 21 * 1024 * 1024), (6, 21 * 1024 * 1024)])
-def test_hwp_native_text_skips_large_images_and_non_image_attachments(monkeypatch, count, size):
+def test_hwp_native_text_skips_images_and_non_image_attachments(tmp_path, monkeypatch, count, size):
     from pathlib import Path
 
     import olefile
 
     original = olefile.OleFileIO
     size_checks = []
+    stream_reads = []
+    payload = tmp_path / 'image-stream'
+    with payload.open('wb') as stream:
+        stream.truncate(size)
+    assert payload.stat().st_size * count == size * count
+    path = Path(__file__).parent / 'fixtures/hwp/document-with-tables-images.hwp'
+    baseline = NativeExtractor(None, 'native_text').extract(path, 'hwp').raw['visual_count']
 
     class FakeOle:
         def __init__(self, path):
@@ -204,16 +211,21 @@ def test_hwp_native_text_skips_large_images_and_non_image_attachments(monkeypatc
 
         def get_size(self, name):
             size_checks.append(name)
-            return size
+            return payload.stat().st_size
 
         def openstream(self, name):
-            raise AssertionError('native text must not read embedded streams')
+            stream_reads.append(name)
+            return payload.open('rb')
 
     monkeypatch.setattr(olefile, 'OleFileIO', FakeOle)
-    path = Path(__file__).parent / 'fixtures/hwp/document-with-tables-images.hwp'
     result = NativeExtractor(None, 'native_text').extract(path, 'hwp')
-    assert result.raw['visual_count'] >= count
-    assert not size_checks
+    assert result.raw['visual_count'] == baseline + count
+    assert result.raw['unlocated_attachments'] is True
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import read_local
+
+    assert read_local(path, DocumentFormat.HWP).notes['unlocated_attachments'] is True
+    assert not size_checks and not stream_reads
     assert any(element['category'] == 'table' for element in result.elements)
     assert not any(element.get('_image_format') == 'ole' for element in result.elements)
     assert '형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.' in result.raw['warnings']

@@ -158,6 +158,31 @@ def test_query_time_assessment_failure_stays_final():
 # --- R03 --------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize('has_attachment', [False, True])
+def test_unlocated_hwp_attachment_keeps_all_sections_unconfirmed(has_attachment):
+    from indexer.contract.documents import DocumentFormat
+    from indexer.contract.enums import SourceLayer
+    from indexer.contract.source_units import SourceUnitKind
+    from indexer.ingestion.parser_output import UnitSpec
+    from indexer.ingestion.routes.local import LocalContent
+    from indexer.ingestion.workers.assess import assessment_items
+    from indexer.ingestion.workers.inspect import source_units
+
+    document_id = 'hwp-document'
+    document = SimpleNamespace(format=DocumentFormat.HWP)
+    units = source_units(document_id, [UnitSpec(SourceUnitKind.SECTION, 1, source_layer=SourceLayer.NATIVE_STRUCTURE),
+                                       UnitSpec(SourceUnitKind.SECTION, 2, source_layer=SourceLayer.NATIVE_STRUCTURE)])
+    elements = [{'category': 'paragraph', 'content': {'text': f'본문 {section}', 'html': ''},
+                 'source_location': {'kind': 'hwp_paragraph', 'section': section, 'paragraph': 0},
+                 '_origin': 'native_extraction'} for section in range(2)]
+    content = LocalContent('native_hwp', elements, True, {'unlocated_attachments': has_attachment})
+    items, coverage = assessment_items(document_id, document, units, content)
+    assert len(items) == 2
+    assert coverage.state == ('partial' if has_attachment else 'complete')
+    ranges = {unit_id for item in (coverage.unconfirmed_ranges or []) for unit_id in item.source_unit_ids}
+    assert ranges == ({unit.source_unit_id for unit in units} if has_attachment else set())
+
+
 def test_many_docx_images_are_published_with_partial_security_coverage(world):
     from docx import Document
     from PIL import Image

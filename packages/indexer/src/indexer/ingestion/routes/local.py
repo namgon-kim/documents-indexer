@@ -37,7 +37,7 @@ from indexer.ingestion.routes.pdf_pages import read_pdf
 from indexer.parsing.native_documents import NativeExtractor
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "4"  # part of the stored key: content of another version is read again
+LOCAL_CONTENT_VERSION = "5"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
@@ -69,7 +69,7 @@ def _native(path: Path, document_format: DocumentFormat) -> LocalContent:
             make_error(error.code, error.message,
                        category=ErrorCategory.LIMIT_EXCEEDED if limited else ErrorCategory.INVALID_REQUEST),
             UserAction.CONVERT_FORMAT) from error
-    notes = {key: result.raw[key] for key in ("warnings", "limitations") if key in result.raw}
+    notes = {key: result.raw[key] for key in ("warnings", "limitations", "unlocated_attachments") if key in result.raw}
     notes["absent_kinds"] = absent_kinds(path, document_format)
     return LocalContent(result.provider, list(result.elements), True, notes)
 

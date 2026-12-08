@@ -244,6 +244,7 @@ class HwpStructure:
         for key, asset in self.assets.items():
             if key not in self.used_assets:
                 if self.extractor.mode == 'native_text' and asset[1] not in HWP_IMAGE_EXTENSIONS:
+                    self.extractor.unlocated_attachments = True
                     self.extractor.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
                     continue
                 self.extractor.image(asset[0], asset[1], None)
