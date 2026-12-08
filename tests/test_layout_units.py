@@ -91,7 +91,7 @@ def test_a_drawn_image_is_sent_alone_for_ocr_and_placed_in_its_box(world):
     assert location.bbox.y0 == pytest.approx(top + 0.1 * 100 / 792)
 
 
-def test_a_figure_the_parser_found_takes_the_images_ocr_instead_of_repeating_it(world):
+def test_a_figure_the_parser_found_keeps_its_text_and_the_ocr_is_added_next_to_it(world):
     world.parser.figures = {128: "label read by ocr"}
     original = world.parser._parse
     image_box = [{"x": 72 / 612, "y": 292 / 792}, {"x": 272 / 612, "y": 292 / 792},
@@ -110,7 +110,8 @@ def test_a_figure_the_parser_found_takes_the_images_ocr_instead_of_repeating_it(
     data = with_image(pdf_bytes("Body"), 1, box=(72, 400, 200, 100))
     document_id = world.upload(data, name="f.pdf").document_id
     world.run()
-    assert _texts(world, document_id) == ["Body", "label read by ocr"]  # the figure's own text is not kept twice
+    # An overlap places the OCR; it does not make the two readings the same content: neither is dropped.
+    assert _texts(world, document_id) == ["Body", "label read by parser", "label read by ocr"]
 
 
 def test_an_image_drawn_on_many_pages_is_read_once_and_placed_on_each(world):
@@ -448,6 +449,7 @@ def test_the_status_tells_the_parser_calls_while_the_extraction_runs(world):
 
 
 def test_an_image_is_read_within_the_parsers_image_timeout(world):
+    world.parser.pages = {1: "text"}
     original = world.parser.invoke
 
     def invoke(call, operation):
@@ -549,7 +551,8 @@ def test_a_page_missing_from_the_parsers_answer_is_not_taken_as_read(world):
         world.run()
         world.clock.advance(minutes=1)
     state = _layout(world, document_id)
-    assert state["failed"] == ["pages-2-2"] and sorted(state["results"]) == ["pages-1-1", "pages-3-3"]
+    assert list(state["results"]) == ["pages-1-3"]  # pages 1 and 3 kept from the first answer
+    assert state["failed"] == ["pages-2-2"]  # only page 2 was read again, on its own
     assert _texts(world, document_id) == ["one", "two"]  # page 2 keeps its text layer
     table = _coverage(world, document_id, 2, "table_structure")  # but its layout was not read
     assert table.extracted.state != "complete" and "failed" in table.extracted.reasons
@@ -773,7 +776,8 @@ def test_a_page_the_parser_confirms_empty_while_its_text_layer_has_text_is_not_t
     world.parser.pages = {1: "one"}  # page 2 comes back empty, confirmed, though it has a text layer
     document_id = world.upload(pdf_bytes("one", "two"), name="p.pdf").document_id
     world.run()
-    assert _layout(world, document_id)["failures"] == {"pages-1-2": 1}
+    state = _layout(world, document_id)
+    assert list(state["results"]) == ["pages-1-2"] and state["failures"] == {"pages-2-2": 1}
 
 
 def test_a_figure_the_parser_found_empty_whose_ocr_failed_keeps_the_failure(world):
@@ -831,3 +835,75 @@ def test_a_page_range_stays_within_the_synchronous_page_limit():
     from indexer.ingestion.runtime import IngestionSettings
     with pytest.raises(ValueError):
         IngestionSettings(layout_range_pages=101)
+
+
+# --- review R14-R16, R11-1 -------------------------------------------------------------------------------------
+
+
+def test_the_ocr_of_a_logo_inside_a_chart_does_not_take_the_charts_place(world):
+    chart_box = [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.9}, {"x": 0.1, "y": 0.9}]
+    world.parser.figures = {128: "LOGO"}
+    original = world.parser._parse
+
+    def parse(request):
+        if request.format != "pdf":
+            return original(request)
+        world.parser.sent.append(world.parser.held(request))
+        return ParseResult("upstage", [{"page": 1, "category": "chart", "coordinates": chart_box, "content": {
+            "text": "100 200", "html": "<table><tr><td>100</td><td>200</td></tr></table>"}}], {})
+
+    world.parser._parse = parse
+    data = with_image(pdf_bytes("Body"), 1, box=(150, 600, 60, 30))  # a small logo inside the chart
+    document_id = world.upload(data, name="c.pdf").document_id
+    world.run()
+    texts = _texts(world, document_id)
+    assert "100 200" in " ".join(texts) and "LOGO" in texts
+
+
+def test_pages_an_answer_confirmed_are_kept_and_only_the_missing_page_is_read_again(world):
+    world.parser.pages = {1: "one", 2: "two", 3: "three"}
+    world.parser.unanswered = {2}
+    document_id = world.upload(pdf_bytes("one", "two", "three"), name="p.pdf").document_id
+    world.run()
+    assert _sent(world) == [(1, 2, 3), (2,)]  # the range once, then page 2 alone
+    world.parser.unanswered = set()
+    world.clock.advance(minutes=1)
+    world.run()
+    assert _sent(world) == [(1, 2, 3), (2,), (2,)]
+    assert _texts(world, document_id) == ["one", "two", "three"]
+
+
+def test_an_empty_figure_is_not_the_content_of_a_page_with_text(world):
+    original = world.parser._parse
+
+    def parse(request):
+        if request.format != "pdf":
+            return original(request)
+        world.parser.sent.append(world.parser.held(request))
+        return ParseResult("upstage", [{"page": 1, "category": "figure", "content": {"text": "", "html": ""}}], {})
+
+    world.parser._parse = parse
+    document_id = world.upload(pdf_bytes("Body"), name="e.pdf").document_id
+    for _ in range(3):
+        world.run()
+        world.clock.advance(minutes=1)
+    generation = _extract(world, document_id).result["generation"]
+    texts = [element.text for element in world.stores.models.list_elements(document_id, generation).items
+             if element.text]
+    assert texts == ["Body"]  # the text layer is kept
+    assert "failed" in _coverage(world, document_id, 1, "table_structure").extracted.reasons  # layout not read
+
+
+def test_operator_options_never_replace_what_the_request_needs(tmp_path):
+    path = tmp_path / "scan.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    seen = {}
+
+    def respond(request):
+        seen["body"] = request.content.decode("latin-1")
+        return httpx.Response(200, json={"elements": [], "usage": {"pages": 1}})
+
+    config = ParserConfig("upstage", "https://example.test/v1", "key", options={"ocr": "auto", "language": "ko"})
+    with httpx.Client(transport=httpx.MockTransport(respond)) as client:
+        UpstageParser(config, client).parse(ParseRequest(path, "pdf", ocr="force", page_count=1))
+    assert 'name="ocr"\r\n\r\nforce' in seen["body"] and 'name="language"' in seen["body"]

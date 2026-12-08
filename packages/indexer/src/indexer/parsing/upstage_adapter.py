@@ -34,8 +34,11 @@ class UpstageParser:
             raise ValueError("OCR 또는 DPI 설정을 확인해 주세요")
         if request.format.lower() == "pdf" and request.page_count and request.page_count > self.max_pdf_pages:
             raise ValueError("문서 페이지가 파서의 처리 범위를 초과했습니다")
-        data = {"model": self.config.model, "mode": self.config.mode, "ocr": request.ocr,
-                "output_formats": '["html","text"]', "coordinates": "true", **self.config.options}
+        # The operator's options add to the request; they never replace what processing depends on: the model and
+        # mode of the registered parser, the OCR the request asks for (forced for scanned pages), and the outputs
+        # and coordinates the result is normalized from.
+        data = {**self.config.options, "model": self.config.model, "mode": self.config.mode, "ocr": request.ocr,
+                "output_formats": '["html","text"]', "coordinates": "true"}
         if request.dpi is not None:
             data["dpi"] = str(request.dpi)
         if request.format.lower() in {"hwp", "hwpx"} or (request.format.lower() == "pdf" and request.page_count and request.page_count > SYNC_PAGE_LIMIT):

@@ -2,7 +2,8 @@
 control, each result kept as it arrives.
 
 Progress (`JobRecord.progress["layout"]`, written under the fence: only an attempt that held the lease leaves what
-the next one reuses): the source digest and the plan, the stored result of each unit read, failed attempts per
+the next one reuses): the source digest and the plan (with the pages an answer left unconfirmed, added as units of
+their own), the stored result of each unit read (its confirmed pages are kept whatever happens to the others), failed attempts per
 unit, the units recorded as failed, the unit being read and since when, the last progress and error, and the calls
 the job stopped waiting for. A later attempt (a retry, a resume after a pause, a worker that took over) reads only
 the units without a result. A plan made for another source is not reused.
@@ -36,6 +37,7 @@ import copy
 import json
 import logging
 from collections.abc import Sequence
+from dataclasses import replace
 from io import BytesIO
 from typing import Any
 
@@ -256,11 +258,27 @@ class LayoutRun:
             BytesIO(json.dumps(result, ensure_ascii=False, sort_keys=True).encode()))
         self.state["results"][unit.unit_id] = key
         self.state["running"], self.state["last_progress_at"] = None, self._now()
+        self._read_again(unit, result.get("unconfirmed_pages", ()))
         try:
             self._save()
         except StoreError:
             self.ctx.runtime.stores.objects.delete(key)  # this attempt's own key: nobody else references it
             raise
+
+    def _read_again(self, unit: LayoutUnit, pages) -> None:
+        """Pages an answer left unconfirmed become units of their own, right after it: the pages it confirmed are
+        kept, only these are read again (each with its own attempts)."""
+        known = {item["unit_id"] for item in self.state["units"]}
+        position = next(index for index, item in enumerate(self.state["units"]) if item["unit_id"] == unit.unit_id)
+        again = []
+        for part in split(LayoutUnit(unit.unit_id, tuple(pages), ocr=unit.ocr)):
+            unit_id, number = part.unit_id, 1
+            while unit_id in known:  # a page read once already on its own keeps that unit; this one is new
+                number += 1
+                unit_id = f"{part.unit_id}-{number}"
+            known.add(unit_id)
+            again.append(replace(part, unit_id=unit_id).to_json())
+        self.state["units"][position + 1:position + 1] = again
 
     def _within_limits(self, unit: LayoutUnit, data: bytes) -> None:
         """The limits on what one extraction sends, checked before the unit is queued: pages sent again after
