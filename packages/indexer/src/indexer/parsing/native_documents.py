@@ -14,7 +14,7 @@ import zlib
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import httpx
 import olefile
@@ -171,7 +171,7 @@ class NativeExtractor:
                     return self._extract(structural_path, kind)
             except IndexerError:
                 raise
-            except Exception as error:
+            except (BadZipFile, ValueError, KeyError, ET.ParseError, zlib.error, EOFError, NotImplementedError) as error:
                 raise IndexerError('NATIVE_EXTRACTION_FAILED', 'Office 문서 구조를 읽을 수 없습니다.', 422) from error
         return self._extract(path, kind)
 
@@ -305,7 +305,7 @@ class NativeExtractor:
                         self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
                         continue
                     self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, container=container)
-        except IndexerError:
+        except (IndexerError, OSError):
             raise
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'DOCX 본문 또는 이미지를 읽을 수 없습니다.', 422) from error
@@ -358,7 +358,7 @@ class NativeExtractor:
                         elif shape.shape_type != MSO_SHAPE_TYPE.PLACEHOLDER:
                             self.warning('PPTX에 추출하지 못한 도형 또는 차트가 있습니다.')
                 shapes(slide.shapes)
-        except IndexerError:
+        except (IndexerError, OSError):
             raise
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'PPTX 슬라이드를 읽을 수 없습니다.', 422) from error
@@ -556,7 +556,7 @@ class NativeExtractor:
                                       'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),
                                       'xlsx_row_relations': relations, 'xlsx_row_relations_complete': complete,
                                       **({'xlsx_review_state': review_state} if review_state else {})}
-        except IndexerError:
+        except (IndexerError, OSError):
             raise
         except Exception as error:
             LOG.error('XLSX native extraction failed (%s)\n%s', type(error).__name__,

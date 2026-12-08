@@ -96,6 +96,42 @@ def test_office_text_package_streams_large_unread_image_parts(tmp_path, monkeypa
     assert any(element['content']['text'] == '본문' for element in result.elements)
 
 
+@pytest.mark.parametrize('kind', ['docx', 'pptx'])
+def test_office_referenced_large_image_keeps_text_and_table(tmp_path, kind):
+    from zipfile import ZIP_DEFLATED
+
+    from docx import Document
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    path = tmp_path / f'large.{kind}'
+    if kind == 'docx':
+        document = Document()
+        document.add_paragraph('본문')
+        document.add_table(rows=1, cols=1).cell(0, 0).text = '표 값'
+        document.add_paragraph().add_run().add_picture(io.BytesIO(png()))
+        document.save(path)
+    else:
+        deck = Presentation()
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, Inches(3), Inches(1)).text_frame.text = '본문'
+        slide.shapes.add_table(1, 1, 0, 0, Inches(1), Inches(1)).table.cell(0, 0).text = '표 값'
+        slide.shapes.add_picture(io.BytesIO(png()), 0, 0)
+        deck.save(path)
+    with ZipFile(path) as archive:
+        members = [(item, archive.read(item)) for item in archive.infolist()]
+    with ZipFile(path, 'w', compression=ZIP_DEFLATED) as archive:
+        for item, data in members:
+            if '/media/' in item.filename:
+                data += b'\0' * (21 * 1024 * 1024)
+                item.compress_type = ZIP_DEFLATED
+            archive.writestr(item, data)
+    result = NativeExtractor(None, 'native_text').extract(path, kind)
+    assert result.raw['visual_count'] == 1
+    assert any('본문' in item['content']['text'] for item in result.elements)
+    assert any('표 값' in item['content']['html'] for item in result.elements)
+
+
 @pytest.mark.parametrize('count', [100, 101])
 def test_docx_skipped_images_do_not_block_text_and_table(tmp_path, count):
     from docx import Document
@@ -141,6 +177,81 @@ def test_hwp_picture_with_unknown_extension_is_an_unread_image():
     structure.image(picture, {'kind': 'hwp_paragraph', 'section': 0, 'paragraph': 0}, 'p0')
     assert extractor.visual_count == 1
     assert extractor.elements[0]['_native_image_index'] == 0
+
+
+@pytest.mark.parametrize(('count', 'size'), [(101, 1), (1, 21 * 1024 * 1024), (6, 21 * 1024 * 1024)])
+def test_hwp_native_text_skips_large_images_and_non_image_attachments(monkeypatch, count, size):
+    from pathlib import Path
+
+    import olefile
+
+    original = olefile.OleFileIO
+    size_checks = []
+
+    class FakeOle:
+        def __init__(self, path):
+            self.inner = original(path)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.inner.close()
+
+        def listdir(self):
+            return [*self.inner.listdir(), *[['BinData', f'FAKE{i:04d}.png'] for i in range(count)],
+                    ['BinData', 'FAKE.OLE']]
+
+        def get_size(self, name):
+            size_checks.append(name)
+            return size
+
+        def openstream(self, name):
+            raise AssertionError('native text must not read embedded streams')
+
+    monkeypatch.setattr(olefile, 'OleFileIO', FakeOle)
+    path = Path(__file__).parent / 'fixtures/hwp/document-with-tables-images.hwp'
+    result = NativeExtractor(None, 'native_text').extract(path, 'hwp')
+    assert result.raw['visual_count'] >= count
+    assert not size_checks
+    assert any(element['category'] == 'table' for element in result.elements)
+    assert not any(element.get('_image_format') == 'ole' for element in result.elements)
+    assert '형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.' in result.raw['warnings']
+
+
+def test_office_temporary_disk_error_is_not_reported_as_corruption(tmp_path, monkeypatch):
+    import errno
+
+    from docx import Document
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import read_local
+    from indexer.parsing import office_text_package
+
+    path = tmp_path / 'document.docx'
+    Document().save(path)
+    def fail(*args, **kwargs):
+        raise OSError(errno.ENOSPC, 'disk full')
+
+    monkeypatch.setattr(office_text_package.shutil, 'copyfileobj', fail)
+    with pytest.raises(OSError) as error:
+        read_local(path, DocumentFormat.DOCX)
+    assert error.value.errno == errno.ENOSPC
+
+
+def test_office_package_limits_and_invalid_structure(tmp_path, monkeypatch):
+    from indexer.contracts import IndexerError
+    from indexer.parsing import office_text_package
+
+    path = tmp_path / 'bad.docx'
+    with ZipFile(path, 'w') as archive:
+        archive.writestr('../invalid', 'x')
+    with pytest.raises(IndexerError) as error:
+        NativeExtractor(None, 'native_text').extract(path, 'docx')
+    assert error.value.code == 'NATIVE_EXTRACTION_FAILED'
+    monkeypatch.setattr(office_text_package, 'MAX_ENTRIES', 0)
+    with pytest.raises(IndexerError) as error:
+        NativeExtractor(None, 'native_text').extract(path, 'docx')
+    assert error.value.code == 'ARCHIVE_LIMIT'
 
 
 def test_visual_mode_keeps_image_limit():

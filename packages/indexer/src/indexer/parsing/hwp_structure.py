@@ -8,6 +8,7 @@ from html import escape
 from indexer.contracts import IndexerError
 
 HWP_NESTED_TABLE_LIMITATION = 'HWP 중첩 표는 별도 표로 추출되어 원래의 상위 셀 관계가 보존되지 않습니다.'
+HWP_IMAGE_EXTENSIONS = frozenset({'png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp', 'tif', 'tiff', 'jp2', 'jpx', 'emf', 'wmf'})
 
 
 def _tag(node):
@@ -242,5 +243,8 @@ class HwpStructure:
                     self.extractor.warning('HWP의 일부 구역 내용은 구조를 확인하지 못했습니다.')
         for key, asset in self.assets.items():
             if key not in self.used_assets:
+                if self.extractor.mode == 'native_text' and asset[1] not in HWP_IMAGE_EXTENSIONS:
+                    self.extractor.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
+                    continue
                 self.extractor.image(asset[0], asset[1], None)
                 self.extractor.warning('본문과의 위치를 확인하지 못한 HWP 이미지가 있습니다.')
