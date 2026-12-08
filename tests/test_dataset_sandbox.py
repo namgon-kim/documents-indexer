@@ -166,12 +166,25 @@ def test_cte_names_are_scoped_and_cannot_name_internal_tables(source):
         assert caught.value.code == SQL_NOT_ALLOWED
 
 
-def test_the_parent_kills_a_process_past_its_memory_budget(source):
+def test_the_parent_kills_a_process_past_its_memory_budget(source, monkeypatch):
+    killed = []
+    stop = pool_module._Worker.stop
+
+    def record_stop(worker, *, kill=False):
+        if kill:
+            killed.append(worker.process.pid)
+        return stop(worker, kill=kill)
+
+    monkeypatch.setattr(pool_module, '_WATCH_S', 0.001)
+    # Drive the parent's RSS branch independently of platform sampling and the child's watchdog.
+    monkeypatch.setattr(pool_module, 'resident_bytes', lambda _pid: 2)
+    monkeypatch.setattr(pool_module._Worker, 'stop', record_stop)
     pool = QueryPool(size=1)
     try:
-        big = 'select max(length(string_agg(a."비고", \',\'))) from t1 a, t1 b, t1 c order by 1'
+        big = 'select length(string_agg(a."비고", \',\')) from t1 a, t1 b, t1 c order by 1'
         with pytest.raises(DatasetQueryError) as caught:
             pool.run(job(source, big, rss_limit_bytes=1, timeout_s=20))
         assert caught.value.code == QUERY_LIMIT
+        assert len(killed) == 1
     finally:
         pool.close()
