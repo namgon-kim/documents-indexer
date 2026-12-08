@@ -32,6 +32,7 @@ denied`) or the model cannot be built from its settings or credential. The units
 (`PARSER_UNAVAILABLE_WARNING`). A provider that exists but fails or times out is transient, not this case.
 """
 import tempfile
+import unicodedata
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -138,6 +139,14 @@ def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
             and (spec.source_layer == SourceLayer.IMAGE or spec.ordinal in full)}
 
 
+def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
+    """Pages whose images are read alone for OCR: neither scanned (the page read is the image read) nor rotated
+    (the image's box on the page is not known). Planning and assembly both go by this."""
+    rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
+    return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE} - scanned_pages(specs, content) \
+        - rotated
+
+
 def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], content: LocalContent,
                range_pages: int) -> list[LayoutUnit]:
     """Ranges of consecutive pages that are all scanned or all not (at most `range_pages`), then one unit per
@@ -154,11 +163,10 @@ def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], conte
         run.append(page)
     if run:
         units.append(_pages_unit(run, "force" if run[0] in scanned else "auto"))
-    rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
+    alone = ocr_pages(specs, content)
     images: dict[str, list[Mapping[str, Any]]] = {}
     for element in content.elements:
-        if (_is_image(element) and element["page"] not in scanned | rotated
-                and not element.get("_image_suppressed")):
+        if _is_image(element) and element["page"] in alone and not element.get("_image_suppressed"):
             images.setdefault(element["_asset_id"], []).append(element)
     for digest, placements in images.items():
         first = placements[0]
@@ -309,16 +317,16 @@ class _Drawn:
 
 def _source_lines(text: Sequence[Mapping[str, Any]], parsed: Sequence[Mapping[str, Any]]
                   ) -> tuple[list[dict[str, Any]], int, int]:
-    """The lines of the text layer the parser's answer does not hold, as text elements of the page, with the
-    characters of the text layer the answer holds and all of them. A line is held when, spacing aside, it appears
-    as it is in the answer's text (spacing is where readings of the same text differ most, Korean above all); the
-    part of the answer it matched is not matched again. A line not held is kept as the file says it."""
+    """The lines of a digital page's text layer the parser's answer does not hold, as text elements of the page,
+    with the characters of the text layer the answer holds and all of them. A line is held when, in the form two
+    readings of the same text share (`_compact`; a line-end hyphen dropped), it appears as it is in the answer's
+    text; the part of the answer it matched is not matched again. A line not held is kept as the file says it."""
     answer = "".join(_compact(readable_text(element)) for element in parsed)
     kept, found, total = [], 0, 0
     for paragraph in text:
         missing = []
         for line in (paragraph.get("content") or {}).get("text", "").split("\n"):
-            compact = _compact(line)
+            compact = _compact(line.rstrip().removesuffix("-"))  # a line-end hyphen joins a word across lines
             total += len(compact)
             if compact and compact in answer:
                 answer = answer.replace(compact, "", 1)
@@ -331,7 +339,9 @@ def _source_lines(text: Sequence[Mapping[str, Any]], parsed: Sequence[Mapping[st
 
 
 def _compact(text: str) -> str:
-    return "".join(text.split())
+    """Text in the form two readings of it share: Unicode compatibility form (ligatures, circled numbers, full-width
+    characters), no soft hyphen, no spacing."""
+    return "".join(unicodedata.normalize("NFKC", text).replace("\u00ad", "").split())
 
 
 def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], kept: Sequence[Mapping[str, Any]]
@@ -372,21 +382,28 @@ class Assembly(NamedTuple):
     text_recall: float | None  # `ParserOutput.source_text_recall`
 
 
-def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int, done: Mapping[str, Mapping],
-             failed: Collection[str]) -> Assembly:
+def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[LayoutUnit],
+             done: Mapping[str, Mapping], failed: Collection[str]) -> Assembly:
     """The elements of the document, page by page, with three things told apart for each page: whether a parser
     processed it, what content that yielded, and how complete it is.
 
     - Processed: some answer confirmed the page (`unit_result`), whichever request asked for it (`_parsed_page`).
-      Nothing obtained is dropped: the parser's elements, each image's OCR elements, and the lines of the text
-      layer the answer does not hold (`_source_lines`). Such lines also make the page incomplete: its evidence is
-      reported as not complete (`ParserOutput.incomplete_pages`), and the share of the text layer the answer holds
-      is measured (`text_recall`, reported by the quality gate).
+      Nothing obtained is dropped: the parser's elements, each image's OCR elements, and, on a digital page, the
+      lines of the text layer the answer does not hold (`_source_lines`). Such lines make the page incomplete: its
+      evidence is reported as not complete (`ParserOutput.incomplete_pages`), and the share of the digital text the
+      answer holds is measured (`text_recall`). A scanned page's text layer is not its text (it is an OCR layer, if
+      anything, and the page was read with forced OCR for that reason): it is neither kept nor measured against.
     - Not processed: the page keeps everything obtained for it, its local reading and the OCR its images have
       (`_local_page`; an image read on another page carries its OCR here too). Asked for and not delivered (an answer
       failed or left it, or its unit failed), it gets a failed page region (its layout, tables and image text were
       not read); when nothing readable at all was obtained for it, it is a failed page. Only ever left for a parser
-      that cannot be used, it gets a deferred page region when it has no text of its own."""
+      that cannot be used, it gets a deferred page region when it has no text of its own.
+    An image carries the OCR of its own (read on this page or, the same image, on another) where its box is known
+    (not on a rotated page) and nothing else stands for it: on a page whose images are read alone (`ocr_pages`), and
+    on a scanned page only when the page read failed (when it succeeded, the page read is the image's read)."""
+    pages = sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE) or [1]
+    scanned = scanned_pages(specs, content)
+    rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
     images = {unit.image: unit for unit in units if unit.image is not None}
     asked: dict[int, list[str]] = {}
     for unit in units:
@@ -402,12 +419,13 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
     for element in content.elements:
         local.setdefault(element.get("page") or 1, []).append(element)
 
-    def drawn_on(page: int) -> list[_Drawn]:
+    def drawn_on(page: int, processed: bool) -> list[_Drawn]:
+        own = page not in rotated and (page not in scanned or not processed)  # module doc: where an image's OCR goes
         found = []
         for element in local.get(page, []):
             if not _is_image(element) or element.get("_image_suppressed"):
                 continue
-            unit = images.get(element["_asset_id"])
+            unit = images.get(element["_asset_id"]) if own else None
             outcome = (None if unit is None else "read" if unit.unit_id in done else
                        "failed" if unit.unit_id in failed else "deferred")
             found.append(_Drawn(element, f"p{page}-i{len(found) + 1}", outcome,
@@ -418,12 +436,13 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
     failed_pages: set[int] = set()
     incomplete: set[int] = set()
     found, words = 0, 0
-    for page in range(1, page_count + 1):
-        here, drawn = local.get(page, []), drawn_on(page)
+    for page in pages:
+        result = confirmed.get(page)
+        here, drawn = local.get(page, []), drawn_on(page, processed=result is not None)
         text = [element for element in here if element.get("category") == "paragraph"]
-        if (result := confirmed.get(page)) is not None:
+        if result is not None:
             parsed = [item for item in result["elements"] if item["page"] == page]
-            kept, hit, total = _source_lines(text, parsed)
+            kept, hit, total = _source_lines(text, parsed) if page not in scanned else ([], 0, 0)
             elements += _parsed_page(parsed, drawn, kept)
             found, words = found + hit, words + total
             if kept:

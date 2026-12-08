@@ -44,7 +44,6 @@ from typing import Any
 from indexer.contract.access import ExtractionProgress
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.jobs import JobKind
-from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
 from indexer.ingestion.errors import refused_error
 from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, RetryLater
@@ -148,7 +147,7 @@ def summary(state: dict[str, Any]) -> dict[str, Any]:
     done, failed = len(state.get("results", {})), len(state.get("failed", ()))
     running = state.get("running") or {}
     return {"units": units, "done": done, "failed": failed, "waiting": units - done - failed,
-            "calling_since": running.get("since"), "last_progress_at": state.get("last_progress_at"),
+            "calling_since": running.get("sent_at"), "last_progress_at": state.get("last_progress_at"),
             "last_error": state.get("last_error")}
 
 
@@ -156,7 +155,7 @@ class LayoutRun:
     def __init__(self, ctx: JobContext, record: DocumentRecord, specs: list[UnitSpec], content: LocalContent):
         self.ctx, self.record, self.content = ctx, record, content
         self.settings = ctx.runtime.settings
-        self.page_count = sum(spec.unit_kind == SourceUnitKind.PAGE for spec in specs)
+        self.specs = specs
         source = record.document.file.sha256
         found = (ctx.record.progress or {}).get(PROGRESS_KEY)
         if found and found.get("source") == source:
@@ -215,7 +214,7 @@ class LayoutRun:
         before = (self.state["sent_pages"], self.state["resent_pages"], self.state["image_bytes"])
 
         def sending() -> None:  # recorded before the request goes out: a crash after it never resends it, and its
-            self.state["running"]["sent"] = True  # pages or bytes stay counted against the limits
+            self.state["running"].update(sent=True, sent_at=self._now())  # pages or bytes stay counted
             self._count(unit, data)
             self._save()
 
@@ -372,4 +371,4 @@ class LayoutRun:
         for unit_id, key in self.state["results"].items():
             with self.ctx.runtime.stores.objects.get(key) as stream:
                 done[unit_id] = json.loads(stream.read())
-        return assemble(self.content, self._units(), self.page_count or 1, done, self.state["failed"]), no_parser
+        return assemble(self.content, self.specs, self._units(), done, self.state["failed"]), no_parser

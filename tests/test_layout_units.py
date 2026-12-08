@@ -424,17 +424,15 @@ def test_the_status_tells_the_parser_calls_while_the_extraction_runs(world):
     world.parser.pages = {1: "one", 2: "scan two", 3: "three", 4: "scan four"}
     document_id = world.upload(pdf_bytes("one", "", "three", ""), name="p.pdf").document_id
     _to_extract(world, document_id)
-    original = world.parser.invoke
+    original = world.parser._parse
     seen = {}
-    calls = []
 
-    def invoke(call, operation):
-        calls.append(call)
-        if len(calls) == 2:
+    def parse(request):  # the second request has gone out and waits for its answer
+        if len(world.parser.sent) == 1:
             seen["view"] = world.ingestion.control.status(context(USER), document_id)
-        return original(call, operation)
+        return original(request)
 
-    world.parser.invoke = invoke
+    world.parser._parse = parse
     world.run()
     progress = seen["view"].extraction
     assert (progress.units, progress.done, progress.failed, progress.waiting) == (2, 1, 0, 1)
@@ -1030,3 +1028,90 @@ def test_a_line_read_with_other_spacing_is_held_not_repeated(world):
     assert _texts(world, document_id) == ["Annualreport 2026"]
     assert _extract(world, document_id).result["source_text_recall"] == 1.0
     assert _coverage(world, document_id, 1, "table_structure").extracted.state == "complete"
+
+
+# --- independent review: text authority, page kinds in one place, unit size, wait time -------------------------
+
+
+def test_text_layer_lines_are_compared_in_their_normal_form():
+    from indexer.ingestion.routes.layout import _source_lines
+    text = [{"page": 1, "category": "paragraph", "content": {"text": "The ﬁnancial state-\nment\n① Sales", "html": ""}}]
+    parsed = [{"page": 1, "category": "paragraph", "content": {"text": "The financial statement 1 Sales", "html": ""}}]
+    kept, found, total = _source_lines(text, parsed)
+    assert kept == [] and found == total  # a ligature, a line-end hyphen and a circled number are the same text
+
+
+def test_a_scanned_pages_ocr_layer_is_not_taken_for_the_pages_text(world):
+    world.parser.pages = {1: "report 2024"}  # the forced OCR reads it right; the hidden OCR layer misread it
+    data = with_image(pdf_bytes("rep0rt 2O24"), 1, box=(0, 0, 612, 792))
+    document_id = world.upload(data, name="s.pdf").document_id
+    world.run()
+    assert _texts(world, document_id) == ["report 2024"]
+    assert _extract(world, document_id).result["source_text_recall"] is None  # no digital text to measure against
+
+
+def test_an_image_on_a_rotated_page_gets_no_ocr_placed_from_another_page(world):
+    import io
+
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import NameObject, NumberObject
+    world.parser.pages = {1: "one", 2: "two"}
+    world.parser.figures = {128: "LOGO CO"}
+    data = with_image(with_image(pdf_bytes("one", "two"), 1), 2)
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(data)))
+    writer.pages[1][NameObject("/Rotate")] = NumberObject(90)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    document_id = world.upload(buffer.getvalue(), name="r.pdf").document_id
+    world.run()
+    pages = [element.source_locations[0].page_number for element in _elements(world, document_id)
+             if element.text == "LOGO CO"]
+    assert pages == [1]
+
+
+def test_a_range_carries_only_the_images_its_pages_draw(tmp_path):
+    import io
+
+    from indexer.ingestion.routes.pdf_pages import pages_pdf
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+
+    writer = PdfWriter()
+    images = {}
+    for index in range(3):
+        image = DecodedStreamObject()
+        image.set_data(bytes([index]) * 200_000)
+        image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                      NameObject("/Width"): NumberObject(400), NameObject("/Height"): NumberObject(500),
+                      NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+                      NameObject("/BitsPerComponent"): NumberObject(8)})
+        images[NameObject(f"/Im{index}")] = writer._add_object(image)
+    shared = writer._add_object(DictionaryObject({NameObject("/XObject"): DictionaryObject(images)}))
+    for index in range(3):  # every page shares one resource dictionary holding all three images
+        page = writer.add_blank_page(612, 792)
+        page[NameObject("/Resources")] = shared
+        stream = DecodedStreamObject()
+        stream.set_data(f"q 100 0 0 100 72 72 cm /Im{index} Do Q".encode())
+        page[NameObject("/Contents")] = writer._add_object(stream)
+    path = tmp_path / "shared.pdf"
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    path.write_bytes(buffer.getvalue())
+    single = PdfReader(io.BytesIO(pages_pdf(path, (1,))))
+    assert set(single.pages[0]["/Resources"]["/XObject"]) == {"/Im0"}
+    assert len(pages_pdf(path, (1,))) < len(buffer.getvalue()) / 2
+
+
+def test_the_wait_shown_is_the_wait_for_an_answer_not_for_a_turn(world):
+    world.parser.pages = {1: "one"}
+    original = world.parser.invoke
+    seen = {}
+
+    def busy(call, operation):  # still waiting for its turn under the provider's cap
+        seen["view"] = world.ingestion.control.status(context(USER), document_id)
+        return original(call, operation)
+
+    world.parser.invoke = busy
+    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
+    world.run()
+    assert seen["view"].extraction.calling_since is None

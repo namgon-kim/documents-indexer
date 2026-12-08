@@ -2,9 +2,11 @@
 `quality_warnings`).
 
 Measured from the built model of the first pass:
-- missing source units: units whose content could not be extracted at all (failed or unavailable pages);
+- missing source units: units whose content could not be extracted at all (failed pages);
 - failed regions: regions the route could not process, over the regions with content;
-- source text recall: not measurable without a second text source, so it is `None`, never 0 (I-09 완료 확인).
+- source text recall: how much of the digital text layer of the pages a parser read is in its answer
+  (`ParserOutput.source_text_recall`); `None` when there is no such text to compare with, never 0 for that. It is
+  reported, not gated.
 The thresholds and what a failure does are the operator's policy; there is no product default (I-09 확인 필요),
 so the runtime cannot be built without one.
 """

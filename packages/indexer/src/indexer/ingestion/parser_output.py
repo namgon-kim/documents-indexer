@@ -8,7 +8,7 @@ follows the location kinds those adapters emit (`page`/`coordinates`, `source_lo
 `xlsx_range`, `pptx_slide`, `hwpx_section`, `hwp_paragraph`, `docx_block`).
 
 Source units (3.2) must be complete. When the caller (pre-inspection) passes `units`, that list is used and
-blocks are placed on it; otherwise units are derived from the page count, the failed/unavailable pages and the
+blocks are placed on it; otherwise units are derived from the page count, the failed pages and the
 units the blocks name, which cannot see sheets or slides without content.
 """
 import re
@@ -74,26 +74,16 @@ class ParserOutput:
     elements: Sequence[Mapping[str, Any]]
     page_count: int | None = None
     failed_pages: frozenset[int] = frozenset()
-    unavailable_pages: frozenset[int] = frozenset()
     units: Sequence[UnitSpec] | None = None
     # Evidence kinds the source file structurally cannot hold (`routes.local.absent_kinds`): their coverage is
     # `may_contain = no` instead of undecided.
     absent_kinds: frozenset[str] = frozenset()
-    # How much of the text layer of the pages a parser read is in what it returned (words found / words, 0-1); None
-    # when no such page has a text layer. A measure of completeness, not a condition of success (quality report).
+    # How much of the digital text layer of the pages a parser read is in what it returned (characters, 0-1); None
+    # when no such page has a digital text layer. A measure of completeness, not a condition of success (quality report).
     source_text_recall: float | None = None
     # Pages a parser processed whose answer does not hold all of their text layer: read, but not completely. Their
     # evidence is never complete (a table the answer does not show may still be there).
     incomplete_pages: frozenset[int] = frozenset()
-
-    @classmethod
-    def from_result(cls, document_id: DocumentId, document_format: DocumentFormat, result: Any, *,
-                    page_count: int | None = None, units: Sequence[UnitSpec] | None = None) -> "ParserOutput":
-        """From a `parsing.contracts.ParseResult`-shaped object (`provider`, `elements`, `failed`,
-        `unavailable`, `terminal_unavailable`)."""
-        unavailable = set(getattr(result, "unavailable", ())) | set(getattr(result, "terminal_unavailable", ()))
-        return cls(document_id, DocumentFormat(document_format), result.provider, list(result.elements),
-                   page_count, frozenset(getattr(result, "failed", ())), frozenset(unavailable), units)
 
 
 @dataclass
@@ -240,7 +230,7 @@ class _Units:
                                                                spec.ordinal))
         if self.output.format in PAGE_FORMATS:
             pages = set(range(1, (self.output.page_count or 0) + 1))
-            pages |= set(self.output.failed_pages) | set(self.output.unavailable_pages)
+            pages |= set(self.output.failed_pages)
             for page in pages:
                 self.unit(SourceUnitKind.PAGE, page)
         return sorted(self.derived.values(), key=lambda spec: (list(SourceUnitKind).index(spec.unit_kind),

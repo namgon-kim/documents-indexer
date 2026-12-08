@@ -154,7 +154,7 @@ def refresh_coverage(ctx: JobContext, output: ParserOutput) -> Completeness:
     units without an assessed item, units with figures, and pages the parser failed or could not read."""
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     items, unconfirmed = content_items(ctx.document_id, units, output)
-    unread_pages = set(output.failed_pages) | set(output.unavailable_pages)
+    unread_pages = set(output.failed_pages)
     unreadable = [unit.source_unit_id for unit in unconfirmed] + [
         unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in unread_pages]
     state = ctx.runtime.security.refresh_coverage(ctx.document_id, [unit.source_unit_id for unit in units], items,

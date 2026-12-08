@@ -25,7 +25,7 @@ from typing import Any
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import DependencyError, PdfReadError, PyPdfError
-from pypdf.generic import ArrayObject, DictionaryObject, StreamObject
+from pypdf.generic import ArrayObject, ContentStream, DictionaryObject, NameObject, StreamObject
 
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, UserAction
@@ -188,13 +188,34 @@ def read_pdf(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     return elements, {"image_pages": sorted(image_pages), "pdf_pages": pages}
 
 
+def _drawn_only(page) -> None:
+    """Keep in the page's resources only the XObjects its own stream draws. Pages often share one resource dictionary
+    holding every image of the document; copied as it is, each unit would carry them all. A form a kept XObject is
+    keeps its own resources whole."""
+    resources = page.get("/Resources")
+    resources = resources.get_object() if resources is not None else None
+    objects = resources.get("/XObject") if isinstance(resources, DictionaryObject) else None
+    if objects is None:
+        return
+    drawn = {str(operands[0]) for operands, operator in ContentStream(page.get_contents(), page.pdf).operations
+             if operator == b"Do" and operands} if page.get_contents() is not None else set()
+    kept = DictionaryObject({name: item for name, item in objects.get_object().items() if str(name) in drawn})
+    if any(item.get_object().get("/Subtype") == "/Form" and "/Resources" not in item.get_object()
+           for item in kept.values()):
+        return  # a form without resources of its own draws with the page's: they all stay
+    page[NameObject("/Resources")] = DictionaryObject({**resources, NameObject("/XObject"): kept})
+
+
 def pages_pdf(path: Path, pages: tuple[int, ...]) -> bytes:
-    """A PDF of the given source pages, in that order (the input of one layout unit)."""
+    """A PDF of the given source pages, in that order (the input of one layout unit), each carrying only the
+    XObjects it draws (`_drawn_only`)."""
     writer = PdfWriter()
     with path.open("rb") as stream:
         reader = PdfReader(stream)
         for number in pages:
-            writer.add_page(reader.pages[number - 1])
+            page = reader.pages[number - 1]
+            _drawn_only(page)  # on this read of the file only
+            writer.add_page(page)
         buffer = io.BytesIO()
         writer.write(buffer)
     return buffer.getvalue()

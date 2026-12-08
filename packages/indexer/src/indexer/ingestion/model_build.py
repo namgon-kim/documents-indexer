@@ -351,12 +351,10 @@ def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, 
     whole = [SourceRange(document_id=output.document_id, source_unit_ids=[unit_id])]
     result = []
     page_failed = spec.unit_kind.value == "page" and spec.ordinal in output.failed_pages
-    page_missing = spec.unit_kind.value == "page" and spec.ordinal in output.unavailable_pages
     for kind in kinds:
         base = {"generation": generation, "evidence_kind": kind, "indexed": []}
-        if page_failed or page_missing:
-            reason = CoverageGapReason.FAILED if page_failed else CoverageGapReason.UNPROCESSED
-            gap = Completeness(state="unknown", reasons=[reason], unconfirmed_ranges=whole)
+        if page_failed:
+            gap = Completeness(state="unknown", reasons=[CoverageGapReason.FAILED], unconfirmed_ranges=whole)
             result.append(EvidenceCoverage(**base, may_contain="unknown", extracted=gap, validated=gap,
                                            unverified_properties=[]))
             continue
