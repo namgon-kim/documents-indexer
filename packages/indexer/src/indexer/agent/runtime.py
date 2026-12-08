@@ -103,6 +103,7 @@ from indexer.contract.values import CharSpan, ElementRange, ElementRef, Provenan
 from indexer.store.errors import StoreError
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools.common import Facts, accessible, make_evidence
+from indexer.tools.executor import SECURITY_CHECK_INCOMPLETE
 from indexer.tools.query import unconfirmed_warnings
 
 LOG = logging.getLogger(__name__)
@@ -1169,7 +1170,7 @@ class RunExecution:
         batch, self.pending.batch = self.pending.batch, []
         batch_id = f"B{len({action.batch_id for action in self.ledger.actions.values()}) + 1}"
         before = self._progress_signature()
-        for selected in batch:
+        for position, selected in enumerate(batch):
             if self._over_time():
                 self.limit_hit = True
                 return self._stop(StopReason.LIMIT_EXHAUSTED)
@@ -1209,10 +1210,12 @@ class RunExecution:
             self._checkpoint()
             if self._cancel_requested():
                 return "cancel"
+            # The calls of a batch run one after another: each gets an equal share of the exploration time left, the
+            # last one all of what is left, so one slow call cannot leave the others no time (#61).
+            left = max(0, self._exploration_ms() - self._elapsed_ms())
             call = ToolCall(tool_call_id=call_id, run_id=self.run.run_id, tool=ToolName(selected.tool),
                             snapshot_id=self.run.snapshot_id, request_context=self.context, action_id=action_id,
-                            input=selected.input,
-                            deadline_ms=max(0, self._exploration_ms() - self._elapsed_ms()))
+                            input=selected.input, deadline_ms=left // (len(batch) - position))
             executed = self.deps.executor.execute(call, self._scope(), self.token)
             self.budget.settle(max_tool_calls=1, **({"max_actions": 1} if new else {}))
             if self._cancel_requested():
@@ -1378,6 +1381,11 @@ class RunExecution:
             outcome = ToolOutcome.OK
         if outcome == ToolOutcome.UNSUPPORTED:
             state = CheckState.UNSUPPORTED
+        elif outcome == ToolOutcome.PARTIAL and result.error is not None \
+                and result.error.code == SECURITY_CHECK_INCOMPLETE:
+            # A pre-provision check that did not complete would not complete on a retry in this run: what passed is
+            # kept and the check is not run again (#61).
+            state = CheckState.EXHAUSTED
         elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):
             state = CheckState.FAILED
         elif performed.continuation.has_more:

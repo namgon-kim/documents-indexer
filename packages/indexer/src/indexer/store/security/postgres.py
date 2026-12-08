@@ -11,8 +11,7 @@ from indexer.contract.ingestion import (
     SecurityAssessmentSettings,
     SecurityDecision,
 )
-from indexer.contract.placeholders import EvidenceKind
-from indexer.contract.values import Page, SourceRange
+from indexer.contract.values import Completeness, Page
 from indexer.store import document_events
 from indexer.store.base import AccessPredicate, Clock, utc_now
 from indexer.store.db import Database, jsonb
@@ -22,15 +21,16 @@ from indexer.store.jobs.postgres import verify_fence
 from indexer.store.lease import LeaseTable, PostgresLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
+    ItemKey,
     apply_decision,
-    assessed,
+    assessed_keys,
     assessment_target_key,
     check_assessment_write,
     initial_state,
     next_version,
+    replaced_coverage,
     settings_revision,
     source_range_key,
-    widened_coverage,
 )
 
 ASSESSMENT_LEASES = LeaseTable("{security}.assessment_leases", ("document_id", "target_key"), create_missing=True)
@@ -120,16 +120,16 @@ class PostgresSecurityStore:
                                             document_events.security_data(state, new_state), self._clock())
             return new_state
 
-    def widen_coverage(self, document_id: DocumentId, unconfirmed: Sequence[SourceRange], fence: JobFence
-                       ) -> DocumentSecurityState:
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
+                     ) -> DocumentSecurityState:
         with self._db.transaction() as conn:
             deleted_at = self._deleted_at(conn, document_id)
             state = read_state(self._db, conn, document_id, lock="FOR UPDATE")
             verify_fence(self._db, conn, fence, self._clock())
-            coverage = widened_coverage(state, unconfirmed, deleted_at)
-            if coverage is None:
+            replaced = replaced_coverage(state, coverage, deleted_at)
+            if replaced is None:
                 return state
-            state = next_version(state, self._clock(), assessment_coverage=coverage)
+            state = next_version(state, self._clock(), assessment_coverage=replaced)
             write_state(self._db, conn, document_id, state)
             return state
 
@@ -175,20 +175,24 @@ class PostgresSecurityStore:
                 ORDER BY decided_at, decision_id""", (document_id,))
             return [SecurityDecision.model_validate(row["record"]) for row in rows]
 
-    def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
-                    content_hash: str) -> bool:
+    def assessed_items(self, document_id: DocumentId, items: Sequence[ItemKey]) -> list[bool]:
+        if not items:
+            return []
+        keys = sorted({source_range_key(source_range) for source_range, _, _ in items})
         with self._db.transaction() as conn:
-            rows = self._db.all(conn, """SELECT a.record,
+            rows = self._db.all(conn, """SELECT t.source_range_key, t.evidence_kind, t.content_hash, a.record,
                     EXISTS (SELECT 1 FROM {security}.decision_assessments da
                             JOIN {security}.decisions d ON d.decision_id = da.decision_id
                             WHERE da.assessment_id = a.assessment_id AND d.decision = 'approved') AS approved
                 FROM {security}.targets t JOIN {security}.assessments a ON a.assessment_id = t.assessment_id
-                WHERE t.document_id = %s AND t.source_range_key = %s AND t.evidence_kind = %s
-                AND t.content_hash = %s""", (document_id, source_range_key(source_range), evidence_kind, content_hash))
-            candidates = [SecurityAssessment.model_validate(row["record"]) for row in rows]
-            approved = {candidate.assessment_id for candidate, row in zip(candidates, rows, strict=True)
-                        if row["approved"]}
-            return assessed(candidates, approved)
+                WHERE t.document_id = %s AND t.source_range_key = ANY(%s)""", (document_id, keys))
+            targets, approved = [], set()
+            for row in rows:
+                assessment = SecurityAssessment.model_validate(row["record"])
+                targets.append((row["source_range_key"], row["evidence_kind"], row["content_hash"], assessment))
+                if row["approved"]:
+                    approved.add(assessment.assessment_id)
+            return assessed_keys(items, targets, approved)
 
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:

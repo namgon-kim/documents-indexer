@@ -3,14 +3,15 @@
 - The content comes from `routes.local` (source structure or text layer only; no model reads the content before
   the approval decision). It is stored under the document's object prefix, keyed by the source hash, so a resumed
   or retried job and the `extract` job reuse it instead of reading the source again.
-- One item per placed block (`security.make_item`: body text, or table values as markup and text), grouped by
-  source unit: each unit is one processing unit of the first assessment.
-- Units without readable content (scanned pages, images), units that draw images (PDF image objects, figure
-  blocks) and XLSX sheets read as a stream (header and sample rows only, `routes.local`) are not fully assessed: `assessment_coverage` is `partial` with those units as `unconfirmed_ranges`,
-  and their content is assessed before provision (4.9). `extract` sets the coverage again from the content it
-  extracted, adding units it could not confirm and keeping the earlier ones (`refresh_coverage`). When nothing at all can
-  be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
-  approval (3.13 승인 필요 판정 "실패").
+- What is assessed is what will be provided: a document model is built from the local content (`build_model`,
+  never stored) and its check items are assessed (`model_items`: every element's and every source unit label's,
+  `security.elements`). The extraction of an original format builds the same model from the same content, so its
+  items are already assessed; content read later (the layout parser, OCR, a streamed sheet's rows) is assessed by
+  `extract` before its generation is published (#61).
+- Units the assessment does not cover (`unconfirmed_units`: no content, images, figures, charts and diagrams,
+  regions not processed, image-layer pages, XLSX sheets read as a stream) are the `unconfirmed_ranges` of a
+  `partial` `assessment_coverage`. When nothing at all can be read, one empty item per document is passed; the
+  assessor reports it as a failed assessment, which needs approval (3.13 승인 필요 판정 "실패").
 - Nothing readable and no parser the document can use (`routes.layout.parser_available`): the approval rule above
   is unchanged, and `PARSER_UNAVAILABLE_WARNING` is set on the processing state so the status shows why nothing
   will be extracted after the decision (the `extract` job sets the warnings again).
@@ -20,20 +21,21 @@
   and the document waits in `assessing_security` until the decision (`IngestionControl.on_approved`).
 """
 import json
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from io import BytesIO
 
-from indexer.contract.common import DocumentId
-from indexer.contract.documents import Document
-from indexer.contract.errors import make_error
-from indexer.contract.ingestion import ApprovalState, ProcessingPhase
+from indexer.contract.common import AttemptId, DocumentId, Generation
+from indexer.contract.documents import Document, DocumentFormat
+from indexer.contract.enums import ElementType, RegionStatus, SourceLayer
+from indexer.contract.errors import ErrorCategory, make_error
+from indexer.contract.ingestion import ApprovalState, FailureReason, ProcessingPhase, UserAction
 from indexer.contract.jobs import JobStatus
 from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import EvidenceKind, SourceUnitKind
-from indexer.contract.values import Completeness, SourceLocation, SourceRange
-from indexer.element_types.identity import source_unit_id
-from indexer.ingestion.failures import JobStopped, RetryLater
-from indexer.ingestion.parser_output import ParserOutput, read_blocks
+from indexer.contract.values import Completeness, SourceRange
+from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
+from indexer.ingestion.model_build import BuildOptions, ModelBuild, build_model
+from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_available
 from indexer.ingestion.routes.local import LOCAL_CONTENT_VERSION, LocalContent, read_local
 from indexer.ingestion.runtime import IngestionRuntime, document_prefix
@@ -41,7 +43,9 @@ from indexer.ingestion.scheduler.pipeline import extract_after
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.security import AssessmentItem, assessment_value, coverage_of, make_item
+from indexer.security.elements import element_check_items, unit_label_item
 from indexer.security.gateway_assessor import items_have_content
+from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
 
@@ -96,74 +100,77 @@ def _reprocess_local_content(ctx: JobContext, record: DocumentRecord) -> LocalCo
     return content
 
 
-def content_items(document_id: DocumentId, units: list[SourceUnit], output: ParserOutput,
-                  image_unit_ids: Collection[str] = ()) -> tuple[list[AssessmentItem], list[SourceUnit]]:
-    """Assessment items of the content in `output` (one per placed block: body text, or table values as markup and
-    text) and the units holding content that no item covers: units without readable content, units with
-    figures (the image itself is read by a later route, 3.13 이미지 속 글자) and `image_unit_ids`."""
-    _, blocks = read_blocks(output)
-    items: list[AssessmentItem] = []
-    assessed_units: set[str] = set()
-    unreadable_units: set[str] = set(image_unit_ids)
-    for block in blocks:
-        unit_id = source_unit_id(document_id, block.unit.unit_kind, block.unit.ordinal)
-        if block.kind in _FIGURES:
-            unreadable_units.add(unit_id)
-            if not block.text:
-                continue
-        if not (block.text or block.html):
-            continue
-        location = SourceLocation(document_id=document_id, source_unit_id=unit_id, unit_kind=block.unit.unit_kind,
-                                  page_number=block.page_number, sheet_name=block.sheet_name,
-                                  a1_range=block.a1_range, slide_number=block.slide_number,
-                                  paragraph_path=block.paragraph_path)
-        source_range = SourceRange(document_id=document_id, source_unit_ids=[unit_id], source_locations=[location])
-        if block.kind == "table":
-            value = assessment_value(EvidenceKind.TABLE_VALUE, markup=block.html, text=block.text)
-            items.append(make_item(source_range, EvidenceKind.TABLE_VALUE, value))
-        else:
-            items.append(make_item(source_range, EvidenceKind.BODY_TEXT,
-                                   assessment_value(EvidenceKind.BODY_TEXT, text=block.text)))
-        assessed_units.add(unit_id)
-    unconfirmed = [unit for unit in units if unit.source_unit_id not in assessed_units
-                   or unit.source_unit_id in unreadable_units]
-    return items, unconfirmed
+_UNREAD_ELEMENTS = frozenset({ElementType.FIGURE, ElementType.CHART, ElementType.DIAGRAM})
+_UNREAD_REGIONS = frozenset({RegionStatus.FAILED, RegionStatus.DEFERRED})
+
+
+def local_output(document_id: DocumentId, document_format: DocumentFormat, content: LocalContent,
+                 units: list[SourceUnit]) -> ParserOutput:
+    """The model input of locally read content: the upload assessment and the extraction of an original or plain
+    text format build their models from it, so both get the same elements."""
+    return ParserOutput(document_id, document_format, content.provider, content.elements, units=specs_of(units),
+                        absent_kinds=frozenset(content.notes.get("absent_kinds", ())))
+
+
+def build_or_fail(output: ParserOutput, options: BuildOptions) -> ModelBuild:
+    try:
+        return build_model(output, options)
+    except (ValueError, TypeError) as error:  # content that cannot be placed on the source units
+        raise DocumentFailed(FailureReason.INTERNAL, make_error("INTERNAL_ERROR", "문서 모델을 만들 수 없습니다.",
+                                                                 category=ErrorCategory.INTERNAL),
+                             UserAction.CONTACT_OPERATOR) from error
+
+
+def model_items(elements: Sequence[AssessmentItem], units: list[SourceUnit]
+                ) -> tuple[list[AssessmentItem], set[str]]:
+    """The items to assess (the elements' items in model order, then the source unit labels) and the units that
+    hold element content."""
+    covered = {unit_id for item in elements for unit_id in item.source_range.source_unit_ids or ()}
+    labels = [item for unit in units if (item := unit_label_item(unit)) is not None]
+    return [*elements, *labels], covered
+
+
+def unconfirmed_units(build: ModelBuild, units: list[SourceUnit], covered: set[str], items: Sequence[AssessmentItem],
+                      assessed: Sequence[bool] | None = None, extra: Collection[str] = ()) -> list[str]:
+    """The units an assessment of `build` does not cover (3.13 `assessment_coverage`): units without element
+    content, units holding images, figures, charts or diagrams (the image itself is not assessed), units with a
+    region not processed (`failed`, `deferred`), image-layer units (a scan: what its picture shows besides the text
+    read is not assessed), units of items not assessed (`assessed`, when known) and `extra`."""
+    missing = set(extra)
+    missing |= {location.source_unit_id for element in build.elements if element.element_type in _UNREAD_ELEMENTS
+                for location in element.source_locations}
+    missing |= {region.source_unit_id for region in build.regions if region.status in _UNREAD_REGIONS}
+    if assessed is not None:
+        missing |= {unit_id for item, done in zip(items, assessed, strict=True) if not done
+                    for unit_id in item.source_range.source_unit_ids or ()}
+    return [unit.source_unit_id for unit in units if unit.source_unit_id in missing
+            or unit.source_unit_id not in covered or unit.source_layer == SourceLayer.IMAGE]
 
 
 def assessment_items(document_id: DocumentId, document: Document, units: list[SourceUnit], content: LocalContent
                      ) -> tuple[list[AssessmentItem], Completeness]:
-    """Items and coverage of the upload assessment over the locally read content."""
-    output = ParserOutput(document_id, document.format, content.provider, content.elements, units=specs_of(units))
+    """Items and coverage of the upload assessment over the locally read content (module doc)."""
+    # items depend on the elements only, never on the generation or the document's metadata options
+    build = build_or_fail(local_output(document_id, document.format, content, units),
+                          BuildOptions(generation=Generation(0), attempt_id=AttemptId(new_uuid7())))
+    items, covered = model_items([item for element in build.elements for item in element_check_items(element)],
+                                 units)
     image_pages = set(content.notes.get("image_pages", ()))
-    image_units = [unit.source_unit_id for unit in units
-                   if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in image_pages]
     # Streamed XLSX sheets: only the header and a sample of rows were read for the assessment (`routes.local`).
     sampled = set(content.notes.get("partial_sheets", ()))
-    image_units += [unit.source_unit_id for unit in units
-                    if unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled]
+    extra = [unit.source_unit_id for unit in units
+             if (unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in image_pages)
+             or (unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled)]
     if content.notes.get("unlocated_attachments"):
         # The source does not identify a section for the attachment, so no
         # section can be ruled out as containing unassessed content.
-        image_units += [unit.source_unit_id for unit in units]
-    items, unconfirmed = content_items(document_id, units, output, image_units)
+        extra = [unit.source_unit_id for unit in units]
+    unconfirmed = unconfirmed_units(build, units, covered, items, extra=extra)
     if not items:  # nothing readable: one empty item, which the assessor reports as a failed assessment
         first = units[0]
         items.append(make_item(SourceRange(document_id=document_id, source_unit_ids=[first.source_unit_id]),
                                EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text="")))
-    return items, coverage_of(document_id, [unit.source_unit_id for unit in unconfirmed])
-
-
-def refresh_coverage(ctx: JobContext, output: ParserOutput) -> Completeness:
-    """Add what the first pass extracted but nobody assessed to the coverage (`extract`), under the job's fence:
-    units without an assessed item, units with figures, and pages the parser failed or could not read."""
-    units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
-    items, unconfirmed = content_items(ctx.document_id, units, output)
-    unread_pages = set(output.failed_pages)
-    unreadable = [unit.source_unit_id for unit in unconfirmed] + [
-        unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in unread_pages]
-    state = ctx.runtime.security.refresh_coverage(ctx.document_id, [unit.source_unit_id for unit in units], items,
-                                                  unreadable, ctx.fence)
-    return state.assessment_coverage
+    return items, coverage_of(document_id, unconfirmed)
 
 
 def _warn(ctx: JobContext, warnings: list[str]) -> None:

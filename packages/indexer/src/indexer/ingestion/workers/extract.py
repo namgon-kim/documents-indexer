@@ -16,12 +16,15 @@ group 1 I-09 minimal gate, plan P-02 model build).
   is recorded as failed and told in the model.
 - Every attempt builds into a newly issued generation under that generation's lease (`ModelStore`), seals it
   and only then completes the job; an abandoned attempt leaves a `preparing` generation nobody publishes.
-- `assessment_coverage` is set from the extracted content: units whose content was not assessed with the same
-  range, kind and hash (text the layout parser read differently, images) stay unconfirmed (3.13; not a reason to
-  hold the basic publication).
-- A reprocess (3.12) runs its model calls under the requester's policy combined with the document's
-  (`JobContext.processing_document`), and assesses the content it changed in assessed ranges before the new
-  generation is published (`_assess_changes`, 3.13 재처리).
+- The generation's content is assessed before it is published (#61, `assess_generation`): the check items of
+  every element (a dataset table's row parts and caption included) and source unit label not assessed yet —
+  content the layout parser or OCR read, a streamed sheet's rows. An original format's items were assessed at
+  upload (the same model from the same content). A result that needs approval makes the `publish` job wait for
+  the decision (3.12). Transient errors are retried by the job; its last attempt records the final failure.
+- The generation's `assessment_coverage` is computed from its content after that assessment
+  (`assess.unconfirmed_units`) and handed to `publish`, which records it with the publication.
+- A reprocess (3.12) runs its model calls (extraction, assessment, embedding) under the requester's policy
+  combined with the document's (`JobContext.processing_document`).
 - Quality gate: a failed gate either holds the document for review (`held_for_review`, no publication) or
   publishes with `quality_warnings`, as the operator's policy says.
 """
@@ -33,24 +36,38 @@ from functools import partial
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
 from indexer.contract.enums import ElementType, RelationType
-from indexer.contract.errors import ErrorCategory, make_error
-from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
+from indexer.contract.errors import make_error
+from indexer.contract.ingestion import ProcessingPhase
 from indexer.contract.model import TableExtension, TableFragment
 from indexer.contract.source_units import SourceUnitKind
-from indexer.contract.values import RowRange
+from indexer.contract.values import Completeness, RowRange
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
-from indexer.ingestion.failures import DocumentFailed, RetryLater
+from indexer.ingestion.failures import RetryLater
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
-from indexer.ingestion.model_build import BuildOptions, build_model, replace_elements
+from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
 from indexer.ingestion.scheduler.pipeline import publish_after
-from indexer.ingestion.workers.assess import content_items, load_local_content, refresh_coverage
+from indexer.ingestion.workers.assess import (
+    build_or_fail,
+    load_local_content,
+    local_output,
+    model_items,
+    unconfirmed_units,
+)
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.ingestion.workers.layout_run import LayoutRun
+from indexer.security import AssessmentItem, coverage_of
+from indexer.security.elements import (
+    caption_item,
+    element_cells,
+    element_check_items,
+    table_check_items,
+    table_part_items,
+)
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.tables.grid import merge_grids
@@ -61,31 +78,6 @@ LOG = logging.getLogger("indexer.ingestion.extract")
 TABLE_DATASET_FAILED = "table_dataset_failed"  # quality warning: a table's dataset could not be built
 
 
-def _assess_changes(ctx: JobContext, record: DocumentRecord, output: ParserOutput) -> None:
-    """3.13 재처리: the content a reprocess changed in ranges that were assessed is assessed (`trigger =
-    reprocess`, the requester's policy) before the new generation can be published — only the items whose range
-    and evidence kind were assessed before and whose content hash is not (`SecurityService.changed`, per item,
-    not per page or sheet); no whole re-assessment. A result that needs approval makes the `publish` job wait for the decision (3.12):
-    the new generation is published only once the approval condition holds."""
-    stores, security = ctx.runtime.stores, ctx.runtime.security
-    units = stores.documents.list_source_units(ctx.document_id)
-    items, _ = content_items(ctx.document_id, units, output)
-    changed = security.changed(ctx.document_id, items)
-    if not changed:
-        return
-    requested = ctx.payload.get("requested_by")
-    retry = ctx.runtime.settings.retry
-    last_attempt = retry.next_available_at(ctx.record.job.attempt_count, ctx.runtime.clock()) is None
-    outcome = security.assess(ctx.document_id, changed, trigger="reprocess",
-                              requested_by=Actor.model_validate(requested) if requested else record.document.owner,
-                              request_policy=ctx.request_policy, defer_transient=not last_attempt)
-    if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
-        ctx.document()
-        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
-    if "incomplete" in outcome.statuses:  # another caller still runs the same unit
-        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
-
-
 def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput, str | None]:
     """The first-pass input, and the gateway's cause when it was read without a parser."""
     document = record.document
@@ -93,8 +85,7 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     specs = specs_of(units)
     content = load_local_content(ctx, record)
     if document.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS:
-        return ParserOutput(ctx.document_id, document.format, content.provider, content.elements, units=specs,
-                            absent_kinds=frozenset(content.notes.get("absent_kinds", ()))), None
+        return local_output(ctx.document_id, document.format, content, units), None
     assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
@@ -196,16 +187,18 @@ def _stream_source(ctx: JobContext, record: DocumentRecord, region: Mapping) -> 
 
 
 def _build_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutput, generation, build,
-                    fencing_token: int) -> dict:
+                    fencing_token: int) -> tuple[dict, dict[str, list[AssessmentItem]]]:
     """Every table element → a dataset under the generation lease (design table-datasets §6.4); the generation's
-    summary is recorded last, so its publication can check that each table has a ready or failed dataset."""
+    summary is recorded last, so its publication can check that each table has a ready or failed dataset. Also
+    the check items of each ready dataset's whole content (`_dataset_check_items`), by element id."""
     store = ctx.runtime.stores.table_datasets
     if store is None:
-        return {}
+        return {}, {}
     sources = _table_sources(ctx, record, output, build)
     builder = DatasetBuilder(ctx.runtime.stores.objects, store, checkpoint=ctx.checkpoint)
     by_id = {element.element_id: element for element in build.elements}
-    built = {}
+    chains = {chain[0]: chain for chain in _continuation_chains(build)}
+    built, checks = {}, {}
     for element_id, source in sources.items():
         element = by_id[element_id]
         built[element_id] = builder.build(ctx.document_id, generation, element_id, element.source_locations[0],
@@ -214,6 +207,11 @@ def _build_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutpu
         LOG.info("dataset %s of document %s %s: %s rows x %s columns (%s, %s)", dataset.dataset_id,
                  ctx.document_id, dataset.status, dataset.row_count, dataset.column_count, dataset.shape,
                  dataset.structure_state)
+        if dataset.status == "ready":
+            # a table merged across pages: its other parts left `sources` when they were merged into this one
+            chain = chains.get(element_id, [element_id])
+            parts = chain if all(part not in sources for part in chain[1:]) else [element_id]
+            checks[element_id] = _dataset_check_items(element, [by_id[part] for part in parts], source, dataset)
         ctx.checkpoint()
     ready = sum(1 for item in built.values() if item.dataset.status == "ready")
     if ready < len(built):
@@ -221,7 +219,78 @@ def _build_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutpu
     store.record_generation(DatasetGeneration(document_id=ctx.document_id, generation=generation,
                                               table_count=len(built), ready_count=ready,
                                               failed_count=len(built) - ready), fencing_token)
-    return built
+    return built, checks
+
+
+def _dataset_check_items(element, parts: list, source, dataset) -> list[AssessmentItem]:
+    """The check items of a dataset table's whole content (`security.elements`, recorded as
+    `TableExtension.check_items`): the row parts of the cells it was built from — each part element's own cells
+    (the same items as their upload assessment), or a streamed sheet's rows read again from the source — and its
+    caption."""
+    location = element.source_locations[0]
+    if isinstance(source, StreamSource):
+        items = table_part_items(location, _stream_cells(source))
+    else:
+        items = [item for part in parts for item in table_part_items(
+            part.source_locations[0], element_cells(TableExtension.model_validate(part.extension.data)))]
+    if dataset.caption:
+        items.append(caption_item(location, dataset.caption))
+    return items
+
+
+def _stream_cells(source: StreamSource):
+    """(grid row, grid column, shown text) of a streamed sheet: its header row (row 0) and every data row, as the
+    dataset's cells layer numbers them."""
+    def shown(record) -> str:
+        return "" if record is None or record.get("hidden_merged") else str(record.get("display_text") or "")
+
+    columns = range(source.left, source.right + 1)
+    for index, col in enumerate(columns):
+        if text := shown(source.headers.get(col)):
+            yield 0, index, text
+    with source.rows() as rows:
+        for sheet_row, _, cells in rows:
+            for index, col in enumerate(columns):
+                if text := shown(cells.get(col)):
+                    yield sheet_row - source.header_row, index, text
+
+
+def assess_generation(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build, checks: dict,
+                      generation) -> Completeness:
+    """Assess what the generation will provide and is not assessed yet (module doc), then its coverage."""
+    security = ctx.runtime.security
+    units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
+    # a dataset table's items with their content (`checks`); its stored element holds their hashes only
+    elements = [item for element in build.elements
+                for item in (checks[element.element_id] if element.element_id in checks
+                             else element_check_items(element))]
+    items, covered = model_items(elements, units)
+    requested = ctx.payload.get("requested_by")
+    retry = ctx.runtime.settings.retry
+    last_attempt = retry.next_available_at(ctx.record.job.attempt_count, ctx.runtime.clock()) is None
+    reprocess = ctx.payload.get("reprocess") is not None
+    # the first pass is part of the upload assessment (3.13: its target names no generation); a reprocess names
+    # the generation it assesses
+    outcome = security.assess(
+        ctx.document_id, items, trigger="reprocess" if reprocess else "upload",
+        requested_by=Actor.model_validate(requested) if requested else record.document.owner,
+        request_policy=ctx.request_policy, generation=generation if reprocess else None,
+        defer_transient=not last_attempt)
+    if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
+        ctx.document()
+        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
+    if "incomplete" in outcome.statuses:  # another caller still runs the same items
+        raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
+    # A unit stays unconfirmed once it was: a reader that found nothing there (or only text) is no proof that
+    # nothing else is there (a page without a text layer, an image). Pages the parser failed are added.
+    state = security.state(ctx.document_id)
+    previous = (state.assessment_coverage.unconfirmed_ranges or []) if state is not None else []
+    kept = {unit_id for source_range in previous for unit_id in source_range.source_unit_ids or ()}
+    failed = {unit.source_unit_id for unit in units
+              if unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in output.failed_pages}
+    unconfirmed = unconfirmed_units(build, units, covered, items, security.assessed(ctx.document_id, items),
+                                    extra=kept | failed)
+    return coverage_of(ctx.document_id, unconfirmed)
 
 
 def run(ctx: JobContext) -> None:
@@ -234,21 +303,17 @@ def run(ctx: JobContext) -> None:
                                              ctx.runtime.settings.lease_ttl)
     if lease is None:
         raise RetryLater(make_error("INTERNAL_ERROR", "새 세대의 임대를 얻지 못했습니다."))
-    try:
-        options = BuildOptions(generation=generation, attempt_id=AttemptId(new_uuid7()), title=record.document.title,
-                               validity=record.document.validity, effective_date=record.document.effective_date,
-                               phase=ProcessingPhase.BASIC_PUBLISHED)
-        build = build_model(output, options)
-    except (ValueError, TypeError) as error:  # parser output that cannot be placed on the source units
-        raise DocumentFailed(FailureReason.INTERNAL, make_error("INTERNAL_ERROR", "문서 모델을 만들 수 없습니다.",
-                                                                 category=ErrorCategory.INTERNAL),
-                             UserAction.CONTACT_OPERATOR) from error
-    datasets = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)
-    if datasets:
+    options = BuildOptions(generation=generation, attempt_id=AttemptId(new_uuid7()), title=record.document.title,
+                           validity=record.document.validity, effective_date=record.document.effective_date,
+                           phase=ProcessingPhase.BASIC_PUBLISHED)
+    build = build_or_fail(output, options)
+    datasets, checks = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)
+    if checks:
         build = replace_elements(build, output, options, [
             dataset_element(element, datasets[element.element_id],
+                            check_items=table_check_items(checks[element.element_id]),
                             fragments=_fragments(build, element, datasets[element.element_id]))
-            if element.element_id in datasets else element
+            if element.element_id in checks else element
             for element in build.elements])
     models.write_generation(ctx.document_id, generation, fencing_token=lease.fencing_token,
                             elements=build.elements, relations=build.relations, source_units=build.source_units,
@@ -267,9 +332,9 @@ def run(ctx: JobContext) -> None:
     if no_parser:
         result["parser_unavailable"] = no_parser
     ctx.checkpoint()
-    if ctx.payload.get("reprocess") is not None:
-        _assess_changes(ctx, record, output)  # before the coverage: what it assesses is no longer unconfirmed
-    coverage = refresh_coverage(ctx, output)  # content read after the upload assessment stays unconfirmed
+    # From here on no approval-gated checkpoint: an assessment result that needs approval leaves the decision to the
+    # `publish` job, which waits for it.
+    coverage = assess_generation(ctx, record, output, build, checks, generation)
     result["assessment_coverage"] = coverage.state
     if report.held and ctx.payload.get("reprocess") is not None:
         # A reprocess does not take a published document back to review: the new generation is not published
@@ -283,4 +348,4 @@ def run(ctx: JobContext) -> None:
     reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy") if key in ctx.payload}
     ctx.finish(result, next_jobs=[publish_after(ctx.document_id, ctx.record.job_id, generation, {
         "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
-        **reprocess}, priority=ctx.record.job.priority)])  # a reprocess's publish embeds under the same policy and reports its progress
+        "assessment_coverage": coverage.to_contract(), **reprocess}, priority=ctx.record.job.priority)])  # a reprocess's publish embeds under the same policy and reports its progress

@@ -3,17 +3,22 @@
 Other modules call only this service to check, run and record security assessments, to decide approvals and
 to save assessment settings (the dependency test forbids calling the store's record methods elsewhere).
 
-- `assess`: ingestion assessment (upload, reprocess) and the shared runner. Items already assessed
-  (`is_assessed`) or whose exact target is already recorded are not sent again. The rest is grouped by
-  processing unit; each unit runs under the shared assessment lease (plan F-04), so a concurrent caller waits
-  for and reuses the running result instead of calling the model again. Results are recorded with the state
+- `assess`: ingestion assessment (upload, reprocess) and the shared runner. Items already assessed (`assessed`,
+  one read of the store) or whose exact target is already recorded are not sent again. The rest is grouped by
+  processing unit and cut into batches of `ASSESS_BATCH_CHARS`; each batch runs under the shared assessment lease
+  (plan F-04), so a concurrent caller waits for and reuses the running result instead of calling the model again
+  (inside a tool call only for the time the call has left). Results are recorded with the state
   derived by `rules.derive_next_state` (compare-and-swap on `state_version`, re-derived on conflict) and the
   lease token checked at the store's write boundary (`STALE_WORKER` for a late writer). A reprocess with
   `from_step = assess_security` passes `reassessment_id` to assess stored content again with the current
   instructions (3.12); its records get ids derived from that id, so a resumed call does not call again.
 - `ensure_assessed`: the pre-provision check of contract 4.9 for query and direct-read paths. Callers pass
-  content that already passed `access` and get, per item, `provisionable`, `withheld` or `incomplete`
-  (request-only policy restriction or a shared assessment still running) — never the reason (4.9 비노출).
+  content that already passed `access` and get, per item, `provisionable`, `withheld` or `incomplete` — never
+  the reason (4.9 비노출). Published content is assessed during ingestion (#61), so this is a read; content still
+  unassessed is assessed here as an exception, and such a result never changes the document's approval state: it
+  is recorded only when it leaves the approval and the combined classification as they are, otherwise the
+  content is `withheld`; a call without a result (timeout, invalid output, no model) is `incomplete`.
+- `set_coverage`: the `assessment_coverage` of the generation a publication makes.
 - `decide`, `save_settings`, `settings`, `state`, `review_history`: approval and settings (I-02).
 
 The model call goes through an injected `Assessor` (the F-06 gateway wraps `TaskType.security_assessment`;
@@ -61,8 +66,9 @@ from indexer.contract.ingestion import (
     SecurityFinding,
 )
 from indexer.contract.model_refs import ModelUsage
-from indexer.contract.values import Completeness, Origin, Provenance, SourceRange
-from indexer.security.items import AssessmentItem
+from indexer.contract.values import Completeness, Origin, Provenance
+from indexer.deadline import remaining as deadline_remaining
+from indexer.security.items import AssessmentItem, content_size
 from indexer.security.rules import derive_next_state, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
 from indexer.store.documents.interface import DocumentRecord, DocumentStore
@@ -81,6 +87,33 @@ PROVISION_TRIGGERS = frozenset({"query", "direct_read"})
 
 # Implementation error registry (contract 3.15: codes outside the contract tables get one category each).
 OUTPUT_INVALID = "SECURITY_OUTPUT_INVALID"
+# Content one assessment call carries at most: the items of a processing unit (page, sheet, slide, section) are
+# assessed in consecutive batches of this size (3.13 처리 단위: 쪽·영역·행 묶음), so a large sheet or a long page
+# is never one oversized call. A single larger item is a batch of its own.
+ASSESS_BATCH_CHARS = 12_000
+
+
+def assessment_batches(items: Sequence[AssessmentItem]) -> list[list[tuple[int, AssessmentItem]]]:
+    """(index, item) batches: by processing unit in first-seen order, each unit's items in their order cut at
+    `ASSESS_BATCH_CHARS`. The same items in the same order always give the same batches (the first assessment's
+    target keys and a resumed call depend on it)."""
+    units: dict[tuple[str, ...], list[tuple[int, AssessmentItem]]] = {}
+    for index, item in enumerate(items):
+        units.setdefault(item.bundle, []).append((index, item))
+    batches: list[list[tuple[int, AssessmentItem]]] = []
+    for unit in units.values():
+        current: list[tuple[int, AssessmentItem]] = []
+        size = 0
+        for index, item in unit:
+            length = content_size(item)
+            if current and size + length > ASSESS_BATCH_CHARS:
+                batches.append(current)
+                current, size = [], 0
+            current.append((index, item))
+            size += length
+        if current:
+            batches.append(current)
+    return batches
 
 
 class SecurityServiceError(Exception):
@@ -252,33 +285,16 @@ class SecurityService:
                 raise SecurityServiceError(error.error) from None
             raise
 
-    def changed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[AssessmentItem]:
-        """3.13 재처리: the items whose range and evidence kind were assessed before but not with this content
-        hash — content a reprocess changed in what was already assessed. Decided per item on the assessment
-        records (range, kind, hash), never by the completeness of a whole page or sheet; content in a range
-        never assessed (an image not read yet) is not among them and stays for the pre-provision check."""
-        targets = {(source_range_key(target.source_range), str(target.evidence_kind))
-                   for assessment in self._security.list_assessments(document_id)
-                   for target in assessment.target.items}
-        return [item for item in items
-                if (source_range_key(item.source_range), str(item.evidence_kind)) in targets
-                and not self._security.is_assessed(document_id, item.source_range, item.evidence_kind,
-                                                   item.content_hash)]
+    def assessed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[bool]:
+        """3.13 판별 여부 of each item, in one read of the store."""
+        return self._security.assessed_items(document_id, [(item.source_range, item.evidence_kind, item.content_hash)
+                                                           for item in items])
 
-    def refresh_coverage(self, document_id: DocumentId, unit_ids: Sequence[str], items: Sequence[AssessmentItem],
-                         unreadable_unit_ids: Iterable[str], fence: JobFence) -> DocumentSecurityState:
-        """Add the units of the document's current content that are not assessed to `assessment_coverage`
-        (3.13: content read after the upload assessment is not assessed). A unit is unconfirmed when it holds
-        unreadable content or an item not assessed with the same range, evidence kind and content hash. Ranges
-        that were unconfirmed stay so: a reader that found nothing there is no proof there is nothing. The write
-        is fenced by the job (`STALE_WORKER`)."""
-        missing = set(unreadable_unit_ids)
-        for item in items:
-            if not self._security.is_assessed(document_id, item.source_range, item.evidence_kind, item.content_hash):
-                missing.update(item.source_range.source_unit_ids)
-        ranges = [SourceRange(document_id=document_id, source_unit_ids=[unit_id])
-                  for unit_id in unit_ids if unit_id in missing]
-        return self._security.widen_coverage(document_id, ranges, fence)
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
+                     ) -> DocumentSecurityState:
+        """Record the `assessment_coverage` of the generation the job publishes (3.13; computed from that
+        generation's content, `ingestion.workers.assess.coverage_of_model`), under the job's fence."""
+        return self._security.set_coverage(document_id, coverage, fence)
 
     # --- recording ---------------------------------------------------------------------------------------
 
@@ -289,9 +305,13 @@ class SecurityService:
         return record.document.owner
 
     def record(self, assessment: SecurityAssessment, *, fencing_token: int | None = None,
-               initial_target_keys: Iterable[str] | None = None,
-               coverage: Completeness | None = None) -> DocumentSecurityState:
-        """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict)."""
+               initial_target_keys: Iterable[str] | None = None, coverage: Completeness | None = None,
+               keep_approval: bool = False) -> DocumentSecurityState | None:
+        """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict).
+
+        `keep_approval` (query-time and direct-read results, #61): the assessment is recorded only when it leaves
+        the document's approval state and combined classification as they are; otherwise nothing is recorded and
+        None is returned (the content is not provided, the approval decision belongs to ingestion)."""
         keys = list(initial_target_keys) if initial_target_keys is not None else None
         owner = self._owner(assessment.document_id)
         for _ in range(self._cas_attempts):
@@ -305,6 +325,9 @@ class SecurityService:
             next_state = derive_next_state(state, assessment, history,
                                            self._security.list_decisions(assessment.document_id), owner,
                                            now=self._clock(), initial_target_keys=keys, coverage=coverage)
+            if keep_approval and (next_state.approval_state != state.approval_state
+                                  or next_state.classification != state.classification):
+                return None
             try:
                 return self._security.record_assessment(assessment, state.state_version, next_state, fencing_token)
             except StoreError as error:
@@ -345,19 +368,17 @@ class SecurityService:
         state = self._security.get_state(document_id)
         if record is None or record.deleted_at is not None or state is None:
             return AssessmentOutcome(tuple("withheld" for _ in items), (), state)
-        bundles: dict[tuple[str, ...], list[tuple[int, AssessmentItem]]] = {}
-        for index, item in enumerate(items):
-            bundles.setdefault(item.bundle, []).append((index, item))
+        batches = assessment_batches(items)
         initial = None
         if state.approval_state == ApprovalState.NOT_EVALUATED:
             if trigger not in WORKER_TRIGGERS:
                 raise ValueError("the first assessment of a document runs in ingestion (upload or reprocess)")
-            initial = [assessment_target_key(document_id, self._target(generation, [item for _, item in bundle]))
-                       for bundle in bundles.values()]
+            initial = [assessment_target_key(document_id, self._target(generation, [item for _, item in batch]))
+                       for batch in batches]
         run = _Run(record, trigger, requested_by, request_policy, generation, run_id, initial, coverage,
                    reassessment_id=reassessment_id, defer_transient=defer_transient)
-        for bundle in bundles.values():
-            self._assess_bundle(run, bundle)
+        for batch in batches:
+            self._assess_batch(run, batch)
         return AssessmentOutcome(tuple(run.statuses.get(index, "assessed") for index in range(len(items))),
                                  tuple(run.recorded), self._security.get_state(document_id))
 
@@ -367,23 +388,23 @@ class SecurityService:
             SecurityAssessmentTargetItem(source_range=item.source_range, evidence_kind=item.evidence_kind,
                                          content_hash=item.content_hash) for item in items])
 
-    def _unassessed(self, document_id: DocumentId, bundle: Sequence[tuple[int, AssessmentItem]]
+    def _unassessed(self, document_id: DocumentId, batch: Sequence[tuple[int, AssessmentItem]]
                     ) -> list[tuple[int, AssessmentItem]]:
-        return [(index, item) for index, item in bundle if not self._security.is_assessed(
-            document_id, item.source_range, item.evidence_kind, item.content_hash)]
+        found = self.assessed(document_id, [item for _, item in batch])
+        return [pair for pair, assessed in zip(batch, found, strict=True) if not assessed]
 
     def _recorded_target(self, document_id: DocumentId, target_key: str) -> bool:
         return any(assessment_target_key(document_id, assessment.target) == target_key
                    for assessment in self._security.list_assessments(document_id))
 
-    def _assess_bundle(self, run: _Run, bundle: list[tuple[int, AssessmentItem]]) -> None:
+    def _assess_batch(self, run: _Run, batch: list[tuple[int, AssessmentItem]]) -> None:
         document_id = run.document.document.document_id
         reassess = run.reassessment_id is not None
         if not reassess and run.initial_target_keys is not None and self._recorded_target(
                 document_id, assessment_target_key(document_id, self._target(run.generation,
-                                                                            [item for _, item in bundle]))):
+                                                                            [item for _, item in batch]))):
             return  # this first-assessment unit is already settled (resumed after a crash)
-        remaining = list(bundle) if reassess else self._unassessed(document_id, bundle)
+        remaining = list(batch) if reassess else self._unassessed(document_id, batch)
         for index, item in remaining:
             if item.content is None:
                 run.statuses[index] = "withheld"  # nothing stored to assess: provide nothing
@@ -410,10 +431,11 @@ class SecurityService:
         lease = None
         for poll in range(self._max_polls + 1):
             lease = self._security.assessment_leases.acquire(key, owner, self._ttl)
-            if lease is not None:
+            if lease is not None or poll == self._max_polls:
                 break
-            if poll == self._max_polls:
-                break
+            left = deadline_remaining()
+            if left is not None and left <= self._poll:
+                break  # inside a tool call: no wait beyond the time the call has left
             self._wait(self._poll)  # another caller runs the same target: share its result
             if settled():
                 return
@@ -421,20 +443,26 @@ class SecurityService:
             for index, _ in remaining:
                 run.statuses[index] = "incomplete"
             return
+        provision = run.trigger in PROVISION_TRIGGERS
         try:
             if settled():
                 return
             assessment = self._run_assessor(run, target, [item for _, item in remaining], assessment_id)
-            if assessment is None:  # request-only restriction: no record, the check stays incomplete
+            if assessment is None or (provision and assessment.execution_status == "failed"):
+                # A request-only restriction, or a query-time call that did not give a result (timeout, output
+                # outside the format, no model): nothing is recorded and the check stays incomplete (#61).
                 for index, _ in remaining:
                     run.statuses[index] = "incomplete"
                 return
             try:
-                self.record(assessment, fencing_token=lease.fencing_token,
-                            initial_target_keys=run.initial_target_keys, coverage=run.coverage)
+                recorded = self.record(assessment, fencing_token=lease.fencing_token,
+                                       initial_target_keys=run.initial_target_keys, coverage=run.coverage,
+                                       keep_approval=provision)
             except StoreError as error:
                 if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
                     raise
+                recorded = None
+            if recorded is None:  # stale or deleted, or a query-time result that would change the approval
                 for index, _ in remaining:
                     run.statuses[index] = "withheld"
                 return
@@ -443,7 +471,7 @@ class SecurityService:
             try:
                 self._security.assessment_leases.release(key, lease.fencing_token)
             except StoreError:
-                pass  # the lease was already reclaimed; the late write was rejected above
+                pass  # the lease was already reclaimed; the late write was rejected above  # the lease was already reclaimed; the late write was rejected above
 
     def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem],
                       assessment_id: SecurityAssessmentId | None = None) -> SecurityAssessment | None:
@@ -521,11 +549,11 @@ class SecurityService:
                         run_id: RunId | None = None) -> ProvisionCheck:
         """Contract 4.9 공통 제공 전 판별 for content the caller already passed through `access.can_access`.
 
-        Assessed items pass; unassessed items with stored content are assessed now (`trigger` `query` or
-        `direct_read`) and reused afterwards. An item is `provisionable` only when it is assessed and the
-        document is still searchable (judgment 3) after the assessment; a result that made the document
-        `pending` withholds everything of it. `incomplete` marks a request-only policy restriction (nothing
-        recorded, the document state unchanged) or a shared assessment that did not finish in time."""
+        An item is `provisionable` when it is assessed and the document is searchable (judgment 3). Unassessed
+        items with stored content are assessed now (`trigger` `query` or `direct_read`) without changing the
+        document's approval (module doc): a result recorded under that rule is reused afterwards, any other is
+        `withheld`. `incomplete` marks a request-only policy restriction, a call without a result or a shared
+        assessment that did not finish in the time left; nothing is recorded for them."""
         if trigger not in PROVISION_TRIGGERS:
             raise ValueError("pre-provision checks use the query or direct_read trigger")
         state = self._security.get_state(document_id)
@@ -535,12 +563,12 @@ class SecurityService:
         outcome = self.assess(document_id, items, trigger=trigger, requested_by=context.actor,
                               request_policy=context.data_policy, generation=generation, run_id=run_id)
         state = self._security.get_state(document_id)
+        searchable = is_searchable(state)
         statuses: list[ItemStatus] = []
-        for status, item in zip(outcome.statuses, items, strict=True):
+        for status, assessed in zip(outcome.statuses, self.assessed(document_id, items), strict=True):
             if status == "incomplete":
                 statuses.append("incomplete")
-            elif is_searchable(state) and self._security.is_assessed(document_id, item.source_range,
-                                                                     item.evidence_kind, item.content_hash):
+            elif searchable and assessed:
                 statuses.append("provisionable")
             else:
                 statuses.append("withheld")

@@ -11,8 +11,7 @@ from indexer.contract.ingestion import (
     SecurityAssessmentSettings,
     SecurityDecision,
 )
-from indexer.contract.placeholders import EvidenceKind
-from indexer.contract.values import Page, SourceRange
+from indexer.contract.values import Completeness, Page
 from indexer.store import document_events
 from indexer.store.base import AccessPredicate, Clock, MemoryDatabase, utc_now
 from indexer.store.errors import store_error
@@ -21,15 +20,16 @@ from indexer.store.jobs.memory import verify_fence
 from indexer.store.lease import MemoryLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
+    ItemKey,
     apply_decision,
-    assessed,
+    assessed_keys,
     assessment_target_key,
     check_assessment_write,
     initial_state,
     next_version,
+    replaced_coverage,
     settings_revision,
     source_range_key,
-    widened_coverage,
 )
 
 DOCUMENTS = "documents.documents"
@@ -91,16 +91,16 @@ class MemorySecurityStore:
                                           document_events.security_data(state, new_state), self._clock())
             return new_state
 
-    def widen_coverage(self, document_id: DocumentId, unconfirmed: Sequence[SourceRange], fence: JobFence
-                       ) -> DocumentSecurityState:
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
+                     ) -> DocumentSecurityState:
         with self._db.transaction():
             deleted_at = self._deleted_at(document_id)
             state = self._db.table(STATES).get(document_id)
             verify_fence(self._db, fence, self._clock())
-            coverage = widened_coverage(state, unconfirmed, deleted_at)
-            if coverage is None:
+            replaced = replaced_coverage(state, coverage, deleted_at)
+            if replaced is None:
                 return state
-            state = next_version(state, self._clock(), assessment_coverage=coverage)
+            state = next_version(state, self._clock(), assessment_coverage=replaced)
             self._db.table(STATES)[document_id] = state
             return state
 
@@ -120,17 +120,14 @@ class MemorySecurityStore:
         with self._db.transaction():
             return [item for item in self._db.table(DECISIONS).values() if item.document_id == document_id]
 
-    def is_assessed(self, document_id: DocumentId, source_range: SourceRange, evidence_kind: EvidenceKind,
-                    content_hash: str) -> bool:
-        range_key = source_range_key(source_range)
+    def assessed_items(self, document_id: DocumentId, items: Sequence[ItemKey]) -> list[bool]:
         with self._db.transaction():
-            candidates = [assessment for assessment in self._db.table(ASSESSMENTS).values()
-                          if assessment.document_id == document_id and any(
-                              source_range_key(item.source_range) == range_key and item.evidence_kind == evidence_kind
-                              and item.content_hash == content_hash for item in assessment.target.items)]
+            targets = [(source_range_key(item.source_range), item.evidence_kind, item.content_hash, assessment)
+                       for assessment in self._db.table(ASSESSMENTS).values() if assessment.document_id == document_id
+                       for item in assessment.target.items]
             approved = {assessment_id for decision in self._db.table(DECISIONS).values()
                         if decision.decision == "approved" for assessment_id in decision.assessment_ids}
-            return assessed(candidates, approved)
+            return assessed_keys(items, targets, approved)
 
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:

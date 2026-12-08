@@ -813,3 +813,14 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 - `feat/search-index` — 검색 표현·게시 목록·읽기 스냅샷, PostgreSQL 어휘 색인과 임베딩 공간별 Qdrant 채널, 접근 사전 필터, XLSX 데이터셋 적재·SQL 질의, PoC 검색 모듈 삭제.
 - `feat/agent-tools` — 도구 6개와 공통 실행기, LangGraph 고정 노드 위 Agent 런타임(목표·장부·선택·답변·재노출), 실행·대화·인용 API와 `run-worker`.
 - `feat/api-web` — 10장 나머지 API(문서 목록·이벤트·원본 단위·요소·재처리·태그, 보안 승인·판별 설정, 모델 설정·옵션, 오류 등록표·계약 버전·개발용 문맥 주입), 새 웹 화면(문서·대화·보안 승인·설정)과 PoC 화면 삭제, PostgreSQL·작업자 compose.
+
+### 보안 판별 재사용과 수집 단계 판별 (#61, 2026-12-08)
+
+작업서: `docs/implementation/rag-v2/security-assessment-reuse.md`.
+
+- 결정(사용자): 게시 내용은 수집 단계(extract 끝·publish 전)에서 판별한다. 큰 데이터셋 표의 행은 수집 때 행 묶음으로 판별하고, 질의 결과·표 카드·셀 일부는 표의 항목(원본 의존 내용)으로 확인한다(2026-12-03 "질의 결과 보기 판별" 결정을 대체). 질문 시점 판별은 문서 승인 상태를 바꾸지 않는다.
+- 항목 규칙 하나(`security/elements.py`): 요소 항목(본문 텍스트, 표 행 묶음), 데이터셋 표는 `TableExtension.check_items`, 생성 요약, 원본 단위 이름. `source_range_key`는 값이 없는 필드를 뺀다. 업로드 판별은 로컬 내용으로 만든 문서 모델의 요소에서 항목을 만든다.
+- 저장소: `is_assessed` → `assessed_items`(묶음 조회), `widen_coverage` → `set_coverage`(publish 확정과 같은 트랜잭션). 기존 판별 기록은 이전하지 않는다.
+- 판별 실행: 처리 단위 안을 `ASSESS_BATCH_CHARS`로 나눠 판별. 질문 시점 결과는 승인 상태·결합 분류가 그대로일 때만 기록하고, 호출 실패·모델 없음은 기록하지 않고 `incomplete`. LLM 호출과 임대 대기는 도구 호출의 남은 시간을 따른다.
+- 실행: 한 묶음의 도구 호출은 남은 탐색 시간을 나눠 받는다. 제공 전 판별이 끝나지 않은 `partial`은 `SECURITY_CHECK_INCOMPLETE`이고 검사는 `exhausted`(재시도 없음).
+- 테스트: `tests/test_assessment_reuse.py` 추가, 관련 테스트 갱신. 메모리·PostgreSQL 통과.

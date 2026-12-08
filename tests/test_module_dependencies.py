@@ -47,7 +47,7 @@ ALLOWED = {
     # owner and data policy of the document (store.documents).
     "security": ("indexer.contract", "indexer.access", "indexer.model_gateway",
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
-                 "indexer.store.lease"),
+                 "indexer.store.lease", "indexer.deadline"),
     "element_types": ("indexer.contract", "indexer.embedding_input"),
     # Table datasets (design table-datasets §2): `tables` holds pure functions over the contract; `datasets`
     # builds, catalogs and queries them.
@@ -116,7 +116,7 @@ def test_provider_adapters_and_credentials_stay_in_registry_and_gateway():
 # Plan 2.2 / F-10: only `security` checks whether content was assessed and records assessments and decisions.
 # A name-based import check is not enough (any module holding a store object could call it), so every call site
 # of these store methods is located in the syntax tree.
-SECURITY_RECORD_METHODS = {"record_assessment", "record_decision", "is_assessed"}
+SECURITY_RECORD_METHODS = {"record_assessment", "record_decision", "assessed_items"}
 APPS = ROOT.parents[3] / "apps"
 
 
@@ -141,5 +141,5 @@ def test_only_security_records_and_checks_assessments():
 
 def test_security_call_check_sees_calls(tmp_path):
     sample = tmp_path / "sample.py"
-    sample.write_text("store.security.record_assessment(a, 1, s)\nstore.is_assessed(d, r, k, h)\n", encoding="utf-8")
-    assert [name for _, name in security_store_calls(sample)] == ["record_assessment", "is_assessed"]
+    sample.write_text("store.security.record_assessment(a, 1, s)\nstore.assessed_items(d, items)\n", encoding="utf-8")
+    assert [name for _, name in security_store_calls(sample)] == ["record_assessment", "assessed_items"]

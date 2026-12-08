@@ -68,6 +68,14 @@ def make_item(source_range: SourceRange, evidence_kind: EvidenceKind, value: Map
                           dict(value) if stored else None)
 
 
+def content_size(item: AssessmentItem) -> int:
+    """Characters of an item's content sent to the assessor (0 for an item without stored content)."""
+    content = item.content or {}
+    if "cells" in content:
+        return sum(len(address) + len(value) for address, value in content["cells"])
+    return sum(len(str(content.get(key) or "")) for key in ("text", "markup"))
+
+
 
 def coverage_of(document_id: DocumentId, unconfirmed_unit_ids: Sequence[str]) -> Completeness:
     """`assessment_coverage` (3.13): `complete`, or `partial` with each unconfirmed source unit as a range."""

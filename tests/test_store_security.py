@@ -158,21 +158,36 @@ def test_3_13_decision_with_outdated_state_after_new_assessment_is_rejected(regi
     assert caught.value.code == "SECURITY_DECISION_STALE"
 
 
-def test_3_13_is_assessed_needs_same_range_kind_and_hash(registered):
+def test_3_13_assessed_items_needs_same_range_kind_and_hash(registered):
     record(registered, assessment("a1"))
-    recorded = assessment("a1")
-    item = recorded.target.items[0]
-    assert registered.security.is_assessed("d1", item.source_range, item.evidence_kind, item.content_hash)
-    assert not registered.security.is_assessed("d1", item.source_range, item.evidence_kind, "sha256:" + "2" * 64)
-    assert not registered.security.is_assessed("d1", item.source_range, "ocr", item.content_hash)
+    item = assessment("a1").target.items[0]
+    assert registered.security.assessed_items("d1", [
+        (item.source_range, item.evidence_kind, item.content_hash),
+        (item.source_range, item.evidence_kind, "sha256:" + "2" * 64),
+        (item.source_range, "ocr", item.content_hash)]) == [True, False, False]
+    assert registered.security.assessed_items("d1", []) == []
+
+
+def test_3_13_range_key_ignores_fields_without_a_value(registered):
+    """#61 C1: a location built with explicit `None` values and one that omits them are the same range."""
+    from indexer.contract.source_units import SourceUnitKind
+    from indexer.contract.values import SourceLocation, SourceRange
+    from indexer.store.security.interface import source_range_key
+
+    explicit = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.PAGE, page_number=1,
+                              sheet_name=None, a1_range=None, slide_number=None, paragraph_path=None)
+    omitted = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.PAGE, page_number=1)
+    assert source_range_key(SourceRange(document_id="d1", source_unit_ids=["u1"], source_locations=[explicit])) \
+        == source_range_key(SourceRange(document_id="d1", source_unit_ids=["u1"], source_locations=[omitted]))
 
 
 def test_3_13_failed_or_undetermined_counts_as_assessed_only_after_approval(registered):
     pending = make_pending(registered)
     item = assessment("a1").target.items[0]
-    assert not registered.security.is_assessed("d1", item.source_range, item.evidence_kind, item.content_hash)
+    key = [(item.source_range, item.evidence_kind, item.content_hash)]
+    assert registered.security.assessed_items("d1", key) == [False]
     registered.security.record_decision(decision(expected=pending.state_version))
-    assert registered.security.is_assessed("d1", item.source_range, item.evidence_kind, item.content_hash)
+    assert registered.security.assessed_items("d1", key) == [True]
 
 
 def test_3_13_list_pending_applies_access_predicate(registered):

@@ -178,13 +178,15 @@ def test_f10_changed_content_at_the_same_range_is_assessed_again(stores):
     assert latest.previous_assessment_id == stores.security.list_assessments("d1")[0].assessment_id
 
 
-def test_f10_sensitive_query_result_withholds_the_user_document(stores):
+def test_f10_sensitive_query_result_withholds_only_that_content_and_keeps_the_approval(stores):
+    """#61: a query-time result never changes the document's approval; content it does not pass is withheld."""
     published(stores)
+    before = stores.security.get_state("d1")
     check = service(stores, FakeGateway("sensitive")).ensure_assessed(
         "d1", [item("u2", "새 내용"), item("u1")], "query", context(USER), generation=1, run_id="r1")
-    assert check.statuses == ("withheld", "withheld")  # no reason is returned (4.9 비노출)
-    assert check.state.approval_state == "pending"
-    assert not can_access(context(USER), None, DocumentFacts(stores.documents.get_document("d1").document))
+    assert check.statuses == ("withheld", "provisionable")  # no reason is returned (4.9 비노출)
+    assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
+    assert can_access(context(USER), None, DocumentFacts(stores.documents.get_document("d1").document))
 
 
 def test_f10_request_only_restriction_is_incomplete_and_not_recorded(stores):
@@ -205,27 +207,48 @@ def test_f10_request_only_restriction_is_incomplete_and_not_recorded(stores):
     ("MODEL_UNAVAILABLE", "MODEL_TYPE_MISMATCH"),  # missing capability
     ("EXTERNAL_PROCESSING_DISABLED", "EXTERNAL_PROCESSING_DISABLED,MODEL_UNAVAILABLE"),  # not request-only
 ])
-def test_f10_no_model_for_other_causes_is_a_recorded_failure_even_under_a_request_restriction(
-        stores, code, causes):
-    """R13: only a gateway-confirmed request-only restriction stays incomplete; real causes are failures."""
+def test_f10_query_time_call_without_a_result_is_incomplete_and_not_recorded(stores, code, causes):
+    """#61 C9: no model (any cause) at query time is not a result of the document: nothing is recorded, the
+    approval stays and the check is incomplete. At upload the same reply is a recorded failure (R13)."""
     published(stores)
+    before = stores.security.get_state("d1")
     error = make_error(code, "no model", category="policy_denied" if code.startswith("EXTERNAL") else "unsupported",
                        details={"rule": 4, "causes": causes})
     check = service(stores, FakeGateway(AssessorReply(status="no_model", error=error))).ensure_assessed(
         "d1", [item("u2", "새 내용")], "query", context(USER, DENIED), generation=1, run_id="r1")
-    assert check.statuses == ("withheld",)
-    recorded = stores.security.list_assessments("d1")[-1]
-    assert recorded.execution_status == "failed" and recorded.error == error
-    assert stores.security.get_state("d1").approval_state == "pending"
+    assert check.statuses == ("incomplete",)
+    assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
 
 
-def test_f10_request_only_flag_without_a_request_restriction_is_a_failure(stores):
+def test_f10_query_time_failed_call_is_incomplete_and_not_recorded(stores):
     published(stores)
-    reply = AssessorReply(status="no_model", request_only=True)
+    before = stores.security.get_state("d1")
+    reply = AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "timeout"))
     check = service(stores, FakeGateway(reply)).ensure_assessed(
         "d1", [item("u2", "새 내용")], "query", context(USER), generation=1, run_id="r1")
-    assert check.statuses == ("withheld",)
-    assert stores.security.list_assessments("d1")[-1].execution_status == "failed"
+    assert check.statuses == ("incomplete",)
+    assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
+
+
+def test_f10_upload_without_a_model_is_a_recorded_failure(user_doc):
+    upload(service(user_doc, FakeGateway(AssessorReply(status="no_model", request_only=True))), item("u1"))
+    assert user_doc.security.list_assessments("d1")[-1].execution_status == "failed"
+    assert user_doc.security.get_state("d1").approval_state == "pending"
+
+
+def test_f10_items_of_a_unit_are_assessed_in_batches_of_bounded_size(user_doc):
+    """#61: a unit's items are cut into batches of `ASSESS_BATCH_CHARS`, the same batches for the same items."""
+    from indexer.security.service import ASSESS_BATCH_CHARS, assessment_batches
+
+    long_text = "가" * (ASSESS_BATCH_CHARS // 2 + 1)
+    items = [item("u1", long_text + str(index)) for index in range(3)] + [item("u2", "짧은 본문")]
+    batches = assessment_batches(items)
+    assert [[index for index, _ in batch] for batch in batches] == [[0], [1], [2], [3]]
+    assert assessment_batches(items) == batches
+    gateway = FakeGateway()
+    outcome = upload(service(user_doc, gateway), *items)
+    assert len(gateway.calls) == 4 and outcome.statuses == ("assessed",) * 4
+    assert user_doc.security.get_state("d1").approval_state == "not_required"
 
 
 def test_f10_pending_or_unstored_content_is_withheld_without_assessment(stores):
@@ -375,7 +398,7 @@ def test_i02_admin_approves_failed_document_and_classification_stays(stores):
     # Approved failure is not sent back to pending by assessing other content (3.13 재사용).
     service(stores, FakeGateway("general")).ensure_assessed("d1", [item("u2")], "direct_read", context(USER))
     assert stores.security.get_state("d1").approval_state == "approved"
-    assert stores.security.is_assessed("d1", item("u1").source_range, "body_text", item("u1").content_hash)
+    assert service(stores).assessed("d1", [item("u1")]) == [True]
 
 
 def test_i02_reject_and_permission(stores):

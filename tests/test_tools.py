@@ -16,6 +16,7 @@ from tests.support.agent import agent_world
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import OTHER, context, docx_bytes
+from tests.support.security import forget_assessments
 
 world = implementations(memory=lambda request: agent_world(request, "memory"),
                         postgres=lambda request: agent_world(request, "postgres"))
@@ -254,12 +255,16 @@ def test_calculate_takes_values_only_from_their_sources_and_keeps_every_source_d
 
 
 def test_content_that_fails_the_pre_provision_check_leaves_no_trace(world):
-    publish(world, BUDGET)
+    document_id = publish(world, BUDGET)
+    forget_assessments(world, document_id)  # so the candidate content is checked by a query-time assessment
     runner = Runner(world)
-    world.assessor.marker = "교육혁신"  # query-time assessment of the candidate content finds it sensitive
+    world.assessor.marker = "교육혁신"  # which finds it sensitive
     executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
-    assert executed.items == [] and executed.result.outcome == ToolOutcome.EMPTY
+    # #61: the query-time result keeps the document's approval: only that content is not provided, and the call is
+    # not a normal completion (6.9 step 10)
+    assert executed.items == [] and executed.result.outcome == ToolOutcome.PARTIAL
     assert executed.result.output["hits"]["items"] == []
+    assert world.stores.security.get_state(document_id).approval_state == "not_required"
 
 
 def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world):
@@ -288,7 +293,8 @@ def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world
         "nearby": [{"text": "사업별 매출 현황", "position": "before"},
                    {"text": "(단위: 억원)", "position": "before"}],
         "cell_notes": [], "cell_notes_scope": "values_read", "cell_notes_complete": True}]
-    shown = [assess.content for assess in item.assess if assess.evidence_kind.value == "table_value"]
+    # #61: the context the result shows is checked by the items of the elements it comes from
+    shown = [assess.content for assess in item.assess if assess.evidence_kind.value == "body_text"]
     assert any("(단위: 억원)" in str(value) for value in shown)
 
 

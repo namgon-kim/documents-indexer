@@ -15,7 +15,7 @@ from indexer.contract.enums import CheckType, RelationLayer, RelationType
 from indexer.contract.model import Relation, RelationEndpoint
 from indexer.contract.tools import GetRelationsInput, LookupEntityInput, ToolOutcome
 from indexer.contract.values import Continuation
-from indexer.datasets.access import DatasetAccess
+from indexer.security.elements import element_check_items
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import ModelStore
@@ -32,7 +32,6 @@ from indexer.tools.common import (
     performed,
     unsupported,
 )
-from indexer.tools.query import element_check_items
 
 RELATIONS = "tool.get_relations"
 PAGE = 50
@@ -59,7 +58,7 @@ def _matches(endpoint: RelationEndpoint, start: RelationEndpoint) -> bool:
     return start.document_id is not None and endpoint.document_id == start.document_id
 
 
-def run_get_relations(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, facts: Facts,
+def run_get_relations(models: ModelStore, publication: PublicationStore, facts: Facts,
                       scope: RunScope, request: GetRelationsInput) -> ToolRun:
     start = request.from_
     layers = set(request.layers or (RelationLayer.STRUCTURAL, RelationLayer.ENTITY))
@@ -100,7 +99,7 @@ def run_get_relations(models: ModelStore, datasets: DatasetAccess, publication: 
     done = performed(CheckType.RELATION_LOOKUP, conditions=[request.model_dump_json(by_alias=True,
                                                                                     exclude={"cursor"})],
                      target=target, completed=target, continuation=continuation, exhaustive=not has_more)
-    items = relation_items(models, datasets, scope, page)
+    items = relation_items(models, scope, page)
     kept = {item.content["relation_id"] for item in items}
     output = {"items": [relation.to_contract() for relation, _ in page if relation.relation_id in kept],
               "continuation": continuation.to_contract(), "total_count": None}
@@ -109,11 +108,10 @@ def run_get_relations(models: ModelStore, datasets: DatasetAccess, publication: 
     return ToolRun(ToolOutcome.OK, done, output, items)
 
 
-def relation_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope,
+def relation_items(models: ModelStore, scope: RunScope,
                    page: list[tuple[Relation, str]]) -> list[Item]:
     """One item per relation. A relation rests on both of its endpoints: the item depends on the documents of
-    both and of the relation, and its pre-provision check covers both endpoint elements (`element_check_items`:
-    a dataset table by its cells) — the same in the first run, on resume and when it is re-exposed. Its evidence
+    both and of the relation, and its pre-provision check covers both endpoint elements (`element_check_items`) — the same in the first run, on resume and when it is re-exposed. Its evidence
     is the other endpoint with the starting endpoint as its input (`inputs`), so a later check of the evidence
     (9.5 re-exposure) covers both. A relation whose endpoint element is gone is not provided."""
     items = []
@@ -127,7 +125,7 @@ def relation_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope,
                 elements[id(endpoint)] = models.get_element(ref.document_id, ref.generation, ref.element_id)
         if any(element is None for element in elements.values()):
             continue
-        assess = [item for element in elements.values() for item in element_check_items(element, datasets)]
+        assess = [item for element in elements.values() for item in element_check_items(element)]
         documents = sorted(_endpoint_documents(relation.source, relation)
                            | _endpoint_documents(relation.target, relation) | {relation.document_id})
         content = {"relation_id": relation.relation_id, "relation_type": relation.relation_type.value,
