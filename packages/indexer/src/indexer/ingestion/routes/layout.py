@@ -18,10 +18,10 @@ Results are kept per page, not per request (`unit_result`): a page an answer con
 leaves unconfirmed is read again on its own. Which pages an answer accounts for is the adapter's to say.
 
 Assembly (`assemble`) tells apart, for each page, whether a parser processed it, what content that yielded and how
-complete it is. A processed page keeps every element the parser returned; an image's OCR is that image's content
-there (one figure, never a second table), placed by where the image lies, and the text layer is kept too when the
-parser returned no content at all; how much of the text layer the parser's answer holds is measured
-(`ParserOutput.source_text_recall`). A page not processed keeps everything obtained for it: its text layer and the
+complete it is. A processed page keeps every element the parser returned, the OCR elements of its images as the
+elements they are (one the page's reading already holds exactly is not repeated), and the lines of its text layer
+the answer does not hold; such lines make the page's evidence incomplete (`ParserOutput.incomplete_pages`), and how
+much of the text layer the answer holds is measured (`ParserOutput.source_text_recall`). A page not processed keeps everything obtained for it: its text layer and the
 OCR its images have (`parsing.visual`). What could not be read stays visible: a page or image left for a parser that
 cannot be used is `_deferred`, an image whose OCR failed is `_failed`, a page asked for and not delivered gets a
 failed page region, and is a failed page when nothing at all was obtained for it.
@@ -31,9 +31,7 @@ document (none registered or set as default, disabled or unfit, or an external o
 denied`) or the model cannot be built from its settings or credential. The units are then left unread
 (`PARSER_UNAVAILABLE_WARNING`). A provider that exists but fails or times out is transient, not this case.
 """
-import re
 import tempfile
-from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -277,6 +275,13 @@ def _unread(element: Mapping[str, Any], *, failed: bool, scope: str = "image") -
 _EMPTY = {"text": "", "html": ""}
 
 
+def _same_content(element: Mapping[str, Any]) -> tuple[str, str]:
+    """What an element holds, for telling exact repeats apart: its kind (tables apart) and its readable text with
+    spacing normalized. Equal only when the content is the same; where it lies plays no part."""
+    kind = "table" if element.get("category") == "table" else "text"
+    return kind, " ".join(readable_text(element).split())
+
+
 @dataclass(frozen=True)
 class _Drawn:
     """An image a page draws and what its own OCR came to: `read` (`result`: the OCR's answer, which may hold
@@ -287,49 +292,66 @@ class _Drawn:
     outcome: str | None
     result: Mapping[str, Any] | None = None
 
-    def elements(self, *, page_read: bool, page_lost: bool) -> list[dict[str, Any]]:
-        """The image as elements of its page: the image itself, then what its OCR read. On a page the parser read,
-        the parser's answer is what defines the page's elements, and the OCR is kept as the image's content: one
-        figure holding all it read, never a table or paragraph of its own (a table the page read also found must
-        not come twice, as two datasets). On a page nothing else read, the OCR's elements are the image's elements,
-        as for images of Office documents. Unread, the image is a failed or deferred image region."""
+    def elements(self, *, page_lost: bool, held: Collection[tuple[str, str]] = ()) -> list[dict[str, Any]]:
+        """The image as elements of its page: the image itself, then what its OCR read, each as the element it is
+        (a table stays a table, with its cells). An OCR element whose content the page's own reading already holds
+        exactly (`held`, `_same_content`) is left out: it adds nothing, and a table read twice must not become two
+        datasets. Any other is kept, whatever it overlaps. Unread, the image is a failed or deferred image
+        region."""
         if self.outcome != "read":
             failed = self.outcome == "failed" or (self.outcome is None and page_lost)
             return [_unread(self.element, failed=failed)]
         readings = figure_reading(self.result["elements"], visual_id=self.visual_id,
                                   asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item))
-        image = {**self.element, "_visual_id": self.visual_id}
-        if not readings or not page_read:
-            return [image, *readings]
-        return [image, {"page": self.element["page"], "category": "figure",
-                        "coordinates": self.element["coordinates"],
-                        "content": {"text": "\n".join(item["content"].get("text") or "" for item in readings).strip(),
-                                    "html": "".join(item["content"].get("html") or "" for item in readings)},
-                        "_origin": "visual_analysis", "_asset_id": self.element["_asset_id"],
-                        "_visual_id": self.visual_id}]
+        return [{**self.element, "_visual_id": self.visual_id},
+                *[item for item in readings if _same_content(item) not in held]]
 
 
-def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], text: Sequence[Mapping[str, Any]]
+def _source_lines(text: Sequence[Mapping[str, Any]], parsed: Sequence[Mapping[str, Any]]
+                  ) -> tuple[list[dict[str, Any]], int, int]:
+    """The lines of the text layer the parser's answer does not hold, as text elements of the page, with the
+    characters of the text layer the answer holds and all of them. A line is held when, spacing aside, it appears
+    as it is in the answer's text (spacing is where readings of the same text differ most, Korean above all); the
+    part of the answer it matched is not matched again. A line not held is kept as the file says it."""
+    answer = "".join(_compact(readable_text(element)) for element in parsed)
+    kept, found, total = [], 0, 0
+    for paragraph in text:
+        missing = []
+        for line in (paragraph.get("content") or {}).get("text", "").split("\n"):
+            compact = _compact(line)
+            total += len(compact)
+            if compact and compact in answer:
+                answer = answer.replace(compact, "", 1)
+                found += len(compact)
+            elif compact:
+                missing.append(line)
+        if missing:
+            kept.append({**paragraph, "content": {**paragraph["content"], "text": "\n".join(missing)}})
+    return kept, found, total
+
+
+def _compact(text: str) -> str:
+    return "".join(text.split())
+
+
+def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], kept: Sequence[Mapping[str, Any]]
                  ) -> list[dict[str, Any]]:
-    """A page the parser processed: every element it returned, in its order, and each image the page draws with what
-    its OCR read (`_Drawn.elements`), right after the parser element it lies in, or at the end. Where an image lies
-    decides only where it goes: an overlap never makes two readings one, so nothing is replaced or dropped. When
-    nothing the parser returned holds content (`has_content`), the page's text layer (`text`) is kept as well: the
-    parser processed the page without reading its text, and what the file itself says is not dropped for that. An
-    image not sent alone is the page read's to report."""
+    """A page the parser processed: every element it returned, in its order; each image the page draws with what its
+    OCR read (`_Drawn.elements`), right after the parser element it lies in, or at the end (where it lies places
+    it, nothing more); then the lines of the text layer the answer does not hold (`kept`). An image not sent alone
+    is the page read's to report."""
+    held = {_same_content(element) for element in parsed}
     after: dict[int | None, list[dict[str, Any]]] = {}
     for image in drawn:
         if image.outcome is None:
             continue
         share, index = max(((_overlap(image.element, element), index) for index, element in enumerate(parsed)),
                            default=(0.0, None))
-        after.setdefault(index if share > 0 else None, []).extend(image.elements(page_read=True, page_lost=False))
+        after.setdefault(index if share > 0 else None, []).extend(image.elements(page_lost=False, held=held))
     elements = []
     for index, element in enumerate(parsed):
         elements += [element, *after.get(index, [])]
-    if not any(has_content(element) for element in parsed):
-        elements += text
-    return elements + after.get(None, [])
+    return elements + after.get(None, []) + list(kept)
 
 
 def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
@@ -338,22 +360,14 @@ def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, l
     elements = []
     for element in here:
         image = by_element.get(id(element))
-        elements += image.elements(page_read=False, page_lost=lost) if image is not None else [element]
+        elements += image.elements(page_lost=lost) if image is not None else [element]
     return elements
-
-
-def _words(text: str) -> Counter:
-    return Counter(re.findall(r"\w+", text.lower()))
-
-
-def _recall(source: Counter, read: Counter) -> tuple[int, int]:
-    """Words of the text layer found in what was read, and words of the text layer."""
-    return sum(min(count, read[word]) for word, count in source.items()), sum(source.values())
 
 
 class Assembly(NamedTuple):
     elements: list[dict[str, Any]]
     failed_pages: set[int]
+    incomplete_pages: set[int]  # `ParserOutput.incomplete_pages`
     provider: str | None  # the parser's provider; None when nothing was read
     text_recall: float | None  # `ParserOutput.source_text_recall`
 
@@ -361,16 +375,18 @@ class Assembly(NamedTuple):
 def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int, done: Mapping[str, Mapping],
              failed: Collection[str]) -> Assembly:
     """The elements of the document, page by page, with three things told apart for each page: whether a parser
-    processed it, what content it yielded, and how complete that is.
+    processed it, what content that yielded, and how complete it is.
 
     - Processed: some answer confirmed the page (`unit_result`), whichever request asked for it (`_parsed_page`).
-      Completeness is measured, not decided: the share of the text layer's words found in what the parser returned
-      (`text_recall`, reported by the quality gate).
+      Nothing obtained is dropped: the parser's elements, each image's OCR elements, and the lines of the text
+      layer the answer does not hold (`_source_lines`). Such lines also make the page incomplete: its evidence is
+      reported as not complete (`ParserOutput.incomplete_pages`), and the share of the text layer the answer holds
+      is measured (`text_recall`, reported by the quality gate).
     - Not processed: the page keeps everything obtained for it, its local reading and the OCR its images have
       (`_local_page`; an image read on another page carries its OCR here too). Asked for and not delivered (an answer
       failed or left it, or its unit failed), it gets a failed page region (its layout, tables and image text were
-      not read); when nothing at all was obtained for it, it is a failed page. Only ever left for a parser that
-      cannot be used, it gets a deferred page region when it has no text of its own."""
+      not read); when nothing readable at all was obtained for it, it is a failed page. Only ever left for a parser
+      that cannot be used, it gets a deferred page region when it has no text of its own."""
     images = {unit.image: unit for unit in units if unit.image is not None}
     asked: dict[int, list[str]] = {}
     for unit in units:
@@ -400,17 +416,18 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
 
     elements: list[dict[str, Any]] = []
     failed_pages: set[int] = set()
+    incomplete: set[int] = set()
     found, words = 0, 0
     for page in range(1, page_count + 1):
         here, drawn = local.get(page, []), drawn_on(page)
         text = [element for element in here if element.get("category") == "paragraph"]
         if (result := confirmed.get(page)) is not None:
             parsed = [item for item in result["elements"] if item["page"] == page]
-            elements += _parsed_page(parsed, drawn, text)
-            source = sum((_words(readable_text(element)) for element in text), Counter())
-            if source:  # completeness of the parser's reading, measured against the text layer
-                hit, total = _recall(source, sum((_words(readable_text(element)) for element in parsed), Counter()))
-                found, words = found + hit, words + total
+            kept, hit, total = _source_lines(text, parsed)
+            elements += _parsed_page(parsed, drawn, kept)
+            found, words = found + hit, words + total
+            if kept:
+                incomplete.add(page)
             continue
         requests = asked.get(page, [])
         lost = any(unit_id in done or unit_id in failed for unit_id in requests)  # asked for, not delivered
@@ -427,5 +444,5 @@ def assemble(content: LocalContent, units: Sequence[LayoutUnit], page_count: int
         elif requests and notes.get(page, {}).get("unplaced"):
             elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
     providers = [result["provider"] for result in done.values()]
-    return Assembly(elements, failed_pages, providers[0] if providers else None,
+    return Assembly(elements, failed_pages, incomplete, providers[0] if providers else None,
                     found / words if words else None)

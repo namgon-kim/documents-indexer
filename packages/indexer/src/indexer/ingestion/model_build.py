@@ -332,6 +332,19 @@ def _completeness(ok: int, total: int, reasons: set[CoverageGapReason], ranges: 
     return Completeness(state="partial" if ok else "unknown", reasons=ordered, unconfirmed_ranges=ranges)
 
 
+def _read_incompletely(item: EvidenceCoverage, whole: list[SourceRange]) -> EvidenceCoverage:
+    """The coverage of a kind on a page whose reading did not hold all its text (`ParserOutput.incomplete_pages`):
+    what was found stays, but nothing is complete — absent from an incomplete reading is not absent from the page.
+    A kind the file cannot hold at all stays `no`."""
+    if item.may_contain == "no":
+        return item
+    state = "partial" if item.may_contain == "yes" else "unknown"
+    gap = Completeness(state=state, reasons=[CoverageGapReason.METHOD_INCOMPLETE], unconfirmed_ranges=whole)
+    return item.model_copy(update={
+        "extracted": gap if item.extracted.state == "complete" else item.extracted,
+        "validated": gap if item.validated.state == "complete" else item.validated})
+
+
 def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, regions: list[Region],
                    kinds: list[EvidenceKind], route: RouteId, generation: Generation,
                    kind_properties: Mapping[EvidenceKind, set[str]]) -> list[EvidenceCoverage]:
@@ -391,6 +404,8 @@ def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, 
             extracted=_completeness(len(extracted_ok), len(holders), extract_gaps, ranges(extracted_ok)),
             validated=_completeness(len(validated_ok), len(holders), validate_gaps, ranges(validated_ok)),
             unverified_properties=sorted(unverified)))
+    if spec.unit_kind.value == "page" and spec.ordinal in output.incomplete_pages:
+        result = [_read_incompletely(item, whole) for item in result]
     return result
 
 

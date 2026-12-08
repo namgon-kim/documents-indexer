@@ -64,13 +64,13 @@ def _failing(w, error=BAD):
 
 def test_pages_are_read_by_the_parser_in_ranges_on_their_source_pages(world):
     _settings(world, layout_range_pages=2)
-    world.parser.pages = {page: f"page {page}" for page in range(1, 6)}
+    world.parser.pages = {1: "one", 2: "scan two", 3: "three", 4: "scan four", 5: "five"}
     document_id = world.upload(pdf_bytes("one", "", "three", "", "five"), name="r.pdf").document_id
     world.run()
     assert world.phase(document_id) == "basic_published"
     assert _sent(world) == [(1, 2), (3, 4), (5,)] and _sent(world, "png") == []
     by_page = {element.source_locations[0].page_number: element.text for element in _elements(world, document_id)}
-    assert by_page == {page: f"page {page}" for page in range(1, 6)}
+    assert by_page == world.parser.pages
 
 
 def test_a_drawn_image_is_sent_alone_for_ocr_and_placed_in_its_box(world):
@@ -85,8 +85,10 @@ def test_a_drawn_image_is_sent_alone_for_ocr_and_placed_in_its_box(world):
     [figure] = [element for element in elements if element.text == "chart label"]
     location = figure.source_locations[0]
     assert location.page_number == 1
-    # On a page the parser read, the OCR is the image's content: one figure in the image's box on the page.
-    assert (location.bbox.x0, location.bbox.y0) == (pytest.approx(72 / 612), pytest.approx((792 - 500) / 792))
+    # The OCR's box inside the image (0.1-0.9 × 0.1-0.2) placed in the image's box on the page.
+    left, top = 72 / 612, (792 - 500) / 792
+    assert location.bbox.x0 == pytest.approx(left + 0.1 * 200 / 612)
+    assert location.bbox.y0 == pytest.approx(top + 0.1 * 100 / 792)
 
 
 def test_a_figure_the_parser_found_keeps_its_text_and_the_ocr_is_added_next_to_it(world):
@@ -963,3 +965,68 @@ def test_a_failed_page_keeps_the_ocr_its_image_already_has(world):
     pages = [element.source_locations[0].page_number for element in world.stores.models.list_elements(
         document_id, generation).items if element.text == "company logo"]
     assert 2 in pages
+
+
+# --- review: OCR structure kept, source text kept, evidence follows completeness -------------------------------
+
+
+def _answers(world, page_elements, ocr_elements):
+    """The page read answers `page_elements` (page 1), the image's OCR `ocr_elements`."""
+    def parse(request):
+        world.parser.requests.append(request)
+        world.parser.sent.append(world.parser.held(request))
+        found = ocr_elements if request.format == "png" else page_elements
+        return ParseResult("upstage", [{**element, "page": 1} for element in found], {})
+
+    world.parser._parse = parse
+
+
+_TABLE = {"category": "table", "content": {"text": "", "html": "<table><tr><td>Sales</td><td>100</td></tr></table>"},
+          "coordinates": [{"x": 0.1, "y": 0.1}, {"x": 0.9, "y": 0.1}, {"x": 0.9, "y": 0.5}, {"x": 0.1, "y": 0.5}]}
+_OTHER = {**_TABLE, "content": {"text": "", "html": "<table><tr><td>Cost</td><td>70</td></tr></table>"}}
+_BODY = {"category": "paragraph", "content": {"text": "Report body", "html": ""}}
+
+
+def _tables(world, document_id) -> int:
+    return [element.element_type for element in _elements(world, document_id)].count("table")
+
+
+def test_a_table_only_the_images_ocr_found_is_a_table(world):
+    _answers(world, [_BODY], [_TABLE])
+    document_id = world.upload(with_image(pdf_bytes("Report body"), 1), name="t.pdf").document_id
+    world.run()
+    assert _tables(world, document_id) == 1
+
+
+def test_different_tables_from_the_page_and_the_image_are_two_tables(world):
+    _answers(world, [_BODY, _TABLE], [_OTHER])
+    document_id = world.upload(with_image(pdf_bytes("Report body"), 1), name="t.pdf").document_id
+    world.run()
+    assert _tables(world, document_id) == 2
+
+
+def test_source_text_the_parser_left_out_is_kept(world):
+    world.parser.pages = {1: "Title"}  # the parser returns the title only
+    data = pdf_bytes("Title")
+    data = data.replace(b"(Title) Tj", b"(Title) Tj 0 -14 Td (Body line one) Tj 0 -14 Td (Body line two) Tj")
+    document_id = world.upload(data, name="p.pdf").document_id
+    world.run()
+    texts = " ".join(_texts(world, document_id))
+    assert "Title" in texts and "Body line one" in texts and "Body line two" in texts
+
+
+def test_a_page_the_parser_read_incompletely_does_not_claim_its_evidence_complete(world):
+    _answers(world, [{"category": "figure", "content": {"text": "", "html": ""}}], [])
+    document_id = world.upload(pdf_bytes("Body"), name="e.pdf").document_id
+    world.run()
+    table = _coverage(world, document_id, 1, "table_structure")
+    assert table.extracted.state != "complete" and "method_incomplete" in table.extracted.reasons
+
+
+def test_a_line_read_with_other_spacing_is_held_not_repeated(world):
+    world.parser.pages = {1: "Annualreport 2026"}  # spacing differs from the text layer, the text does not
+    document_id = world.upload(pdf_bytes("Annual report 2026"), name="s.pdf").document_id
+    world.run()
+    assert _texts(world, document_id) == ["Annualreport 2026"]
+    assert _extract(world, document_id).result["source_text_recall"] == 1.0
+    assert _coverage(world, document_id, 1, "table_structure").extracted.state == "complete"

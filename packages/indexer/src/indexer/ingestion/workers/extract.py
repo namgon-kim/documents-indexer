@@ -99,7 +99,8 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
                         failed_pages=frozenset(assembly.failed_pages), units=specs,
-                        source_text_recall=assembly.text_recall), no_parser
+                        source_text_recall=assembly.text_recall,
+                        incomplete_pages=frozenset(assembly.incomplete_pages)), no_parser
 
 
 def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build) -> dict:

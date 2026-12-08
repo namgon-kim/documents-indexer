@@ -82,6 +82,9 @@ class ParserOutput:
     # How much of the text layer of the pages a parser read is in what it returned (words found / words, 0-1); None
     # when no such page has a text layer. A measure of completeness, not a condition of success (quality report).
     source_text_recall: float | None = None
+    # Pages a parser processed whose answer does not hold all of their text layer: read, but not completely. Their
+    # evidence is never complete (a table the answer does not show may still be there).
+    incomplete_pages: frozenset[int] = frozenset()
 
     @classmethod
     def from_result(cls, document_id: DocumentId, document_format: DocumentFormat, result: Any, *,
