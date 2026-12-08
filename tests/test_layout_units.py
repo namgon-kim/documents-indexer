@@ -1041,9 +1041,10 @@ def test_text_layer_lines_are_compared_in_their_normal_form():
     assert kept == [] and found == total  # a ligature, a line-end hyphen and a circled number are the same text
 
 
-def test_a_scanned_pages_ocr_layer_is_not_taken_for_the_pages_text(world):
+def test_an_invisible_ocr_layer_is_not_taken_for_the_pages_text(world):
     world.parser.pages = {1: "report 2024"}  # the forced OCR reads it right; the hidden OCR layer misread it
-    data = with_image(pdf_bytes("rep0rt 2O24"), 1, box=(0, 0, 612, 792))
+    data = pdf_bytes("rep0rt 2O24").replace(b"BT /F1 12 Tf", b"BT 3 Tr /F1 12 Tf")  # drawn invisible
+    data = with_image(data, 1, box=(0, 0, 612, 792))
     document_id = world.upload(data, name="s.pdf").document_id
     world.run()
     assert _texts(world, document_id) == ["report 2024"]
@@ -1115,3 +1116,60 @@ def test_the_wait_shown_is_the_wait_for_an_answer_not_for_a_turn(world):
     document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
     world.run()
     assert seen["view"].extraction.calling_since is None
+
+
+# --- review: element identity is place and content, text authority is visibility, no meaning dropped -----------
+
+
+def _ocr_table_in(world, page_table, ocr_table):
+    """The page read answers `page_table`; the image's OCR answers `ocr_table` covering the whole image."""
+    whole = [{"x": 0.0, "y": 0.0}, {"x": 1.0, "y": 0.0}, {"x": 1.0, "y": 1.0}, {"x": 0.0, "y": 1.0}]
+    _answers(world, [_BODY, page_table], [{**ocr_table, "coordinates": whole}])
+
+
+_TOP = [{"x": 0.1, "y": 0.1}, {"x": 0.5, "y": 0.1}, {"x": 0.5, "y": 0.3}, {"x": 0.1, "y": 0.3}]
+_IMAGE_AT_TOP = (61.2, 792 - 0.3 * 792, 0.4 * 612, 0.2 * 792)  # the image drawn exactly where _TOP is
+_IMAGE_AT_BOTTOM = (61.2, 792 - 0.9 * 792, 0.4 * 612, 0.2 * 792)
+
+
+def test_the_same_table_in_the_same_place_is_one_table(world):
+    _ocr_table_in(world, {**_TABLE, "coordinates": _TOP}, _TABLE)
+    data = with_image(pdf_bytes("Report body"), 1, box=_IMAGE_AT_TOP)
+    document_id = world.upload(data, name="t.pdf").document_id
+    world.run()
+    assert _tables(world, document_id) == 1
+
+
+def test_tables_with_the_same_values_in_different_places_are_two_tables(world):
+    _ocr_table_in(world, {**_TABLE, "coordinates": _TOP}, _TABLE)  # domestic at the top, overseas below
+    data = with_image(pdf_bytes("Report body"), 1, box=_IMAGE_AT_BOTTOM)
+    document_id = world.upload(data, name="t.pdf").document_id
+    world.run()
+    assert _tables(world, document_id) == 2
+
+
+def test_tables_with_the_same_text_and_other_cells_are_two_tables(world):
+    merged = {**_TABLE, "content": {"text": "", "html": '<table><tr><td colspan="2">Sales 100</td></tr></table>'}}
+    _ocr_table_in(world, {**_TABLE, "coordinates": _TOP}, merged)
+    data = with_image(pdf_bytes("Report body"), 1, box=_IMAGE_AT_TOP)
+    document_id = world.upload(data, name="t.pdf").document_id
+    world.run()
+    assert _tables(world, document_id) == 2
+
+
+def test_digital_text_on_a_page_mostly_covered_by_an_image_is_kept(world):
+    world.parser.pages = {1: "Title"}  # the parser returns the title only
+    data = pdf_bytes("Title").replace(b"(Title) Tj", b"(Title) Tj 0 -14 Td (Caption under the photo) Tj")
+    data = with_image(data, 1, box=(0, 0, 612, 0.7 * 792))  # a photo over 70% of the page
+    document_id = world.upload(data, name="p.pdf").document_id
+    world.run()
+    assert "Caption under the photo" in " ".join(_texts(world, document_id))
+    assert _coverage(world, document_id, 1, "table_structure").extracted.state != "complete"
+
+
+def test_a_hyphen_that_carries_meaning_is_not_dropped_to_match():
+    from indexer.ingestion.routes.layout import _source_lines
+    text = [{"page": 1, "category": "paragraph", "content": {"text": "Period 2025-\nnext", "html": ""}}]
+    parsed = [{"page": 1, "category": "paragraph", "content": {"text": "Period 2025 next", "html": ""}}]
+    kept, found, total = _source_lines(text, parsed)
+    assert [item["content"]["text"] for item in kept] == ["Period 2025-"] and found < total

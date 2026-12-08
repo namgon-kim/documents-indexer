@@ -43,6 +43,7 @@ from indexer.contract.enums import SourceLayer
 from indexer.contract.model_refs import TaskType
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
+from indexer.element_types.html_content import first_table, grid_cells
 from indexer.ingestion.parser_output import UnitSpec, has_content, normalized_box, readable_text
 from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.routes.pdf_pages import PAGE_ERRORS, page_image, pages_pdf
@@ -131,8 +132,9 @@ def _is_image(element: Mapping[str, Any]) -> bool:
 
 
 def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
-    """Pages that are pictures of a page: the pre-inspection `image` layer, or an image covering `FULL_PAGE_SHARE`
-    of the page (a scan with a text layer). Read with forced OCR; their images are not sent alone."""
+    """Pages that look like pictures of a page: the pre-inspection `image` layer, or an image covering
+    `FULL_PAGE_SHARE` of the page. This decides how a page is read (with forced OCR, its images not sent alone), not
+    whether its text layer is trusted: that is whether the text is shown (`pdf_pages`, `_ocr_layer`)."""
     full = {element["page"] for element in content.elements
             if _is_image(element) and not element.get("_image_suppressed") and _area(element) >= FULL_PAGE_SHARE}
     return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE
@@ -283,11 +285,40 @@ def _unread(element: Mapping[str, Any], *, failed: bool, scope: str = "image") -
 _EMPTY = {"text": "", "html": ""}
 
 
-def _same_content(element: Mapping[str, Any]) -> tuple[str, str]:
-    """What an element holds, for telling exact repeats apart: its kind (tables apart) and its readable text with
-    spacing normalized. Equal only when the content is the same; where it lies plays no part."""
-    kind = "table" if element.get("category") == "table" else "text"
-    return kind, " ".join(readable_text(element).split())
+def _content_key(element: Mapping[str, Any]) -> tuple | None:
+    """What an element holds, structure included: a table by its cells on the normalized grid (position, span,
+    header, text), anything else by its text in the shared form (`_compact`). None when that cannot be told (a table
+    whose markup cannot be placed on a grid)."""
+    if element.get("category") == "table":
+        table = first_table((element.get("content") or {}).get("html") or "")
+        cells = grid_cells(table) if table is not None else []
+        if not cells:
+            return None
+        return ("table", tuple((cell.row, cell.column, cell.rows, cell.columns, cell.header, _compact(cell.text))
+                               for cell in cells))
+    return "text", _compact(readable_text(element))
+
+
+def _covers_same_area(first: Mapping[str, Any], second: Mapping[str, Any]) -> bool:
+    """Two readings cover the same area of the page: each box holds the other's center. False when either has no
+    box (where it is cannot be told)."""
+    boxes = normalized_box(first), normalized_box(second)
+    if None in boxes:
+        return False
+
+    def holds(box, other) -> bool:
+        x, y = (other.x0 + other.x1) / 2, (other.y0 + other.y1) / 2
+        return box.x0 <= x <= box.x1 and box.y0 <= y <= box.y1
+    return holds(boxes[0], boxes[1]) and holds(boxes[1], boxes[0])
+
+
+def _same_element(reading: Mapping[str, Any], element: Mapping[str, Any]) -> bool:
+    """An OCR element is the parser element itself read again only when both hold: the same place in the source
+    (`_covers_same_area`) and the same content, structure included (`_content_key`). Neither alone is enough: two
+    tables with the same values in different places are two tables, and a table found in the same place with other
+    cells is another reading worth keeping."""
+    key = _content_key(reading)
+    return key is not None and key == _content_key(element) and _covers_same_area(reading, element)
 
 
 @dataclass(frozen=True)
@@ -300,42 +331,60 @@ class _Drawn:
     outcome: str | None
     result: Mapping[str, Any] | None = None
 
-    def elements(self, *, page_lost: bool, held: Collection[tuple[str, str]] = ()) -> list[dict[str, Any]]:
+    def elements(self, *, page_lost: bool, parsed: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
         """The image as elements of its page: the image itself, then what its OCR read, each as the element it is
-        (a table stays a table, with its cells). An OCR element whose content the page's own reading already holds
-        exactly (`held`, `_same_content`) is left out: it adds nothing, and a table read twice must not become two
-        datasets. Any other is kept, whatever it overlaps. Unread, the image is a failed or deferred image
-        region."""
+        (a table stays a table, with its cells). An OCR element that is one of the page read's elements read again
+        (`_same_element`: same place and same content) is left out: it adds nothing, and a table read twice must not
+        become two datasets. Any other is kept. Unread, the image is a failed or deferred image region."""
         if self.outcome != "read":
             failed = self.outcome == "failed" or (self.outcome is None and page_lost)
             return [_unread(self.element, failed=failed)]
         readings = figure_reading(self.result["elements"], visual_id=self.visual_id,
                                   asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item))
         return [{**self.element, "_visual_id": self.visual_id},
-                *[item for item in readings if _same_content(item) not in held]]
+                *[item for item in readings if not any(_same_element(item, element) for element in parsed)]]
 
 
 def _source_lines(text: Sequence[Mapping[str, Any]], parsed: Sequence[Mapping[str, Any]]
                   ) -> tuple[list[dict[str, Any]], int, int]:
-    """The lines of a digital page's text layer the parser's answer does not hold, as text elements of the page,
-    with the characters of the text layer the answer holds and all of them. A line is held when, in the form two
-    readings of the same text share (`_compact`; a line-end hyphen dropped), it appears as it is in the answer's
-    text; the part of the answer it matched is not matched again. A line not held is kept as the file says it."""
+    """The lines of the visible text layer the parser's answer does not hold, as text elements of the page, with the
+    characters of the text layer the answer holds and all of them. A line is held when, in the form two readings of
+    the same text share (`_compact`), it appears as it is in the answer's text; the part of the answer it matched is
+    not matched again. Nothing that may carry meaning is dropped for the comparison: a line ending in a hyphen is
+    held as it is, or as half of a word broken across two lines, when the answer has that word whole (the last word
+    of the line without its hyphen joined to the first word of the next, with no space between them in the answer);
+    the break hyphen is then not counted as text. A line not held is kept as the file says it."""
     answer = "".join(_compact(readable_text(element)) for element in parsed)
+    words = " ".join(" ".join(unicodedata.normalize("NFKC", readable_text(element)).split()) for element in parsed)
     kept, found, total = [], 0, 0
     for paragraph in text:
-        missing = []
-        for line in (paragraph.get("content") or {}).get("text", "").split("\n"):
-            compact = _compact(line.rstrip().removesuffix("-"))  # a line-end hyphen joins a word across lines
-            total += len(compact)
-            if compact and compact in answer:
-                answer = answer.replace(compact, "", 1)
-                found += len(compact)
-            elif compact:
-                missing.append(line)
+        lines = [line for line in (paragraph.get("content") or {}).get("text", "").split("\n") if _compact(line)]
+        missing, index = [], 0
+        while index < len(lines):
+            line, compact = lines[index], _compact(lines[index])
+            if compact in answer:
+                answer, found, total, index = answer.replace(compact, "", 1), found + len(compact), \
+                    total + len(compact), index + 1
+                continue
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            joined = compact[:-1] + _compact(following)
+            if compact.endswith("-") and following and joined in answer and _broken_word(line, following) in words:
+                answer, index = answer.replace(joined, "", 1), index + 2
+                found, total = found + len(joined), total + len(joined)
+                continue
+            missing.append(line)
+            total, index = total + len(compact), index + 1
         if missing:
             kept.append({**paragraph, "content": {**paragraph["content"], "text": "\n".join(missing)}})
     return kept, found, total
+
+
+def _broken_word(line: str, following: str) -> str:
+    """The word a line-end hyphen would break: the line's last word without the hyphen, joined to the next line's first
+    word."""
+    tail = unicodedata.normalize("NFKC", line).split()[-1][:-1]
+    head = unicodedata.normalize("NFKC", following).split()[0]
+    return tail + head
 
 
 def _compact(text: str) -> str:
@@ -350,14 +399,13 @@ def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], k
     OCR read (`_Drawn.elements`), right after the parser element it lies in, or at the end (where it lies places
     it, nothing more); then the lines of the text layer the answer does not hold (`kept`). An image not sent alone
     is the page read's to report."""
-    held = {_same_content(element) for element in parsed}
     after: dict[int | None, list[dict[str, Any]]] = {}
     for image in drawn:
         if image.outcome is None:
             continue
         share, index = max(((_overlap(image.element, element), index) for index, element in enumerate(parsed)),
                            default=(0.0, None))
-        after.setdefault(index if share > 0 else None, []).extend(image.elements(page_lost=False, held=held))
+        after.setdefault(index if share > 0 else None, []).extend(image.elements(page_lost=False, parsed=parsed))
     elements = []
     for index, element in enumerate(parsed):
         elements += [element, *after.get(index, [])]
@@ -391,8 +439,10 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
       Nothing obtained is dropped: the parser's elements, each image's OCR elements, and, on a digital page, the
       lines of the text layer the answer does not hold (`_source_lines`). Such lines make the page incomplete: its
       evidence is reported as not complete (`ParserOutput.incomplete_pages`), and the share of the digital text the
-      answer holds is measured (`text_recall`). A scanned page's text layer is not its text (it is an OCR layer, if
-      anything, and the page was read with forced OCR for that reason): it is neither kept nor measured against.
+      answer holds is measured (`text_recall`). The digital text is the text the page shows, whatever its images
+      cover; text drawn invisible (`_ocr_layer`: an OCR layer over a picture) is not, so it is neither kept nor
+      measured against on a processed page. How much of the page an image covers decides how the page is read
+      (`scanned_pages`), never which text is trusted.
     - Not processed: the page keeps everything obtained for it, its local reading and the OCR its images have
       (`_local_page`; an image read on another page carries its OCR here too). Asked for and not delivered (an answer
       failed or left it, or its unit failed), it gets a failed page region (its layout, tables and image text were
@@ -442,7 +492,8 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
         text = [element for element in here if element.get("category") == "paragraph"]
         if result is not None:
             parsed = [item for item in result["elements"] if item["page"] == page]
-            kept, hit, total = _source_lines(text, parsed) if page not in scanned else ([], 0, 0)
+            shown = [element for element in text if not element.get("_ocr_layer")]  # the page's digital text
+            kept, hit, total = _source_lines(shown, parsed)
             elements += _parsed_page(parsed, drawn, kept)
             found, words = found + hit, words + total
             if kept:

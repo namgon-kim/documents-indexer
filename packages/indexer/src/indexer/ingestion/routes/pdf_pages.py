@@ -4,7 +4,10 @@ sends out for the parts a parser has to read (`routes.layout`).
 `read_pdf` makes one pass over each page's content stream (pypdf's text extraction with operator visitors). In the
 order the page draws them it gives
 - the text layer: one `paragraph` element per stretch of text between two images drawn on the page
-  (`pdf_text_layer`, as before one per page when the page draws no image);
+  (`pdf_text_layer`, as before one per page when the page draws no image). Text drawn invisible (render mode 3) is
+  kept apart and marked `_ocr_layer`: it is an OCR layer laid over a picture, not text the page shows, so the layout
+  route never takes it for the page's digital text (it still goes to the security assessment, and it is the page's
+  text when no parser reads it);
 - each image XObject the page draws itself: an `image` element at its box (normalized, top-left origin) with its
   identity (`_asset_id`, `image_identity`) and its XObject name (`_pdf_image`). An image under `MIN_IMAGE_PIXELS` on a
   side cannot hold readable content and is marked `_image_suppressed`.
@@ -116,7 +119,10 @@ class _PageReader:
         self.images = {name: item for name, item in xobjects.items() if item.get("/Subtype") == "/Image"}
         self.unplaced = any(item.get("/Subtype") == "/Form" and _holds_images(item) for item in xobjects.values())
         self.elements: list[dict[str, Any]] = []
-        self.text: list[str] = []
+        self.text: list[str] = []  # visible text: what the page shows
+        self.hidden: list[str] = []  # text drawn invisible (render mode 3): an OCR layer laid over a picture
+        self.modes = [0]  # text render mode, saved and restored with the graphics state
+        self.shown: set[int] = set()  # render modes of the text shown since pypdf last handed text over
 
     def _digest(self, image: DictionaryObject) -> str:
         reference = getattr(image.indirect_reference, "idnum", None)
@@ -128,14 +134,29 @@ class _PageReader:
         return digest
 
     def _flush(self) -> None:
-        text = "".join(self.text).strip()
-        self.text.clear()
-        if text:
-            self.elements.append({"page": self.number, "category": "paragraph", "content": {"text": text, "html": ""},
-                                  "_origin": "pdf_text_layer"})
+        for parts, extra in ((self.text, {}), (self.hidden, {"_ocr_layer": True})):
+            text = "".join(parts).strip()
+            parts.clear()
+            if text:
+                self.elements.append({"page": self.number, "category": "paragraph",
+                                      "content": {"text": text, "html": ""}, "_origin": "pdf_text_layer", **extra})
+
+    def _text(self, fragment: str, *_) -> None:
+        """Text pypdf hands over, filed by how it was drawn: invisible only when every show since the last hand-over
+        was invisible (a mixed stretch counts as visible, so no shown text is ever filed away)."""
+        (self.hidden if self.shown == {3} else self.text).append(fragment)
+        self.shown.clear()
 
     def _operator(self, operator: bytes, operands: list, matrix: list[float], _text_matrix) -> None:
-        if operator == b"INLINE IMAGE":
+        if operator == b"q":
+            self.modes.append(self.modes[-1])
+        elif operator == b"Q" and len(self.modes) > 1:
+            self.modes.pop()
+        elif operator == b"Tr" and operands:
+            self.modes[-1] = int(operands[0])
+        elif operator in (b"Tj", b"TJ", b"'", b'"'):
+            self.shown.add(self.modes[-1])
+        elif operator == b"INLINE IMAGE":
             self.unplaced = True
         elif operator == b"Do" and operands and str(operands[0]) in self.images:
             name = str(operands[0])
@@ -153,8 +174,7 @@ class _PageReader:
             self.elements.append(element)
 
     def read(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        self.page.extract_text(visitor_operand_before=self._operator,
-                               visitor_text=lambda fragment, *_: self.text.append(fragment))
+        self.page.extract_text(visitor_operand_before=self._operator, visitor_text=self._text)
         self._flush()
         rotation = int(self.page.get("/Rotate", 0) or 0) % 360
         return self.elements, {"page": self.number, "unplaced": self.unplaced, "rotated": rotation != 0}
