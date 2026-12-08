@@ -172,7 +172,7 @@ def test_pptx_text_table_and_image_are_kept_in_slide(tmp_path):
     assert result.elements[-1]['source_location'] == {'kind': 'pptx_slide', 'slide': 1}
 
 
-def test_pptx_many_images_keep_text_and_table(tmp_path):
+def test_pptx_many_images_keep_text_and_table(tmp_path, monkeypatch):
     from pptx import Presentation
     from pptx.util import Inches
 
@@ -184,6 +184,10 @@ def test_pptx_many_images_keep_text_and_table(tmp_path):
     for _ in range(101):
         slide.shapes.add_picture(io.BytesIO(png()), 0, 0)
     deck.save(path)
+    def reject_image_open(*args, **kwargs):
+        raise AssertionError('unread images must not be decoded')
+
+    monkeypatch.setattr(Image, 'open', reject_image_open)
     result = NativeExtractor(None, 'native_text').extract(path, 'pptx')
     assert result.raw['visual_count'] == 101
     assert any(item['content']['text'] == '본문' for item in result.elements)

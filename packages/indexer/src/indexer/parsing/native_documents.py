@@ -317,7 +317,8 @@ class NativeExtractor:
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                             shapes(shape.shapes, location, True)
                         elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                            self.image(lambda: shape.image.blob, shape.image.ext, location, layout)
+                            image_part = shape.part.related_part(shape._pic.blip_rId)
+                            self.image(lambda: image_part.blob, Path(str(image_part.partname)).suffix, location, layout)
                         elif shape.has_table:
                             table = shape.table
                             if len(table.rows) > 5000 or len(table.columns) > 100 or len(table.rows) * len(table.columns) > 25000:
@@ -361,10 +362,9 @@ class NativeExtractor:
                         continue
                     if self.mode == 'native_text':
                         suffix = Path(name[-1]).suffix.lstrip('.').lower()
-                        if suffix in IMAGE_FORMATS | CONVERTIBLE_IMAGE_FORMATS:
-                            assets[name[-1].casefold()] = (None, suffix)
-                        else:
-                            self.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
+                        # A picture reference establishes the unassessed range even when
+                        # its storage extension does not identify the embedded format.
+                        assets[name[-1].casefold()] = (None, suffix)
                         continue
                     if doc.get_size(name) > 20 * 1024 * 1024:
                         self.warning('너무 큰 HWP 첨부 요소는 분석하지 않았습니다.')

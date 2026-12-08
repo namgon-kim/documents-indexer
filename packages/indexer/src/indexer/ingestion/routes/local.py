@@ -37,7 +37,7 @@ from indexer.ingestion.routes.pdf_pages import read_pdf
 from indexer.parsing.native_documents import NativeExtractor
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "3"  # part of the stored key: content of another version is read again
+LOCAL_CONTENT_VERSION = "4"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
