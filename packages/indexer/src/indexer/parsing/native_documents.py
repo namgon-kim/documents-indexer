@@ -163,6 +163,19 @@ class NativeExtractor:
                               '_image_is_preview': preview})
 
     def extract(self, path, kind):
+        if self.mode == 'native_text' and kind in {'docx', 'pptx', 'xlsx'}:
+            from indexer.parsing.office_text_package import office_text_package
+
+            try:
+                with office_text_package(path) as structural_path:
+                    return self._extract(structural_path, kind)
+            except IndexerError:
+                raise
+            except Exception as error:
+                raise IndexerError('NATIVE_EXTRACTION_FAILED', 'Office 문서 구조를 읽을 수 없습니다.', 422) from error
+        return self._extract(path, kind)
+
+    def _extract(self, path, kind):
         if kind == 'xlsx':
             self._xlsx(path)
         elif kind == 'hwpx':
@@ -534,7 +547,10 @@ class NativeExtractor:
                         layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title,
                                    'start_row': anchor.row + 1, 'start_column': anchor.col + 1,
                                    **({'end_row': end.row + 1, 'end_column': end.col + 1} if end else {})} if anchor else None)
-                        self.image(image._data, image.format, location, layout)
+                        # The structural package uses placeholder pixels; its
+                        # decoded image format is not evidence about the source.
+                        suffix = '' if self.mode == 'native_text' else image.format
+                        self.image(image._data, suffix, location, layout)
                 relations, complete = row_candidates(self.xlsx_sheets)
                 self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,
                                       'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),

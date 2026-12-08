@@ -50,6 +50,51 @@ def test_excel_fast_mode_marks_skipped_images_as_partial(tmp_path):
     assert any('이미지' in item for item in result.raw['warnings'])
 
 
+def test_excel_text_extraction_does_not_decode_original_image(tmp_path):
+    import struct
+    import zlib
+
+    path = tmp_path / 'large-image.xlsx'
+    workbook(path)
+    with ZipFile(path) as source:
+        members = [(info, source.read(info)) for info in source.infolist()]
+    with ZipFile(path, 'w') as output:
+        for info, data in members:
+            if info.filename.startswith('xl/media/'):
+                data = data[:16] + struct.pack('>II', 14000, 14000) + data[24:]
+                data = data[:29] + struct.pack('>I', zlib.crc32(data[12:29])) + data[33:]
+            output.writestr(info, data)
+    result = NativeExtractor(None, 'native_text').extract(path, 'xlsx')
+    assert result.raw['visual_count'] == 1
+    assert any('개발' in element['content']['text'] for element in result.elements)
+    assert any(element['category'] == 'image' for element in result.elements)
+
+
+def test_office_text_package_streams_large_unread_image_parts(tmp_path, monkeypatch):
+    from zipfile import ZIP_DEFLATED
+    from docx import Document
+
+    path = tmp_path / 'large-media.docx'
+    document = Document()
+    document.add_paragraph('본문')
+    document.add_paragraph().add_run().add_picture(io.BytesIO(png()))
+    document.save(path)
+    payload = b'x' * (21 * 1024 * 1024)
+    with ZipFile(path, 'a', compression=ZIP_DEFLATED) as archive:
+        for number in range(5):
+            archive.writestr(f'word/media/unused-{number}.png', payload)
+    read = ZipFile.read
+
+    def bounded_read(archive, name, *args, **kwargs):
+        assert not (str(archive.filename) == str(path) and str(name).startswith('word/media/'))
+        return read(archive, name, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, 'read', bounded_read)
+    result = NativeExtractor(None, 'native_text').extract(path, 'docx')
+    assert result.raw['visual_count'] == 1
+    assert any(element['content']['text'] == '본문' for element in result.elements)
+
+
 @pytest.mark.parametrize('count', [100, 101])
 def test_docx_skipped_images_do_not_block_text_and_table(tmp_path, count):
     from docx import Document
@@ -79,6 +124,21 @@ def test_native_text_does_not_read_or_save_image_bytes():
     for _ in range(101):
         extractor.image(fail, 'png', None)
     assert extractor.visual_count == 101 and extractor.visuals == []
+
+
+def test_hwp_picture_with_unknown_extension_is_an_unread_image():
+    from xml.etree import ElementTree as ET
+    from indexer.parsing.hwp_structure import HwpStructure
+
+    root = ET.fromstring('''<HwpDoc><DocInfo><IdMappings><BinData>
+        <BinDataEmbedding storage-id="BIN0001" ext="bin"/>
+        </BinData></IdMappings></DocInfo></HwpDoc>''')
+    picture = ET.fromstring('<ShapePicture><PictureInfo bindata-id="1"/></ShapePicture>')
+    extractor = NativeExtractor(None, 'native_text')
+    structure = HwpStructure(extractor, root, {'bin0001.bin': (None, 'bin')})
+    structure.image(picture, {'kind': 'hwp_paragraph', 'section': 0, 'paragraph': 0}, 'p0')
+    assert extractor.visual_count == 1
+    assert extractor.elements[0]['_native_image_index'] == 0
 
 
 def test_visual_mode_keeps_image_limit():
