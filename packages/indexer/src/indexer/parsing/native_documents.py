@@ -71,6 +71,7 @@ class NativeExtractor:
         self.checkpoint, self.persist, self.progress = checkpoint or {}, persist, progress
         self.save_image = save_image
         self.elements, self.warnings, self.limitations, self.visuals = [], [], [], []
+        self.visual_count = 0
         self.xlsx_sheets = []
         self.xlsx_metadata = {}
         self.xlsx_notices = []
@@ -144,17 +145,22 @@ class NativeExtractor:
 
     def image(self, data, suffix, location, layout=None, container=None, *, preview=False):
         suffix = suffix.lower().lstrip('.')
-        if len(self.visuals) >= MAX_IMAGES:
-            raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
-        if len(data) > MAX_IMAGE_BYTES or sum(len(item[0]) for item in self.visuals) + len(data) > MAX_IMAGES_BYTES:
-            raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지 크기가 직접 처리 범위를 넘습니다.', 413)
-        asset_id = hashlib.sha256(data).hexdigest()
-        if self.save_image:
-            self.save_image(asset_id, data)
-        self.elements.append({'_native_image_index': len(self.visuals), 'asset_id': asset_id,
+        index = self.visual_count
+        self.visual_count += 1
+        asset_id = None
+        if self.mode == 'native_visual':
+            if len(self.visuals) >= MAX_IMAGES:
+                raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
+            data = data() if callable(data) else data
+            if len(data) > MAX_IMAGE_BYTES or sum(len(item[0]) for item in self.visuals) + len(data) > MAX_IMAGES_BYTES:
+                raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지 크기가 직접 처리 범위를 넘습니다.', 413)
+            asset_id = hashlib.sha256(data).hexdigest()
+            if self.save_image:
+                self.save_image(asset_id, data)
+            self.visuals.append((data, suffix, location))
+        self.elements.append({'_native_image_index': index, 'asset_id': asset_id,
                               'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
                               '_image_is_preview': preview})
-        self.visuals.append((data, suffix, location))
 
     def extract(self, path, kind):
         if kind == 'xlsx':
@@ -169,7 +175,7 @@ class NativeExtractor:
             self._docx(path)
         else:
             raise IndexerError('NATIVE_FORMAT_UNSUPPORTED', '이 문서 형식은 직접 추출을 지원하지 않습니다.', 415)
-        visual_count = len(self.visuals)
+        visual_count = self.visual_count
         analyzed = {}
         if self.mode == 'native_text' and visual_count:
             self.warning(f'이미지 {visual_count}개는 분석하지 않았습니다.')
@@ -285,7 +291,7 @@ class NativeExtractor:
                     if part is None or not part.content_type.startswith('image/'):
                         self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
                         continue
-                    self.image(part.blob, Path(str(part.partname)).suffix, location, container=container)
+                    self.image(lambda: part.blob, Path(str(part.partname)).suffix, location, container=container)
         except IndexerError:
             raise
         except Exception as error:
@@ -311,7 +317,7 @@ class NativeExtractor:
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                             shapes(shape.shapes, location, True)
                         elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                            self.image(shape.image.blob, shape.image.ext, location, layout)
+                            self.image(lambda: shape.image.blob, shape.image.ext, location, layout)
                         elif shape.has_table:
                             table = shape.table
                             if len(table.rows) > 5000 or len(table.columns) > 100 or len(table.rows) * len(table.columns) > 25000:
@@ -352,6 +358,13 @@ class NativeExtractor:
             with olefile.OleFileIO(str(path)) as doc:
                 for name in doc.listdir():
                     if not name or name[0].lower() != 'bindata':
+                        continue
+                    if self.mode == 'native_text':
+                        suffix = Path(name[-1]).suffix.lstrip('.').lower()
+                        if suffix in IMAGE_FORMATS | CONVERTIBLE_IMAGE_FORMATS:
+                            assets[name[-1].casefold()] = (None, suffix)
+                        else:
+                            self.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
                         continue
                     if doc.get_size(name) > 20 * 1024 * 1024:
                         self.warning('너무 큰 HWP 첨부 요소는 분석하지 않았습니다.')
@@ -521,7 +534,7 @@ class NativeExtractor:
                         layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title,
                                    'start_row': anchor.row + 1, 'start_column': anchor.col + 1,
                                    **({'end_row': end.row + 1, 'end_column': end.col + 1} if end else {})} if anchor else None)
-                        self.image(image._data(), image.format, location, layout)
+                        self.image(image._data, image.format, location, layout)
                 relations, complete = row_candidates(self.xlsx_sheets)
                 self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,
                                       'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),
@@ -722,7 +735,7 @@ class NativeExtractor:
                     if not name:
                         self.warning('원본을 찾을 수 없는 이미지가 있습니다.')
                     else:
-                        self.image(archive.read(name), Path(name).suffix, location, container=container)
+                        self.image(lambda: archive.read(name), Path(name).suffix, location, container=container)
                 if not refs:
                     self.warning('참조를 확인할 수 없는 이미지가 있습니다.')
                 return

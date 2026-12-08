@@ -50,6 +50,48 @@ def test_excel_fast_mode_marks_skipped_images_as_partial(tmp_path):
     assert any('이미지' in item for item in result.raw['warnings'])
 
 
+@pytest.mark.parametrize('count', [100, 101])
+def test_docx_skipped_images_do_not_block_text_and_table(tmp_path, count):
+    from docx import Document
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import read_local
+
+    path = tmp_path / 'images.docx'
+    document = Document()
+    document.add_paragraph('본문')
+    document.add_table(rows=1, cols=1).cell(0, 0).text = '표 값'
+    for _ in range(count):
+        document.add_paragraph().add_run().add_picture(io.BytesIO(png()))
+    document.save(path)
+    result = read_local(path, DocumentFormat.DOCX)
+    assert any(item['content']['text'] == '본문' for item in result.elements)
+    assert any('표 값' in item['content']['html'] for item in result.elements)
+    assert sum(item['category'] == 'image' for item in result.elements) == count
+    assert f'이미지 {count}개는 분석하지 않았습니다.' in result.notes['warnings']
+    assert not {'image_content', 'image_text'} & set(result.notes['absent_kinds'])
+
+
+def test_native_text_does_not_read_or_save_image_bytes():
+    def fail():
+        raise AssertionError('image bytes must not be read')
+
+    extractor = NativeExtractor(None, 'native_text', save_image=lambda *_: fail())
+    for _ in range(101):
+        extractor.image(fail, 'png', None)
+    assert extractor.visual_count == 101 and extractor.visuals == []
+
+
+def test_visual_mode_keeps_image_limit():
+    from indexer.contracts import IndexerError
+
+    extractor = NativeExtractor(ImageParser(), 'native_visual')
+    for _ in range(100):
+        extractor.image(png(), 'png', None)
+    with pytest.raises(IndexerError) as error:
+        extractor.image(png(), 'png', None)
+    assert error.value.code == 'NATIVE_IMAGE_LIMIT'
+
+
 def test_bitmap_is_converted_for_analysis_without_changing_original(tmp_path):
     from indexer.parsing.native_documents import image_for_analysis
 
@@ -81,6 +123,26 @@ def test_hwpx_text_table_and_embedded_image(tmp_path):
     assert result.elements[2]['source_location']['section'] == 'Contents/section0.xml'
 
 
+def test_hwpx_skips_image_payloads_without_reading_them(tmp_path, monkeypatch):
+    path = tmp_path / 'images.hwpx'
+    with ZipFile(path, 'w') as archive:
+        archive.writestr('Contents/content.hpf', '<package><item id="img" href="BinData/image.png"/></package>')
+        pictures = '<pic><img binaryItemIDRef="img"/></pic>' * 101
+        archive.writestr('Contents/section0.xml', '<section><p><t>본문</t>' + pictures + '</p></section>')
+        archive.writestr('BinData/image.png', b'x' * (20 * 1024 * 1024 + 1))
+    read = ZipFile.read
+
+    def read_without_image(archive, name, *args, **kwargs):
+        assert str(name) != 'BinData/image.png'
+        return read(archive, name, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, 'read', read_without_image)
+    result = NativeExtractor(None, 'native_text').extract(path, 'hwpx')
+    assert result.raw['visual_count'] == 101
+    assert any(item['content']['text'] == '본문' for item in result.elements)
+    assert result.incomplete
+
+
 def test_settings_are_json_serializable(tmp_path):
     path = tmp_path / 'example.xlsx'
     workbook(path)
@@ -108,6 +170,24 @@ def test_pptx_text_table_and_image_are_kept_in_slide(tmp_path):
     assert any(item['content']['text'] == '슬라이드 내용' for item in result.elements)
     assert any('개발' in item['content']['html'] and '42' in item['content']['html'] for item in result.elements)
     assert result.elements[-1]['source_location'] == {'kind': 'pptx_slide', 'slide': 1}
+
+
+def test_pptx_many_images_keep_text_and_table(tmp_path):
+    from pptx import Presentation
+    from pptx.util import Inches
+
+    path = tmp_path / 'images.pptx'
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    slide.shapes.add_textbox(0, 0, Inches(3), Inches(1)).text_frame.text = '본문'
+    slide.shapes.add_table(1, 1, 0, 0, Inches(1), Inches(1)).table.cell(0, 0).text = '표 값'
+    for _ in range(101):
+        slide.shapes.add_picture(io.BytesIO(png()), 0, 0)
+    deck.save(path)
+    result = NativeExtractor(None, 'native_text').extract(path, 'pptx')
+    assert result.raw['visual_count'] == 101
+    assert any(item['content']['text'] == '본문' for item in result.elements)
+    assert any('표 값' in item['content']['html'] for item in result.elements)
 
 
 

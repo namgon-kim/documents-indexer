@@ -158,6 +158,25 @@ def test_query_time_assessment_failure_stays_final():
 # --- R03 --------------------------------------------------------------------------------------------------
 
 
+def test_many_docx_images_are_published_with_partial_security_coverage(world):
+    from docx import Document
+    from PIL import Image
+
+    image = io.BytesIO()
+    Image.new('RGB', (8, 8), 'white').save(image, format='PNG')
+    document = Document()
+    document.add_paragraph('본문')
+    document.add_table(rows=1, cols=1).cell(0, 0).text = '표 내용'
+    for _ in range(101):
+        document.add_paragraph().add_run().add_picture(io.BytesIO(image.getvalue()))
+    data = io.BytesIO()
+    document.save(data)
+    document_id = world.upload(data.getvalue(), name='images.docx').document_id
+    world.run()
+    assert world.phase(document_id) == 'basic_published'
+    assert world.stores.security.get_state(document_id).assessment_coverage.state == 'partial'
+
+
 def _unconfirmed_pages(w, document_id) -> set[int]:
     coverage = w.stores.security.get_state(document_id).assessment_coverage
     units = {unit.source_unit_id: unit.ordinal for unit in w.stores.documents.list_source_units(document_id)}

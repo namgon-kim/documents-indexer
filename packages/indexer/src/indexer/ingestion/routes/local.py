@@ -63,7 +63,7 @@ def _native(path: Path, document_format: DocumentFormat) -> LocalContent:
     except IndexerError as error:
         if error.code == "NATIVE_EXTRACTION_EMPTY":
             return LocalContent(f"native_{document_format.value}", [], True)
-        limited = error.code.endswith("_LIMIT")  # NATIVE_IMAGE_LIMIT, NATIVE_TABLE_LIMIT, ARCHIVE_LIMIT, ...
+        limited = error.code.endswith("_LIMIT")  # NATIVE_TABLE_LIMIT, ARCHIVE_LIMIT, ...
         raise DocumentFailed(
             FailureReason.EXTRACTION_LIMIT_EXCEEDED if limited else FailureReason.CORRUPTED,
             make_error(error.code, error.message,
