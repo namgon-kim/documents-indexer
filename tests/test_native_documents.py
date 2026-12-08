@@ -72,6 +72,7 @@ def test_excel_text_extraction_does_not_decode_original_image(tmp_path):
 
 def test_office_text_package_streams_large_unread_image_parts(tmp_path, monkeypatch):
     from zipfile import ZIP_DEFLATED
+
     from docx import Document
 
     path = tmp_path / 'large-media.docx'
@@ -128,6 +129,7 @@ def test_native_text_does_not_read_or_save_image_bytes():
 
 def test_hwp_picture_with_unknown_extension_is_an_unread_image():
     from xml.etree import ElementTree as ET
+
     from indexer.parsing.hwp_structure import HwpStructure
 
     root = ET.fromstring('''<HwpDoc><DocInfo><IdMappings><BinData>

@@ -304,7 +304,7 @@ class NativeExtractor:
                     if part is None or not part.content_type.startswith('image/'):
                         self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
                         continue
-                    self.image(lambda: part.blob, Path(str(part.partname)).suffix, location, container=container)
+                    self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, container=container)
         except IndexerError:
             raise
         except Exception as error:
@@ -331,7 +331,7 @@ class NativeExtractor:
                             shapes(shape.shapes, location, True)
                         elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
                             image_part = shape.part.related_part(shape._pic.blip_rId)
-                            self.image(lambda: image_part.blob, Path(str(image_part.partname)).suffix, location, layout)
+                            self.image(lambda image_part=image_part: image_part.blob, Path(str(image_part.partname)).suffix, location, layout)
                         elif shape.has_table:
                             table = shape.table
                             if len(table.rows) > 5000 or len(table.columns) > 100 or len(table.rows) * len(table.columns) > 25000:
@@ -751,7 +751,7 @@ class NativeExtractor:
                     if not name:
                         self.warning('원본을 찾을 수 없는 이미지가 있습니다.')
                     else:
-                        self.image(lambda: archive.read(name), Path(name).suffix, location, container=container)
+                        self.image(lambda name=name: archive.read(name), Path(name).suffix, location, container=container)
                 if not refs:
                     self.warning('참조를 확인할 수 없는 이미지가 있습니다.')
                 return
