@@ -95,17 +95,18 @@ def test_r06_1_a_search_whose_checks_did_not_complete_is_partial_not_empty(agent
 
 
 def test_r06_1_a_refused_candidate_leaves_the_search_complete(agent, monkeypatch):
-    """A policy refusal is not an unfinished check: the search stays a normal result."""
+    """A policy refusal is not an unfinished check: the search stays a normal result, without the refused content
+    (other candidates judged on their own are still given, #61 review N02)."""
     from tests.support.security import forget_assessments
     from tests.test_tools import Runner, publish
 
     document_id = publish(agent, "교육혁신 사업 예산은 1,200원이다.")
     forget_assessments(agent, document_id)
-    agent.assessor.marker = "교육혁신"
+    agent.assessor.marker = "1,200원"
     result = Runner(agent).call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5,
                                            "rerank": True}).result
-    assert result.error is None and result.output["hits"]["items"] == []
-    assert not result.performed.unprocessed_ranges
+    assert result.error is None and not result.performed.unprocessed_ranges
+    assert "1,200원" not in str(result.output)
 
 
 def test_r06_2_a_check_keeps_the_retryability_of_its_error(stores):
@@ -245,9 +246,12 @@ def test_r09_1_a_part_split_for_the_model_input_keeps_its_context():
             return operation(self)
 
         def complete(self, payload, timeout):
-            sent.extend(json.loads(payload["messages"][1]["content"])["items"])
+            items = json.loads(payload["messages"][1]["content"])["items"]
+            sent.extend(items)
             return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(
-                {"classification": "general", "confidence": 0.9, "findings": []})}}]}, usage=None)
+                {"classification": "general", "confidence": 0.9, "findings": [],
+                 "items": [{"index": index, "classification": "general"} for index in range(len(items))]})}}]},
+                usage=None)
 
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet")
     second = table_block_items(location, "e1", _rows(3))[1]

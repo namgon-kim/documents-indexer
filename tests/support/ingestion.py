@@ -41,21 +41,27 @@ def context(actor: Actor = USER, *, collections=("c1",), policy="allowed") -> Re
         "data_policy": {"external_transfer": policy, "policy_version": "p1"}})
 
 
+def marked_output(request, marked) -> dict:
+    """A fake model output judging each request item on its own: `sensitive` (with a finding) when `marked(item)`,
+    else `general` — the format of `security.service.AssessmentOutput`."""
+    flags = [bool(marked(item)) for item in request.items]
+    return {"classification": "sensitive" if any(flags) else "general", "confidence": 0.9,
+            "items": [{"index": index, "classification": "sensitive" if flag else "general", "confidence": 0.9}
+                      for index, flag in enumerate(flags)],
+            "findings": [{"category": "confidential", "reason": "marker", "item_indexes": [index]}
+                         for index, flag in enumerate(flags) if flag]}
+
+
 class KeywordAssessor:
-    """Fake F-06 assessor: `sensitive` when an item contains a marker word, else `general`; counts calls."""
+    """Fake F-06 assessor: an item is `sensitive` when it contains a marker word, else `general`; counts calls."""
 
     def __init__(self, marker: str = "기밀"):
         self.marker, self.calls = marker, []
 
     def __call__(self, request):
         self.calls.append(request)
-        texts = " ".join(str(value) for item in request.items for value in (item.content or {}).values())
-        if self.marker in texts:
-            return AssessorReply(status="output", output={"classification": "sensitive", "confidence": 0.9,
-                                                          "findings": [{"category": "confidential", "reason": "marker",
-                                                                        "item_indexes": [0]}]})
-        return AssessorReply(status="output", output={"classification": "general", "confidence": 0.9,
-                                                      "findings": []})
+        return AssessorReply(status="output", output=marked_output(
+            request, lambda item: self.marker in " ".join(str(value) for value in (item.content or {}).values())))
 
 
 @dataclass

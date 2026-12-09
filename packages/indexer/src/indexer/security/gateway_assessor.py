@@ -24,14 +24,24 @@ from indexer.deadline import model_timeout
 from indexer.embedding_input import split_text_ranges
 from indexer.model_gateway import ModelCall, ModelGateway
 from indexer.model_gateway.gateway import input_too_long
-from indexer.security.service import AssessmentRequest, Assessor, AssessorReply, OutputInvalid, parse_output
+from indexer.security.service import (
+    AssessmentRequest,
+    Assessor,
+    AssessorReply,
+    OutputInvalid,
+    item_results,
+    parse_output,
+)
 
 LOG = logging.getLogger(__name__)
 
 OUTPUT_FORMAT = """Answer with one JSON object only:
 {"classification": "general" | "sensitive" | "undetermined", "confidence": number 0-1 | null,
+ "items": [{"index": integer, "classification": "general" | "sensitive" | "undetermined", "confidence": number | null}],
  "findings": [{"category": string, "reason": string, "item_indexes": [integer, ...], "confidence": number | null}]}
-`item_indexes` point at the numbered items. Do not quote the content."""
+`items` holds one entry for every numbered item, judged on its own content. When items are sensitive only
+together, name them together in one finding and classify each of them so. `classification` is the most
+restrictive of the items. `item_indexes` point at the numbered items. Do not quote the content."""
 
 
 def _content_parts(content: dict[str, Any] | None) -> tuple[str, str]:
@@ -147,25 +157,36 @@ def _calls(pieces: list[Piece], budget: int | None) -> list[list[Piece]]:
     return calls
 
 
-def _combined(outputs: list[tuple[Any, list[int]]]) -> Any:
-    """One output of the fixed format from the outputs of several calls (each with the request item index of each
-    of its items). Every output is checked by the same rule as a single reply (`service.parse_output`); one outside
-    the format makes the whole request's output invalid — None, which the service records as a failed assessment
-    (#61 review N01). Only checked outputs are combined."""
+def _combined(outputs: list[tuple[Any, list[int]]], item_count: int) -> Any:
+    """One output of the fixed format for the request's `item_count` items from the outputs of several calls (each
+    with the request item index of each of its items). Every output is checked by the same rule as a single reply
+    (`service.parse_output`); one outside the format makes the whole request's output invalid — None, which the
+    service records as a failed assessment (#61 review N01). Only checked outputs are combined: an item split
+    over calls gets the most restrictive of its parts' results and their lowest confidence (#61 review N02)."""
     checked = []
     for raw, indexes in outputs:
         try:
             checked.append((parse_output(raw, len(indexes)), indexes))
         except OutputInvalid:
             return None
-    if not checked:
-        return None
-    classification = max((output.classification for output, _ in checked), key=lambda value: _ORDER[value])
-    confidences = [output.confidence for output, _ in checked]
+    results: dict[int, list[tuple[str, float | None]]] = {}
+    for output, indexes in checked:
+        for local, (classification, confidence) in enumerate(item_results(output, len(indexes))):
+            results.setdefault(indexes[local], []).append((str(classification), confidence))
+    if sorted(results) != list(range(item_count)):
+        return None  # an item without any result
+    items = []
+    for index in range(item_count):
+        found = results[index]
+        confidences = [confidence for _, confidence in found]
+        items.append({"index": index,
+                      "classification": max((value for value, _ in found), key=lambda value: _ORDER[value]),
+                      "confidence": None if None in confidences else min(confidences)})
     findings = [{**finding.model_dump(mode="json"), "item_indexes": sorted({indexes[i] for i in finding.item_indexes})}
                 for output, indexes in checked for finding in output.findings]
-    return {"classification": str(classification),
-            "confidence": None if None in confidences else min(confidences), "findings": findings}
+    confidences = [item["confidence"] for item in items]
+    return {"classification": max((item["classification"] for item in items), key=lambda value: _ORDER[value]),
+            "confidence": None if None in confidences else min(confidences), "items": items, "findings": findings}
 
 
 class GatewayAssessor:
@@ -255,5 +276,5 @@ class GatewayAssessor:
             outputs.append((output, [piece[0] for piece in group]))
             usage = result.usage
         whole = len(outputs) == 1 and len(pieces) == len(request.items)  # one call with every item whole
-        output = outputs[0][0] if whole else _combined(outputs)
+        output = outputs[0][0] if whole else _combined(outputs, len(request.items))
         return AssessorReply(status="output", output=output, model=usage)

@@ -108,8 +108,14 @@ class _FlakyGateway:
         self.calls += 1
         if self.calls <= self.failures:
             raise _Transient()
-        answer = {"classification": "general", "confidence": 0.9, "findings": []}
-        return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(answer)}}]}, usage=None)
+        return SimpleNamespace(value=operation(self), usage=None)
+
+    @staticmethod
+    def complete(payload, timeout):
+        count = len(json.loads(payload["messages"][1]["content"])["items"])
+        answer = {"classification": "general", "confidence": 0.9, "findings": [],
+                  "items": [{"index": index, "classification": "general"} for index in range(count)]}
+        return {"choices": [{"message": {"content": json.dumps(answer)}}]}
 
 
 def _use_gateway_assessor(w, gateway) -> None:

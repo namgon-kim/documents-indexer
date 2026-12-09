@@ -26,20 +26,18 @@ def para(unit: str, number: int, text: str, document_id: str = "d1"):
 
 
 class MarkerGateway(FakeGateway):
-    """`sensitive` (with a finding) for a request holding `marker`, `general` otherwise."""
+    """Each item `sensitive` (with a finding) when it holds `marker`, `general` otherwise."""
 
     def __init__(self, marker="기밀"):
         super().__init__()
         self.marker = marker
 
     def __call__(self, request):
+        from tests.support.ingestion import marked_output
+
         self.calls.append(request)
-        if self.marker in str([item.content for item in request.items]):
-            return AssessorReply(status="output", output={"classification": "sensitive", "confidence": 0.9,
-                                                          "findings": [{"category": "c", "reason": "r",
-                                                                        "item_indexes": [0]}]})
-        return AssessorReply(status="output", output={"classification": "general", "confidence": 0.9,
-                                                      "findings": []})
+        return AssessorReply(status="output", output=marked_output(
+            request, lambda item: self.marker in str(item.content)))
 
 
 # --- R01 ---------------------------------------------------------------------------------------------------------
@@ -317,9 +315,12 @@ def test_r09_an_item_larger_than_the_model_input_is_assessed_whole_in_parts():
 
             items = json.loads(payload["messages"][1]["content"])["items"]
             sent.append(items)
-            text = " ".join(item["content"] for item in items)
-            output = {"classification": "sensitive" if "기밀" in text else "general", "confidence": 0.9,
-                      "findings": [{"category": "c", "reason": "r", "item_indexes": [0]}] if "기밀" in text else []}
+            marked = ["기밀" in item["content"] for item in items]
+            output = {"classification": "sensitive" if any(marked) else "general", "confidence": 0.9,
+                      "items": [{"index": index, "classification": "sensitive" if flag else "general"}
+                                for index, flag in enumerate(marked)],
+                      "findings": [{"category": "c", "reason": "r", "item_indexes": [index]}
+                                   for index, flag in enumerate(marked) if flag]}
             return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(output)}}]}, usage=None)
 
     words = [f"단어{index}" for index in range(2000)]

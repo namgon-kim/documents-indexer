@@ -58,7 +58,9 @@ class FakeGateway:
             raise reply
         if isinstance(reply, AssessorReply):
             return reply
-        return AssessorReply(status="output", output={"classification": reply, "confidence": 0.8, "findings": []})
+        return AssessorReply(status="output", output={
+            "classification": reply, "confidence": 0.8, "findings": [],
+            "items": [{"index": index, "classification": reply} for index in range(len(request.items))]})
 
 
 def service(stores, gateway=None, **options):
@@ -274,7 +276,7 @@ def test_f10_concurrent_assessment_of_the_same_item_calls_the_model_once(stores)
     other_service = service(stores, FakeGateway("general"))
 
     def finish_other(seconds):  # the other caller finishes while this one waits for the lease
-        assessment = other_service._run_assessor(_run(other_service, stores), target, [changed])
+        [assessment] = other_service._run_assessor(_run(other_service, stores), target, [changed])
         other_service.record(assessment, fencing_token=other.fencing_token)
         stores.security.assessment_leases.release(key, other.fencing_token)
 
@@ -300,7 +302,7 @@ def test_f04_permuted_items_share_one_lease_and_one_model_call(stores):
     other_service = service(stores, other_gateway)
 
     def finish_other(seconds):  # the other caller assessed [second, first] under the shared lease
-        assessment = other_service._run_assessor(_run(other_service, stores), backward, [second, first])
+        [assessment] = other_service._run_assessor(_run(other_service, stores), backward, [second, first])
         other_service.record(assessment, fencing_token=other.fencing_token)
         stores.security.assessment_leases.release(key, other.fencing_token)
 

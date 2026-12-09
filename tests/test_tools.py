@@ -260,10 +260,12 @@ def test_content_that_fails_the_pre_provision_check_leaves_no_trace(world):
     runner = Runner(world)
     world.assessor.marker = "교육혁신"  # which finds it sensitive
     executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
-    # #61: the query-time result keeps the document's approval: only that content is not provided, and the call is
-    # not a normal completion (6.9 step 10)
-    assert executed.items == [] and executed.result.outcome == ToolOutcome.PARTIAL
-    assert executed.result.output["hits"]["items"] == []
+    # #61: the query-time result keeps the document's approval: only that content is not provided — judged item by
+    # item, so the document's other content still is (review N02) — and the call is not a normal completion (6.9
+    # step 10)
+    assert executed.result.outcome == ToolOutcome.PARTIAL
+    assert all("교육혁신" not in str(item.content) for item in executed.items)
+    assert "교육혁신" not in str(executed.result.output["hits"]["items"])
     assert world.stores.security.get_state(document_id).approval_state == "not_required"
 
 
