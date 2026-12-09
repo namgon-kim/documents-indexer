@@ -100,6 +100,7 @@ from indexer.contract.model_refs import TaskType
 from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopReason
 from indexer.contract.tools import ELEMENT_READ_MAX, OVERVIEW_DOCUMENTS, ToolCall, ToolName, ToolOutcome
 from indexer.contract.values import CharSpan, ElementRange, ElementRef, Provenance, SourceRange
+from indexer.deadline import run_deadline
 from indexer.store.errors import StoreError
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools.common import Facts, accessible, make_evidence
@@ -235,7 +236,13 @@ class RunExecution:
             if name not in ("finalize", "cancel", "fail") and self._cancel_requested():
                 return {"next": "cancel"}
             try:
-                return {"next": method()}
+                if name in ("finalize", "cancel", "fail"):  # recording how the run ended is never cut short
+                    return {"next": method()}
+                # Every other step shares the run's absolute deadline, the end of its wall time: the model work it
+                # reaches outside a tool call (table cards, re-checks of saved results, the check right before the
+                # answer) waits and calls only within it (#61 review R05). Tool calls get their own deadlines too.
+                with run_deadline((self.run.limits.max_wall_time_ms - self._elapsed_ms()) / 1000):
+                    return {"next": method()}
             except LostRun:
                 raise
             except StoreError as error:

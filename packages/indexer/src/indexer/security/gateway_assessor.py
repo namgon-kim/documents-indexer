@@ -8,7 +8,8 @@
 - A call failure after the gateway's retries is a final `failed` reply (for upload and reprocess the service
   records it and the approval table makes it `pending`; a query-time one is not recorded), except for a request
   with `defer_transient` (an upload/reprocess job attempt that is not the last): a retryable error is raised to
-  the job, which retries it (3.13, 3.12). Inside a tool call the request takes at most the call's remaining time.
+  the job, which retries it (3.13, 3.12). Inside a tool call or a run the request takes at most the time left
+  (`deadline.model_timeout`).
 - `require_content`: items without any content (nothing readable at upload) are a failed assessment without a
   model call, since there is nothing to send.
 """
@@ -19,7 +20,7 @@ from typing import Any
 
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.model_refs import TaskType
-from indexer.deadline import request_timeout
+from indexer.deadline import model_timeout
 from indexer.model_gateway import ModelCall, ModelGateway
 from indexer.security.service import AssessmentRequest, Assessor, AssessorReply
 
@@ -105,9 +106,9 @@ class GatewayAssessor:
             return reply
         payload = self._payload(request)
         try:
-            # inside a tool call the call's remaining time bounds the request (a query-time assessment, #61)
+            # inside a tool call or a run the time left bounds the request (a query-time assessment, #61 R05)
             result = self._gateway.run(decision, call, lambda adapter: adapter.complete(
-                payload, timeout=request_timeout(self._timeout)))
+                payload, timeout=model_timeout(self._timeout)))
         except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries
             self._defer(request, error)
             reply = AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))

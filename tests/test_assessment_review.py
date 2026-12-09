@@ -1,6 +1,10 @@
 """#61 review R01–R10: the security assessment of published content — item identity, the first assessment's
 completion, what a dataset table's items are made of, query-time results and the approval, deadlines, policy
 withholding, the read path's cost, coverage causes, streaming and data published before the change."""
+import threading
+import time
+
+import pytest
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import SourceLocation, SourceRange
 from indexer.security import AssessorReply, assessment_value, make_item
@@ -140,6 +144,55 @@ def test_r06_a_refusal_and_the_ways_of_not_completing_are_told_apart(stores):
     assert len(stores.security.list_assessments("d1")) == 1
 
 
+# --- R05 ---------------------------------------------------------------------------------------------------------
+
+def test_r05_waiting_for_a_provider_slot_ends_at_the_deadline():
+    from indexer.deadline import DeadlineExceeded, call_deadline
+    from indexer.model_gateway.limits import ProviderLimiter
+
+    limiter = ProviderLimiter(max_concurrency=1)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        limiter.run("p", lambda: (held.set(), release.wait(5)))
+
+    thread = threading.Thread(target=hold)
+    thread.start()
+    held.wait(5)
+    started = time.monotonic()
+    try:
+        with call_deadline(0.2), pytest.raises(DeadlineExceeded):
+            limiter.run("p", lambda: "called")
+        assert time.monotonic() - started < 1.5
+    finally:
+        release.set()
+        thread.join()
+
+
+def test_r05_model_work_outside_a_tool_call_follows_the_run_deadline():
+    """A query-time assessment reached outside a tool call (a table card, the check right before the answer)
+    starts no model call once the run's deadline passed, and its request never outlives it."""
+    from indexer.deadline import DeadlineExceeded, model_timeout, run_deadline
+
+    with run_deadline(5):
+        assert 0 < model_timeout(120) <= 5
+    with run_deadline(0), pytest.raises(DeadlineExceeded):
+        model_timeout(120)
+    assert model_timeout(120) == 120  # outside a run nothing changes
+
+
+def test_r05_a_query_time_assessment_past_the_run_deadline_is_a_timeout(stores):
+    from indexer.deadline import run_deadline
+
+    register(stores)
+    service(stores, FakeGateway()).assess("d1", [para("u1", 1, "본문")], trigger="upload", requested_by=USER)
+    gateway = FakeGateway()
+    with run_deadline(0):
+        check = service(stores, gateway).ensure_assessed("d1", [para("u2", 1, "새 본문")], "query", context(USER),
+                                                        generation=1, run_id="r1")
+    assert check.statuses == ("timeout",) and not gateway.calls
+
+
 # --- R07 ---------------------------------------------------------------------------------------------------------
 
 class CountingStore:
@@ -233,4 +286,28 @@ def test_r06_an_incomplete_check_is_retryable_only_after_a_transient_failure(age
     late = read_with(AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "late")))
     assert late.outcome == "partial" and late.error.code == "SECURITY_CHECK_INCOMPLETE" and not late.error.retryable
     assert agent.ingestion.security.state(document_id).approval_state == "not_required"  # nothing recorded
+
+
+def test_r05_every_check_of_a_run_shares_the_run_deadline(agent, monkeypatch):
+    """Pre-provision checks a run makes inside and outside its tool calls (before the answer included) all run
+    under the run's absolute deadline."""
+    from indexer import deadline
+
+    from tests.support.agent import ask, goal
+    from tests.test_tools import publish
+
+    publish(agent, "2024년 교육혁신 사업 예산은 1,200원이다.")
+    agent.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
+    security = agent.ingestion.runtime.security
+    original, seen = security.ensure_assessed, []
+
+    def spy(*args, **kwargs):
+        seen.append((deadline.remaining() is not None, deadline.model_remaining()))
+        return original(*args, **kwargs)
+    monkeypatch.setattr(security, "ensure_assessed", spy)
+    run = ask(agent, "교육혁신 사업 예산은 얼마인가?")
+    assert run.status.value == "completed" and seen
+    limit = run.limits.max_wall_time_ms / 1000
+    assert any(not inside for inside, _ in seen)  # a check outside any tool call (before the answer)
+    assert all(left is not None and 0 < left <= limit for _, left in seen)
 

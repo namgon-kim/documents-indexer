@@ -9,7 +9,8 @@ to save assessment settings (the dependency test forbids calling the store's rec
   processing unit and cut into batches of `ASSESS_BATCH_CHARS` — batches only carry model calls: completion is
   decided per item (#61 review R01). Each batch runs under the shared assessment lease (plan F-04), so a
   concurrent caller waits for and reuses the running result instead of calling the model again (inside a tool
-  call only for the time the call has left). Results are recorded with the state
+  call or a run only for the time left, `deadline.model_remaining`; past it no query-time assessment starts,
+  #61 review R05). Results are recorded with the state
   derived by `rules.derive_next_state` (compare-and-swap on `state_version`, re-derived on conflict) and the
   lease token checked at the store's write boundary (`STALE_WORKER` for a late writer). A reprocess with
   `from_step = assess_security` passes `reassessment_id` to assess stored content again with the current
@@ -78,7 +79,7 @@ from indexer.contract.ingestion import (
 )
 from indexer.contract.model_refs import ModelUsage
 from indexer.contract.values import Completeness, Origin, Provenance
-from indexer.deadline import remaining as deadline_remaining
+from indexer.deadline import model_expired, model_remaining
 from indexer.security.items import AssessmentItem, content_size
 from indexer.security.rules import derive_next_state, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
@@ -498,16 +499,16 @@ class SecurityService:
         raise AssertionError("every look settles at least one more item or ends")
 
     def _lease(self, key: tuple[DocumentId, str], settled: Callable[[], bool]):
-        """The target's assessment lease, waiting while another caller holds it (inside a tool call only for the
-        time the call has left); None when it was not acquired (`settled` may tell why)."""
+        """The target's assessment lease, waiting while another caller holds it (inside a tool call or a run only
+        for the time left); None when it was not acquired (`settled` may tell why)."""
         owner = f"security:{new_uuid7()}"
         for poll in range(self._max_polls + 1):
             lease = self._security.assessment_leases.acquire(key, owner, self._ttl)
             if lease is not None or poll == self._max_polls:
                 return lease
-            left = deadline_remaining()
+            left = model_remaining()
             if left is not None and left <= self._poll:
-                return None  # inside a tool call: no wait beyond the time the call has left
+                return None  # inside a tool call or a run: no wait beyond the time left (#61 review R05)
             self._wait(self._poll)  # another caller runs the same target: share its result
             if settled():
                 return None
@@ -520,6 +521,8 @@ class SecurityService:
                 run.statuses[key] = status
 
         provision = run.trigger in PROVISION_TRIGGERS
+        if provision and model_expired():
+            return mark("timeout")  # past the deadline no further assessment starts (#61 review R05)
         assessment = self._run_assessor(run, target, [item for _, item in batch], assessment_id)
         if assessment is None:  # a request-only restriction: no record, the check stays incomplete (3.13)
             return mark("incomplete")
