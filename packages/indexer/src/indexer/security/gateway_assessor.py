@@ -30,7 +30,7 @@ from indexer.security.service import (
     Assessor,
     AssessorReply,
     OutputInvalid,
-    item_results,
+    effective_results,
     parse_output,
 )
 
@@ -39,10 +39,13 @@ LOG = logging.getLogger(__name__)
 OUTPUT_FORMAT = """Answer with one JSON object only:
 {"classification": "general" | "sensitive" | "undetermined", "confidence": number 0-1 | null,
  "items": [{"index": integer, "classification": "general" | "sensitive" | "undetermined", "confidence": number | null}],
- "findings": [{"category": string, "reason": string, "item_indexes": [integer, ...], "confidence": number | null}]}
+ "findings": [{"category": string, "reason": string, "item_indexes": [integer, ...], "confidence": number | null,
+               "classification": "general" | "sensitive" | "undetermined" | null}]}
 `items` holds one entry for every numbered item, judged on its own content. When items are sensitive only
-together, name them together in one finding and classify each of them so. `classification` is the most
-restrictive of the items. `item_indexes` point at the numbered items. Do not quote the content."""
+together, name them together in one finding with the classification of their combination ("classification":
+"general" | "sensitive" | "undetermined", required in a finding naming several items). `classification` is the
+most restrictive of the items' results and of those findings. `item_indexes` point at the numbered items. Do not
+quote the content."""
 
 
 def _item_parts(content: dict[str, Any] | None, budget: int | None) -> list[str]:
@@ -158,8 +161,8 @@ def _combined(outputs: list[tuple[Any, list[int]]], item_count: int) -> Any:
         except OutputInvalid:
             return None
     results: dict[int, list[tuple[str, float | None]]] = {}
-    for output, indexes in checked:
-        for local, (classification, confidence) in enumerate(item_results(output, len(indexes))):
+    for output, indexes in checked:  # each output's meaning is fixed before it is merged (#61 review N02-1)
+        for local, (classification, confidence) in enumerate(effective_results(output, len(indexes))):
             results.setdefault(indexes[local], []).append((str(classification), confidence))
     if sorted(results) != list(range(item_count)):
         return None  # an item without any result

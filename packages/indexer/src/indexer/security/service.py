@@ -214,11 +214,14 @@ Confidence = Annotated[float, Field(ge=0, le=1)]
 
 
 class OutputFinding(BaseModel):
+    """`classification`: the classification of what the finding names — required when it names several items (a
+    sensitivity that arises from them together), so that meaning is the output's own and survives any merging."""
     model_config = ConfigDict(extra="forbid", frozen=True)
     category: Annotated[str, Field(min_length=1)]
     reason: str
     item_indexes: Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=1)]
     confidence: Confidence | None = None
+    classification: SecurityClassification | None = None
 
 
 class OutputItem(BaseModel):
@@ -260,12 +263,21 @@ def parse_output(raw: Any, item_count: int) -> AssessmentOutput:
         raise OutputInvalid("a request of several items needs each item's result")
     if output.items is not None and sorted(item.index for item in output.items) != list(range(item_count)):
         raise OutputInvalid("the item results must name every request item once")
+    if item_count < 1:
+        raise OutputInvalid("a request holds at least one item")
+    if any(len(set(finding.item_indexes)) > 1 and finding.classification is None for finding in output.findings):
+        raise OutputInvalid("a finding naming several items states their classification")
+    effective = [classification for classification, _ in effective_results(output, item_count)]
+    if output.classification != max(effective, key=_RESTRICTIVENESS.__getitem__):
+        # the whole classification must be what the items' results say (#61 review N02-1): an output that does
+        # not explain it (every item general, the whole sensitive, nothing naming why) is no result
+        raise OutputInvalid("the classification does not follow from the item results")
     return output
 
 
 def item_results(output: AssessmentOutput, item_count: int) -> list[tuple[SecurityClassification, float | None]]:
-    """Each request item's own classification and confidence (`parse_output` checked them); a request of one item
-    without `items` is that item's result."""
+    """Each request item's own classification and confidence; a request of one item without `items` is that item's
+    result."""
     if output.items is None:
         return [(output.classification, output.confidence)] * item_count
     found = {item.index: (item.classification, item.confidence) for item in output.items}
@@ -276,37 +288,31 @@ _RESTRICTIVENESS = {SecurityClassification.GENERAL: 0, SecurityClassification.UN
                     SecurityClassification.SENSITIVE: 2}
 
 
-def result_groups(output: AssessmentOutput, item_count: int) -> list[tuple[SecurityClassification, list[int]]]:
-    """The items of one request by the classification that applies to them (#61 review N02): each item's own,
-    except for items a finding names together — a sensitivity that arises from their combination — which share
-    the most restrictive of their own results and the request's classification (the model's judgment of the items
-    together), so the combination restricts all of them. One group per classification, items in request order."""
+def _restrictive(values: Iterable[SecurityClassification]) -> SecurityClassification:
+    return max(values, key=_RESTRICTIVENESS.__getitem__)
+
+
+def effective_results(output: AssessmentOutput, item_count: int
+                      ) -> list[tuple[SecurityClassification, float | None]]:
+    """What applies to each item, the meaning of the output fixed before any use or merge (#61 review N02-1): its
+    own result, made as restrictive as every finding that names it with other items (their combination's
+    classification)."""
     results = item_results(output, item_count)
-    parent = list(range(item_count))
-
-    def root(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    combined: set[int] = set()
+    combined: dict[int, list[SecurityClassification]] = {}
     for finding in output.findings:
-        first, *others = finding.item_indexes
-        for other in others:
-            parent[root(other)] = root(first)
-        if len(set(finding.item_indexes)) > 1:
-            combined.update(finding.item_indexes)
-    shared: dict[int, SecurityClassification] = {}
-    for index, (classification, _) in enumerate(results):
-        top = root(index)
-        candidates = [classification, *([output.classification] if index in combined else [])]
-        for value in candidates:
-            if top not in shared or _RESTRICTIVENESS[value] > _RESTRICTIVENESS[shared[top]]:
-                shared[top] = value
+        if len(set(finding.item_indexes)) > 1 and finding.classification is not None:
+            for index in finding.item_indexes:
+                combined.setdefault(index, []).append(finding.classification)
+    return [(_restrictive([classification, *combined.get(index, ())]), confidence)
+            for index, (classification, confidence) in enumerate(results)]
+
+
+def result_groups(output: AssessmentOutput, item_count: int) -> list[tuple[SecurityClassification, list[int]]]:
+    """The items of one request by what applies to them (`effective_results`, #61 review N02, N02-1): one group per
+    classification, items in request order."""
     groups: dict[SecurityClassification, list[int]] = {}
-    for index in range(item_count):
-        groups.setdefault(shared[root(index)], []).append(index)
+    for index, (classification, _) in enumerate(effective_results(output, item_count)):
+        groups.setdefault(classification, []).append(index)
     return sorted(groups.items(), key=lambda group: _RESTRICTIVENESS[group[0]])
 
 

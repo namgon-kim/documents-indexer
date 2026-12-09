@@ -25,7 +25,8 @@ def test_n01_every_split_call_is_checked_like_a_single_reply():
     assert combined == {"classification": "sensitive", "confidence": 0.8,
                         "items": [{"index": 0, "classification": "sensitive", "confidence": 0.9},
                                   {"index": 1, "classification": "general", "confidence": 0.8}],
-                        "findings": [{"category": "c", "reason": "r", "item_indexes": [0], "confidence": None}]}
+                        "findings": [{"category": "c", "reason": "r", "item_indexes": [0], "confidence": None,
+                                      "classification": None}]}
 
 
 def test_n01_an_invalid_split_output_is_a_failed_assessment(stores):
@@ -76,7 +77,8 @@ def test_n02_items_sensitive_only_together_are_restricted_together(stores):
         "classification": "sensitive", "confidence": 0.9,
         "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "general"},
                   {"index": 2, "classification": "general"}],
-        "findings": [{"category": "combination", "reason": "r", "item_indexes": [0, 1]}]})
+        "findings": [{"category": "combination", "reason": "r", "item_indexes": [0, 1],
+                      "classification": "sensitive"}]})
     name, number, other = para("u2", 1, "성명"), para("u2", 2, "번호"), para("u2", 3, "무관한 내용")
     assert _query(service(stores, FakeGateway(together)), name, number, other) == (
         "withheld", "withheld", "provisionable")

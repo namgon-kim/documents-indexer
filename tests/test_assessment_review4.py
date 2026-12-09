@@ -39,3 +39,43 @@ def test_n04_a_live_lease_records_every_classification_of_its_call(stores):
     service(stores, MarkerGateway()).assess("d1", items, trigger="upload", requested_by=USER)
     assert sorted(record.classification for record in stores.security.list_assessments("d1")) == [
         "general", "sensitive"]
+
+
+# --- N02-1 -------------------------------------------------------------------------------------------------------
+
+TOGETHER = {"classification": "sensitive", "confidence": 0.9,
+            "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "general"}],
+            "findings": [{"category": "combination", "reason": "r", "item_indexes": [0, 1],
+                          "classification": "sensitive"}]}
+
+
+def _groups(raw, count):
+    from indexer.security.service import parse_output, result_groups
+
+    return [(str(classification), indexes) for classification, indexes in result_groups(parse_output(raw, count),
+                                                                                         count)]
+
+
+def test_n02_1_a_combination_means_the_same_split_or_not():
+    from indexer.security.gateway_assessor import _combined
+
+    general = {"classification": "general", "findings": []}
+    assert _groups(TOGETHER, 2) == [("sensitive", [0, 1])]
+    assert _groups(_combined([(TOGETHER, [0, 1]), (general, [2])], 3), 3) == [("general", [2]),
+                                                                                ("sensitive", [0, 1])]
+    assert _groups(_combined([(general, [0]), (TOGETHER, [1, 2])], 3), 3) == [("general", [0]),
+                                                                               ("sensitive", [1, 2])]
+
+
+def test_n02_1_an_output_that_does_not_explain_its_classification_is_no_result():
+    import pytest
+    from indexer.security.service import OutputInvalid, parse_output
+
+    unexplained = {"classification": "sensitive", "findings": [],
+                   "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "general"}]}
+    unstated = {**TOGETHER, "findings": [{"category": "c", "reason": "r", "item_indexes": [0, 1]}]}
+    understated = {**TOGETHER, "classification": "general"}
+    for raw in (unexplained, unstated, understated):
+        with pytest.raises(OutputInvalid):
+            parse_output(raw, 2)
+
