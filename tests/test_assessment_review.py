@@ -63,13 +63,14 @@ def test_r01_first_assessment_settles_whatever_batches_the_items_fell_into(store
 def test_r02_row_parts_of_one_table_are_separate_targets(stores):
     """A table's row blocks assessed in separate records: a later general block never replaces an earlier sensitive
     one, which stays the ground of the approval it needs."""
-    from indexer.security.elements import TABLE_BLOCK_ROWS, table_block_items
+    from indexer.security.elements import TABLE_BLOCK_ROWS, TableCell, table_block_items
 
     register(stores)
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.SHEET,
                               sheet_name="S", a1_range="A1:B200")
-    cells = [(0, 0, "항목", None), (0, 1, "값", None), (1, 0, "기밀" + "가" * 7000, None),
-             (TABLE_BLOCK_ROWS + 1, 0, "나" * 7000, None)]
+    cells = [TableCell(0, 0, 1, 1, "항목", None, True), TableCell(0, 1, 1, 1, "값", None, True),
+             TableCell(1, 0, 1, 1, "기밀" + "가" * 7000, None, False),
+             TableCell(TABLE_BLOCK_ROWS + 1, 0, 1, 1, "나" * 7000, None, False)]
     parts = table_block_items(location, "e1", cells)
     assert len(parts) == 2 and parts[0].subject != parts[1].subject
     service(stores, MarkerGateway()).assess("d1", parts, trigger="upload", requested_by=USER)
@@ -284,8 +285,9 @@ def test_r03_r09_a_streamed_sheet_is_assessed_from_the_cells_its_dataset_writes(
     recorded = items.close(caption=built.dataset.caption)
     assert built.dataset.status == "ready" and len(opened) == 2
     assert len(emitted) == len(recorded) == 3 and all(item.content is None for item in recorded)
-    first = dict(map(tuple, emitted[0].content["cells"]))
-    assert first["0,0"] == "금액" and first["1,0"] == "123457" and first["1,0 value"] == "123456.789123"
+    first = {(cell[0], cell[1]): cell for cell in emitted[0].content["cells"]}
+    assert first[(0, 0)][4:] == ["금액", None, True]  # the header the structure marks
+    assert first[(1, 0)][4:] == ["123457", "123456.789123", False]  # shown and stored value
     [cells] = [file for file in built.dataset.files if file.layer == "cells"]
     raw = duckdb.read_parquet(str(builder.objects.local_path(cells.object_key)))
     assert raw.query("c", "select distinct raw from c where not header").fetchall() == [("123456.789123",)]

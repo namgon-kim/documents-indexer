@@ -51,7 +51,13 @@ from indexer.ingestion.table_sources import table_sources
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.security import NOT_COMPLETED, AssessmentItem, assessment_value, coverage_of, make_item
-from indexer.security.elements import caption_item, element_check_items, table_block_items, unit_label_item
+from indexer.security.elements import (
+    TableCell,
+    caption_item,
+    element_check_items,
+    table_block_items,
+    unit_label_item,
+)
 from indexer.security.gateway_assessor import items_have_content
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
@@ -201,8 +207,8 @@ def table_items(output: ParserOutput, build: ModelBuild) -> dict[str, list[Asses
             continue
         caption = structure.caption
         location = by_id[element_id].source_locations[0]
-        found = table_block_items(location, element_id, [(row[0], row[1], row[4], row[5], bool(row[_HEADER]))
-                                                         for row in rows])
+        found = table_block_items(location, element_id, [
+            TableCell(row[0], row[1], row[2], row[3], row[4], row[5], bool(row[_HEADER])) for row in rows])
         if caption:
             found.append(caption_item(location, caption, element_id))
         items[element_id] = found

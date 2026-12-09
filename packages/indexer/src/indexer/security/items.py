@@ -9,9 +9,10 @@ the pre-provision check (F-10 / I-04) and the publication keys (I-03) compute th
 serialization are the single rule of F-01 (`canonical_hash`):
 
 - text kinds (`body_text`, `image_text`, `image_content`, `chart_value`, `formula` …): the NFC text;
-- `table_value`: the cell positions and values when the cells are known, otherwise the table markup and text, and
-  the context the cells are read in (`context`: the table's header cells outside the part, #61 review R09-1), so
-  a part whose headers change is assessed again;
+- `table_value`: a table part's cells (position, spans, header mark, shown text, stored value) when the cells are
+  known, otherwise the table markup and text, and apart the context they are read in (`context`: the column
+  headers in force where the part starts, #61 review R09-1, R09-3), so a part whose headers change is assessed
+  again;
 - image kinds also carry the image byte hash (`asset_id`, a file-byte hash outside the F-01 rule) when the
   item is an image.
 """
@@ -28,15 +29,16 @@ _IMAGE_KINDS = frozenset({EvidenceKind.IMAGE_TEXT, EvidenceKind.IMAGE_CONTENT})
 
 
 def assessment_value(evidence_kind: EvidenceKind, *, text: str | None = None,
-                     cells: Sequence[tuple[str, str]] | None = None, markup: str | None = None,
-                     image_sha256: str | None = None, context: Sequence[tuple[str, str]] = ()) -> dict[str, Any]:
-    """The hashed value of one item (the per-kind choice above)."""
+                     table_cells: Sequence[Sequence[Any]] | None = None, markup: str | None = None,
+                     image_sha256: str | None = None, table_context: Sequence[Sequence[Any]] = ()) -> dict[str, Any]:
+    """The hashed value of one item (the per-kind choice above). `table_cells` / `table_context`: rows of
+    `security.elements.TableCell`."""
     kind = EvidenceKind(evidence_kind)
     value: dict[str, Any] = {"evidence_kind": kind}
-    if kind == EvidenceKind.TABLE_VALUE and cells is not None:
-        value["cells"] = [[str(address), str(cell)] for address, cell in cells]
-        if context:
-            value["context"] = [[str(address), str(cell)] for address, cell in context]
+    if kind == EvidenceKind.TABLE_VALUE and table_cells is not None:
+        value["cells"] = [list(cell) for cell in table_cells]
+        if table_context:
+            value["context"] = [list(cell) for cell in table_context]
     elif kind == EvidenceKind.TABLE_VALUE:
         value["markup"], value["text"] = markup or "", text or ""
     else:
@@ -79,8 +81,9 @@ def make_item(source_range: SourceRange, evidence_kind: EvidenceKind, value: Map
 def content_size(item: AssessmentItem) -> int:
     """Characters of an item's content sent to the assessor (0 for an item without stored content)."""
     content = item.content or {}
-    if "cells" in content:
-        return sum(len(address) + len(value) for address, value in [*content.get("context", ()), *content["cells"]])
+    if "cells" in content:  # `TableCell` rows: the shown text and the stored value
+        return sum(len(str(cell[4] or "")) + len(str(cell[5] or ""))
+                   for cell in [*content.get("context", ()), *content["cells"]])
     return sum(len(str(content.get(key) or "")) for key in ("text", "markup"))
 
 

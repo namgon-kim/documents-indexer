@@ -187,3 +187,142 @@ def test_r02_2_the_summaries_a_read_provides_are_the_targets_publish_assessed(re
     assert len({identity_key(target) for target in targets}) == len(targets)
     assert all(world.ingestion.security.assessed(document_id, targets))
 
+
+# --- R09-2, R09-3 ------------------------------------------------------------------------------------------------
+
+def _cell(row, col, text, header=False, raw=None, col_span=1):
+    from indexer.security.elements import TableCell
+
+    return TableCell(row, col, 1, col_span, text, raw, header)
+
+
+def _blocks(cells):
+    from indexer.contract.values import SourceLocation
+    from indexer.security.elements import table_block_items
+
+    return table_block_items(SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet"), "e1", cells)
+
+
+def _parts(item, budget):
+    from indexer.security.gateway_assessor import _byte_size, _item_parts
+
+    parts = _item_parts(item.content, budget)
+    assert all(_byte_size(part) <= budget for part in parts)  # context and data together within the input
+    return parts
+
+
+def test_r09_2_every_part_of_a_split_block_carries_its_headers():
+    """The first block holds its own header row; split for the model input, every part still has it (no block
+    is handled apart), and every value reaches the model once."""
+    from indexer.security.elements import TABLE_BLOCK_ROWS
+
+    cells = [_cell(0, 0, "계좌번호", True)] + [_cell(row, 0, f"{row:013d}") for row in range(1, TABLE_BLOCK_ROWS)]
+    [first] = _blocks(cells)
+    parts = _parts(first, 300)
+    assert len(parts) > 2 and all(part.startswith("[column header] 0,0: 계좌번호") for part in parts)
+    values = [line for part in parts for line in part.splitlines() if not line.startswith("[")]
+    assert values == [f"{row},0: {row:013d}" for row in range(1, TABLE_BLOCK_ROWS)]
+
+
+def test_r09_3_the_headers_in_force_are_the_nearest_band_above_never_all_seen():
+    """A second header band (a table whose columns change, a header repeated per page) replaces the first for the
+    rows below it: a block's context and a part's headers are the band in force, never every header seen."""
+    from indexer.security.elements import TABLE_BLOCK_ROWS
+
+    cells = [_cell(0, 0, "성명", True), _cell(0, 1, "주민번호", True)]
+    cells += [_cell(row, col, f"v{row}") for row in range(1, 30) for col in (0, 1)]
+    cells += [_cell(30, 0, "품목", True), _cell(30, 1, "수량", True)]
+    cells += [_cell(row, col, f"w{row}") for row in range(31, TABLE_BLOCK_ROWS + 5) for col in (0, 1)]
+    first, second = _blocks(cells)
+    assert [cell[4] for cell in second.content["context"]] == ["품목", "수량"]
+    for part in _parts(first, 600):
+        headers = [line for line in part.splitlines() if line.startswith("[column header]")]
+        rows = {int(line.split(",")[0]) for line in part.splitlines() if not line.startswith("[")}
+        if rows and min(rows) > 30:
+            assert all("성명" not in line and "주민번호" not in line for line in headers)
+
+
+def test_r09_3_a_row_too_large_is_cut_by_columns_each_with_its_headers():
+    """Wide headers larger than the input: a row is cut into groups of columns, each part with the column headers
+    of its own columns and the row's header, within the input."""
+    from indexer.security.elements import TABLE_BLOCK_ROWS
+
+    cells = [_cell(0, 0, "구분", True)] + [_cell(0, col, f"{col}열 " + "머리글" * 20, True) for col in range(1, 9)]
+    for row in range(1, TABLE_BLOCK_ROWS + 3):
+        cells += [_cell(row, 0, f"행{row}", True)] + [_cell(row, col, f"값{row}-{col}") for col in range(1, 9)]
+    later = _blocks(cells)[1]
+    parts = _parts(later, 512)
+    for part in parts:
+        lines = part.splitlines()
+        values = [line for line in lines if not line.startswith("[")]
+        for line in values:
+            row, col = (int(value) for value in line.split(":")[0].split(","))
+            assert any(header.startswith(f"[column header] 0,{col}:") for header in lines)
+            assert f"[row header] {row},0: 행{row}" in lines
+
+
+def test_r09_3_a_merged_header_applies_to_every_column_it_covers():
+    cells = [_cell(0, 0, "연락처", True, col_span=2)] + [_cell(1, 0, "010"), _cell(1, 1, "1234")]
+    [block] = _blocks(cells)
+    for budget in (40, 60):
+        for part in _parts(block, budget):
+            assert part.startswith("[column header] 0,0: 연락처")
+
+
+def test_r09_3_a_call_refused_as_too_long_is_sent_again_smaller_and_ends():
+    import json
+    from types import SimpleNamespace
+
+    import httpx
+    from indexer.contract.ingestion import SecurityAssessmentCriteria
+    from indexer.security import AssessmentRequest, BaseInstructions
+    from indexer.security.gateway_assessor import GatewayAssessor
+
+    from tests.test_assessment_review import para
+
+    def too_long():
+        request = httpx.Request("POST", "http://model/chat/completions")
+        response = httpx.Response(400, request=request, text="maximum context length exceeded")
+        return httpx.HTTPStatusError("too long", request=request, response=response)
+
+    class Gateway:
+        def __init__(self, limit):
+            self.limit, self.sizes = limit, []
+
+        def decide(self, call):
+            return SimpleNamespace(model=SimpleNamespace(settings={}))
+
+        def run(self, decision, call, operation):
+            return operation(self)
+
+        def complete(self, payload, timeout):
+            items = json.loads(payload["messages"][1]["content"])["items"]
+            size = sum(len(item["content"].encode()) for item in items)
+            self.sizes.append(size)
+            if size > self.limit:
+                raise too_long()
+            return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(
+                {"classification": "general", "findings": [],
+                 "items": [{"index": index, "classification": "general"} for index in range(len(items))]})}}]},
+                usage=None)
+
+    request = AssessmentRequest(document_id="d1", trigger="upload", items=(para("u1", 1, "낱말 " * 2000),),
+                                document_policy={"external_transfer": "allowed", "policy_version": "p1"},
+                                request_policy=None, base_instructions=BaseInstructions("b", "base"),
+                                additional_instructions=None,
+                                criteria=SecurityAssessmentCriteria(base_version="b",
+                                                                    additional_instructions_version=None))
+    fitting = Gateway(limit=3000)
+    assert GatewayAssessor(fitting)(request).status == "output"
+    refused = [size for size in fitting.sizes if size > 3000]
+    assert refused and fitting.sizes[len(refused):] and all(size <= 3000 for size in fitting.sizes[len(refused):])
+    never = Gateway(limit=10)  # no call can ever fit: it ends as a failure, not a loop
+    assert GatewayAssessor(never)(request).status == "failed" and len(never.sizes) < 20
+
+
+def test_r09_3_a_header_row_beyond_the_input_is_cut_not_dropped():
+    cells = [_cell(0, col, f"{col}번 " + "긴머리글 " * 20, True) for col in range(4)] + [_cell(1, 0, "값")]
+    [block] = _blocks(cells)
+    text = " ".join(_parts(block, 512))
+    assert all(f"{col}번" in text for col in range(4)) and "1,0: 값" in text
+

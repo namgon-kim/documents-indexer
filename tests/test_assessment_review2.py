@@ -209,10 +209,10 @@ def test_r02_1_a_dataset_table_with_no_check_items_is_not_provided(agent):
 # --- R09-1 -------------------------------------------------------------------------------------------------------
 
 def _rows(count, header="계좌번호"):
-    from indexer.security.elements import TABLE_BLOCK_ROWS
+    from indexer.security.elements import TABLE_BLOCK_ROWS, TableCell
 
-    return [(0, 0, header, None, True)] + [(row, 0, "1234567890", None, False)
-                                            for row in range(1, TABLE_BLOCK_ROWS * 2 + count)]
+    return [TableCell(0, 0, 1, 1, header, None, True)] + [
+        TableCell(row, 0, 1, 1, "1234567890", None, False) for row in range(1, TABLE_BLOCK_ROWS * 2 + count)]
 
 
 def test_r09_1_every_block_is_read_with_the_header_cells_of_its_table():
@@ -222,7 +222,7 @@ def test_r09_1_every_block_is_read_with_the_header_cells_of_its_table():
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet")
     first, second, third = table_block_items(location, "e1", _rows(3))
     assert "context" not in first.content  # its header is among its own cells
-    assert second.content["context"] == third.content["context"] == [["0,0", "계좌번호"]]
+    assert second.content["context"] == third.content["context"] == [[0, 0, 1, 1, "계좌번호", None, True]]
     renamed = table_block_items(location, "e1", _rows(3, header="수량"))
     assert renamed[1].subject == second.subject and renamed[1].content_hash != second.content_hash  # judged again
 
@@ -264,9 +264,9 @@ def test_r09_1_a_part_split_for_the_model_input_keeps_its_context():
                                                                     additional_instructions_version=None))
     reply = GatewayAssessor(Gateway())(request)
     assert reply.status == "output" and len(sent) > 1
-    assert all(item["content"].startswith("[header] 0,0: 계좌번호\n") for item in sent)
+    assert all(item["content"].startswith("[column header] 0,0: 계좌번호\n") for item in sent)
     cells = [line for item in sent for line in item["content"].splitlines()[1:]]
-    assert cells == [f"{address}: {value}" for address, value in second.content["cells"]]  # nothing lost
+    assert cells == [f"{cell[0]},{cell[1]}: {cell[4]}" for cell in second.content["cells"]]  # nothing lost
 
 
 def test_r09_1_a_long_table_is_assessed_once_with_its_context(agent):
@@ -286,5 +286,5 @@ def test_r09_1_a_long_table_is_assessed_once_with_its_context(agent):
     assert agent.phase(document_id) == "basic_published" and len(agent.assessor.calls) == upload_calls
     contents = [item.content for request in agent.assessor.calls for item in request.items
                 if item.content and "cells" in item.content]
-    assert any(["0,0", "사번"] in content.get("context", []) for content in contents)
+    assert any(any(cell[4] == "사번" for cell in content.get("context", [])) for content in contents)
 

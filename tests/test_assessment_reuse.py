@@ -24,15 +24,19 @@ def _run_jobs(w, count):
 def test_table_blocks_are_fixed_row_ranges_whatever_their_content():
     """#61 review R02/R03: a block is the rows `TABLE_BLOCK_ROWS * k ...`; its identity does not move with its
     content, and a cell's stored value is judged with its shown text when they differ."""
+    from indexer.security.elements import TableCell
+
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.SHEET)
-    cells = [(0, 0, "부서", None), (0, 1, "금액", None), (1, 1, "123457", "123456.789123"),
-             (TABLE_BLOCK_ROWS, 0, "다음 블록", None)]
+    cells = [TableCell(0, 0, 1, 1, "부서", None, True), TableCell(0, 1, 1, 1, "금액", None, True),
+             TableCell(1, 1, 1, 1, "123457", "123456.789123", False),
+             TableCell(TABLE_BLOCK_ROWS, 0, 1, 1, "다음 블록", None, False)]
     first, second = table_block_items(location, "e1", cells)
-    assert [address for address, _ in first.content["cells"]] == ["0,0", "0,1", "1,1", "1,1 value"]
-    assert ["1,1 value", "123456.789123"] in first.content["cells"]
+    assert [cell[:2] for cell in first.content["cells"]] == [[0, 0], [0, 1], [1, 1]]
+    assert [1, 1, 1, 1, "123457", "123456.789123", False] in first.content["cells"]
     assert (first.subject.element_range.row_range.start_row, second.subject.element_range.row_range.start_row) == (
         0, TABLE_BLOCK_ROWS)
-    changed = table_block_items(location, "e1", [(0, 0, "부서", None), (TABLE_BLOCK_ROWS, 0, "바뀐 값", None)])
+    changed = table_block_items(location, "e1", [TableCell(0, 0, 1, 1, "부서", None, True),
+                                                 TableCell(TABLE_BLOCK_ROWS, 0, 1, 1, "바뀐 값", None, False)])
     assert [item.subject for item in changed] == [first.subject, second.subject]
     assert table_block_items(location, "e1", list(reversed(cells))) == [first, second]  # the same cells, items
 

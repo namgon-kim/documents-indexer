@@ -27,7 +27,7 @@ def _assessed(item) -> str:
     for assess in item.assess:
         content = assess.content or {}
         parts.append(content.get("text") or "")
-        parts += [value for _, value in content.get("cells") or ()]
+        parts += [str(cell[4]) for cell in content.get("cells") or ()]  # `security.elements.TableCell` rows
     return "\n".join(parts)
 
 

@@ -24,6 +24,7 @@ from indexer.deadline import model_timeout
 from indexer.embedding_input import split_text_ranges
 from indexer.model_gateway import ModelCall, ModelGateway
 from indexer.model_gateway.gateway import input_too_long
+from indexer.security.elements import table_parts
 from indexer.security.service import (
     AssessmentRequest,
     Assessor,
@@ -44,23 +45,24 @@ together, name them together in one finding and classify each of them so. `class
 restrictive of the items. `item_indexes` point at the numbered items. Do not quote the content."""
 
 
-def _content_parts(content: dict[str, Any] | None) -> tuple[str, str]:
-    """(context, body) of an item's content as the model reads it: a table part's context is the header cells it
-    is read in (`security.elements`), marked as such; the body is its cells, or the text."""
+def _item_parts(content: dict[str, Any] | None, budget: int | None) -> list[str]:
+    """An item's text for the model, in parts of at most `budget` bytes each (one part without a bound): a table
+    part through `security.elements.table_parts`, whose structure decides the split and gives every part the
+    headers of its rows and columns (#61 review R09-2, R09-3); a text at line and word boundaries."""
     if not content:
-        return "", ""
+        return [""]
+
+    def fits(text: str) -> bool:
+        return budget is None or _byte_size(text) <= budget
+
     if "cells" in content:
-        context = "\n".join(f"[header] {address}: {value}" for address, value in content.get("context") or ())
-        return context, "\n".join(f"{address}: {value}" for address, value in content["cells"])
-    return "", "\n".join(str(content[key]) for key in ("markup", "text") if content.get(key))
-
-
-def _joined(context: str, body: str) -> str:
-    return f"{context}\n{body}" if context and body else context or body
+        return table_parts(content, None if budget is None else fits)
+    text = "\n".join(str(content[key]) for key in ("markup", "text") if content.get(key))
+    return [text] if fits(text) else _split(text, budget)
 
 
 def _content_text(content: dict[str, Any] | None) -> str:
-    return _joined(*_content_parts(content))
+    return "\n".join(_item_parts(content, None))
 
 
 def items_have_content(items) -> bool:
@@ -91,12 +93,11 @@ def _contract_error(error: Exception, fallback: str) -> Error:
 # The model's input (#61 review R09): a registered model's `context_tokens` (its context window) bounds what one call
 # carries. Tokens are counted as at most one per UTF-8 byte of the content (never fewer than the model counts), and
 # the instructions and the output (`max_output_tokens`, else `OUTPUT_RESERVE_TOKENS`) are kept out of it. A request
-# larger than that is split into calls: items whole while they fit, an item larger than one call into consecutive
-# parts at line and word boundaries — nothing is cut off; each part of a table part carries its context (the
-# header cells it is read in), so splitting never changes what a value is judged as (#61 review R09-1). A
-# provider that still refuses a call as too long gets
-# it again in halves, down to `MIN_CALL_BYTES`. The replies are combined: the most restrictive classification,
-# every finding (pointing at the request's items), the lowest confidence; one call without a result fails all.
+# larger than that is split into calls: items whole while they fit, an item larger than one call into parts of the
+# whole size — a table part by its structure, every part with the headers its values are read with (context and
+# data together within the bound), a text at line and word boundaries; nothing is cut off. A provider that still
+# refuses a call as too long gets the request again with half that call's size, down to `MIN_CALL_BYTES`. The
+# replies are combined per item (`_combined`); one call without a result fails all.
 OUTPUT_RESERVE_TOKENS = 4096
 MIN_CALL_BYTES = 512
 _ORDER = {"general": 0, "undetermined": 1, "sensitive": 2}
@@ -106,7 +107,7 @@ def _byte_size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-Piece = tuple[int, str, str, str]  # (request item index, evidence kind, context, body part)
+Piece = tuple[int, str, str]  # (request item index, evidence kind, the part's text)
 
 
 def _split(text: str, budget: int) -> list[str]:
@@ -127,19 +128,6 @@ def _split(text: str, budget: int) -> list[str]:
     return parts
 
 
-def _pieces(index: int, kind: str, context: str, body: str, budget: int | None) -> list[Piece]:
-    """The parts of one item, each at most `budget` bytes with its context: the body is split, the context goes
-    with every part (module comment)."""
-    if budget is None or _byte_size(_joined(context, body)) <= budget:
-        return [(index, kind, context, body)]
-    room = max(MIN_CALL_BYTES // 2, budget - _byte_size(context) - 1)
-    return [(index, kind, context, part) for part in _split(body, room)]
-
-
-def _text(piece: Piece) -> str:
-    return _joined(piece[2], piece[3])
-
-
 def _calls(pieces: list[Piece], budget: int | None) -> list[list[Piece]]:
     """Consecutive pieces packed into calls of at most `budget` bytes."""
     if budget is None:
@@ -147,7 +135,7 @@ def _calls(pieces: list[Piece], budget: int | None) -> list[list[Piece]]:
     calls: list[list[Piece]] = []
     size = 0
     for piece in pieces:
-        length = _byte_size(_text(piece)) + 64  # the item's JSON envelope
+        length = _byte_size(piece[2]) + 64  # the item's JSON envelope
         if calls and size + length <= budget:
             calls[-1].append(piece)
             size += length
@@ -203,8 +191,7 @@ class GatewayAssessor:
         return system + "\n\n" + OUTPUT_FORMAT
 
     def _payload(self, system: str, pieces: list[Piece]) -> dict[str, Any]:
-        items = [{"index": local, "evidence_kind": piece[1], "content": _text(piece)}
-                 for local, piece in enumerate(pieces)]
+        items = [{"index": local, "evidence_kind": piece[1], "content": piece[2]} for local, piece in enumerate(pieces)]
         return {"messages": [{"role": "system", "content": system},
                              {"role": "user", "content": json.dumps({"items": items}, ensure_ascii=False)}],
                 **self._options()}
@@ -243,31 +230,44 @@ class GatewayAssessor:
             return reply
         system = self._system(request)
         budget = self._budget(decision, system)
-        pieces = [piece for index, item in enumerate(request.items)
-                  for piece in _pieces(index, str(item.evidence_kind), *_content_parts(item.content), budget)]
+        while True:
+            outcome = self._attempt(request, decision, call, system, budget)
+            if outcome[0] == "too_long":
+                # the provider refused a call as too long: the request again, each call at most half as large
+                # (always smaller than before, so this ends at `MIN_CALL_BYTES`)
+                refused = outcome[1]
+                smaller = min(refused, budget if budget is not None else refused) // 2
+                if smaller >= MIN_CALL_BYTES:
+                    budget = smaller
+                    continue
+            if outcome[0] != "done":
+                error = outcome[2]
+                self._defer(request, error)
+                reply = AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))
+                LOG.warning("document %s: security assessment call failed: %s", request.document_id,
+                            reply.error.code)
+                return reply
+            _, pieces, outputs, usage = outcome
+            whole = len(outputs) == 1 and len(pieces) == len(request.items)  # one call with every item whole
+            output = outputs[0][0] if whole else _combined(outputs, len(request.items))
+            return AssessorReply(status="output", output=output, model=usage)
+
+    def _attempt(self, request: AssessmentRequest, decision, call: ModelCall, system: str, budget: int | None):
+        """The calls of `request` at `budget`: ("done", pieces, outputs, usage), or ("too_long", the refused call's
+        size, error) / ("failed", 0, error) at the first call that gave no result."""
+        pieces = [(index, str(item.evidence_kind), part) for index, item in enumerate(request.items)
+                  for part in _item_parts(item.content, budget)]
         outputs, usage = [], None
-        pending = [(group, budget) for group in _calls(pieces, budget)]
-        while pending:
-            group, size = pending.pop(0)
+        for group in _calls(pieces, budget):
             payload = self._payload(system, group)
             try:
                 # inside a tool call or a run the time left bounds the request (a query-time assessment, #61 R05)
                 result = self._gateway.run(decision, call, lambda adapter, payload=payload: adapter.complete(
                     payload, timeout=model_timeout(self._timeout)))
             except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries
-                current = size or sum(_byte_size(_text(piece)) for piece in group)
-                if input_too_long(error) and current // 2 >= MIN_CALL_BYTES:
-                    # the provider refused the call as too long: the same content again in halves (module comment)
-                    half = current // 2
-                    again = [smaller for index, kind, context, body in group
-                             for smaller in _pieces(index, kind, context, body, half)]
-                    pending[:0] = [(smaller, half) for smaller in _calls(again, half)]
-                    continue
-                self._defer(request, error)
-                reply = AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))
-                LOG.warning("document %s: security assessment call failed: %s", request.document_id,
-                            reply.error.code)
-                return reply
+                if input_too_long(error):
+                    return "too_long", sum(_byte_size(piece[2]) for piece in group), error
+                return "failed", 0, error
             try:
                 content = result.value["choices"][0]["message"]["content"]
                 output = json.loads(content) if isinstance(content, str) else content
@@ -275,6 +275,4 @@ class GatewayAssessor:
                 output = None  # outside the fixed format: the service records an invalid output as a failure
             outputs.append((output, [piece[0] for piece in group]))
             usage = result.usage
-        whole = len(outputs) == 1 and len(pieces) == len(request.items)  # one call with every item whole
-        output = outputs[0][0] if whole else _combined(outputs, len(request.items))
-        return AssessorReply(status="output", output=output, model=usage)
+        return "done", pieces, outputs, usage

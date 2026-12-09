@@ -10,9 +10,13 @@ document API). What is provided is an element of the document model, so an item 
 - a table: `table_value` items of its cells in blocks of `TABLE_BLOCK_ROWS` rows (`table_block_items`). A block
   is one target: the table's element and its rows (`AssessmentSubject.element_range`), so the blocks of one table
   never replace each other and a block's identity does not depend on its content (#61 review R02). A cell gives
-  its shown text and, when it differs, the value stored with it (`TableCell`). A block is read in its context:
-  the header cells of the table outside it, as the table's structure marks them (never guessed here), so a value
-  of a later block is judged with the column it belongs to (#61 review R09-1). A table has one reading as targets:
+  its shown text and, when it differs, the value stored with it (`TableCell`). A value is judged with the headers
+  that apply to it, as the table's structure marks them (the cells layer's header flag, an element cell's
+  `is_header`; never guessed here): a row of header cells only is a column header row, consecutive ones a band,
+  and a cell's column headers are those of the nearest band above it covering its column; a header cell in a row
+  with values is that row's header. A block keeps, as its context, the band in force where it starts (only for
+  the columns it holds); the model input of a block is made by `table_parts`, which gives every part the headers
+  of its own rows and columns, whatever the split (#61 review R09-1, R09-2, R09-3). A table has one reading as targets:
   the cells its dataset stores when it gets one (the upload assessment reads the same grids), else its element's
   cells (#61 review R02-1);
 - a dataset table: its items are made from the cells its dataset stores — the cells layer the builder writes,
@@ -33,7 +37,9 @@ The range of an item is where its content lies (the element's first location; `s
 without a value); which target it is, is its subject (`contract.values.AssessmentSubject`): contents that share a
 location — the paragraphs of a DOCX file, whose locations are the whole file — are separate targets.
 """
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from itertools import groupby
+from typing import Any, NamedTuple
 
 from indexer.contract.common import ElementId
 from indexer.contract.enums import ElementType
@@ -48,8 +54,15 @@ from indexer.security.items import AssessmentItem, assessment_value, make_item
 # model's input (`security.service`, `security.gateway_assessor`).
 TABLE_BLOCK_ROWS = 50
 
-# (grid row, column, shown text, stored value or None, a header cell as the table's structure marks it)
-TableCell = tuple[int, int, str, str | None, bool]
+class TableCell(NamedTuple):
+    """One cell of a table as its dataset's cells layer (or its element) holds it."""
+    row: int
+    col: int
+    row_span: int
+    col_span: int
+    text: str
+    raw: str | None  # the stored value, when it differs from the text
+    header: bool  # a header cell as the table's structure marks it
 
 # The hash of the one item of a dataset table published before its check items (`needs_reprocess`): never
 # recorded by any assessment, so its table is withheld until the document is reprocessed.
@@ -71,23 +84,27 @@ def element_subject(element_id: ElementId, element_range: ElementRange | None = 
     return AssessmentSubject(kind="element", element_id=element_id, element_range=element_range)
 
 
+def _covers(cell: TableCell, col: int) -> bool:
+    return cell.col <= col < cell.col + max(1, cell.col_span)
+
+
 def _block_item(location: SourceLocation, block: int, cells: Sequence[TableCell], element_id: ElementId,
-                headers: Sequence[tuple[int, int, str]]) -> AssessmentItem:
-    values: list[tuple[str, str]] = []
-    for row, col, text, raw, _ in sorted(cells, key=lambda cell: (cell[0], cell[1])):
-        values.append((f"{row},{col}", text or ""))
-        if raw is not None and raw != (text or ""):
-            values.append((f"{row},{col} value", raw))  # the stored value a query serves, judged with the text
-    context = [(f"{row},{col}", text) for row, col, text in headers]  # the header cells before the block
+                band: Sequence[TableCell]) -> AssessmentItem:
+    """A block's item: its cells (the data) and, apart, the band of column headers in force where it starts for
+    the columns it holds (the context), both in its hashed value."""
+    ordered = sorted(cells, key=lambda cell: (cell.row, cell.col))
+    columns = {col for cell in ordered for col in range(cell.col, cell.col + max(1, cell.col_span))}
+    context = [cell for cell in band if any(_covers(cell, col) for col in columns)]
     return make_item(location_range(location), EvidenceKind.TABLE_VALUE,
-                     assessment_value(EvidenceKind.TABLE_VALUE, cells=values, context=context),
+                     assessment_value(EvidenceKind.TABLE_VALUE, table_cells=ordered, table_context=context),
                      subject=element_subject(element_id, block_range(block)))
 
 
 class TableItems:
     """A table's check items made from its cells as they come, in row order (module doc): each block's item, with
     its content, goes to `emit` as soon as the cells move past the block, so a streamed table is never held whole
-    (#61 review R09). `close` gives the items without their content, as the element records them."""
+    (#61 review R09). Only the band of column headers in force is kept between blocks, never every header seen
+    (#61 review R09-3). `close` gives the items without their content, as the element records them."""
 
     def __init__(self, location: SourceLocation, element_id: ElementId,
                  emit: Callable[[AssessmentItem], None] = lambda item: None):
@@ -95,27 +112,44 @@ class TableItems:
         self._block: int | None = None
         self._cells: list[TableCell] = []
         self._items: list[AssessmentItem] = []
-        self._headers: list[tuple[int, int, str]] = []  # header cells of the blocks already emitted
+        self._row: list[TableCell] = []  # the row being read
+        self._band: list[TableCell] = []  # the column header band in force after the rows read
+        self._band_open = False  # the last row read was a header row: a next one extends the band
+        self._start_band: list[TableCell] = []  # the band in force where the current block starts
 
-    def add(self, row: int, col: int, text: str | None, raw: str | None, header: bool = False) -> None:
-        block = row // TABLE_BLOCK_ROWS
-        if self._block is not None and block < self._block:
+    def add(self, row: int, col: int, row_span: int, col_span: int, text: str | None, raw: str | None,
+            header: bool = False) -> None:
+        if self._row and row < self._row[0].row:
             raise ValueError("table cells must come in row order")
+        if self._row and row != self._row[0].row:
+            self._finish_row()
+        block = row // TABLE_BLOCK_ROWS
         if self._block is not None and block != self._block:
             self._flush()
-        self._block = block
-        self._cells.append((row, col, text or "", raw, bool(header)))
+        if self._block != block:
+            self._block, self._start_band = block, list(self._band)
+        cell = TableCell(row, col, max(1, row_span or 1), max(1, col_span or 1), text or "",
+                         None if raw is None or raw == (text or "") else str(raw), bool(header))
+        self._row.append(cell)
+        self._cells.append(cell)
+
+    def _finish_row(self) -> None:
+        if self._row and all(cell.header for cell in self._row):  # a column header row
+            self._band = [*self._band, *self._row] if self._band_open else list(self._row)
+            self._band_open = True
+        elif self._row:
+            self._band_open = False
+        self._row = []
 
     def _flush(self) -> None:
         if self._block is not None and self._cells:
-            item = _block_item(self._location, self._block, self._cells, self._element_id, self._headers)
+            item = _block_item(self._location, self._block, self._cells, self._element_id, self._start_band)
             self._emit(item)
             self._items.append(without_content(item))
-            self._headers += [(row, col, text) for row, col, text, _, header
-                              in sorted(self._cells, key=lambda cell: (cell[0], cell[1])) if header]
         self._cells = []
 
     def close(self, caption: str | None = None) -> list[AssessmentItem]:
+        self._finish_row()
         self._flush()
         self._block = None
         if caption:
@@ -130,10 +164,126 @@ def table_block_items(location: SourceLocation, element_id: ElementId, cells: It
     """The items of a table held whole (an element's cells, a grid), with their content."""
     found: list[AssessmentItem] = []
     items = TableItems(location, element_id, found.append)
-    for cell in sorted(cells, key=lambda cell: (cell[0], cell[1])):
+    for cell in sorted(cells, key=lambda cell: (cell.row, cell.col)):
         items.add(*cell)
     items.close()
     return found
+
+
+# --- the model input of a table block (#61 review R09-2, R09-3) ---------------------------------------------------
+
+class _Row(NamedTuple):
+    cells: list[TableCell]  # the row's cells (values, and its row headers)
+    columns: list[TableCell]  # the column headers in force for its values (header rows: none)
+
+
+def _rows(content: Mapping[str, Any]) -> list[_Row]:
+    """The block's rows, each with the column headers in force for it: the band of the block's context, replaced
+    (or extended) by header rows inside the block, as `TableItems` reads them."""
+    cells = [TableCell(*cell) for cell in content.get("cells") or ()]
+    band = [TableCell(*cell) for cell in content.get("context") or ()]
+    band_open = bool(band) and bool(cells) and max(cell.row + cell.row_span - 1 for cell in band) == cells[0].row - 1
+    rows: list[_Row] = []
+    for _, group in groupby(cells, key=lambda cell: cell.row):
+        row = list(group)
+        if all(cell.header for cell in row):
+            band = [*band, *row] if band_open else list(row)
+            band_open = True
+            rows.append(_Row(row, []))
+            continue
+        band_open = False
+        columns = [header for header in band if any(_covers(header, cell.col) for cell in row if not cell.header)]
+        rows.append(_Row(row, columns))
+    return rows
+
+
+def _lines(rows: Sequence[_Row], columns: Iterable[int] | None = None) -> list[str]:
+    """The model's text of `rows` (only `columns` of them, when given): the column headers in force first, then each
+    row with its row headers before its values."""
+    wanted = set(columns) if columns is not None else None
+
+    def kept(cell: TableCell) -> bool:
+        return wanted is None or cell.header or any(_covers(cell, col) for col in wanted)
+
+    headers = {}
+    for row in rows:
+        for header in row.columns:
+            if wanted is None or any(_covers(header, col) for col in wanted):
+                headers[(header.row, header.col)] = header
+    lines = [f"[column header] {cell.row},{cell.col}: {cell.text}" for _, cell in sorted(headers.items())]
+    for row in rows:
+        header_row = all(cell.header for cell in row.cells)
+        for cell in row.cells:
+            if header_row:
+                lines.append(f"[column header] {cell.row},{cell.col}: {cell.text}")
+            elif cell.header:
+                lines.append(f"[row header] {cell.row},{cell.col}: {cell.text}")
+            elif kept(cell):
+                lines.append(f"{cell.row},{cell.col}: {cell.text}")
+                if cell.raw is not None:
+                    lines.append(f"{cell.row},{cell.col} value: {cell.raw}")  # the value a query serves
+    return lines
+
+
+def table_parts(content: Mapping[str, Any], fits: Callable[[str], bool] | None = None) -> list[str]:
+    """The model input of a table block, in parts that each `fits` (all of it as one part without a bound): whole
+    rows while they fit, each part with the column headers of its rows and columns and every row with its row
+    headers; a row too large for one part is cut into groups of its columns, each with the headers of those
+    columns. Only a single cell whose own headers and text do not fit is cut further, as text."""
+    rows = _rows(content)
+    if fits is None:
+        return ["\n".join(_lines(rows))]
+    parts: list[str] = []
+    current: list[_Row] = []
+    for row in rows:
+        if fits("\n".join(_lines([*current, row]))):
+            current.append(row)
+            continue
+        if current:
+            parts.append("\n".join(_lines(current)))
+            current = []
+        if fits("\n".join(_lines([row]))):
+            current = [row]
+            continue
+        parts += _column_parts(row, fits)
+    if current:
+        parts.append("\n".join(_lines(current)))
+    return parts
+
+
+def _column_parts(row: _Row, fits: Callable[[str], bool]) -> list[str]:
+    columns = sorted({cell.col for cell in row.cells if not cell.header})
+    if not columns:  # a header row beyond the model input: its text is cut, nothing of it left out
+        return _text_parts("\n".join(_lines([row])), fits)
+    parts: list[str] = []
+    group: list[int] = []
+    for col in columns:
+        if fits("\n".join(_lines([row], [*group, col]))):
+            group.append(col)
+            continue
+        if group:
+            parts.append("\n".join(_lines([row], group)))
+        group = [col]
+        if not fits("\n".join(_lines([row], group))):  # one cell beyond the model input: its text is cut
+            parts += _text_parts("\n".join(_lines([row], group)), fits)
+            group = []
+    if group:
+        parts.append("\n".join(_lines([row], group)))
+    return parts
+
+
+def _text_parts(text: str, fits: Callable[[str], bool]) -> list[str]:
+    """`text` in consecutive word-bounded parts that each fit (the last resort above)."""
+    parts, current = [], ""
+    for word in text.split(" "):
+        joined = f"{current} {word}" if current else word
+        if current and not fits(joined):
+            parts.append(current)
+            joined = word
+        current = joined
+    if current:
+        parts.append(current)
+    return parts
 
 
 def without_content(item: AssessmentItem) -> AssessmentItem:
@@ -161,7 +311,7 @@ def element_cells(extension: TableExtension) -> list[TableCell]:
     for cell in extension.cells:
         value = cell.value
         text = value.raw if value.raw is not None else ("" if value.value is None else str(value.value))
-        cells.append((cell.row, cell.col, text, None, bool(cell.is_header)))
+        cells.append(TableCell(cell.row, cell.col, cell.row_span, cell.col_span, text, None, bool(cell.is_header)))
     return cells
 
 
