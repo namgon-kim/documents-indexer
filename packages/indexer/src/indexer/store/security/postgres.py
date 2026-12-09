@@ -22,15 +22,17 @@ from indexer.store.lease import LeaseTable, PostgresLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
     ItemKey,
+    ItemState,
+    TargetResult,
     apply_decision,
-    assessed_keys,
     assessment_target_key,
     check_assessment_write,
+    identity_key,
     initial_state,
+    item_states,
     next_version,
     replaced_coverage,
     settings_revision,
-    source_range_key,
 )
 
 ASSESSMENT_LEASES = LeaseTable("{security}.assessment_leases", ("document_id", "target_key"), create_missing=True)
@@ -111,7 +113,7 @@ class PostgresSecurityStore:
             for index, item in enumerate(assessment.target.items):
                 self._db.run(conn, """INSERT INTO {security}.targets (assessment_id, item_index, document_id,
                     source_range_key, evidence_kind, content_hash) VALUES (%s, %s, %s, %s, %s, %s)""",
-                             (assessment.assessment_id, index, document_id, source_range_key(item.source_range),
+                             (assessment.assessment_id, index, document_id, identity_key(item)[0],
                               item.evidence_kind, item.content_hash))
             new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),
                                      self._clock())
@@ -175,24 +177,25 @@ class PostgresSecurityStore:
                 ORDER BY decided_at, decision_id""", (document_id,))
             return [SecurityDecision.model_validate(row["record"]) for row in rows]
 
-    def assessed_items(self, document_id: DocumentId, items: Sequence[ItemKey]) -> list[bool]:
-        if not items:
+    def item_states(self, document_id: DocumentId, keys: Sequence[ItemKey]) -> list[ItemState]:
+        if not keys:
             return []
-        keys = sorted({source_range_key(source_range) for source_range, _, _ in items})
+        ranges = sorted({range_key for range_key, _, _ in keys})
+        hashes = sorted({content_hash for _, _, content_hash in keys})
         with self._db.transaction() as conn:
-            rows = self._db.all(conn, """SELECT t.source_range_key, t.evidence_kind, t.content_hash, a.record,
+            # the target and result columns only (`targets_lookup` index), never whole records
+            rows = self._db.all(conn, """SELECT t.source_range_key, t.evidence_kind, t.content_hash, a.assessment_id,
+                    a.execution_status, a.classification,
                     EXISTS (SELECT 1 FROM {security}.decision_assessments da
                             JOIN {security}.decisions d ON d.decision_id = da.decision_id
                             WHERE da.assessment_id = a.assessment_id AND d.decision = 'approved') AS approved
                 FROM {security}.targets t JOIN {security}.assessments a ON a.assessment_id = t.assessment_id
-                WHERE t.document_id = %s AND t.source_range_key = ANY(%s)""", (document_id, keys))
-            targets, approved = [], set()
-            for row in rows:
-                assessment = SecurityAssessment.model_validate(row["record"])
-                targets.append((row["source_range_key"], row["evidence_kind"], row["content_hash"], assessment))
-                if row["approved"]:
-                    approved.add(assessment.assessment_id)
-            return assessed_keys(items, targets, approved)
+                WHERE t.document_id = %s AND t.source_range_key = ANY(%s) AND t.content_hash = ANY(%s)""",
+                                (document_id, ranges, hashes))
+            results = [TargetResult(row["source_range_key"], row["evidence_kind"], row["content_hash"],
+                                    row["assessment_id"], row["execution_status"], row["classification"])
+                       for row in rows]
+            return item_states(keys, results, {row["assessment_id"] for row in rows if row["approved"]})
 
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:

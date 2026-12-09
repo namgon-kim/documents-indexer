@@ -37,6 +37,7 @@ from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import (
     BoundingBox,
     CellRange,
+    ElementRange,
     ElementRef,
     Provenance,
     QualityStatus,
@@ -154,6 +155,7 @@ class TableCheckItem(ContractModel):
     source_location: SourceLocation
     evidence_kind: EvidenceKind
     content_hash: str
+    element_range: ElementRange | None = None  # the rows of the table the item is (its own target, #61 review R02)
 
 
 class SourceCell(ContractModel):

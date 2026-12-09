@@ -17,7 +17,7 @@
 """
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Literal, NamedTuple, Protocol
 
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import DocumentId, SecurityAssessmentId
@@ -31,8 +31,7 @@ from indexer.contract.ingestion import (
     SecurityClassification,
     SecurityDecision,
 )
-from indexer.contract.placeholders import EvidenceKind
-from indexer.contract.values import Completeness, CoverageGapReason, Page, SourceRange
+from indexer.contract.values import Completeness, CoverageGapReason, ElementRange, Page, SourceRange
 from indexer.store.base import AccessPredicate, ensure_not_deleted, same_or_conflict
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence  # the fence `set_coverage` checks (re-used by `security`)
@@ -43,20 +42,37 @@ INITIAL_STATE_VERSION = 1
 LIST_PENDING = "security.list_pending"
 
 
-def source_range_key(source_range: SourceRange) -> str:
-    """The key of a source range: fields without a value are left out, so a location built with explicit `None`
-    values and one that omits them are the same range (3.13 판별 여부: same range, kind and content hash)."""
-    return canonical_hash(source_range.model_dump(mode="json", exclude_none=True))
+def source_range_key(source_range: SourceRange, element_range: ElementRange | None = None) -> str:
+    """The key of an item's range (3.13 판별 여부: same range, kind and content hash): the source range with the
+    fields without a value left out, so a location built with explicit `None` values and one that omits them are
+    the same range, and — for a part of an element (a table's row block) — that part, so the parts of one element
+    are separate targets (#61 review R02). The content hash is never part of it: it tells whether a target's
+    content changed, not which target it is. The `targets.source_range_key` column holds this key."""
+    value = source_range.model_dump(mode="json", exclude_none=True)
+    if element_range is not None:
+        value = {"source_range": value, "element_range": element_range.model_dump(mode="json", exclude_none=True)}
+    return canonical_hash(value)
+
+
+ItemKey = tuple[str, str, str]  # (range key, evidence kind, content hash): one assessment target with its content
+
+
+def identity_key(item: Any) -> tuple[str, str]:
+    """Which target an item (`AssessmentItem`, `SecurityAssessmentTargetItem`) is: its range key and evidence kind."""
+    return source_range_key(item.source_range, getattr(item, "element_range", None)), str(item.evidence_kind)
+
+
+def item_key(item: Any) -> ItemKey:
+    """The target with its content (3.13 판별 여부 key): identity and content hash."""
+    return (*identity_key(item), item.content_hash)
 
 
 def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
     """Lease key of one assessment target: the same document, generation and set of items share a lease.
 
-    Items enter the key sorted by (source range key, evidence kind, content hash), so callers that list the
-    same items in another order share one lease and one model call. The target itself (and the content sent
-    to the model) keeps the caller's order."""
-    items = sorted([source_range_key(item.source_range), str(item.evidence_kind), item.content_hash]
-                   for item in target.items)
+    Items enter the key sorted by `item_key`, so callers that list the same items in another order share one
+    lease and one model call. The target itself (and the content sent to the model) keeps the caller's order."""
+    items = sorted(list(item_key(item)) for item in target.items)
     return canonical_hash({"document_id": document_id, "generation": target.generation, "items": items})
 
 
@@ -99,9 +115,6 @@ def next_version(state: DocumentSecurityState, now: datetime, **changes) -> Docu
         dict(state) | changes | {"state_version": state.state_version + 1, "updated_at": now})
 
 
-ItemKey = tuple[SourceRange, EvidenceKind, str]  # (source range, evidence kind, content hash) of one check item
-
-
 def replaced_coverage(state: DocumentSecurityState | None, coverage: Completeness,
                       deleted_at: datetime | None) -> Completeness | None:
     """`coverage` as the document's new `assessment_coverage` (the coverage of the generation being published,
@@ -115,15 +128,37 @@ def replaced_coverage(state: DocumentSecurityState | None, coverage: Completenes
     return coverage
 
 
-def assessed_keys(items: Sequence[ItemKey], targets: Iterable[tuple[str, str, str, SecurityAssessment]],
-                  approved_ids: set[str]) -> list[bool]:
-    """`assessed` for each item: `targets` holds (range key, evidence kind, content hash, assessment) of the
-    candidate target items, of which the matching ones are judged."""
-    found: dict[tuple[str, str, str], list[SecurityAssessment]] = {}
-    for range_key, evidence_kind, content_hash, assessment in targets:
-        found.setdefault((range_key, str(evidence_kind), content_hash), []).append(assessment)
-    return [assessed(found.get((source_range_key(source_range), str(evidence_kind), content_hash), ()),
-                     approved_ids) for source_range, evidence_kind, content_hash in items]
+# The state of one item in the records (3.13 판별 여부): `assessed` — a confirmed result for the same range, kind and
+# content hash, or an approved failed / undetermined one; `recorded` — only results that do not make it assessed
+# (a final failure, an undetermined result not approved): settled for the ingestion assessment, never provided;
+# `none` — no result for it.
+ItemState = Literal["assessed", "recorded", "none"]
+
+
+class TargetResult(NamedTuple):
+    """One recorded target item's result: the columns `item_states` reads instead of whole records."""
+    range_key: str
+    evidence_kind: str
+    content_hash: str
+    assessment_id: str
+    execution_status: str
+    classification: str | None
+
+
+def item_states(keys: Sequence[ItemKey], results: Iterable[TargetResult], approved_ids: set[str]
+                ) -> list[ItemState]:
+    """The `ItemState` of each key from the recorded results of the candidate targets."""
+    found: dict[ItemKey, list[TargetResult]] = {}
+    for result in results:
+        found.setdefault((result.range_key, str(result.evidence_kind), result.content_hash), []).append(result)
+    states: list[ItemState] = []
+    for key in keys:
+        candidates = found.get(tuple(key), ())
+        if any(assessed(candidate, approved_ids) for candidate in candidates):
+            states.append("assessed")
+        else:
+            states.append("recorded" if candidates else "none")
+    return states
 
 
 def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None,
@@ -144,11 +179,10 @@ def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None
 CONFIRMED = frozenset({SecurityClassification.GENERAL, SecurityClassification.SENSITIVE})
 
 
-def assessed(candidates: Iterable[SecurityAssessment], approved_ids: set[str]) -> bool:
-    """3.13 판별 여부: a confirmed result for the same range, kind and hash, or an approved failed /
-    undetermined result for it."""
-    return any((candidate.execution_status == "succeeded" and candidate.classification in CONFIRMED)
-               or candidate.assessment_id in approved_ids for candidate in candidates)
+def assessed(result: TargetResult, approved_ids: set[str]) -> bool:
+    """3.13 판별 여부 by one result: confirmed, or an approved failed / undetermined result."""
+    return (result.execution_status == "succeeded" and result.classification in CONFIRMED) \
+        or result.assessment_id in approved_ids
 
 
 def settings_revision(settings: SecurityAssessmentSettings, revision: int, now: datetime,
@@ -190,9 +224,9 @@ class SecurityStore(Protocol):
     def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
         """The document's decisions in recording order (management path; approval rules of 3.13)."""
 
-    def assessed_items(self, document_id: DocumentId, items: Sequence[ItemKey]) -> list[bool]:
-        """3.13 판별 여부 of each item, in one read (`assessed`: a confirmed result for the same range, kind and
-        content hash, or an approved failed / undetermined result for it)."""
+    def item_states(self, document_id: DocumentId, keys: Sequence[ItemKey]) -> list[ItemState]:
+        """The `ItemState` of each target (`item_key`), in one read of the target and result columns (no whole
+        records, no history walk)."""
 
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:

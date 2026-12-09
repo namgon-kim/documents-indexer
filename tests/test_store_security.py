@@ -158,14 +158,27 @@ def test_3_13_decision_with_outdated_state_after_new_assessment_is_rejected(regi
     assert caught.value.code == "SECURITY_DECISION_STALE"
 
 
-def test_3_13_assessed_items_needs_same_range_kind_and_hash(registered):
+def test_3_13_item_states_need_same_range_kind_and_hash(registered):
+    from indexer.store.security.interface import item_key
+
+    record(registered, assessment("a1"))
+    key = item_key(assessment("a1").target.items[0])
+    assert registered.security.item_states("d1", [
+        key, (key[0], key[1], "sha256:" + "2" * 64), (key[0], "ocr", key[2])]) == ["assessed", "none", "none"]
+    assert registered.security.item_states("d1", []) == []
+
+
+def test_3_13_parts_of_one_element_are_separate_targets(registered):
+    """#61 review R02: the same range with another part (a table's row block) is another target."""
+    from indexer.contract.values import ElementRange, RowRange
+    from indexer.store.security.interface import identity_key, item_key
+
     record(registered, assessment("a1"))
     item = assessment("a1").target.items[0]
-    assert registered.security.assessed_items("d1", [
-        (item.source_range, item.evidence_kind, item.content_hash),
-        (item.source_range, item.evidence_kind, "sha256:" + "2" * 64),
-        (item.source_range, "ocr", item.content_hash)]) == [True, False, False]
-    assert registered.security.assessed_items("d1", []) == []
+    part = item.model_copy(update={"element_range": ElementRange(kind="row_range",
+                                                                 row_range=RowRange(start_row=0, end_row=9))})
+    assert identity_key(part) != identity_key(item)
+    assert registered.security.item_states("d1", [item_key(part)]) == ["none"]
 
 
 def test_3_13_range_key_ignores_fields_without_a_value(registered):
@@ -182,12 +195,13 @@ def test_3_13_range_key_ignores_fields_without_a_value(registered):
 
 
 def test_3_13_failed_or_undetermined_counts_as_assessed_only_after_approval(registered):
+    from indexer.store.security.interface import item_key
+
     pending = make_pending(registered)
-    item = assessment("a1").target.items[0]
-    key = [(item.source_range, item.evidence_kind, item.content_hash)]
-    assert registered.security.assessed_items("d1", key) == [False]
+    key = [item_key(assessment("a1").target.items[0])]
+    assert registered.security.item_states("d1", key) == ["recorded"]
     registered.security.record_decision(decision(expected=pending.state_version))
-    assert registered.security.assessed_items("d1", key) == [True]
+    assert registered.security.item_states("d1", key) == ["assessed"]
 
 
 def test_3_13_list_pending_applies_access_predicate(registered):

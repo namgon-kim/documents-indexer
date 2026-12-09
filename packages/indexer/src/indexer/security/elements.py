@@ -24,7 +24,7 @@ from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, TableCheckItem, TableExtension
 from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import EvidenceKind
-from indexer.contract.values import SourceLocation, SourceRange
+from indexer.contract.values import ElementRange, RowRange, SourceLocation, SourceRange
 from indexer.security.items import AssessmentItem, assessment_value, make_item
 
 # Cell values (with their addresses) one row part holds at most: rows are never split, so a longer row is a part
@@ -40,28 +40,34 @@ def location_range(location: SourceLocation) -> SourceRange:
 
 
 def table_part_items(location: SourceLocation, cells: Cells) -> list[AssessmentItem]:
-    """`table_value` items of `cells` in row parts (module doc), each with its content. `cells` come in row order
+    """`table_value` items of `cells` in row parts (module doc), each with its content and its rows as its part
+    (`element_range`): the parts of one table are separate targets (#61 review R02). `cells` come in row order
     (a row's cells in any order), so a streamed sheet is read once without holding its rows twice."""
     source_range = location_range(location)
-    parts: list[list[tuple[str, str]]] = []
+    parts: list[tuple[int, int, list[tuple[str, str]]]] = []
     size = 0
     for row, row_cells in groupby(cells, key=lambda cell: cell[0]):
         values = [(f"{row},{col}", value or "") for _, col, value in sorted(row_cells, key=lambda cell: cell[1])]
         length = sum(len(address) + len(value) for address, value in values)
         if parts and size + length <= TABLE_PART_CHARS:
-            parts[-1].extend(values)
+            first, _, part = parts[-1]
+            parts[-1] = (first, row, part + values)
             size += length
         else:
-            parts.append(values)
+            parts.append((row, row, values))
             size = length
-    return [make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=part))
-            for part in parts]
+    return [make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=part),
+                      element_range=rows_range(first, last)) for first, last, part in parts]
+
+
+def rows_range(first: int, last: int) -> ElementRange:
+    return ElementRange(kind="row_range", row_range=RowRange(start_row=first, end_row=last))
 
 
 def table_check_items(items: Sequence[AssessmentItem]) -> list[TableCheckItem]:
     """What a dataset table records of its items (`TableExtension.check_items`)."""
     return [TableCheckItem(source_location=item.source_range.source_locations[0], evidence_kind=item.evidence_kind,
-                           content_hash=item.content_hash) for item in items]
+                           content_hash=item.content_hash, element_range=item.element_range) for item in items]
 
 
 def caption_item(location: SourceLocation, caption: str) -> AssessmentItem:
@@ -82,8 +88,8 @@ def element_check_items(element: Element) -> list[AssessmentItem]:
     if element.element_type == ElementType.TABLE and element.extension is not None:
         extension = TableExtension.model_validate(element.extension.data)
         if extension.representation == "dataset":
-            return [AssessmentItem(location_range(item.source_location), item.evidence_kind, item.content_hash)
-                    for item in extension.check_items or ()]
+            return [AssessmentItem(location_range(item.source_location), item.evidence_kind, item.content_hash,
+                                   element_range=item.element_range) for item in extension.check_items or ()]
         if extension.cells:
             return table_part_items(location, element_cells(extension))
     if not element.text:

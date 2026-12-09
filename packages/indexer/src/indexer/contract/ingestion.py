@@ -17,7 +17,15 @@ from indexer.contract.common import (
 from indexer.contract.errors import Error
 from indexer.contract.model_refs import ModelUsage
 from indexer.contract.placeholders import EvidenceKind, RegionStatus
-from indexer.contract.values import Completeness, Fraction, Origin, Provenance, SourceLocation, SourceRange
+from indexer.contract.values import (
+    Completeness,
+    ElementRange,
+    Fraction,
+    Origin,
+    Provenance,
+    SourceLocation,
+    SourceRange,
+)
 
 # 3.1 document processing state
 
@@ -121,6 +129,9 @@ class SecurityAssessmentTargetItem(ContractModel):
     source_range: SourceRange
     evidence_kind: EvidenceKind
     content_hash: str
+    # The part of the element at `source_range` the item is (a table's row block, #61 review R02; implementation
+    # field ahead of the contract text): parts of one element are separate targets, never replacing each other.
+    element_range: ElementRange | None = None
 
 
 class SecurityAssessmentTarget(ContractModel):

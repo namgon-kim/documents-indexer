@@ -6,8 +6,10 @@ the state `SecurityStore.record_assessment` writes together with the assessment.
 Terms used below
 - effective classification: a succeeded assessment's classification; a (final) failure counts as
   `undetermined` (3.13 결합 1).
-- item key: `(source range, evidence kind)`; an assessment is *superseded* when a later one re-assessed every
-  item key it covers (the content was replaced or re-assessed). Superseded results stay in the history and
+- item key: `(range key, evidence kind)` (`store.security.interface.identity_key`: the source range and, for a
+  part of an element such as a table's row block, that part; never the content hash) — which target an item is.
+  An assessment is *superseded* when a later one re-assessed every item key it covers (the content of those
+  targets was replaced or re-assessed); parts of one element never supersede each other (#61 review R02). Superseded results stay in the history and
   keep their effect on the combined classification (rule 1 never lowers it), but are no longer grounds of
   the current approval (3.13 결합 4 "새 판별로 대체된 근거와 기존 이력은 구분").
 - needs approval: the approval-needed table row of the result alone (failed and `undetermined` always;
@@ -16,7 +18,7 @@ Terms used below
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 
-from indexer.contract.common import Actor, DocumentId, Permission, permissions_for
+from indexer.contract.common import Actor, Permission, permissions_for
 from indexer.contract.ingestion import (
     ApprovalState,
     DocumentSecurityState,
@@ -25,7 +27,7 @@ from indexer.contract.ingestion import (
     SecurityDecision,
 )
 from indexer.contract.values import Completeness
-from indexer.store.security.interface import assessment_target_key, source_range_key
+from indexer.store.security.interface import identity_key, item_key
 
 GENERAL, SENSITIVE, UNDETERMINED = (SecurityClassification.GENERAL, SecurityClassification.SENSITIVE,
                                     SecurityClassification.UNDETERMINED)
@@ -72,12 +74,11 @@ def needs_approval(assessment: SecurityAssessment, owner: Actor) -> bool:
 
 
 def item_keys(assessment: SecurityAssessment) -> set[tuple[str, str]]:
-    return {(source_range_key(item.source_range), str(item.evidence_kind)) for item in assessment.target.items}
+    return {identity_key(item) for item in assessment.target.items}
 
 
 def _item_hashes(assessment: SecurityAssessment) -> dict[tuple[str, str], str]:
-    return {(source_range_key(item.source_range), str(item.evidence_kind)): item.content_hash
-            for item in assessment.target.items}
+    return {identity_key(item): item.content_hash for item in assessment.target.items}
 
 
 def valid_assessments(ordered: Sequence[SecurityAssessment]) -> list[SecurityAssessment]:
@@ -99,14 +100,15 @@ def changes_content_of(new: SecurityAssessment, basis: Iterable[SecurityAssessme
                for assessment in basis for key, content_hash in _item_hashes(assessment).items())
 
 
-def initial_settled(document_id: DocumentId, recorded: Sequence[SecurityAssessment],
-                    initial_target_keys: Iterable[str]) -> bool:
-    """3.13 최초 판별: every processing unit fixed for the first assessment has a final result."""
-    keys = {assessment_target_key(document_id, assessment.target) for assessment in recorded}
-    expected = set(initial_target_keys)
+def initial_settled(recorded: Sequence[SecurityAssessment], initial_item_keys: Iterable[tuple[str, str, str]]
+                    ) -> bool:
+    """3.13 최초 판별: every item fixed for the first assessment (`item_key`: target and content) has a final
+    result in some record. Decided per item, so how the items were cut into model calls (batches, a resumed or
+    partly retried call, duplicates sent once) never changes it (#61 review R01)."""
+    expected = {tuple(key) for key in initial_item_keys}
     if not expected:
-        raise ValueError("the first assessment needs at least one processing unit")
-    return expected <= keys
+        raise ValueError("the first assessment needs at least one item")
+    return expected <= {item_key(item) for assessment in recorded for item in assessment.target.items}
 
 
 def _ids(assessments: Iterable[SecurityAssessment]) -> list[str]:
@@ -115,13 +117,13 @@ def _ids(assessments: Iterable[SecurityAssessment]) -> list[str]:
 
 def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, history: Sequence[SecurityAssessment],
                       decisions: Sequence[SecurityDecision], owner: Actor, *, now: datetime,
-                      initial_target_keys: Iterable[str] | None = None,
+                      initial_item_keys: Iterable[tuple[str, str, str]] | None = None,
                       coverage: Completeness | None = None) -> DocumentSecurityState:
     """The state to record with `new` (3.13 분류 결합과 승인 유지, 최초 판별).
 
     `history` holds the document's recorded assessments in recording order, without `new`. While the state is
-    `not_evaluated`, `initial_target_keys` (assessment target keys of every first-assessment processing unit)
-    must be given; approval stays `not_evaluated` until all of them are settled. `coverage` replaces
+    `not_evaluated`, `initial_item_keys` (`item_key` of every first-assessment item) must be given; approval stays
+    `not_evaluated` until all of them are settled. `coverage` replaces
     `assessment_coverage` when the caller knows it (otherwise it is kept). `state_version` and `updated_at`
     are set again by the store.
     """
@@ -134,9 +136,9 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
     pending_basis = _ids([*needing, new])
 
     if state.approval_state == ApprovalState.NOT_EVALUATED:
-        if initial_target_keys is None:
+        if initial_item_keys is None:
             raise ValueError("a not_evaluated document is settled only by its first assessment (3.13 최초 판별)")
-        if not initial_settled(new.document_id, ordered, initial_target_keys):
+        if not initial_settled(ordered, initial_item_keys):
             approval, basis = ApprovalState.NOT_EVALUATED, []
         elif any(effective_classification(a) == UNDETERMINED for a in valid):
             approval, basis = ApprovalState.PENDING, _ids(needing)  # rule 2 over the settled first assessment

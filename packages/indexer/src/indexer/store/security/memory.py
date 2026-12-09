@@ -21,15 +21,17 @@ from indexer.store.lease import MemoryLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
     ItemKey,
+    ItemState,
+    TargetResult,
     apply_decision,
-    assessed_keys,
     assessment_target_key,
     check_assessment_write,
+    identity_key,
     initial_state,
+    item_states,
     next_version,
     replaced_coverage,
     settings_revision,
-    source_range_key,
 )
 
 DOCUMENTS = "documents.documents"
@@ -120,14 +122,15 @@ class MemorySecurityStore:
         with self._db.transaction():
             return [item for item in self._db.table(DECISIONS).values() if item.document_id == document_id]
 
-    def assessed_items(self, document_id: DocumentId, items: Sequence[ItemKey]) -> list[bool]:
+    def item_states(self, document_id: DocumentId, keys: Sequence[ItemKey]) -> list[ItemState]:
         with self._db.transaction():
-            targets = [(source_range_key(item.source_range), item.evidence_kind, item.content_hash, assessment)
+            results = [TargetResult(*identity_key(item), item.content_hash, assessment.assessment_id,
+                                    assessment.execution_status, assessment.classification)
                        for assessment in self._db.table(ASSESSMENTS).values() if assessment.document_id == document_id
                        for item in assessment.target.items]
             approved = {assessment_id for decision in self._db.table(DECISIONS).values()
                         if decision.decision == "approved" for assessment_id in decision.assessment_ids}
-            return assessed_keys(items, targets, approved)
+            return item_states(keys, results, approved)
 
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:
