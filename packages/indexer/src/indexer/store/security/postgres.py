@@ -92,18 +92,19 @@ class PostgresSecurityStore:
             return read_state(self._db, conn, document_id)
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_token: int | None = None
-                          ) -> DocumentSecurityState:
+                          next_state: DocumentSecurityState, fencing_token: int | None = None,
+                          lease_target_key: str | None = None) -> DocumentSecurityState:
         document_id = assessment.document_id
         target_key = assessment_target_key(document_id, assessment.target)
+        lease_key = (document_id, lease_target_key or target_key)  # the lease the assessment ran under
         with self._db.transaction() as conn:
             deleted_at = self._deleted_at(conn, document_id)
             state = read_state(self._db, conn, document_id, lock="FOR UPDATE")
             if check_assessment_write(
                     assessment, self._assessment(conn, assessment.assessment_id), state, deleted_at,
                     expected_state_version, next_state, fencing_token,
-                    lambda token: self.assessment_leases.verify(conn, (document_id, target_key), token),
-                    lambda: self.assessment_leases.current((document_id, target_key)) is not None):
+                    lambda token: self.assessment_leases.verify(conn, lease_key, token),
+                    lambda: self.assessment_leases.current(lease_key) is not None):
                 return state
             self._db.run(conn, """INSERT INTO {security}.assessments (assessment_id, document_id, target_key,
                 execution_status, classification, record, assessed_at) VALUES (%s, %s, %s, %s, %s, %s, %s)""",

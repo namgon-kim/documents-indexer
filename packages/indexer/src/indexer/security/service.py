@@ -489,7 +489,7 @@ class SecurityService:
 
     def record(self, assessment: SecurityAssessment, *, fencing_token: int | None = None,
                initial_item_keys: Iterable[ItemKey] | None = None, coverage: Completeness | None = None,
-               keep_approval: bool = False) -> DocumentSecurityState:
+               keep_approval: bool = False, lease_target_key: str | None = None) -> DocumentSecurityState:
         """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict).
 
         `keep_approval` (query-time and direct-read results, #61 review R04): a `general` result recorded with the
@@ -507,7 +507,8 @@ class SecurityService:
                 if assessment.previous_assessment_id is None:
                     assessment = assessment.model_copy(
                         update={"previous_assessment_id": existing.previous_assessment_id})
-                return self._security.record_assessment(assessment, state.state_version, state, fencing_token)
+                return self._security.record_assessment(assessment, state.state_version, state, fencing_token,
+                                                        lease_target_key)
             history = self._security.list_assessments(assessment.document_id)
             assessment = _with_previous(assessment, history)
             next_state = derive_next_state(state, assessment, history,
@@ -515,7 +516,8 @@ class SecurityService:
                                            now=self._clock(), initial_item_keys=keys, coverage=coverage,
                                            keep_approval=keep_approval)
             try:
-                return self._security.record_assessment(assessment, state.state_version, next_state, fencing_token)
+                return self._security.record_assessment(assessment, state.state_version, next_state, fencing_token,
+                                                        lease_target_key)
             except StoreError as error:
                 if error.code != "STATE_VERSION_MISMATCH":
                     raise
@@ -719,28 +721,17 @@ class SecurityService:
 
     def _write(self, run: _Run, assessment: SecurityAssessment, pairs, lease_key: tuple[DocumentId, str],
                fencing_token: int, mark) -> None:
-        """Record one assessment under the lease of its target: the batch's own, or — a record of part of the
-        batch — a lease of its own, taken without waiting (another caller holding it settles those items)."""
-        document_id = run.document.document.document_id
-        key = (document_id, assessment_target_key(document_id, assessment.target))
-        token = fencing_token
-        if key != lease_key:
-            lease = self._security.assessment_leases.acquire(key, f"security:{new_uuid7()}", self._ttl)
-            if lease is None:
-                for pair_key, _ in pairs:
-                    run.statuses[pair_key], run.retryable[pair_key] = "incomplete", True
-                return
-            token = lease.fencing_token
+        """Record one assessment under the lease the model call ran under (#61 review N04): a record of part of the
+        call's target (one classification of its items) is checked against that same lease, in the write's
+        transaction, so a call whose lease was lost or reclaimed never records — no other lease is taken."""
         try:
-            self.record(assessment, fencing_token=token, initial_item_keys=run.initial_item_keys,
-                        coverage=run.coverage, keep_approval=run.trigger in PROVISION_TRIGGERS)
+            self.record(assessment, fencing_token=fencing_token, initial_item_keys=run.initial_item_keys,
+                        coverage=run.coverage, keep_approval=run.trigger in PROVISION_TRIGGERS,
+                        lease_target_key=lease_key[1])
         except StoreError as error:
             if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
                 raise
             return mark(pairs, "unavailable")  # the write lost its lease, or the document is gone
-        finally:
-            if key != lease_key:
-                self._release(key, token)
         run.recorded.append(assessment.assessment_id)
 
     def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem]

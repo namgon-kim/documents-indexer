@@ -61,10 +61,10 @@ class MemorySecurityStore:
             return states[document_id]
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_token: int | None = None
-                          ) -> DocumentSecurityState:
+                          next_state: DocumentSecurityState, fencing_token: int | None = None,
+                          lease_target_key: str | None = None) -> DocumentSecurityState:
         document_id = assessment.document_id
-        key = (document_id, assessment_target_key(document_id, assessment.target))
+        key = (document_id, lease_target_key or assessment_target_key(document_id, assessment.target))
         with self._db.transaction():
             state = self._db.table(STATES).get(document_id)
             if check_assessment_write(assessment, self._db.table(ASSESSMENTS).get(assessment.assessment_id), state,

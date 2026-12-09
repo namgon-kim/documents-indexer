@@ -10,7 +10,9 @@
   `assessment_ids` and `expected_state_version` equal the current values (`SECURITY_DECISION_STALE`).
   Whether the decider holds `document_approval` is checked by `indexer.access` before the call.
 - Concurrent assessments of the same document range share one lease (`assessment_leases`, keyed by
-  document and `assessment_target_key`). Worker writes (`upload`, `reprocess`) must carry its token. Any
+  document and `assessment_target_key` of the target the model call ran under; a record of part of that target
+  is checked against the same lease, never one of its own). Worker writes (`upload`, `reprocess`) must carry its
+  token. Any
   assessment whose target has a lease record (query-time and direct-read ones included) was run under that
   lease and must carry its current token too (`STALE_WORKER`): the token is optional in the contract only
   for unleased query-time writes, so omitting it never skips the check.
@@ -204,9 +206,12 @@ class SecurityStore(Protocol):
         """Creation operation (plan F-03); called by `registration.register_document`."""
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_token: int | None = None
-                          ) -> DocumentSecurityState:
-        """Append the assessment and replace the state (`state_version` and `updated_at` set by the store)."""
+                          next_state: DocumentSecurityState, fencing_token: int | None = None,
+                          lease_target_key: str | None = None) -> DocumentSecurityState:
+        """Append the assessment and replace the state (`state_version` and `updated_at` set by the store). The
+        token is checked, in the same transaction, against the lease of `lease_target_key` — the target the model
+        call ran under, when the assessment records only part of it (one classification of the call's items,
+        #61 review N04) — else of the assessment's own target."""
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState: ...
 
