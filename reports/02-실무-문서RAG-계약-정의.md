@@ -1,6 +1,6 @@
 # 실무 문서 RAG 계약 정의
 
-2026-11-26 · 초안 v0.4 (독립 재검토 및 의도 정합성 보완: 보안 판별, 실행 범위·의존성, 스냅샷, 복수 임베딩·게시 계약) · 상위 기준: [01-실무-문서RAG-구조-방안-Agent-규칙.md](01-실무-문서RAG-구조-방안-Agent-규칙.md) (이하 "구조 방안")
+2026-11-26 · 초안 v0.4 (독립 재검토 및 의도 정합성 보완: 보안 판별, 실행 범위·의존성, 스냅샷, 복수 임베딩·게시 계약) · 2026-12 표 데이터셋·구조 질의 부분을 `develop` 구현에 맞춤(표 데이터셋 재설계: `docs/implementation/rag-v2/table-datasets-design.md`) · 상위 기준: [01-실무-문서RAG-구조-방안-Agent-규칙.md](01-실무-문서RAG-구조-방안-Agent-규칙.md) (이하 "구조 방안")
 
 > 이 문서는 구조 방안을 구현하기 위한 **논리 계약**을 정한다. 데이터 구조, 상태와 전이, 도구·모듈 인터페이스가 대상이다. 물리 저장 구조(PostgreSQL 테이블·인덱스, 색인 제품의 필드 매핑)는 저장소 구현 설계에서 정한다. 물리 구조가 이 계약의 입출력을 결정하지 않는다. 구조 방안의 동작 원칙은 여기서 다시 서술하지 않고 절 번호로 참조한다.
 
@@ -45,7 +45,7 @@
 
 - 계약 전체에 `contract_version`(유의적 버전 `major.minor.patch`)을 둔다. 필드 추가·선택 열거값 추가는 minor, 필드 삭제·의미 변경·필수화는 major다.
 - **전달 경계:** 외부 HTTP API는 응답 헤더 `X-Contract-Version`으로 현재 버전을 알리고, 요청이 같은 헤더로 보낸 major 버전을 지원하지 않으면 `UNSUPPORTED_CONTRACT_VERSION`으로 거부한다. 저장되는 실행 기록에는 만들 때의 `contract_version`을 `Run.contract_version`(8.1)으로 기록하며, 그 실행의 도구 결과·답변은 이 값을 따른다. 같은 배포 안의 모듈 호출에는 따로 싣지 않는다.
-- 수신자는 모르는 필드를 무시한다. 요청 입력의 모르는 열거값은 `INVALID_REQUEST`로 거부한다. 저장된 기록이나 응답을 읽을 때 모르는 열거값은 다음 타입만 대체값으로 해석하고, 그 외에는 오류로 처리한다: `ElementType`(공통 골격만 해석), `RelationType`(`semantic`처럼 근거로 쓰지 않음), `CoverageGapReason`(`unknown`), `ModelCapability`(무시), `QueryWarning`(표시 후 무시), `CapabilityState`(`unsupported`로 취급).
+- 수신자는 모르는 필드를 무시한다. 요청 입력의 모르는 열거값은 `INVALID_REQUEST`로 거부한다. 저장된 기록이나 응답을 읽을 때 모르는 열거값은 다음 타입만 대체값으로 해석하고, 그 외에는 오류로 처리한다: `ElementType`(공통 골격만 해석), `RelationType`(`semantic`처럼 근거로 쓰지 않음), `CoverageGapReason`(`unknown`), `ModelCapability`(무시), 질의 결과의 경고(`TableQueryResult.warnings`, 6.5: 표시 후 무시), `CapabilityState`(`unsupported`로 취급).
 - 문서 모델의 버전(2.2)과 정책 버전(3.9)은 계약 버전과 별개로 관리한다.
 
 ---
@@ -68,7 +68,7 @@
 | `EntityId` | 정규 개체 | 수집(개체 해소) | UUIDv7 | 개체 병합·분리 시 대응 기록 |
 | `RelationId` | 관계 | 수집 | 세대 안에서 유일 | 세대와 같음 |
 | `RepresentationId` | 검색 표현 | 수집(표현 생성) | 내용 해시 기반 결정적 값 | 보존 기간까지 불변 |
-| `DatasetId` | 데이터셋 | 수집 | UUIDv7 | 세대와 같음 |
+| `DatasetId` | 표 데이터셋(2.5.8) | 수집(추출) | `ds_` + `(document_id, generation, element_id)`의 정규 해시 16진 32자. 같은 세대 안에서 결정적이다(같은 표를 다시 기록하면 같은 ID) | 세대와 같음 |
 | `AttemptId` | 처리 시도 | 수집 | UUIDv7 | 처리 이력 보존 기간 |
 | `JobId` | 작업 큐 항목 | 스케줄러 | UUIDv7 | 작업 기록 보존 기간 |
 | `PublicationId` | 게시 목록 | 게시 저장소 | UUIDv7 | 보존 기간까지 |
@@ -115,7 +115,7 @@
 |---|---|---|---|
 | `kind` | `cell_range` \| `row_range` \| `char_span` \| `nodes` \| `fields` | Y | |
 | `cell_range` | `CellRange` (2.5.2) | N | 표 셀 범위 |
-| `row_range` | `{ start_row: integer, end_row: integer }` | N | 표·데이터셋 행 범위(0부터, 끝 포함) |
+| `row_range` | `{ start_row: integer, end_row: integer }` | N | 표 행 범위. 원본 격자 행(0부터, 머리글 행 포함, 끝 포함). 데이터셋 표도 같은 격자 좌표를 쓰며 데이터셋 내부 행 번호를 내보내지 않는다 |
 | `char_span` | `CharSpan` | N | 요소 텍스트의 문자 범위 |
 | `node_ids` | `ElementId[]` | N | `nodes`: 도식 노드·간선 집합 |
 | `field_ids` | `ElementId[]` | N | `fields`: 양식 항목 집합 |
@@ -130,10 +130,10 @@
 | `document_ids` | `DocumentId[]` | Y | 이 근거가 의존하는 모든 원본 문서. `element`는 1개, 파생 결과는 실제 입력 근거와 결론에 영향을 준 확인 범위의 문서 합집합. 코드가 산출하며 모델이 지정하지 않는다. `check_result`는 확인 조건에 실제 포함된 대상 문서(확정 빈 대상 집합이면 빈 목록). 접근 판정(4.9)과 외부 전송 정책 결합(1.7)에 쓴다 |
 | `run_id` | `RunId` | N | `query_result`·`calculation`·`check_result`일 때 필수. 실행 내부 ID의 식별 범위 |
 | `element_ref` | `ElementRef` | N | `kind = element`일 때 필수. 당시 세대의 요소 |
-| `query_plan_hash` | `string` | N | `kind = query_result`일 때 필수(6.5) |
+| `query_plan_hash` | `string` | N | `kind = query_result`일 때 필수. 값은 `TableQueryResult.query_hash`(6.5)다(필드 이름은 유지) |
 | `tool_call_id` | `ToolCallId` | N | `query_result`·`calculation`일 때 필수. 결과를 만든 호출. 결과 전체는 `RunStore`(4.5)에 불변으로 보존되어 `(run_id, tool_call_id)`로 다시 연다 |
 | `check_result` | `{ check_id: CheckId, method: CheckType, conditions: string[], checked_ranges: CheckedRange[], exhaustive: boolean, tool_call_ids: ToolCallId[] }` | N | `kind = check_result`일 때 필수. 코드가 확인 완료 시점의 조건·범위·호출 참조를 불변 근거로 기록한다. 범위 확정으로 빈 집합을 증명한 경우 호출 목록은 비어 있을 수 있으며, 일반 순위 검색은 전수 확인 근거가 될 수 없다 |
-| `inputs` | `EvidenceRef[]` | N | 파생 결과가 사용한 근거. `query_result`는 대상 표·데이터셋(조인하면 양쪽)의 당시 세대 요소, `calculation`은 피연산자 근거. 대용량 집계의 모든 행·셀을 펼치지 않고 범위(`ElementRange`)로 둔다 |
+| `inputs` | `EvidenceRef[]` | N | 파생 결과가 사용한 근거. `query_result`는 결과가 의존하는 당시 세대 표 요소의 범위(`TableQueryResult.source_ranges`, 6.5: 계보의 원본 격자 행, 행을 지목하지 못한 표는 표 전체), `calculation`은 피연산자 근거. 대용량 집계의 모든 행·셀을 펼치지 않고 범위(`ElementRange`)로 둔다 |
 | `snapshot_id` | `SnapshotId` | Y | 근거를 읽은 스냅샷 |
 | `source_locations` | `SourceLocation[]` | Y | 원본 위치(1.3). `element`는 1개 이상, `query_result`는 사용한 셀·행의 위치 또는 그 범위를 나타내는 불변 참조, `calculation`은 피연산자 근거의 위치, `check_result`는 실제 확인 범위에서 확인 가능한 원본 위치. 특정 일치 원본이 없는 확인 결과는 위치를 억지로 만들지 않고 `check_result.checked_ranges`와 불변 실행 참조를 근거로 쓴다. 문서에 의존하지 않는 계산·확정 빈 대상 집합도 빈 목록 가능 |
 | `excerpt` | `string` | N | 근거 원문 발췌 |
@@ -247,14 +247,15 @@
 | `unit_state` | `confirmed` \| `unconfirmed` \| `not_applicable` | N | 단위 확정 여부. `unconfirmed`인 값은 단위에 영향을 받는 확정 계산에 쓰지 않는다(구조 방안 2장). 생략은 `not_applicable`. 단위가 의미 있는 값은 `confirmed` 또는 `unconfirmed`로 기록하고 생략으로 불명확한 단위를 숨기지 않는다 |
 | `unit_source` | `{ scope: cell \| row_header \| column_header \| axis \| caption \| note \| section \| document, element_ref?: ElementRef, provenance: Provenance }` | N | 단위·배율의 출처와 적용 범위. 좁은 범위의 명시가 넓은 범위보다 우선한다 |
 | `formula` | `string` | N | 원본 수식 |
-| `formula_value_state` | `cached` \| `recalculated` \| `not_calculated` | N | 수식이 있을 때 값의 상태. `cached`·`not_calculated` 값은 확정 값으로 쓰지 않는다(구조 방안 5.3) |
+| `formula_value_state` | `cached` \| `recalculated` \| `not_calculated` | N | 수식이 있을 때 값의 상태. `cached`는 원본(Excel)이 저장한 수식 결과이며 재계산 수단이 없으므로 값으로 쓰되, 그 값을 쓴 질의 결과에 `formula_cached` 정보 경고(6.5)로 표시한다. `not_calculated`(저장된 결과 없음)는 값이 없으며 확정 값으로 쓰지 않는다(구조 방안 5.3) |
 | `display_format` | `string` | N | 원본 표시 형식(예: `#,##0`, `0.0%`) |
 | `normalized_text` | `string` | N | 검색용 정규화 문자열 |
 
 **`ValueType`** 열거값: `text`, `integer`, `decimal`, `percent`, `currency`, `date`, `datetime`, `time`, `duration`, `boolean`, `empty`(빈 값), `error`(원본 오류값, 예: `#DIV/0!`), `unknown`(원본 표시는 있으나 해석 실패).
 
 - `percent`의 `value`는 기존 XLSX 처리(`percent_fraction`)와 같이 비율이다(12.5% → `0.125`). 화면 표시는 `display_format`을 따른다. 머리글에 "(%)"로만 단위가 표기된 수치도 `percent`의 비율 표현으로 정규화한다(표시값 12.5 → `0.125`). 퍼센트 값을 이미 비율로 해석했으면 `scale`은 생략하거나 `1`이며 다시 100으로 나누지 않는다. 기존 `decimal`과 `%` 단위로 저장한 값은 이전 시 비율로 한 번만 변환한다.
-- 배율은 수집 때 `scale`에만 기록하고 `value`에 미리 곱하지 않는다. 질의·계산은 `value × scale`로 한 번만 적용한다.
+- 배율은 수집 때 `scale`에만 기록하고 `value`에 미리 곱하지 않는다. 질의·계산은 `value × scale`로 한 번만 적용한다. 표 데이터셋은 저장값을 적힌 그대로 두고 질의 뷰가 확정 단위의 배율을 한 번 곱해 기준 단위로 보인다(6.5).
+- **표 데이터셋의 단위 확정:** 코드가 `confirmed`로 두는 단위는 수치를 직접 가리키는 것뿐이다. 셀 자체의 단위(`1,200원`, `12.5%`)와, 열의 가장 아래 머리글 행에서 그 열만 덮는 칸에 적힌 단위(`금액(천원)`)다. 상위 머리글(`매출액(억원)` 아래의 `비중` 열), 행 이름, 캡션·주석(`단위: 천원`), 단위 열에 적힌 단위는 그것이 덮는 것처럼 보이는 수치 중 일부에만 해당할 수 있으므로 확정하지 않는다. 그 수치는 `unconfirmed`로 두고 원문은 근거로 남기며, 질문에 필요할 때 모델이 질의 결과의 문맥(6.5 `row_headers`·`table_context`)으로 판단한다. 행 이름의 단위는 표 모양(교차표) 판정에만 쓴다. 따라서 표 데이터셋에서는 `unit_source`의 범위 우선 규칙으로 상위 머리글·행 이름·캡션·주석의 단위를 수치의 확정 단위로 끌어오지 않는다.
 
 ### 1.7 행위자와 앞단 전달 정보
 
@@ -517,9 +518,10 @@ Document@Generation 1─N Element               (section · text · table · fig
   Element ─ parent ─> Element(section)
   Element ─ region_ids ─> Region
   table.extension 1─N Cell, AxisNode, SumCheck
+  table.extension(representation = dataset) 1─1 TableDataset 1─N DatasetColumnInfo, 1─2 DatasetFile(cells · records)
   diagram.extension 1─N DiagramNode, DiagramEdge, DiagramGroup
   form.extension 1─N FormField
-  dataset.extension ─> Dataset 1─N DatasetRow
+Document@Generation ─ DatasetGeneration         (그 세대 표 데이터셋 기록의 완료 요약)
 Entity(문서 간 공유) 1─N Mention ─> ElementRef
 Relation: (ElementRef | EntityId) ─> (ElementRef | EntityId | DocumentId)
 Document@Generation 1─1 DocumentOverview (능력 정보 포함)
@@ -556,7 +558,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `diagram` | 도식 | `DiagramExtension` |
 | `form` | 양식 | `FormExtension` |
 | `formula` | 수식 | `FormulaExtension` |
-| `dataset` | 데이터셋 진입 요소(열 구성·요약) | `DatasetExtension` |
+| `dataset` | 데이터셋 진입 요소(열 구성·요약). 현재 수집은 만들지 않는다. 표 데이터셋은 `table` 요소(`representation = dataset`)가 가리킨다(2.5.8) | `DatasetExtension` |
 
 **`TextRole`** 열거값(`element_type = text`일 때): `body`, `list_item`, `caption`, `footnote`, `endnote`, `header`, `footer`, `page_number`, `table_of_contents`, `code`, `marking`(등급 표시·서명·직인), `tracked_change`, `comment`, `other`.
 
@@ -611,7 +613,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `text_role` | `TextRole` | N | `text`일 때 필수 |
 | `parent_element_id` | `ElementId \| null` | Y? | 소속 섹션. 최상위면 `null` |
 | `order` | `integer` | Y | 같은 부모 안의 읽기 순서(0부터). 식별에 쓰지 않는다 |
-| `text` | `string` | Y | 검색·열람의 최소 단위가 되는 평문. 표는 행 단위 직렬화, 도식은 노드·연결 문장 등 유형 묶음이 정한 평문. 없으면 빈 문자열 |
+| `text` | `string` | Y | 검색·열람의 최소 단위가 되는 평문. 표는 행 단위 직렬화(큰 데이터셋 표는 요약, 2.5.2), 도식은 노드·연결 문장 등 유형 묶음이 정한 평문. 없으면 빈 문자열 |
 | `style` | `TextStyle` | N | 의미 있는 서식(구조 방안 2장) |
 | `source_locations` | `SourceLocation[]` | Y | 1개 이상 |
 | `region_ids` | `RegionId[]` | Y | 요소를 만든 영역. 사용자 생성 요소는 빈 목록 |
@@ -650,13 +652,18 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `row_count`, `column_count` | `integer` | Y | 병합 전개 후 격자 크기 |
 | `caption_element_id` | `ElementId` | N | |
 | `fragments` | `TableFragment[]` | Y | 쪽 분할이 아니면 1개 |
-| `cells` | `Cell[]` | Y | 저장 시 분리할 수 있으나 논리적으로 표에 속한다 |
+| `cells` | `Cell[]` | Y | 저장 시 분리할 수 있으나 논리적으로 표에 속한다. 데이터셋 표는 아래 작은 표·큰 표 규칙을 따른다 |
 | `axes` | `AxisNode[]` | Y | |
-| `sum_checks` | `SumCheck[]` | Y | 없으면 빈 목록 |
-| `representation` | `grid` \| `dataset` | Y | `dataset`이면 행 데이터는 `dataset_id`의 데이터셋에 있고 `cells`는 머리글만 담는다(구조 방안 3.6 규칙 5) |
-| `hidden_rows` | `integer[]` | N | 원본에서 숨겨진 격자 행(XLSX 숨김 행). 원본에 숨김 정보가 없는 형식은 생략 |
-| `uncertain_total_rows` | `integer[]` | N | 합계 행인지 확정하지 못한 격자 행. 합계로 확정된 행은 `AxisNode.is_total`로 나타낸다 |
+| `sum_checks` | `SumCheck[]` | Y | 없으면 빈 목록. 데이터셋 표는 빈 목록이며 합계 검증 결과는 데이터셋의 행 구분(`total`·`uncertain_total`, 2.5.8)으로 나타낸다 |
+| `representation` | `grid` \| `dataset` | Y | 데이터셋이 준비(`ready`)된 표는 모두 `dataset`이다. 데이터셋을 만들지 못한 표는 `grid`로 남는다(2.5.8) |
+| `hidden_rows` | `integer[]` | N | 원본에서 숨겨진 원본 격자 행(XLSX 숨김 행, 0부터). 원본에 숨김 정보가 없는 형식은 생략 |
+| `uncertain_total_rows` | `integer[]` | N | 합계 라벨이 있으나 산술 검증이 되지 않아 합계인지 확정하지 못한 원본 격자 행. 합계로 확정된 행은 데이터셋 표에서는 records 층의 `_kind = total`(2.5.8), 격자 표에서는 `AxisNode.is_total`로 나타낸다 |
 | `dataset_id` | `DatasetId` | N | `representation = dataset`일 때 필수 |
+| `dataset_structure` | `source` \| `inferred` \| `unresolved` | N | 데이터셋 표의 구조를 어떻게 읽었는지(`TableDataset.structure_state`, 2.5.8). 능력 판정(3.10)에 쓴다 |
+
+- **데이터셋 표의 `cells`:** 작은 표(200행 이하이고 5,000셀 이하)는 모든 셀과 행 단위 `text`를 그대로 가지므로 열람·인용 재확인이 Parquet 파일 없이 동작한다. 큰 표는 머리글 셀만 가지고 `text`는 요약(캡션, 모양, 행·열 수, 열 이름·타입·단위, 고유값이 적은 글자 열의 값)이다. 큰 표의 행은 데이터셋에서 읽는다(6.4).
+- 데이터셋 표의 `row_count`·`column_count`, `hidden_rows`·`uncertain_total_rows`, `ElementRange`(1.2)는 모두 원본 격자 좌표(0부터, 머리글 포함)다.
+- 쪽을 넘는 표를 하나로 합친 데이터셋은 첫 부분의 표 요소에 둔다. 그 요소의 `fragments`가 부분마다의 원본 단위와 격자 행 구간을 가진다.
 
 **`TableFragment`**: `{ source_unit_id: SourceUnitId, row_range: { start_row, end_row }, bbox?: BoundingBox, link_provenance?: Provenance }`. 두 번째 조각부터 `link_provenance`로 연결 판정의 출처와 확실성을 남긴다.
 
@@ -744,27 +751,95 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 
 `{ latex?: string, plain_text?: string, source_format: omml | hwp_equation | mathml | image | other }`. 수식 이미지에서 얻은 값은 `provenance.origin = parser`다.
 
-#### 2.5.8 `DatasetExtension`과 데이터셋
+#### 2.5.8 `DatasetExtension`과 표 데이터셋
 
-**`DatasetExtension`**: `{ dataset_id: DatasetId }`. 데이터셋 진입 요소의 `text`는 열 구성과 요약이다.
+**`DatasetExtension`**: `{ dataset_id: DatasetId }`. 데이터셋 진입 요소의 `text`는 열 구성과 요약이다. 이 요소 유형은 계약에 남아 있으나 현재 수집은 만들지 않는다. 표 데이터셋은 아래와 같이 `table` 요소가 가리킨다.
 
-**`Dataset`**
+**표 데이터셋** — 형식(XLSX, DOCX, PPTX, HWP, HWPX, PDF 레이아웃 파서, Markdown)과 관계없이 추출 단계에서 표로 인식한 요소마다 하나를 만든다. 형식별 추출기가 공통 격자를 내고, 구조 해석(머리글 띠, 행 머리 열, 모양, 합계 행·열 검증, 단위)과 값 해석(결측 토큰, 숫자 문법, 날짜)은 모델 호출 없이 결정적으로 한다. 결과는 객체 저장소의 Parquet 파일 두 층과 PostgreSQL 카탈로그(`TableDataset`)로 저장한다. 파일은 바뀌지 않으며 데이터셋은 한 세대에 속한다(재처리는 새 세대에 새 데이터셋을 만든다).
+
+| 층 | 내용 | 용도 |
+|---|---|---|
+| `cells` | 원본 셀 하나가 한 행: 격자 위치(`r`, `c`)와 병합 크기, 표시 문자열(`text`)과 원래 값(`raw`), 해석한 값(`value_type`, `num`, `dt`, `flag`), 단위(`unit`, `scale`, `unit_state`), 수식 상태(`formula_state`), 머리글·숨김 표시, 품질(`quality`), 원본 위치(`src`), 값에 붙은 각주 표시(`note`, 예: `*`, `주1)`), 쪽 넘김 조각 번호(`fragment`), 정확 일치 후보용 정규화 키(`norm`: NFKC·소문자·글자와 숫자만) | 원본 손실 없는 보존과 재현, 범위 열람(6.4), 정확 일치(5.4), 각주 표시 조회 |
+| `records` | 해석한 행. 시스템 열 `_row`(내부 순번), `_src_rows`(원본 격자 행), `_kind`(`data` \| `total` \| `uncertain_total`), `_hidden`, `_quality`(행의 가장 낮은 셀 품질)와 의미 열(물리 이름 `c0`…`cn`) | SQL 질의(6.5) |
+
+- `records` 층의 모양(`layout`): `records`는 데이터 행 하나가 한 행이다. `long`(교차표)은 데이터 셀 하나가 한 행이며 행 머리 열, 열 머리(`열 머리` 또는 `열 머리 1`…), `값`, `단위`, `단위 배율`, `단위 상태`, `열 구분`(`data` \| `total` \| `uncertain_total`) 열과 원본 셀 위치(`_src_r`, `_src_c`)를 가진다. 열마다 단위가 다른 교차표를 한 열로 나타낸다. `key_value`는 `항목`·`값` 두 열이다. 구조를 해석하지 못한 표(`structure_state = unresolved`, `layout = none`)는 `records` 층 없이 `cells` 층만 둔다.
+- 수치는 적힌 그대로 정확한 10진수(`DECIMAL(38, s)`, 부동소수점 금지)로 저장하고 단위 배율을 미리 곱하지 않는다(1.6). 퍼센트는 비율이다. 결측 토큰(빈 값, `-`, `N/A`, `해당없음` 등)은 값 없음이며 원문은 `cells` 층에 남는다. 결측을 뺀 값의 95% 이상이 숫자로 읽히는 열은 숫자 열이고 읽히지 않은 값은 `records`에서 `NULL`, 개수는 `unparsed_count`다. 자릿수가 한도를 넘는 열은 글자 열(`overflow = true`)이 된다. 수식은 저장된 결과를 값으로 쓰고(1.6 `cached`) 그런 셀 수를 `formula_cells`에 둔다.
+- 각주 표시: 셀 값 끝의 각주 표시(`*`, `†`, `주1)`, `1)` 등)는 값에서 떼어 `cells` 층 `note`에 남기고, 데이터셋의 서로 다른 표시를 `note_marks`에 둔다. 표시 없는 표는 질의 결과의 표시 조회에서 셀 층을 읽지 않는다(6.5 `TableContext`).
+
+**`TableDataset`** — 카탈로그 한 항목.
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
-| `dataset_id` | `DatasetId` | Y | |
+| `dataset_id` | `DatasetId` | Y | 1.1 |
 | `document_id` | `DocumentId` | Y | |
 | `generation` | `Generation` | Y | |
-| `source_location` | `SourceLocation` | Y | 시트·범위 |
-| `columns` | `DatasetColumn[]` | Y | |
-| `row_count` | `integer` | Y | |
-| `header_row_count` | `integer` | Y | |
+| `element_id` | `ElementId` | Y | 이 데이터셋을 가리키는 표 요소 |
+| `status` | `preparing` \| `ready` \| `failed` | Y | 질의는 `ready`만 쓴다 |
+| `failure` | `Error` | N | `failed`일 때 이유(값 범위 초과, 메모리, 구조 오류 등) |
+| `shape` | `records` \| `cross_tab` \| `key_value` \| `irregular` | N | 구조 해석한 표 모양 |
+| `layout` | `records` \| `long` \| `key_value` \| `none` | N | `records` 층의 모양(위) |
+| `structure_state` | `source` \| `inferred` \| `unresolved` | N | `source`: 원본이 머리글을 표시하거나 선언함. `inferred`: 규칙으로 머리글을 추론했거나 머리글 없이 열 이름을 매김. `unresolved`: 비정형이거나 데이터 행이 없어 `cells` 층만 있음 |
+| `header_source` | `source` \| `inferred` \| `none` | N | 머리글을 어디서 얻었는지 |
+| `caption` | `string` | N | 캡션 또는 제목 행 |
+| `row_count`, `column_count` | `integer` | N | `records` 층의 행·열 수 |
+| `rules_version` | `string` | Y | 구조·값 해석 규칙 버전. 바뀌면 데이터셋을 다시 만든다 |
+| `content_hash` | `string` | N | 논리 내용(열 정의와 행을 정해진 순서로 직렬화)의 해시. 멱등 기록과 충돌 판정의 기준. 파일 바이트의 확인은 `DatasetFile.sha256` |
+| `source_location` | `SourceLocation` | Y | 표의 원본 위치 |
+| `grid_rows`, `grid_cols` | `integer` | N | 원본 격자 크기 |
+| `hidden_rows` | `integer[]` | N | 숨김 원본 격자 행 |
+| `uncertain_total_rows` | `integer[]` | N | 합계인지 확정하지 못한 원본 격자 행 |
+| `formula_cells` | `integer` | N | 값이 수식의 저장된 결과인 셀 수 |
+| `note_marks` | `string[]` | N | 값에 붙은 서로 다른 각주 표시 |
+| `files` | `DatasetFile[]` | N | 층별 파일. `ready`이면 `cells`는 항상 있고 `records`는 구조를 해석한 표만 |
+| `columns` | `DatasetColumnInfo[]` | N | `records` 층의 열 |
+| `created_at` | `timestamp` | N | |
 
-**`DatasetColumn`**: `{ ordinal: integer, name: string, source_column?: string, inferred_type: ValueType, unit?: string, scale?: decimal, unit_source?: TypedValue["unit_source"], is_identifier: boolean, description?: string }`. 열의 안정적인 식별은 `ordinal`(표 안 순서, 0부터)이며 이름은 중복될 수 있다. `source_column`은 원본 열 표기(XLSX는 `A`–`XFD`)다. `is_identifier`는 코드·번호 같은 식별 열 표시이며 정확 조회와 개체 식별에 쓴다.
+**`DatasetColumnInfo`** — `records` 층의 열.
 
-**`DatasetRow`**: `{ row_index: integer, values: map<integer, TypedValue>, source_row: integer, row_kind: data | total | uncertain_total, hidden: boolean }`. `values`의 키는 `DatasetColumn.ordinal`이다. `source_row`는 원본 시트의 행 번호(1부터)다. `row_kind`는 합계·소계 행과 일반 행을 구분하며, 합계로 확정되지 않은 행은 `uncertain_total`로 둔다. 빈 값·원본 오류값·해석 실패는 `TypedValue.value_type`(1.6)으로 구분한다.
+| 필드 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `ordinal` | `integer` | Y | 0부터 |
+| `physical_name` | `string` | Y | Parquet 열 이름(`c0`…). 대소문자·중복 문제를 피하는 이름이며 SQL에는 보이지 않는다 |
+| `name` | `string` | Y | 사람과 SQL이 보는 표시 이름. NFC·대소문자 무시로 겹치면 `#2`처럼 구분한다 |
+| `header_path` | `string[]` | N | 위에서부터의 머리글 문자열. 상위 머리글의 단위·조건은 이 열의 확정 단위가 아니다(1.6) |
+| `src_cols` | `integer[]` | N | 원본 격자 열(긴 형식의 값·열 머리 열처럼 여러 열을 덮으면 비어 있음) |
+| `sql_type` | `string` | Y | `DECIMAL(38,s)`, `VARCHAR`, `DATE`, `TIMESTAMP`, `TIME`, `BOOLEAN` 등 |
+| `value_type` | `ValueType` | Y | 1.6 |
+| `role` | `string` | Y | 열의 역할. 예: `row_header`, `attribute`, `key`, `value`, 긴 형식의 `header_level`·`unit`·`unit_scale`·`unit_state`·`col_kind` |
+| `kind` | `data` \| `total` \| `uncertain_total` | N | 교차표의 합계 열 구분 |
+| `unit` | `string` | N | 확정 단위의 기준 단위(예: 천원 열은 `원`) |
+| `scale` | `decimal` | N | 확정 단위의 배율(천원이면 `1000`). 질의 뷰가 한 번 곱한다 |
+| `unit_state` | `confirmed` \| `unconfirmed` \| `not_applicable` | N | 1.6의 확정 규칙 |
+| `unit_scope` | `string` | N | 확정 단위의 출처(`cell`, `column_header`) |
+| `mixed_units` | `boolean` | N | 셀마다 단위가 달라 열 단위를 정하지 못함 |
+| `null_count`, `unparsed_count`, `distinct_count` | `integer` | N | 빈 값 수, 해석 실패 수, 고유값 수 |
+| `top_values` | `string[]` | N | 자주 나온 값(고유값이 적은 글자 열은 모든 값). 표 카드와 큰 표의 요약에 쓰며 제공 전 판별을 거친다(3.13) |
+| `overflow` | `boolean` | N | 자릿수 한도를 넘어 글자 열로 둠 |
+| `description` | `string` | N | |
 
-- 데이터셋 행은 게시 준비 중에만 추가되고, 게시 목록이 `ready`가 된 뒤에는 바뀌지 않는다. 재시도로 같은 행 묶음이 다시 들어와도 중복 적재하지 않는다(4.5 `append_rows`).
+**`DatasetFile`**
+
+| 필드 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `layer` | `cells` \| `records` | Y | |
+| `object_key` | `string` | Y | `documents/<document_id>/datasets/<generation>/<dataset_id>/<layer>.parquet`(4.7) |
+| `sha256` | `string` | Y | 파일 바이트의 해시. 무결성 확인용 |
+| `bytes` | `integer` | Y | |
+| `rows` | `integer` | Y | Parquet 푸터의 행 수 |
+
+**`DatasetGeneration`** — 한 세대의 표 데이터셋 기록 완료 요약.
+
+| 필드 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `document_id` | `DocumentId` | Y | |
+| `generation` | `Generation` | Y | |
+| `table_count` | `integer` | Y | 그 세대의 표 요소 수 |
+| `ready_count`, `failed_count` | `integer` | Y | `ready`·`failed` 데이터셋 수 |
+| `verified_at` | `timestamp` | N | 모든 표를 처리한 뒤 기록. 값이 있고 `ready_count + failed_count = table_count`이면 완료다(4.2) |
+
+- **기록 절차:** 추출 작업의 세대 임대 안에서 표마다 1차 통과로 열 타입·통계를 정하고 2차 통과로 Parquet를 쓴다(큰 XLSX 시트는 원본을 두 번 스트리밍한다). 파일을 객체 저장소에 올리고 존재·바이트 수·푸터의 행 수를 확인한 뒤, 펜싱을 확인하는 한 번의 쓰기로 카탈로그(데이터셋·파일·열)를 `ready`로 기록한다(4.5 `TableDatasetStore.register`). 같은 `content_hash`의 재기록은 아무것도 바꾸지 않고, 같은 `dataset_id`에 다른 내용이면 `DATASET_CONFLICT`(4.8)다. 모든 표를 처리하면 `DatasetGeneration`을 같은 펜싱으로 기록한다.
+- **표 하나의 실패:** 표 하나의 데이터셋을 만들 수 없으면 그 데이터셋은 `failed`(실패 코드 `TABLE_DATASET_FAILED`)로 기록하고, 요소는 `representation = grid`로 남으며 문서 처리는 계속한다. 문서에는 품질 경고 `table_dataset_failed`(3.1 `quality_warnings`)를 남긴다. 셀 수가 상한(표당 5천만)을 넘는 표도 그 표만 실패한다.
+- 게시된 세대의 데이터셋은 바뀌지 않는다. 정리와 삭제는 4.6을 따른다.
 
 ### 2.6 요소 식별 규칙
 
@@ -845,6 +920,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 
 - 개체 등장은 `Mention`(2.8)에만 저장하고 관계로 중복 저장하지 않는다.
 - `diagram_edge`는 `DiagramEdge`(2.5.5)를 관계 조회에서 보여 주는 파생 보기이며 따로 저장하지 않는다.
+- 표의 `footnote_of`는 구조 규칙으로만 만든다. 같은 원본 단위에서 표 바로 뒤에 이어지는 파서 각주 블록은 그 표의 각주다. 같은 단위의 다른 각주는 그것을 여는 표시(`*`, `주1)`, `1)` 등)가 그 단위의 표 하나의 셀 끝에만 있을 때 그 표의 각주다. 나머지 각주는 연결하지 않는다(표 주변의 참고 문맥, 6.5 `TableContext`). 각주 블록은 쪽 단위 파서 경로에서만 생긴다.
 
 - `semantic` 관계는 `semantic_label: string`을 추가로 가진다(문서 유형별로 고정된 관계 종류, 구조 방안 6.4).
 
@@ -1082,7 +1158,7 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `formula_extraction` | 수식 → LaTeX·텍스트 | `source` 또는 `parser` |
 | `metadata_only` | 메타데이터로만 기록 | — |
 | `image_description` | 이미지 설명 생성 | `model_generated` |
-| `dataset_load` | 균일 데이터형 레코드 적재 | `source` |
+| `dataset_load` | 균일 데이터형 레코드 적재. 현재 쓰지 않는다. 표 데이터셋은 별도 경로가 아니라 추출 단계에서 모든 표 요소로부터 만든다(2.5.8) | `source` |
 | `exclusion` | 검색 제외 | — |
 | `manual_review` | 사용자 확인·수정 | `user_verified` |
 
@@ -1177,7 +1253,7 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `exact_match_supported` | `boolean` | Y | 전체 일치 조회(5.4) 가능 여부 |
 | `element_counts` | `map<ElementType, map<QualityStatus, integer>>` | Y | |
 | `table_trait_counts` | `map<TableTrait, integer>` | Y | |
-| `operations` | `map<Operation, { state: CapabilityState, limitations: string[] }>` | Y | `limited`이면 `limitations`에 제한 사항을 적고, 도구 결과의 `QueryWarning`·`PerformedScope`로도 실제 제한을 나타낸다 |
+| `operations` | `map<Operation, { state: CapabilityState, limitations: string[] }>` | Y | `limited`이면 `limitations`에 제한 사항을 적고, 도구 결과의 경고(`TableQueryResult.warnings`, 6.5)·`PerformedScope`로도 실제 제한을 나타낸다 |
 | `entity_index` | `{ state: CapabilityState, coverage: Completeness }` | Y | |
 | `relation_layers` | `RelationLayer[]` | Y | 게시된 관계 층 |
 | `revision` | `{ validity, effective_date, revises_document_id? }` | Y | 2.4의 값 |
@@ -1198,6 +1274,8 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 - 저장소·공급자 장애는 능력 값이 아니라 오류(`DEPENDENCY_UNAVAILABLE`)로 전달한다. 장애를 `unavailable`로 바꾸면 확인 방법이 미적용으로 처리될 수 있기 때문이다(구조 방안 7.5 규칙 1).
 
 **`ElementCapabilities`** — 요소 하나의 연산 가능 여부. `read` 도구가 요소를 열 때 함께 반환한다. `{ element_ref: ElementRef, operations: map<Operation, { state: CapabilityState, limitations: string[] }> }`.
+
+- **표 요소의 능력:** 데이터셋 표(`representation = dataset`)는 `exact_lookup`·`filter`·`sort`·`aggregate`·`enumerate`·`range_scan`이 `available`이며 구조 질의(6.5)의 대상이다. 다음이면 `limited`이고 이유를 `limitations`에 적는다: 구조를 규칙으로 추론함(`structure_inferred`), 구조를 해석하지 못해 `cells` 층만 질의할 수 있음(`structure_unresolved`), 요소 품질이 `accepted`·`user_verified`가 아님(`dataset_unverified`). 데이터셋을 만들지 못한 표는 격자 표의 능력을 그대로 쓴다. 격자 표는 행 열거만 가능하고(격자 미검증이면 `limited`), 구조 질의 연산은 `unavailable`이다.
 
 - 근거 종류별 범위는 원본 단위의 `EvidenceCoverage`(3.2·3.4)로 제공하며, 능력 요약의 개수로 완전성을 판단하지 않는다.
 
@@ -1383,6 +1461,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 - **재처리:** 재처리로 이미 판별한 범위의 내용 해시가 바뀌면 바뀐 내용을 판별한다. 그 세대의 게시 목록은 이 판별이 끝나고 승인 상태가 `not_required`·`approved`일 때만 확정한다(4.2).
 - **판별되지 않은 내용의 제공 전 판별:** 일반 검색·직접 열람·인용 및 모델 입력(재순위 5.5, Agent 판정, 답변 생성 등)은 4.9의 공통 제공 전 판별을 적용한다. 실제 제공하려는 내용 및 파생 결과의 원본 의존 내용에 대해 `is_assessed`로 확인하고 필요한 저장된 내용만 `trigger = query` 또는 `direct_read`로 판별한다. 문서 접근 판정(4.9)을 먼저 통과해야 하며 질문 중 원본을 재파싱하지 않는다. 결과는 위 "분류 결합과 승인 유지"를 따른다.
 - **하위 문서:** 하위 문서마다 따로 판별·승인한다. 상위 문서의 승인 상태를 상속하지 않는다.
+- **표 데이터셋:** 업로드 판별 범위는 표 데이터셋 도입으로 바뀌지 않는다. 원본에서 직접 추출한 표는 표 전체를, 스트리밍으로 읽는 큰 시트는 머리글과 표본을 판별하며, 레이아웃 파서의 표는 업로드 시점에 없으므로 기존 범위 갱신 경로를 따른다. 표 데이터셋에서 모델이나 사용자에게 가는 값은 모두 제공 전 판별(4.9)을 거친다. 표 카드의 대표값·질문과 일치하는 저장값·각주 표시(6.5), 질의 결과 보기(6.5), 큰 표의 머리글 셀, 큰 표의 범위 열람 셀과 대조로 찾은 셀(6.4)은 그 표의 원본 단위의 `table_value` 항목으로, 카드와 결과에 붙는 주변 문맥(캡션·연결된 각주·주변 글)은 그 요소 단위로 판별한다. 통과하지 못한 카드 값은 빼고 카드에 `values_withheld`만 표시하며, 통과하지 못한 문맥 요소는 뺀다. 큰 표의 전체 행을 판별하려고 읽지 않는다.
 
 **판별 결과의 열람:** `SecurityAssessment`·`SecurityDecision`은 `document_approval` 권한 사용자만 관리 경로(4.9)로 본다. 문서 소유자는 보안 판별 정보 중 자기 문서의 `assessment_state`·`approval_state`만 본다. 원본 자체의 열람·다운로드는 4.9의 별도 원본 제공 규칙을 따른다. 일반 검색 경로는 이 정보를 쓰지 않는다.
 
@@ -1485,7 +1564,7 @@ preparing → ready → committing → active → superseded → retired
 - 확정은 `commit(document_id, publication_id, expected_active_generation)`으로 시작한다. 현재 활성 게시가 바로 이 `publication_id`면 이미 확정된 것이므로 성공으로 돌려준다(멱등). 그 외에 현재 활성 세대가 기대값과 다르면 `GENERATION_MISMATCH`로 거부한다. 같은 문서의 확정은 직렬화된다. 확정 직전에 문서 삭제(수집 중단 포함)와 보안 상태를 다시 확인한다.
 - **작업 복구:** `publish` 작업(3.12)은 확정 성공 뒤 작업 상태를 기록하기 전에 멈출 수 있다. 재시도한 작업은 먼저 자기 `publication_id`의 상태를 보고 `active`(또는 이후 상태)면 작업을 `succeeded`로 정리한다. 다른 게시가 활성이면 성공으로 처리하지 않는다.
 - **보안 조건:** 문서의 `DocumentSecurityState.approval_state`(3.13)가 `not_required`·`approved`일 때만 확정한다. 재처리로 판별 근거가 바뀐 세대는 그 `reprocess` 판별을 반영한 뒤의 승인 상태로 확인한다. 조건을 만족하지 않으면 `SECURITY_APPROVAL_REQUIRED`로 거부하고 게시 목록은 `ready`로 남아 승인을 기다린다. 승인 대기 중인 문서는 같은 문서의 기존 활성 세대도 접근 판정 3(4.9)으로 검색되지 않는다(구조 방안 3.9 판별 근거의 변경). 별도 `DocumentId`로 이미 게시된 이전 개정본과 동일 컬렉션의 다른 문서는 각각 접근 판정하며 신규 개정본의 승인 대기를 이유로 검색 대상에서 제외하지 않는다. 신규 개정본은 승인·게시 및 기존 유효본 조건을 충족하기 전 기존 유효본을 대체하지 않는다.
-- **준비 완료 조건:** `components`에서 `true`로 선언한 구성 요소가 모두 쓰기·검증을 마치고 필수 채널이 모두 `ready`여야 게시 목록이 `ready`가 된다. 아니면 `PUBLICATION_NOT_READY`다. 데이터셋 행은 `ready` 이후 바뀌지 않는다.
+- **준비 완료 조건:** `components`에서 `true`로 선언한 구성 요소가 모두 쓰기·검증을 마치고 필수 채널이 모두 `ready`여야 게시 목록이 `ready`가 된다. 아니면 `PUBLICATION_NOT_READY`다. `datasets`의 검증은 카탈로그만 본다. 그 세대의 `DatasetGeneration`(2.5.8)이 기록되어 있고 그 `table_count`가 카탈로그에 기록된 `ready`·`failed` 데이터셋 수와 같아야 한다. 파일 검증은 추출 작업자가 기록 전에 끝낸다(2.5.8). 표 데이터셋 파일은 `ready` 이후 바뀌지 않는다.
 - 필수 채널이 `ready`가 아니면 `ready`가 될 수 없다(`PUBLICATION_NOT_READY`). 선택 채널이 `ready`가 아니면 그 채널은 해당 세대에서 사용하지 않고 능력 정보(3.10)의 `search_channels`에 반영한다.
 
 ### 4.3 세대 간 대응
@@ -1545,12 +1624,12 @@ preparing → ready → committing → active → superseded → retired
 | `DocumentStore` | `get_document(document_id)`, `list_documents(access_filter, cursor)`, `list_source_units(document_id)`, `get_processing_state(document_id)`, `set_tags(document_id, tags, actor)`, `set_access_tags(document_id, access_tags, actor)`, `record_change(event: DocumentChangeEvent)` | 개별 조회 결과의 접근 확인은 호출자가 `access`로 한다 |
 | `SecurityStore` | `record_assessment(assessment, expected_state_version, fencing_token?)`, `record_decision(decision)`, `get_state(document_id)`, `is_assessed(document_id, source_range, evidence_kind, content_hash)`, `list_pending(access_filter, cursor)`, `get_settings()`, `put_settings(settings)` | 기록은 추가만 한다. `record_assessment`는 판별 기록과 `DocumentSecurityState` 갱신(3.13)을 한 번에 반영한다. 상태 갱신은 `state_version` 비교 후 교체. 요청자에게 보이는 값은 4.9의 관리 경로로만 나간다 |
 | `ModelStore` | `write_generation(document_id, generation, elements, relations, mentions, entity_updates, evidence_coverage, overview, lineage, fencing_token)`, `get_element(snapshot_id, ref)`, `list_elements(snapshot_id, access_filter, document_id, filter, cursor)`, `get_lineage(snapshot_id, document_id, from, to)` | 한 세대의 구성 요소를 비노출 상태로 적재한다. `evidence_coverage`는 원본 단위 ID별 `EvidenceCoverage[]`이며, `overview`는 해당 세대의 `DocumentOverview`, `lineage`는 이전 세대와의 대응(첫 세대는 없음)이다. `entity_updates`는 실제 개체와 등장 근거의 변경이다. 분할 적재를 허용하되 제공 선언된 데이터와 검증이 모두 확정되기 전에는 노출하지 않는다. 확정된 세대는 바뀌지 않으며 정규 개체의 변경도 2.8·4.4의 스냅샷 일관성을 따른다 |
-| `DatasetStore` | `prepare_dataset(dataset, fencing_token)`, `append_rows(dataset_id, batch_key, rows, fencing_token)`, `execute(snapshot_id, plan)` | `append_rows`는 같은 데이터셋의 같은 `batch_key`와 내용이면 한 번만 반영한다(재시도 중복 방지). 같은 키에 다른 내용이 들어오면 성공으로 숨기지 않고 적재 충돌로 처리한다. 게시 목록이 `ready`가 된 데이터셋에는 쓰지 않는다. `execute`는 6.5의 구조화 질의 계획만 받는다. SQL 문자열을 받지 않는다 |
+| `TableDatasetStore` | `register(dataset, fencing_token) → boolean`, `record_generation(summary, fencing_token)`, `get(dataset_id)`, `list_generation(document_id, generation)`, `generation(document_id, generation)`, `generations()`, `delete_generation(document_id, generation) → object_key[]`, `delete_document(document_id) → object_key[]` | 표 데이터셋 카탈로그(2.5.8). `register`는 `ready`·`failed` 데이터셋을 파일·열과 함께 한 번에 기록하며, 같은 `content_hash`가 이미 있으면 바꾸지 않고 `false`, 같은 `dataset_id`에 다른 내용이면 `DATASET_CONFLICT`(4.8)다. `record_generation`은 세대의 기록 완료 요약(`DatasetGeneration`)이며 게시 준비 검증(4.2)이 본다. `get`은 없으면 `RESOURCE_NOT_FOUND`. 삭제 연산은 카탈로그만 지우고 그 데이터셋들의 객체 키를 돌려준다(객체 삭제는 호출자, 4.6). 이 저장소는 질의를 실행하지 않는다. 질의는 `datasets.QueryService`가 검증한 SQL만 격리된 질의 프로세스에서 실행한다(6.5) |
 | `PublicationStore` | `prepare(document_id, generation, fencing_token)`, `record_channel(publication_id, channel, embedding_contract?, state, fencing_token)`, `verify_components(publication_id, fencing_token)`, `mark_ready(publication_id, fencing_token)`, `commit(document_id, publication_id, expected_active, fencing_token)`, `abort(publication_id, fencing_token)`, `capture_snapshot(request_context, embedding_model_ids)`, `visible_generation(snapshot_id, document_id)`, `list_documents(snapshot_id, access_filter, requested_scope, cursor)`, `evidence_coverage(snapshot_id, document_id)` | `verify_components`는 제공 선언된 구성 요소별 적재·검증 상태를 실제 저장 결과로 확인하며 `mark_ready`는 그 결과와 필수 채널 준비를 검사한다(4.2). `commit`은 비교 후 교체(CAS)이며 멱등이다(4.2). 기대 세대 충돌은 `GENERATION_MISMATCH`, 보안 조건·준비 실패 등은 해당 오류를 반환한다 |
 | `RunStore` | `create_run(run)`, `save_ledger(run_id, ledger, expected_state_version, fencing_token)`, `save_tool_result(run_id, result, fencing_token)`, `get_run(run_id)`, `get_tool_result(run_id, tool_call_id)`, `request_cancel(run_id, actor)`, `finish_run(run_id, terminal_status, stop_reason, answer, expected_state_version, fencing_token)`, `get_answer(run_id)`, `append_event(run_id, event, fencing_token?)` | 실행·근거 장부·도구 실행 이력·체크포인트·답변의 영속 기준(구조 방안 5.5). 동일 도구 호출 참조는 불변이며, 끝 상태와 답변은 8.6에 따라 함께 기록한다 |
 | `ConversationStore` | `append_turn(conversation_id, turn, fencing_token?)`, `get_state(conversation_id)` | 대화 상태와 질문·답변 이력. 내보낼 때 9.5를 적용한다(7.8) |
 | `ModelRegistryStore` | `get_provider(provider_id, connection_version?)`, `put_provider`, `get_model(model_ref)`, `put_model`, `list_models(model_type?, task_type?)`, `get_task_defaults`, `put_task_defaults` | 1.10. 인증 정보는 다루지 않는다 |
-| `ObjectStore` | `put(key, stream) → key`, `get(key) → stream`, `delete(key)` | 같은 키에 다른 내용을 쓰지 않는다(불변). 대용량 원본·산출물은 처리 단위로 스트리밍한다. 삭제는 4.6의 보존·참조·취소 규칙을 따른다 |
+| `ObjectStore` | `put(key, stream) → key`, `get(key) → stream`, `delete(key)`, `list_keys(prefix)`, 선택 연산 `local_path(key)` | 같은 키에 다른 내용을 쓰지 않는다(불변). 대용량 원본·산출물은 처리 단위로 스트리밍한다. 삭제는 4.6의 보존·참조·취소 규칙을 따른다. `list_keys`는 접두어(경로 구분 단위) 아래의 키를 정렬해 돌려주며 문서·세대 단위로 객체를 찾아 지울 때 쓴다(4.6). `local_path`는 객체를 로컬 파일로 가진 구현만 제공한다. 질의 프로세스가 Parquet 파일을 읽을 때 그 경로를 쓰고, 없으면 임시 파일로 내려받아 쓴 뒤 지운다 |
 
 ### 4.6 보존과 삭제
 
@@ -1558,10 +1637,11 @@ preparing → ready → committing → active → superseded → retired
 - 실행·대화·보안 판별·승인·수집 제어 이력은 PostgreSQL에 두고, 대용량 원시 결과는 객체 저장소 키로 연결한다. 보존 기간 값은 정하지 않는다(13.3). 문서가 삭제되면 이력에 남은 그 문서의 원문 발췌·값은 정리 대상이며, 이력의 식별자와 결정 기록은 남길 수 있다.
 - 문서 삭제(수집 중단 포함, 3.14)는 `deleted_at` 기록 → 모든 스냅샷에서 즉시 비노출 → 진행 중 작업·하위 작업 취소 → 준비 중 게시의 중단 및 늦은 쓰기 차단·정리 확인(4.2) → `aborted` 확정 → 남은 색인·캐시·영역 이미지·하위 문서·파생 표현·부분 업로드 원본 정리 순서로 진행한다. `committing`의 중단은 4.2와 후보 B의 순번 복구 조건을 우회하지 않는다. 정리가 끝나기 전에도 조회는 차단된다.
 - `retention.legal_hold = true`인 문서는 삭제 요청이 와도 정리를 보류하고 조회만 차단한다.
+- **표 데이터셋:** 문서 삭제는 그 문서의 객체(`documents/<document_id>/` 아래, 데이터셋 Parquet 포함)와 표 데이터셋 카탈로그를 같은 작업에서 지운다. 봉인되지 않은 채(`preparing`) 버려진 추출 시도의 데이터셋은 정리 작업(수집 작업자가 유휴 시 1시간마다)이 지운다. 대상은 문서에 더 새 세대가 발급되었고 생성 후 임대 시간의 두 배가 지난 `preparing` 세대이며, 게시·스냅샷·인용이 참조할 수 없는 세대다. 카탈로그에 있는 세대와, 카탈로그에 행이 없어도 `documents/<document_id>/datasets/<generation>/` 아래에 파일이 남은 세대(업로드 후 기록 전에 멈춘 경우)를 모두 찾아 카탈로그를 지우고 그 접두어의 객체를 모두 지운다. 봉인된 이전 세대의 데이터셋은 이 정리의 대상이 아니며 위 보존 규칙을 따른다. 정리된 데이터셋을 오래된 인용이 요구하면 `EVIDENCE_NOT_FOUND`다(1.2).
 
 ### 4.7 객체 저장소
 
-- 객체 저장소에는 원본 파일, 처리 원시 산출물, 영역 이미지, 이미지 자산을 둔다. 키는 불변이며 문서 단위로 찾아 지울 수 있어야 한다. 키 형식은 저장소 구현 설계에서 정한다. 이미지 자산은 기존처럼 내용 해시(`asset_id`)로 식별한다.
+- 객체 저장소에는 원본 파일, 처리 원시 산출물, 영역 이미지, 이미지 자산, 표 데이터셋 파일을 둔다. 키는 불변이며 문서 단위로 찾아 지울 수 있어야 한다. 키 형식은 저장소 구현 설계에서 정하되, 표 데이터셋 파일은 `documents/<document_id>/datasets/<generation>/<dataset_id>/<layer>.parquet`(`layer`: `cells`·`records`)로 문서·세대 접두어 아래에 둔다(4.6 정리). 이미지 자산은 기존처럼 내용 해시(`asset_id`)로 식별한다.
 - 동일 내용 해시의 자산이 여러 문서에서 재사용되면 하나의 문서 삭제로 다른 유효한 문서의 자산을 지우지 않는다. 삭제 정책에 따라 제거 가능한 문서별 연결과 보존 참조만 제거하고, 법적 보존·유효한 실행·인용 등 남은 참조가 없는 자산만 물리 정리한다. 접근 판정은 공유 키가 아니라 요청 대상 문서와 원본 근거를 기준으로 한다. 원본 제공은 4.9의 별도 원본 제공 판정을 통과한 요청에만 허용한다. 원본 파일 자체의 직접 열람(원본 뷰어 포함)과 다운로드는 같은 조건을 쓰며, 검색 근거·파생 영역 이미지 API는 기존 내용 접근 조건을 유지한다.
 - 원시 산출물과 처리 이력에 비밀값(공급자 API 키 등)을 저장하지 않는다. 공급자 설정은 `processor_contract` 해시와 비밀이 아닌 설정만 기록한다.
 
@@ -1573,6 +1653,7 @@ preparing → ready → committing → active → superseded → retired
 | `PUBLICATION_NOT_READY` | `conflict` | 필수 구성 요소 또는 필수 채널이 준비·검증되지 않은 게시 목록을 활성화하려 함 |
 | `SNAPSHOT_EXPIRED` | `conflict` | 1.8 |
 | `OBJECT_IMMUTABLE` | `conflict` | 같은 키에 다른 내용을 쓰려 함 |
+| `DATASET_CONFLICT` | `conflict` | 같은 `dataset_id`에 다른 내용(`content_hash`)의 표 데이터셋을 기록하려 함(4.5) |
 | `SECURITY_APPROVAL_REQUIRED` | `conflict` | 3.15 |
 
 ### 4.9 문서 접근 판정
@@ -1784,6 +1865,7 @@ preparing → ready → committing → active → superseded → retired
 | `occurrence_count` | `integer` | N | `result_unit = occurrence`일 때 요소 안의 발생 횟수 |
 
 - 정확 일치의 발생 위치·횟수는 문서 모델에서 실제 원본 발생을 기준으로 센다. 같은 표·도식의 구조값이 `Element.text`에 직렬화되어 있어도 구조값과 직렬화 텍스트를 중복 집계하지 않는다. 모델 생성 표현(요약 등, `generated = true`)과 같은 요소의 여러 파생 표현에서 반복된 내용은 원본의 발생으로 세지 않는다. `ExactMatchCoverage`는 `result_unit`에 맞춰 일치 문서 수·일치 요소 수·발생 수를 함께 준다.
+- **데이터셋 표의 정확 일치:** 요약 텍스트·검색 표현이 아니라 원본 셀만 대조한다. 요소가 가진 셀(작은 표는 모든 셀, 큰 표는 머리글 셀)과, 표 데이터셋 `cells` 층의 `norm`(2.5.8)으로 질의 프로세스에서 고른 후보 셀을 기존 일치 규칙으로 확정한다. 후보가 상한(5,000셀)을 넘거나 조회가 실패한 표, 데이터셋을 읽을 수 없는 표는 그 원본 단위를 확인하지 못한 범위(`scope_completeness.unconfirmed_ranges`)로 남긴다.
 
 **`SearchCounts`**: `{ retrieved_count: integer, reranked_count: integer | null, returned_count: integer }`. 기존 `search_counts`의 값 이름을 유지한다. 접근 가능한 후보만 센다(4.9).
 
@@ -1812,7 +1894,7 @@ preparing → ready → committing → active → superseded → retired
 |---|---|
 | `search` | 순위 검색, 정확 조건의 전체 일치 조회 |
 | `read` | 요소 열람, 확정 범위의 코드 대조 |
-| `query` | 표·데이터셋 구조화 질의 |
+| `query` | 표 데이터셋에 대한 구조화 질의(모델이 쓴 SQL의 검증·격리 실행) |
 | `lookup_entity` | 개체 해소, 전체 등장 조회 |
 | `get_relations` | 관계 조회 |
 | `calculate` | 확인된 값의 계산 |
@@ -1878,6 +1960,7 @@ preparing → ready → committing → active → superseded → retired
 | `continuation` | `Continuation` (1.9) | Y | 남은 결과가 있는지 |
 
 - 결과 페이지 범위와 실제 확인 범위는 다르다. 행·셀·문자 등 실제 확인을 끝낸 범위를 기록하고, 이어 받기나 `offset`에 따른 결과 절단 여부는 `continuation`·`exhaustive`로 따로 관리한다. 정형 집계가 전체 입력을 읽었더라도 그룹·행 목록의 요청 범위를 모두 반환하지 않았으면 그 목록의 전체 확인은 완료되지 않는다. `error`에서 결과를 보존하지 못한 수행 범위는 후속 확인의 완료 범위로 누적하지 않는다.
+- 표 데이터셋 질의(`query`, 6.5)는 연속 조회(커서)를 제공하지 않는다. 결과는 한 번에 상한(100행)까지만 돌려주며, 넘으면 `truncated = true`, `performed.exhaustive = false`이고 `continuation.has_more = false`다. 전체 확인이 필요하면 집계로 다시 쓰거나 범위를 좁혀 다시 질의한다.
 
 ### 6.2 LLM에 전달하는 정보
 
@@ -1889,7 +1972,7 @@ preparing → ready → committing → active → superseded → retired
 |---|---|
 | `search` | `{ excerpt, rank?, matched_conditions? }`. 순위 또는 확인 범위는 `performed`로 |
 | `read` | `{ text?, structure? }`. `structure`는 필요한 셀·축·노드·간선·양식 항목만, 주변 문맥은 별도 항목으로 |
-| `query` | `{ value?, range?, groups?, buckets?, rows?, unit, filters, excluded_counts, missing_count, warnings }`. 행·그룹은 필요한 부분만 넣고 `has_more`로 나머지를 알린다 |
+| `query` | `{ sql, interpretation, columns: { name, type, unit?, unit_state? }[], rows, row_count, truncated, lineage, warnings, conditions, unmatched_values?, row_headers?, table_context? }`. `rows`는 반환한 행 전체(최대 100행)이며 값은 확정 단위면 기준 단위의 수치, 아니면 원문이다. `lineage`는 계보 수준(`row` \| `group` \| `table`), `conditions`는 SQL 조건의 리터럴(6.5)이다 |
 | `lookup_entity` | `{ entity_id, canonical_name, identifiers, match_basis, occurrence_refs? }` |
 | `get_relations` | `{ relation_type, direction, endpoint, evidence_excerpt? }` |
 | `calculate` | `{ result, unit, operation, operand_refs }` |
@@ -1920,7 +2003,9 @@ preparing → ready → committing → active → superseded → retired
 | `scan_conditions` | `ExactMatchCondition[]` 또는 `ValueCondition[]` | N | `scan`에서 필수. 코드로 대조 가능한 조건만 받는다 |
 | `cursor` | `string` | N | |
 
-**`ValueCondition`**: `{ field: string, operator: FilterOperator (6.5), value: TypedValue }`. 표·양식·데이터셋의 구조값 조건이다.
+**`ValueCondition`**: `{ field: string, operator: FilterOperator, value: TypedValue }`. 표·양식·데이터셋의 구조값 조건이다.
+
+**`FilterOperator`** 열거값: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains`, `is_blank`, `not_blank`.
 
 **출력 — `view`**: **`ReadView`**
 
@@ -1934,64 +2019,121 @@ preparing → ready → committing → active → superseded → retired
 
 **출력 — `scan`**: `Page<{ element_ref: ElementRef, matched_condition: integer, excerpt: string }>`. `performed.method = range_scan`. 저장된 원문·구조값만 대조하며 원본 파일을 새로 읽거나 파싱하지 않는다. 의미 조건은 받지 않는다(`TOOL_INPUT_INVALID`).
 
+**데이터셋 표(2.5.2·2.5.8)**
+
+- `view`: 작은 표는 요소가 가진 모든 셀로 보인다. 큰 표는 요소(머리글 셀과 요약)와 데이터셋의 열 정보(이름·타입·단위·역할, 행 수, 모양, 구조 상태)를 보이고, `ElementRef.range`(`row_range`·`cell_range`, 원본 격자 좌표)를 주면 그 범위의 셀을 `cells` 층에서 읽어 최대 200행까지 보인다.
+- `scan`의 `ExactMatchCondition`은 데이터셋 표의 원본 셀을 5.4의 데이터셋 정확 일치 규칙으로 대조한다. 후보가 상한을 넘어 정확히 대조할 수 없는 표는 미처리 범위로 남긴다.
+- `scan`의 `ValueCondition`은 표의 질의 뷰(6.5)에서 SQL로 실행하므로 수치는 열의 기준 단위로 비교한다. `field`는 열 표시 이름이며 없는 열이면 `TOOL_INPUT_INVALID`다. 값의 확정 단위가 열의 확정 단위와 다르거나, 백분율 값을 백분율이 아닌 열과 비교하면 `TOOL_INPUT_INVALID`다. `cell_range` 밖의 열에 대한 조건은 정확히 지킬 수 없으므로 미처리 범위다.
+- 판별: 큰 표의 범위 열람은 보이는 셀을, 대조는 머리글 셀과 일치한 셀을 제공 전 판별한다(3.13). 읽은 모든 행을 판별하지 않는다.
+
 ### 6.5 `query`
 
-기존 XLSX `QueryPlan`(`xlsx_query.py`)을 표·데이터셋 일반 질의로 확장한다. 연산·필터 연산자·`blanks`·`include_hidden_rows`·`aggregate_unit`·`offset` 상한(5000)·`limit` 상한(100)은 기존 값과 의미를 유지한다. 기존의 시트·시작 셀·열 문자 지정은 `target`·`ColumnRef`로 바꾼다(10.4).
+표 데이터셋(2.5.8)에 대해 모델이 쓴 SQL을 실행한다. 모델은 질문과 표 카드(아래)를 보고 SQL 한 문장과 그 SQL이 구현하는 해석문을 쓰고, 코드는 SQL을 허용 목록으로 검증한 뒤 격리된 질의 프로세스에서 실행한다. 결과에는 타입이 있는 값, 결과가 의존하는 원본 행(계보), 확정을 막거나 알리는 경고가 붙는다. 기존 XLSX `QueryPlan` 계약(연산·`ColumnRef`·`TableFilter`·`ApprovedJoin`/`MappedJoin`·`offset`·`cursor`)은 쓰지 않는다. 필터·그룹·정렬·조인·중복 제외 개수 같은 분석은 SQL로 쓴다.
 
-**입력 — `QueryPlan`**
-
-| 필드 | 타입 | 필수 | 설명 |
-|---|---|---|---|
-| `target` | `ElementRef` | Y | `table` 또는 `dataset` 요소 |
-| `operation` | `count` \| `distribution` \| `date_range` \| `rows` \| `sum` \| `average` \| `min` \| `max` | Y | |
-| `column` | `ColumnRef` | N | `count`·`rows` 외에는 필수 |
-| `group_by` | `ColumnRef` | N | 그룹 열 하나(기존과 같음). `count`와 숫자 집계에만 |
-| `filters` | `TableFilter[]` | N | 최대 20개, AND |
-| `include_hidden_rows` | `boolean` | N | 숨김 행 포함 여부. 기본 `true`(기존과 같음). 숨김 정보가 없는 형식에는 영향이 없다 |
-| `aggregate_unit` | `auto` \| `pairs` \| `left_rows` \| `right_rows` | N | 조인했을 때만. 같은 원본 행이 조인으로 여러 번 읽힐 때 무엇을 한 번으로 셀지(기존과 같음). 기본 `auto` |
-| `target_unit` | `{ unit: string, scale: decimal }` | N | 결과 단위 환산 |
-| `sort` | `{ column: ColumnRef, direction: asc \| desc }[]` | N | |
-| `offset` | `integer` | N | 기본 0, 최대 5000(기존 호환) |
-| `cursor` | `string` | N | 앞 결과의 `continuation`(1.9)으로 이어 받는다. `rows`·`groups`·`buckets`를 끝까지 확인할 때 쓰며 `offset` 상한의 제한을 받지 않는다 |
-| `limit` | `integer` | N | `rows`의 행 수, `distribution`의 구간 수, 그룹 수 상한. 1–100, 기본 100 |
-| `join` | `ApprovedJoin` \| `MappedJoin` | N | 기존 두 조인 타입을 그대로 받는다. `ApprovedJoin`은 사용자가 승인한 행 쌍 목록(`approved_pairs`), `MappedJoin`은 열 매핑(`keys`·`cardinality`)이다. 상대 표는 시트·시작 셀 대신 `target: ElementRef`로 지정한다. 즉 `ApprovedJoin = { target: ElementRef, approved_pairs: { left_row: integer, right_row: integer }[] }`, `MappedJoin = { target: ElementRef, cardinality: one_to_one \| one_to_many \| many_to_one, keys: { left: ColumnRef, right: ColumnRef, type: text \| number \| date \| datetime \| boolean }[] }`이다. 행 번호는 기존과 같이 원본 행 번호(1부터, `DatasetRow.source_row`)다. 일반 표는 원본 행 대응을 확인해 같은 기준으로 해석한다 |
-
-- **합계 행:** 합계로 확정된 행(`row_kind = total`, `AxisNode.is_total`)은 데이터 연산에서 항상 뺀다(기존 동작). 합계인지 확정하지 못한 행(`uncertain_total`)은 범위에 남기고 `ambiguous_total_rows` 경고를 낸다.
-- **중복:** 일반 행은 값이 같아도 중복으로 빼지 않는다. 중복은 조인으로 같은 원본 행이 여러 번 읽히는 경우만 뜻하며 `aggregate_unit`으로 정한다.
-- `cursor`는 발급한 조건으로만 이어 받으며 `offset`을 함께 바꾸어 사용할 수 없다. `offset > 0`으로 시작하여 앞 범위를 확인하지 않은 조회는 전체 목록의 `exhaustive`가 될 수 없다(사용자가 명시적으로 그 부분 범위만 요구한 경우는 별도). 이어 받기의 결과 순서는 동일 조건·스냅샷에서 안정적이어야 한다. 빈 집계는 연산에 따라 구분한다. `count`는 실제 0건을 반환할 수 있지만 값이 하나도 없는 `min`·`max`·`average` 등을 0으로 만들어 반환하지 않는다.
-
-**`ColumnRef`**: `{ side?: left | right, column_index?: integer, source_column?: string, axis_path?: string[], column_name?: string }`. `side`는 조인했을 때 어느 표의 열인지(기존 `column_side`·`group_side`·`side`)이며 기본 `left`(`target`)다. 열 지정 필드는 하나 이상 채운다. `column_index`(`DatasetColumn.ordinal` 또는 격자 열)와 `source_column`(원본 열 표기)은 유일하다. 이름·다단 머리글(`axis_path`, 상위부터 라벨)은 같은 이름의 열이 여럿이면 `QUERY_AMBIGUOUS`다.
-- 여러 열 지정 필드가 함께 있으면 각각이 같은 열을 가리키는지 확인한다. 일치하지 않거나 어느 열인지 확정할 수 없으면 `QUERY_AMBIGUOUS`이며 우선순위로 임의 선택하지 않는다.
-
-**`TableFilter`**: `{ column: ColumnRef, operator: FilterOperator, value?: TypedValue, blanks: include | exclude }`.
-
-**`FilterOperator`** 열거값: `eq`, `ne`, `lt`, `lte`, `gt`, `gte`, `contains`, `is_blank`, `not_blank`.
-
-**출력 — `QueryResult`**
+**입력**: **`TableQuery`**
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
-| `plan_hash` | `string` | Y | 정규화한 계획·대상 세대(조인하면 양쪽)의 해시. 같은 계획을 다시 실행하면 같은 결과임을 확인하는 값이다. 결과 자체는 `(run_id, tool_call_id)`로 연다(1.2) |
-| `matched_count` | `integer` | Y | 조건에 맞은 행 수(기존 `matched_rows`) |
-| `value` | `TypedValue` | N | `count`·숫자 집계의 단일 값 |
-| `range` | `{ min: TypedValue, max: TypedValue }` | N | `date_range` 결과(기존 `min`·`max`) |
-| `buckets` | `{ value: TypedValue, count: integer }[]` | N | `distribution` 결과. 나머지 수는 `omitted_count` |
-| `groups` | `{ key: TypedValue, value: TypedValue, row_count: integer }[]` | N | `group_by` 결과. 나머지 수는 `omitted_count` |
-| `omitted_count` | `integer` | N | `limit`을 넘어 이번 응답에 넣지 않은 구간·그룹 수 |
-| `continuation` | `Continuation` (1.9) | Y | 남은 행·그룹·구간이 있는지. 끝까지 받은 호출에서만 `performed.exhaustive = true`가 될 수 있다(6.1) |
-| `rows` | `(DatasetRow \| { left: DatasetRow, right: DatasetRow })[]` | N | `rows` 연산. 조인하지 않으면 단일 행, 조인하면 실제 연결된 양쪽 행을 각 원본 행 위치와 함께 반환한다. 나머지는 `continuation`으로 이어 받는다 |
-| `aggregate_unit` | `pairs` \| `left_rows` \| `right_rows` | N | 조인했을 때 실제 적용한 단위 |
-| `pair_based` | `{ value?: TypedValue, buckets?: { value: TypedValue, count: integer }[] }` | N | 조인으로 같은 원본 행이 여러 번 읽혀 `aggregate_unit = auto`로는 값을 확정할 수 없을 때, 기존과 같이 확정 값(`value`·`buckets`)을 비우고 쌍 기준 값을 여기에 따로 둔다. 이때 `duplicated_join_values` 경고를 낸다 |
-| `included_count` | `integer` | Y | 포함한 행 수 |
-| `excluded_counts` | `map<total_row \| hidden_row \| filter, integer>` | Y | |
-| `missing_count` | `integer` | Y | 대상 열이 비거나 해석 실패한 행 수 |
-| `unit` | `{ unit: string \| null, scale: decimal \| null, unit_state: TypedValue["unit_state"] }` | Y | 결과 값의 단위. 원본 배율 적용 후 기준 단위 값은 `scale = 1`이며 별도 결과 표시 단위로 환산한 경우 그 결과 값의 배율만 기록한다. 원본 배율을 다시 적용하지 않는다(1.6) |
-| `source_ranges` | `ElementRef[]` | Y | 사용한 셀·행의 범위(`ElementRange`). 모든 셀을 펼치지 않는다 |
-| `warnings` | `QueryWarning[]` | Y | 열거값: `mixed_units`, `unconfirmed_unit`, `formula_not_calculated`, `degraded_cells_used`, `ambiguous_total_rows`, `duplicated_join_values`. 모르는 값은 표시만 하고 무시 |
+| `tables` | `QueryTable[]` | Y | 질의할 표. 1–4개. 여기 적은 표만 접근 판정 후 질의 프로세스에 올라간다 |
+| `sql` | `string` | Y | SELECT 한 문장. 1–20,000자. 별칭이 만드는 뷰 이름만 쓸 수 있다 |
+| `interpretation` | `string` | Y | SQL이 구현하는 질문의 해석(가정 포함). 1–2,000자. 모델이 판단한 단위와 그 근거도 여기에 적는다 |
 
-- 실행 전에 단위·소계 중복·결측·수식 상태를 검사한다. 확정할 수 없는 의미는 추정해 계산하지 않고 `QUERY_AMBIGUOUS`로 실패한다. 단위가 `unconfirmed`인 값은 단위에 영향을 받는 집계(`sum`·`average`·`min`·`max`, `target_unit` 환산)의 확정 입력으로 쓰지 않지만, `count`·`rows`와 문자열 분류별 `distribution` 등 실제 단위와 무관한 연산은 수행하고 `unconfirmed_unit`을 경고한다. 수치 분포 및 수치 그룹·필터·정렬은 단위와 배율이 결과에 영향을 주는 경우 동일 기준으로 정규화한 값으로 비교·집계하며 미확정 또는 환산 불가 값은 확정 결과로 처리하지 않는다.
-- `degraded`·`unprocessed` 셀은 확정 입력으로 쓰지 않는다. 포함 여부를 경고와 함께 결과에 남긴다. 미확정 합계 행·결측·수식 상태·단위 때문에 결과를 확정할 수 없으면 정상적으로 SQL을 실행했더라도 확정 전체 집계로 판정하지 않는다(7.3·7.6).
-- `target`과 `join` 상대 요소의 문서는 접근 판정(4.9)을 통과해야 한다.
+**`QueryTable`**: `{ alias: string, target: ElementRef }`. `alias`는 `^[a-z][a-z0-9_]{0,30}$`이며 별칭끼리 서로 다르고, 다른 별칭의 뷰 이름(`t__all`·`t__cells`)과 같을 수 없다(어기면 `TOOL_INPUT_INVALID`). `target`은 스냅샷에서 보이는 세대의 `table` 요소이며 범위(`range`)는 무시한다. 보이지 않거나 없는 요소는 `EVIDENCE_NOT_FOUND`, 데이터셋이 준비되지 않은 표(격자 표, 데이터셋 실패)는 `unsupported`(`CAPABILITY_UNAVAILABLE`)다.
+
+**질의 뷰** — 별칭 `t`마다 세 이름을 만든다. 열 이름은 `DatasetColumnInfo.name`(큰따옴표 식별자)이다.
+
+| 이름 | 내용 |
+|---|---|
+| `t` | 기본 데이터 뷰. 데이터 행과 합계인지 확정하지 못한 행(`uncertain_total`)을 담고, 검증된 합계 행은 뺀다(교차표는 검증된 합계 열도 뺀다). 숨김 행도 담고 `_hidden`으로 표시한다. `_row`는 원본 격자 행 번호라 `ORDER BY _row`가 표 순서다. 확정 단위의 수치는 기준 단위로 보인다(저장값 × 배율: 천원 열은 원으로). 확정되지 않은 수치는 적힌 그대로다. 교차표(`layout = long`)는 행 머리 열, 열 머리, `값`, `단위`, `단위 상태`, `열 구분` 열이다 |
+| `t__all` | `records` 층의 모든 행과 `_kind`(`data` \| `total` \| `uncertain_total`) |
+| `t__cells` | `cells` 층: `_row`, `col`, `text`, `value_type`, `num`(`unit`의 기준 단위), `dt`, `unit`, `header`, `hidden`, `note`(각주 표시), `norm` |
+
+구조를 해석하지 못한 표(`unresolved`)는 `t__cells`만 있다.
+
+**SQL 검증** — 고정한 버전의 DuckDB 파서로 AST를 얻어(실행하지 않음) 전체를 허용 목록으로 검사한다. 모르는 노드는 거부한다.
+
+| 대상 | 규칙 |
+|---|---|
+| 문장 | 정확히 한 문장의 SELECT(집합 연산, 재귀 아닌 CTE 포함). 여러 문장, SELECT가 아닌 문장, `SUMMARIZE`·`DESCRIBE`·`SHOW`, 파일 읽기, 동적 PIVOT은 거부한다. `IN` 목록이 있는 PIVOT·UNPIVOT은 허용한다 |
+| 표 | 이 질의의 뷰 이름과 CTE 이름만, 스키마 한정 없이. CTE 이름은 `_`로 시작하거나 뷰 이름과 같을 수 없다. 표 함수는 `unnest`만. 서브쿼리·조인 허용 |
+| 함수 | 산술·문자열·날짜·집계·윈도·조건·유사도(`jaro_winkler_similarity` 등)의 고정 허용 목록. 파일·설정·환경·메타데이터를 읽는 함수, `query`·`read_*`·`glob`·`getenv`·`error`·`range`·`repeat`, 한 호출로 메모리를 키우는 `format`·`printf` 등은 없다 |
+| 그 밖 | `USING SAMPLE`·`TABLESAMPLE`·`AT` 절·매개변수·재귀 CTE 거부, `QUALIFY` 허용. 너무 깊은 식은 거부한다. 여러 행을 돌려줄 수 있는 질의(GROUP BY 없는 집계 한 행이 아닌 질의)는 바깥에 `ORDER BY`가 있어야 한다 |
+
+**실행** — 질의마다 전용 하위 프로세스(spawn 방식의 프로세스 풀)에서 실행한다. 부모가 허용한 Parquet 파일만 그 프로세스의 인메모리 DuckDB에 표로 올리고 뷰를 만든 뒤, 외부 접근·확장 설치와 자동 적재를 끄고 스레드 1개로 설정을 잠근다. SQL은 파일 경로를 볼 수 없다. 시간(기본 15초), DuckDB 메모리(기본 1GB)와 프로세스 메모리(기본 3GB, 감시해 넘으면 종료), 결과 행(100)·바이트(4MB)·셀 길이(10,000자) 한도를 둔다. 프로세스가 죽어도 API·작업자는 영향을 받지 않는다. 오류 메시지에서 셀 값은 지운다. 구문·바인딩 오류는 따옴표 리터럴을 `«값»`으로 바꾸고 세션이 아는 이름만 남기며, 실행 중 오류는 원문 대신 오류 종류와 확인할 점만 준다. 로그에도 이 메시지만 남긴다.
+
+**출력**: **`TableQueryResult`**
+
+| 필드 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `query_hash` | `string` | Y | 위치 정보를 뺀 정규화 AST와 사용한 표들의 `content_hash`의 해시. 같은 질의를 같은 데이터에 다시 실행하면 같은 결과임을 확인하는 값이며 `EvidenceRef.query_plan_hash`(1.2)에 들어간다. 결과 자체는 `(run_id, tool_call_id)`로 연다 |
+| `sql` | `string` | Y | 실행한 SQL(검증을 통과한 원문) |
+| `interpretation` | `string` | Y | 입력의 해석문 |
+| `tables` | `TableUse[]` | Y | SQL이 실제로 읽은 표 |
+| `columns` | `ResultColumn[]` | Y | 결과 열 |
+| `rows` | `TypedValue[][]` | Y | 결과 행(최대 100). 열 순서대로 |
+| `row_count` | `integer` | Y | 결과 행 수 |
+| `truncated` | `boolean` | Y | 한도 때문에 행을 다 돌려주지 못함 |
+| `exhaustive` | `boolean` | Y | `truncated`가 아니면 `true` |
+| `lineage` | `Lineage` | Y | 계보(아래) |
+| `warnings` | `string[]` | Y | 아래 경고. 모르는 값은 표시만 하고 무시(0.4) |
+| `unmatched_values` | `{ column: string, value: string, similar_values: string[] }[]` | N | 빈 결과에서 어떤 행에도 없는 조건 리터럴과 비슷한 저장값(최대 10개) |
+| `row_headers` | `RowHeaderValues[]` | N | 단위가 확정되지 않은 수치가 있을 때, 읽은 원본 행의 행 머리 값 |
+| `table_context` | `TableContext[]` | N | 단위가 확정되지 않은 수치가 있거나 읽은 값에 각주 표시가 있을 때, 읽은 표의 캡션·머리글·연결 요소·주변 글·각주 표시 |
+| `source_ranges` | `ElementRef[]` | Y | 결과가 의존하는 범위. 계보가 행을 지목하면 그 원본 격자 행 구간(`row_range`), 그 밖에 읽은 표는 표 전체 |
+| `checked_ranges` | `ElementRef[]` | Y | 읽은 표 전체 |
+
+**`TableUse`**: `{ alias: string, target: ElementRef, dataset_id: string, content_hash: string, columns: string[] }`. `columns`는 SQL이 이름으로 쓴 그 표의 열이다.
+
+**`ResultColumn`**: `{ name: string, sql_type: string, value_type: ValueType, approximate?: boolean, unit?: string, unit_state?: confirmed | unconfirmed | not_applicable, source?: string }`. 별칭 없는 집계 열은 읽을 수 있는 이름을 받는다(`sum("금액")` → `금액 합계`, `count_star()` → `건수`). 결과 열이 한 표의 열이거나 단위를 유지하는 집계(`sum`·`min`·`max`·`avg` 등)이면 그 열의 기준 단위와 `unit_state`를, 개수·순위 계열이면 `not_applicable`을, 그 밖의 수치 식이면 `unconfirmed`를 가진다. `source`는 원천 열(`alias.열`)이다. 부동소수점 결과(평균·나눗셈 등)는 `approximate = true`다. 10진 결과는 SQL 자릿수의 꼬리 0을 뗀다.
+
+**`Lineage`**: `{ level: row | group | table, rows?: RowLineage[][] }`. 계보는 실행하는 SQL의 AST를 고쳐 같은 실행에서 계산한다. 표 뷰 하나에서 집계 없이 읽은 결과는 `row`(결과 행마다 원본 행 하나), 표 뷰 하나에서 GROUP BY·집계로 만든 결과는 `group`(결과 행마다 그 값을 계산하려고 읽은 행, 최대 2,000개와 그 수. min·max도 그룹 전체), 조인·FROM의 CTE·서브쿼리·집합 연산·DISTINCT는 `table`(사용한 표만)이다. `rows`는 결과 행과 순서가 같다.
+
+**`RowLineage`**: `{ alias: string, ranges: RowRange[], row_count: integer, complete: boolean }`. `ranges`는 원본 격자 행(0부터, 머리글 포함)의 연속 구간이며 200개까지다. 행이나 구간을 잘랐으면 `complete = false`다.
+
+**경고** — 확정을 막는 경고가 있으면 실행은 성공해도 확정된 전체 결과가 아니다(7.4). 정보 경고는 확정을 막지 않는다.
+
+| 경고 | 종류 | 조건 |
+|---|---|---|
+| `filter_value_not_found` | 확정 막음 | 결과가 비었거나 집계가 0행을 읽었고, 글자 열과 비교한 조건 리터럴(`=`, `IN`, `LIKE`·`ILIKE`, `contains`, `lower(col) =`)이 그 열의 어떤 값에도 없음. `unmatched_values`에 비슷한 저장값을 담아 교정 사유가 된다. `LIKE`·`contains`는 조건 자신의 대소문자 규칙으로 다시 확인한다 |
+| `empty_result_unverified` | 확정 막음 | 결과가 비었는데 위 방식으로 확인할 수 없는 조건(HAVING, QUALIFY, 조인 조건, 그 밖의 식)이 있음 |
+| `degraded_cells_used` | 확정 막음 | 읽은 표 요소의 품질이 `accepted`·`user_verified`가 아님(파서 셀 등) |
+| `truncated` | 확정 막음 | 결과 한도 초과 |
+| `mixed_units` | 확정 막음 | SQL이 쓴 열이 셀마다 단위가 다르거나, 단위가 다른 열을 한 식에서 더하거나 비교함(AST로 판정할 수 있는 산술·집계) |
+| `ambiguous_total_rows` | 확정 막음 | 기본 뷰에서 읽은 범위에 합계인지 확정하지 못한 행이 있음 |
+| `values_excluded` | 확정 막음 | SQL이 쓴 글자 열이 아닌 열(숫자·날짜 등)에 해석하지 못한 값이 있어 계산에서 빠짐 |
+| `unconfirmed_unit` | 정보 | 단위가 확정되지 않은 수치 결과가 있음. 계산(6.8)에서는 확정을 막는다 |
+| `structure_inferred` | 정보 | 구조를 추론한 표를 읽음 |
+| `formula_cached` | 정보 | 수식의 저장된 결과가 있는 표를 읽음(1.6) |
+| `approximate` | 정보 | 부동소수점 결과가 있음 |
+
+**`RowHeaderValues`**: `{ column: string, values: string[], complete: boolean }`. 결과에 단위가 확정되지 않은 수치가 있고 계보가 행을 지목할 때, 계보의 원본 행(최대 2,000행)에서 행 머리 역할의 열(행 이름, 단위 열, 교차표의 열 머리)이 가진 값(조합 200개, 열마다 값 20개까지)이다. 잘랐으면 `complete = false`. 코드는 이 값으로 단위를 정하지 않으며 모델이 판단한다(단위 열의 값은 그 행의 금액에 해당하고 비율·연도·코드에는 해당하지 않음).
+
+**`TableContext`** — 읽은 표 하나가 셀 밖에서 말하는 것. 결과에 단위가 확정되지 않은 수치가 있거나 읽은 값에 각주 표시가 있으면 읽은 표마다 붙는다.
+
+| 필드 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `alias` | `string` | Y | |
+| `caption` | `string` | N | 표의 캡션 또는 제목 행 |
+| `headers` | `ColumnHeaders[]` | N | SQL이 쓴 열 중 머리글이 여러 단인 열의 머리글 경로 |
+| `linked` | `ContextText[]` | N | 구조 관계로 연결된 요소: 캡션 요소(`caption_of`, 캡션과 같은 글이면 생략)와 표의 각주(`footnote_of`, 쪽을 넘는 표는 모든 부분의 각주, 최대 10개) |
+| `nearby` | `ContextText[]` | N | 관계가 확정되지 않은 참고 문맥: 같은 부모 아래 표 바로 앞뒤의 글 요소 2개씩, 표 부분들의 원본 단위에 있는 다른 각주(최대 5개) |
+| `cell_notes` | `string[]` | N | 값에 붙은 각주 표시(`*`, `주1)` 등). 계보가 행을 지목하면 읽은 행과 SQL이 쓴 열의 값에 붙은 표시, 아니면 표 전체의 표시(최대 20개) |
+| `cell_notes_scope` | `values_read` \| `table` | N | `table`이면 표시가 읽은 값에 붙었는지 확인되지 않았다. 답변은 그 각주를 특정 수치에 붙이지 않는다 |
+| `cell_notes_complete` | `boolean` | N | 행·표시를 잘랐으면 `false` |
+
+**`ContextText`**: `{ text: string, relation?: string, position?: before | after | same_unit }`. 문맥 글은 300자까지다. **`ColumnHeaders`**: `{ column: string, header_path: string[] }`. 상위 머리글의 단위·조건(`매출액(억원) > 2022`)은 그 열의 확정 단위가 아니다(1.6).
+
+**규칙**
+
+- **표 카드(질의 전):** 모델이 SQL을 쓰기 전에 실행기가 후보 표마다 카드를 만든다(한 요청에 4개까지). 카드는 별칭, 캡션, 모양, 구조 상태, 행 수, 열(이름·타입·역할·다단 머리글 경로·확정 단위와 단위 상태·합계 열 구분·빈 값과 해석 실패 수·대표값 5개. 교차표의 단위 배율 열은 뷰가 적용하므로 넣지 않는다), 질문의 어절을 `cells` 층 `norm`에서 찾은 일치 저장값(`matching_values`), 표 주변 문맥(`linked`·`nearby`, 위와 같은 규칙), 각주 표시(`cell_notes`)를 담는다. 카드의 값과 문맥은 제공 전 판별(3.13)을 통과할 때만 넣고, 값을 넣지 못하면 `values_withheld`로 표시한다. 뷰와 SQL 작성 규칙(각 뷰의 내용, 여러 행이면 `ORDER BY`, 나눗셈·평균의 반올림 등)을 함께 준다.
+- **단위 판단:** 확정 단위가 아닌 단위(1.6)는 모델이 카드와 결과의 문맥으로 판단해 그 단위와 출처를 해석문에 적고, 판단한 단위로 수치를 환산하지 않는다. 결과의 `row_headers`·`table_context`는 질의 뒤의 확인과 답변의 단위 근거로 쓴다(9.4).
+- **교정:** 검증·실행 오류(`SQL_INVALID`, `SQL_NOT_ALLOWED`)와 확정을 막는 경고는 사유와 함께 모델에 돌려주어 SQL을 다시 쓰게 한다(교정 라운드, 최대 2회). 결과가 한도를 넘으면 집계로 다시 쓰거나 범위를 좁히는 것이 교정 사유다.
+- **합계 행:** 검증된 합계 행·열은 기본 뷰에서 빠지고 `t__all`에서 `_kind`로 볼 수 있다. 합계인지 확정하지 못한 행은 기본 뷰에 남고 읽으면 `ambiguous_total_rows`다. 일반 행은 값이 같아도 중복으로 빼지 않는다.
+- **빈 결과:** 결과가 비었거나 집계가 0행을 읽었으면 글자 조건의 리터럴을 한 번 더 확인한다(위 `filter_value_not_found`·`empty_result_unverified`). 값이 하나도 없는 집계는 SQL 규칙대로 `count`는 0, 그 밖은 0이 아니라 `NULL`이다.
+- **수행 범위:** `performed.method = structured_query`, `conditions = [sql]`, `target_ranges`는 입력의 표, `completed_ranges = checked_ranges`, `exhaustive = TableQueryResult.exhaustive`. 결과 행이 없으면 `outcome = empty`, 있으면 `ok`이며 연속 조회는 없다(6.1).
+- **근거:** 결과는 `EvidenceRef(kind = query_result)`이며 `query_plan_hash = query_hash`, `inputs`는 `source_ranges`의 표 요소 범위(발췌는 머리글), `values`는 결과 값(최대 50개), `excerpt`는 앞 행 요약이다.
+- **제공 전 판별:** 사용한 표마다 검색 결과로 줄 때와 같은 항목(작은 표는 요소 내용, 큰 표는 머리글 셀)과, 읽은 표마다 결과 보기(값·행·문맥·비슷한 저장값)를 그 표의 원본 단위의 `table_value` 항목으로 판별한다(3.13). 집계에 쓰인 행 전체를 판별하려고 읽지 않는다. 저장된 결과를 다시 제공할 때는 저장된 출력에서 같은 항목을 다시 만든다(9.5).
+- `tables`의 각 `target` 문서는 접근 판정(4.9)을 통과해야 한다. 질의 프로세스 풀은 저장소 묶음마다 하나이며 검색·Agent·API가 같은 풀을 쓴다.
 
 ### 6.6 `lookup_entity`
 
@@ -2016,13 +2158,22 @@ preparing → ready → committing → active → superseded → retired
 | `operation` | `add` \| `subtract` \| `multiply` \| `divide` \| `sum` \| `average` \| `min` \| `max` \| `difference` \| `ratio` \| `percent_change` \| `round` \| `convert_unit` | Y | |
 | `operands` | `Operand[]` | Y | |
 | `rounding` | `{ mode: half_up \| half_even \| down, digits: integer }` | N | |
-| `target_unit` | `{ unit: string, scale: decimal }` | N | |
+| `target_unit` | `TargetUnit` | N | |
 
-**`Operand`**: `{ source: { evidence_id: EvidenceId, value_index?: integer } | { query_result: { run_id: RunId, tool_call_id: ToolCallId }, group_key?: TypedValue, row_index?: integer, column?: ColumnRef } | { question_literal: string }, value?: TypedValue }`. 피연산자는 근거 장부의 근거(`EvidenceRef.values`의 몇 번째 값인지), 저장된 `query` 결과의 특정 값·그룹·행·열, 질문에 직접 나온 상수에서만 온다.
+**`TargetUnit`**: `{ unit: string, scale: decimal }`. `scale`은 양수다.
+
+**`Operand`**: `{ source: EvidenceSource | QueryResultSource | QuestionLiteralSource, value?: TypedValue }`. 피연산자는 근거 장부의 근거(`EvidenceRef.values`의 몇 번째 값인지), 저장된 `query` 결과의 한 셀, 질문에 직접 나온 상수에서만 온다.
+
+**`EvidenceSource`**: `{ evidence_id: EvidenceId, value_index?: integer }`.
+
+**`QueryResultSource`**: `{ query_result: QueryResultRef, row?: integer, column?: string }`. 저장된 `TableQueryResult`(6.5)의 한 셀이다. `row`는 반환한 행의 번호(0부터, 생략하면 0), `column`은 결과 열 이름이며 생략하면 결과의 유일한 숫자 열이다. 결과 열이 확정 단위이면 피연산자는 그 기준 단위를 가진다. **`QueryResultRef`**: `{ run_id: RunId, tool_call_id: ToolCallId }`.
+
+**`QuestionLiteralSource`**: `{ question_literal: string }`. 1–100자.
 
 - 실행기는 `source`에서 실제 값을 가져온다. `value`를 함께 받으면 가져온 값과 같은지 확인하고, 다르면 `OPERAND_SOURCE_INVALID`로 거부한다. LLM이 만든 값이나 근거에 없는 숫자는 받지 않는다.
 - 질문 상수(`question_literal`)는 실행의 원질문 또는 확인된 사용자 명시 조건에서 실제로 나온 값인지 코드가 확인하고 문서 근거와 구분해 결과에 표시한다. 저장된 질의 결과를 피연산자로 읽을 때도 같은 실행·스냅샷의 유효한 결과인지와 원본 문서 접근 가능 여부를 확인한다.
 - 배율·단위 환산과 반올림은 코드가 한다(1.6).
+- 피연산자가 질의 결과에서 오면 그 결과의 확정을 막는 경고(6.5)와 `unconfirmed_unit`을 계산 결과의 `warnings`로 옮긴다. 단위가 확정되지 않은 피연산자로 만든 결과는 `unit_state = unconfirmed`이고 `unconfirmed_unit`을 경고하며, 질의 결과와 달리 계산에서는 이 경고가 확정을 막는다(7.4).
 
 **출력**: `{ result: TypedValue, expression: string, operands: { source: Operand["source"], value: TypedValue, origin: document | question }[], evidence: EvidenceRef, warnings: string[] }`. `evidence`는 `kind = calculation`이며 `inputs`에 모든 피연산자 근거를, `document_ids`에 관련 문서 전부를 담는다(1.2). 합·차·비교처럼 호환 단위가 필요한 연산에서 환산할 수 없으면 `UNIT_MISMATCH`로 실패한다. 곱·나눗셈은 연산의 의미에 맞는 결과 단위를 사용하며 결과 단위를 확정할 수 없으면 확정 계산으로 처리하지 않는다.
 
@@ -2034,11 +2185,15 @@ preparing → ready → committing → active → superseded → retired
 |---|---|---|
 | `TOOL_INPUT_INVALID` | `invalid_request` | 입력 계약 위반 |
 | `CAPABILITY_UNAVAILABLE` | `unsupported` | 1.8 |
-| `CURSOR_INVALID` | `invalid_request` | 다른 스냅샷·조건의 커서 |
-| `QUERY_AMBIGUOUS` | `invalid_request` | 단위·소계·의미를 확정할 수 없어 계산하지 않음 |
-| `QUERY_LIMIT` | `limit_exceeded` | 행·시간·자원 한도 초과(기존 `XLSX_QUERY_LIMIT` 일반화) |
-| `UNIT_MISMATCH` | `invalid_request` | 환산 정보 없는 단위 혼합 |
+| `CURSOR_INVALID` | `invalid_request` | 다른 스냅샷·조건의 커서. 표 데이터셋 질의는 커서가 없으므로 쓰지 않는다 |
+| `SQL_INVALID` | `invalid_request` | `query`의 SQL이 구문·바인딩에서 실패하거나 데이터에서 실행 중 실패함. 모델이 다시 쓸 수 있으며 메시지에 셀 값이 없다(6.5) |
+| `SQL_NOT_ALLOWED` | `invalid_request` | `query`의 SQL이 허용 목록 밖(문장·표·함수·절, 너무 깊은 식, 여러 행인데 `ORDER BY` 없음, 길이 초과) |
+| `QUERY_TIMEOUT` | `timeout` | `query`의 실행 시간 한도 초과 |
+| `QUERY_LIMIT` | `limit_exceeded` | 질의 프로세스의 메모리·결과 크기·셀 길이 한도 초과, 질의 프로세스의 비정상 종료·혼잡, `read` scan의 범위 한도 초과(기존 `XLSX_QUERY_LIMIT` 일반화) |
+| `UNIT_MISMATCH` | `invalid_request` | `calculate`에서 환산 정보 없는 단위 혼합. 표 데이터셋 질의는 이 오류 대신 `mixed_units` 경고를 낸다(6.5) |
 | `OPERAND_SOURCE_INVALID` | `invalid_request` | 근거에 연결되지 않은 피연산자 |
+
+- 표 데이터셋 질의는 단위·소계·의미를 이유로 실행을 거부하지 않는다(이전의 `QUERY_AMBIGUOUS`는 쓰지 않는다). 확정할 수 없는 의미는 경고(6.5)와 모델 판정으로 다룬다.
 
 ---
 
@@ -2151,6 +2306,7 @@ preparing → ready → committing → active → superseded → retired
 | `unconfirmed` | 그 외. 등록된 `necessity = required` 확인 방법이 하나도 없는 요구도 여기에 해당한다 |
 
 - 모델이 충분하다고 판단해도 전수 확인이 필요한 `strict` 결론은 범위 확인을 완료하지 않으면 `satisfied`가 아니다. 부재 주장을 반박하는 검증 사례의 예외는 위 표와 구조 방안 7.5 규칙 5를 따른다. 근거 요구 또는 필요한 확인 방법이 하나도 등록되지 않았다면 충족·미발견을 자동 판정하지 않는다. 구조적으로 확정된 값·조건 대조는 `judged_by = code`로 기록한다.
+- 표 데이터셋 질의(`query`, 6.5) 결과가 요구를 지지하는지는 코드가 확정하지 않고 모델이 판정한다(`judged_by = model`). 판정 입력에는 결과 보기와 함께 실행한 SQL과 해석문을 준다. 확정을 막는 경고가 있거나 `exhaustive = false`인 결과는 그 확인 방법을 `completed`로 만들지 못하므로(7.4) 전수 확인이 필요한 `strict` 요구를 충족시키지 못한다.
 
 ### 7.4 확인 방법
 
@@ -2204,6 +2360,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 - 순위 검색 뒤 후보가 생기면 그 요구에 `candidate_judgment`를 `required`로 등록하거나 다시 연다. 후보가 없으면 등록하지 않는다. 대상·조건·선행 결과가 바뀌면 이전 작업 결과의 유효성을 다시 확인하고 필요한 확인 방법만 재개한다. 순위 검색의 채널별 정상 제공 여부와 장애를 구분한다.
 
 - 완료 조건은 구조 방안 7.5 확인 방법 규칙 2를 따른다. 전체 확인 방법(`exact_match_scan`, `entity_occurrence_scan`, `structured_query`, `range_scan`)은 `performed.exhaustive = true`이고 `unprocessed_ranges`가 비어야 `completed`다. `ranked_search`는 적용되는 채널·공간 모두가 정상 결과(`ok`·`empty`)를 반환하면 `completed`다. 정상적인 미제공만 미적용으로 처리하고 채널 오류·부분 결과는 재시도 또는 동등 대체 전까지 미완료다(5.2·5.5). `candidate_judgment`는 필요한 후보 판정이 모두 끝나면 `completed`다. 후보가 없으면 등록하지 않는다.
+- `structured_query`는 위 조건에 더해 실행이 성공하고(`ok`·`empty`) 결과에 확정을 막는 경고(6.5: `filter_value_not_found`, `empty_result_unverified`, `degraded_cells_used`, `truncated`, `mixed_units`, `ambiguous_total_rows`, `values_excluded`)가 없어야 `completed`다. 실행은 성공했으나 `exhaustive = false`이거나 그런 경고가 있으면 `exhausted`다. `calculation`도 결과에 확정을 막는 경고(질의 결과에서 옮긴 경고, `unconfirmed_unit`, `formula_not_calculated`)가 있으면 `exhausted`다. 정보 경고(`unconfirmed_unit`(질의), `structure_inferred`, `formula_cached`, `approximate`)는 질의의 완료를 막지 않는다.
 - 복수 검색 채널의 누적 완료는 같은 채널·공간 및 조건에 대해 `ChannelExecution`별로 판단한다. 한 공간에서 완료한 범위를 다른 공간의 완료로 합치지 않는다. 정상 채널의 후보를 재사용할 수 있으나 일부 채널만 성공한 결과는 전체 순위 검색 확인을 완료시키지 않는다. 범위가 달라져 이전 결과가 유효하지 않으면 해당 채널의 누적 확인도 다시 계산한다.
 - 대체는 같은 요구·조건·범위를 보장하는 방법만 인정한다(규칙 3). 전체 범위의 의미 조건은 대체할 수 없다.
 - 엄격한 부재 확인 또는 검증된 빈 집합처럼 원문 일치 요소가 없어도 코드가 완료한 실제 확인의 조건·범위·불변 호출 참조를 `EvidenceRef(kind = check_result)`로 남길 수 있다(1.2). 단순 순위 검색의 0건이나 실패·미확인 범위는 전수 확인 근거로 등록하지 않는다. 범위의 변경으로 해당 확인 결과가 무효화되면 이 근거도 현재 판정에서 제외한다(7.6).
@@ -2237,7 +2394,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 |---|---|
 | `scope` | 대상 집합이 요청 조건·스냅샷 문서 목록(4.4, 접근 가능한 문서만)·확정 구조 범위로 고정되고, 모호한 대상 후보가 없음 |
 | `source_processing` | `relevant_source.ranges`의 모든 범위에서, 스냅샷에서 보이는 세대의 `EvidenceCoverage`(3.4, `PublicationStore.evidence_coverage`)가 `relevant_source.evidence_kinds`에 대해 `extracted`·`validated`가 `complete`이고, `unverified_properties`에 `relevant_source.required_properties`가 없으며, 확인 방법이 해당 범위에서 실제 적용하는 색인 채널(임베딩 공간 포함)의 `indexed`가 `complete`. 정상 미제공 공간 또는 색인을 사용하지 않는 구조 질의·코드 대조에는 해당 색인 완료를 요구하지 않으며, 제공하기로 한 채널의 장애·미반영은 제외하지 않는다. 범위가 영역(`SourceRange.region_ids`)으로 확정되면 그 영역의 값만 보며 같은 원본 단위의 다른 영역은 보지 않는다. 더 좁은 원본 범위가 요구되면 실제 저장된 검증 범위와 구조 위치의 대응을 확인하며, 부분 검증을 전체 범위 완료로 확대하지 않는다. 게시 전 문서는 `unknown` |
-| `execution` | 필요한 확인 방법이 하나 이상 등록되고, `necessity = required`인 모든 `Check`가 `completed` 또는 `substituted`. 정상적으로 확정된 빈 대상 집합은 범위 확정 작업의 결과로 기록한다 |
+| `execution` | 필요한 확인 방법이 하나 이상 등록되고, `necessity = required`인 모든 `Check`가 `completed` 또는 `substituted`. 정상적으로 확정된 빈 대상 집합은 범위 확정 작업의 결과로 기록한다. 확정을 막는 경고나 결과 절단으로 `exhausted`가 된 구조 질의·계산(7.4)은 완료가 아니며 `method_incomplete`로 남는다 |
 
 **`RelevantSource`**: `{ ranges: SourceRange[], evidence_kinds: EvidenceKind[], required_properties: string[], exclusions: { range: SourceRange, reason: string }[] }`. `required_properties`는 이 요구의 판정에 필요한 속성(예: 셀 값과 축은 필요하지만 채움 색은 필요 없음)이며, 대상이 확정되기 전에는 근거 종류 전체로 본다. 제외는 `EvidenceCoverage.may_contain = no`인 범위만 허용한다. 검색 미발견이나 추출 값 없음은 제외 사유가 아니다. `ranges`는 처음부터 접근 가능한 문서만 담으므로 접근 제한은 제외 사유로 기록하지 않는다. 하위 문서로 분리된 원본 단위(`attachment`·`embedded_object`)는 상위 문서의 범위가 아니라 하위 문서의 범위로 다룬다. 하위 문서가 접근 가능하면 그 문서를 `ranges`에 넣고, 접근할 수 없으면 상위 문서의 해당 단위도 `ranges`·`exclusions`에 넣지 않는다(`attachment_pending`으로 기록하지 않음).
 
@@ -2516,13 +2673,15 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 - 답변 조립은 본문의 사실 내용(문장, 표의 행·셀, 제목·요약에 담긴 사실)을 모두 어떤 주장의 `body_spans`에 넣는다. 주장 범위 밖에는 연결어와 서식만 둔다. 9.5가 이 규칙에 기대 제한된 내용만 분리한다.
 - `unsupported`인 주장은 1회 수정 후에도 `unsupported`면 `body`에서 제거한다. `unverifiable`·`unchecked`는 확정 사실로 쓰지 않는다.
 - 파생 계산값은 `query`·`calculate` 결과에서만 만든다. `derived_from`이 없는 계산 주장은 `unsupported`다.
+- **질의 결과와의 대조:** 주장 속 수치는 `query` 결과의 셀(반환한 행의 값, 확정 단위면 기준 단위의 수치)과 대조한다. SQL 조건의 리터럴(6.2 `conditions`)은 질문받은 조건이며 결과 값이 아니므로, 주장의 조건과만 묶고 수치 근거로 쓰지 않는다. 조건의 수치만으로 결과를 말한 주장(예: 조건 연도를 건수로 말함)은 `unsupported`다. 확정을 막는 경고가 있는 결과나 단위가 확정되지 않은 값에 기댄 주장은 `unverifiable`이다.
+- **단위와 각주:** 단위가 확정되지 않은 수치의 단위는 결과가 가진 원문 근거(`table_context`의 캡션·머리글·연결 요소, `row_headers`, 결과 행)에서만 말한다. 해석문만으로 단위를 말하지 않으며 주변 글(`nearby`)은 확정되지 않은 근거로 다룬다. 각주 표시는 그 표시로 시작하는 각주로 읽고, `cell_notes_scope = table`이면 그 각주를 특정 수치에 붙이지 않는다.
 - `dependency_document_ids`는 답변 확정과 외부 모델 입력의 공통 접근·외부 전송 판정에도 쓴다(1.7·4.9). 실제 내용의 판별·승인 유효성은 `dependency_evidence_ids`가 가리키는 불변 근거와 그 참조를 따라 확인한다. 별도 의존 저장소를 만들지 않으며 실제 결론에 영향이 없는 후보·탐색 이력은 포함하지 않는다. 문서에 의존하는 결과의 참조가 확인되지 않으면 이를 독립적인 결과로 취급하지 않는다.
 
 ### 9.5 저장된 답변의 재노출
 
 구조 방안 5.4 "과거 답변과 이력"을 정한다. 저장된 `Answer`를 다시 내보내는 모든 경로, 즉 실행·대화 이력 조회(10.2), 진행 이벤트 재전송(10.3), 다음 실행의 대화 문맥(7.8)이 이 규칙 하나를 쓴다. 인용 하나를 여는 경로는 9.3을 쓴다. 저장된 답변과 실행 이력 자체는 바꾸지 않는다.
 
-1. 새 요청의 `RequestContext`로 각 `Citation.evidence_ref`와 실제 의존 내용에 문서 접근 판정 및 공통 제공 전 판별(4.9)을 적용한다. 근거가 삭제·보존 만료된 경우도 통과하지 못한 것으로 본다.
+1. 새 요청의 `RequestContext`로 각 `Citation.evidence_ref`와 실제 의존 내용에 문서 접근 판정 및 공통 제공 전 판별(4.9)을 적용한다. 근거가 삭제·보존 만료된 경우도 통과하지 못한 것으로 본다. `query` 결과의 판별 항목은 다시 실행하거나 데이터셋을 다시 읽지 않고, 저장된 출력(`TableQueryResult`의 `tables`·결과 보기)과 그 표 요소에서 처음 실행 때와 같은 항목을 다시 만든다(6.5). 표 요소나 데이터셋이 더 이상 없으면 통과하지 못한 것으로 본다. 데이터셋 표 요소의 인용은 요소가 가진 내용(작은 표는 모든 셀, 큰 표는 머리글 셀과 요약)으로 판별하며 데이터셋의 전체 행을 읽지 않는다.
 2. 통과하지 못한 인용을 쓰거나 저장된 `dependency_document_ids`의 문서 중 하나라도 현재 접근 불가인 주장, 또는 `dependency_evidence_ids`가 가리키는 실제 의존 내용이 유효한 판별·승인이나 보존 조건을 통과하지 못한 주장을 "의존 주장"으로 둔다. 인용하지 않은 선행 결과·전수 확인의 의존 내용도 확인한다. 실제 의존 범위를 확정할 수 없는 과거 기록은 안전하게 분리 가능한 부분만 제공한다.
 3. 의존 주장이 없더라도 인용, 목표·확인 범위·후속 확인 질문 등 모든 파생 정보에 접근 판정을 적용한다. 제한 정보가 전혀 없을 때만 그대로 내보낸다.
 4. 의존 주장이 있으면 그 주장의 `body_spans`, 인용, `steps`의 해당 항목을 빼고, 그 주장이나 통과하지 못한 근거에 기대는 `goals`(`statement`·`missing` 포함)·`coverage`(범위·이유 포함)·`clarifications` 항목도 뺀 뒤, 남은 인용 번호와 `Claim.citation_numbers`, `body_spans`를 제공할 본문에 맞춰 갱신하고(9.3) 내보낸다. 제거된 주장·근거를 참조하는 항목도 남기지 않는다.
@@ -2615,7 +2774,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 |---|---|---|
 | `POST /v1/ingest-chat` (`ChatRequest`) | `message` → `question`, `history` → 대화 상태 입력, `document_id` → `requested_scope.document_ids`, `model` → `model_options.model_selection`(`answer_generation`·`agent_reasoning`), `reasoning_effort` → `model_options.reasoning_effort`, `profile_id` → `model_selection.embedding`, `index_version` → 그 게시의 스냅샷, `method`·`rerank`·`top_k` → 실행의 검색 기본값(`SearchRequest.channels`·`rerank`·`limit`), 앞단 정보 → `context` | `wait = true` 실행으로 처리하고 응답을 기존 형태 `{ answer, sources, answer_verification, coverage, search_counts, index_version, page_scope }`로 변환. `method`는 `bm25` → `lexical`, `dense` → `dense`, `hybrid` → 둘 다. `xlsx_full_table = true`는 기존의 확인된 표 전체 질의를 뜻하므로 사용자 명시 조건(`Condition.kind = target_set`, `origin = user_explicit`, 대상은 그 문서의 확인된 표)으로 바꿔 목표 분석이 `query` 전체 질의를 필수 확인 방법으로 등록하게 한다 |
 | `POST /v1/retrieve` | `search` 도구(ranked) | 기존 `IngestionSearchRequest`의 `limit`은 그대로, `method` → `channels`(위와 같음), `rerank` → `rerank`, `profile_id` → `embedding_model_ids`, `document_id` → `filter.document_ids`. `index_version`은 단계 1-A 동안 기존 색인 버전 고정에 쓰고, 단계 2 이후 해당 게시 목록의 스냅샷으로 바꾼다. 대응하는 게시 목록이 없으면 `INVALID_REQUEST`. 4.9를 적용한다 |
-| `POST /v1/xlsx-query` (`PublishedTableQuery` = 기존 `QueryPlan` + `document_id`·`index_version`·`profile_id`·`join`) | `query` 도구 | 기존 필드 이름은 그대로가 아니다. `index_version`·`profile_id` → 그 게시의 스냅샷과 임베딩 선택(질의 자체에는 영향 없음). `sheet`·`start` → 그 표 요소의 `target`, 열 문자 `column`·`group_by` → `ColumnRef.source_column`, `column_side`·`group_side` → 조인 상대 표 쪽의 `ColumnRef`, `join`(`ApprovedJoin`·`MappedJoin`)의 `sheet`·`start` → 상대 `target`. `operation`·`filters`(`side` 포함)·`include_hidden_rows`·`aggregate_unit`·`offset`·`limit`은 의미 그대로. 결과의 `matched_rows`·`distribution`·`omitted_buckets`·`groups`·`omitted_groups`·`min`·`max`·`rows`·`has_more`는 6.5의 이름으로, `aggregate_unit_required`는 `duplicated_join_values` 경고로, `pair_based_value`·`pair_based_distribution`은 `pair_based`로, 문제 항목 `totals_row_uncertain`은 `ambiguous_total_rows` 경고로 변환 |
+| `POST /v1/xlsx-query` (`PublishedTableQuery` = 기존 `QueryPlan` + `document_id`·`index_version`·`profile_id`·`join`) | `query` 도구(`TableQuery`, 6.5) | 변환하지 않는다. `QueryPlan` 질의 형식과 JSONB 데이터셋 저장소는 표 데이터셋 재설계에서 삭제했고, 표 질의는 모델이 쓴 SQL(6.5)로만 한다 |
 | `GET /v1/ingest/{d}/jobs/{j}/elements/{e}` | `read`(view) | 기존 `cells`·`table_cells` 질의를 `ElementRange`로 변환 |
 | `GET /v1/ingest/{d}/jobs/{j}` | `DocumentStatusView`(4.9) | 기존 `status`·`stage`를 `phase`로 대응(12.3). 진행 상태 확인 경로이므로 내부 객체를 그대로 돌려주지 않는다 |
 | `POST /v1/ingest/{d}/jobs` (재처리, 기존 `ReprocessRequest { base_job_id, mode, settings, embedding_profile_id }`) | `ReprocessRequest`(3.12) | `mode: reparse \| rechunk \| complete_images`를 `reason = user_request`와 대상 영역·`from_step`으로 변환(`reparse` → `extract`, `rechunk` → `represent`, `complete_images` → 이미지 영역의 `extract`). `settings`의 처리 설정은 처리 설정 계약(13.1)이 정해질 때까지 기존 의미로 전달하고, `embedding_profile_id` → `model_selection.embedding`. `base_job_id`는 현재 활성 세대로 대응 |
@@ -2624,7 +2783,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `POST /v1/ingest/{d}/jobs/{j}/images/actions` (`ImageActionsRequest`) | 영역별 경로 지정·제외·사용자 수정 | `analyze` → 그 이미지 영역의 `ReprocessRequest`(이미지 분석 경로), `both` → 그 영역을 새로 분석하는 `ReprocessRequest`와 함께 원본 이미지 요소도 유지, `original` → 분석 없이 원본 이미지만(`document_override`), `exclude` → `excluded`(3.5), `reuse` → 기존 처리 이력의 결과 재사용, `describe` → 사용자가 쓴 설명을 `Override`(`origin = user_verified`)로. `embedding_profile_id` → `model_selection.embedding` |
 | `POST /v1/ingest/{d}/jobs/{j}/resume` | `POST /v1/documents/{d}/retry`(3.14) 또는 `ReprocessRequest`(3.12) | 기존 동작은 `can_resume`이면 체크포인트에서 처리를 이어 가고(`resume_processing`), 아니면 저장된 청크로 임베딩·색인부터 다시 진행한다(`resume_index`). 앞의 것은 `retry`, 뒤의 것은 `from_step = embed`인 재처리로 대응한다. 기존에는 일시 중단이 없으므로 새 `resume`(일시 중단 해제)과 대응하지 않는다 |
 | `GET /v1/ingest/{d}/jobs/{j}/content-review`, `POST .../accept-content-changes`, `POST .../accept-partial` | 품질 검토 대기(`held_for_review`, 3.1)와 `ReviewItem` 처리(10.2) | 기존 내용 변경 비교·승인과 부분 결과 게시는 품질 검토 후 게시(`held_for_review → basic_published`)로 대응한다. 보안 승인과 무관하다 |
-| `POST /v1/xlsx-join-preview`, `GET /v1/ingest/{d}/xlsx-join-candidates`, `GET /v1/ingest/{d}/xlsx-tables` | `query`의 `join` 준비용 기존 관리 API | `MappedJoin`으로 행 쌍 후보를 미리 보고 `ApprovedJoin`을 만드는 기존 흐름을 유지한다. 내용 접근(4.9)을 적용한다 |
+| `POST /v1/xlsx-join-preview`, `GET /v1/ingest/{d}/xlsx-join-candidates`, `GET /v1/ingest/{d}/xlsx-tables` | 없음 | `ApprovedJoin`·`MappedJoin`은 없다. 표 사이의 조인은 `TableQuery`의 SQL로 쓴다(6.5). 데이터셋 간 조인 미리보기 화면은 현재 범위 밖이다(13.3) |
 | `GET /v1/ingest-index-versions`, `GET /v1/ingest-index-status`, `POST /v1/ingest-index-rebuild` | 게시 목록·세대 조회(4.2), 일괄 재구성(`JobKind.rebuild_model`) | 기존 색인 버전 목록은 게시 목록으로, 재구축은 일괄 재처리로 대응한다. 접근은 기존과 같다(버전 목록은 일반 로그인, 상태·재구축은 설정 접근 확인) |
 | `/v1/auth/*` | 앞단 인증(1.2) | 앞단이 인증하고 `RequestContext`로 사용자·역할을 전달한다. 기존 로그인 세션은 설정 접근 확인에 계속 쓰므로 유지한다 |
 | `DELETE /v1/ingest/{d}/jobs/{j}` | 작업 기록 삭제(변경 요청, 4.9) | 문서 삭제가 아니며 수집 중단과 다르다. 진행 중 작업에는 쓰지 않는다 |
@@ -2675,7 +2834,10 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `model_gateway` | 모든 모델 호출의 모델 결정 규칙 적용, 공급자 어댑터 호출, 동시성·차단기, 외부 전송 정책 결합·확인, `ModelUsage` 기록 | 1.10, 내부 호출 인터페이스 |
 | `model_registry` | 공급자 연결·등록 모델·작업 유형별 기본 모델 관리, 연결 검증, 인증 정보 참조 | `ModelRegistryStore` (4.5), 1.10 |
 | `store.documents` | 문서·원본 단위·처리 상태 | `DocumentStore` (4.5) |
-| `store.model` | 문서 모델·관계·개체·세대 간 대응(4.3)·데이터셋 | `ModelStore`, `DatasetStore` |
+| `store.model` | 문서 모델·관계·개체·세대 간 대응(4.3) | `ModelStore` |
+| `store.datasets` | 표 데이터셋 카탈로그 | `TableDatasetStore` (4.5) |
+| `tables` | 형식 공통 표 격자, 구조 해석, 값 문법, `cells`·`records` 두 층 변환(모델 호출 없는 결정적 함수) | 2.5.8 |
+| `datasets` | 표 데이터셋 생성(Parquet 쓰기·파일 검증·카탈로그 기록), 질의 뷰, SQL 허용 목록 검증, 격리된 질의 프로세스 풀, 계보, 값 연결, 각주 표시·셀 범위 조회 | 2.5.8, 6.5 (`QueryService`) |
 | `store.publication` | 세대·게시 목록·스냅샷 | `PublicationStore` |
 | `store.objects` | 원본·원시 산출물·영역 이미지·대용량 원시 결과 | `ObjectStore` |
 | `store.security` | 보안 판별·승인 기록과 문서 보안 상태 | `SecurityStore` |
@@ -2704,6 +2866,7 @@ api, tools, search ──> access ──> store.documents, store.security
 ```
 
 - `agent`는 `ingestion.workers`·`ingestion.routes`·`ingestion.routing`에 의존하지 않는다. 수집과의 연결은 `ReprocessRequest`뿐이다.
+- 표 데이터셋: `ingestion`(생성·정리)은 `tables`·`datasets`를, `tools`·`agent`(질의·범위 열람·재노출)는 `datasets`를 쓴다. `search`는 `datasets`를 직접 가져오지 않고 주입받은 데이터셋 접근으로 정확 일치(5.4)를 한다. `datasets`는 `tables`와 저장소(`store.datasets`·`store.objects`)에 의존하고 `tables`는 계약에만 의존한다. 질의 프로세스 풀은 저장소 묶음마다 하나이며 API·작업자가 끝날 때 멈춘다.
 - `tools`·`agent`는 `RouteId`·공급자·판별 신호를 읽지 않는다. 능력 정보와 근거 종류별 범위만 읽는다.
 - 유형별 확장 데이터는 `element_types`의 해당 묶음만 해석한다. `search`·`tools`·화면은 묶음에 위임한다.
 - 저장소 모듈은 상위 모듈과 `access`에 의존하지 않는다. 저장소는 `access`가 만든 `AccessFilter`와 스냅샷을 조회에 적용할 뿐 접근을 판정하지 않는다.
@@ -2724,8 +2887,8 @@ api, tools, search ──> access ──> store.documents, store.security
 |---|---|
 | `document_id`(UUIDv4) | `DocumentId`. 기존 값은 그대로 유효(불투명 문자열) |
 | `IndexerError(code, message, status, retryable)`, 오류 본문 `{error: {code, message, request_id}}`, 대문자 오류 코드 | `Error`(1.8), 10.5. 범주와 필드를 추가 |
-| `QueryPlan` 연산·`TableFilter` 연산자·`blanks`·`limit ≤ 100`·필터 ≤ 20 | `query` 도구(6.5) |
-| `ApprovedJoin` | `QueryPlan.join` |
+| `QueryPlan` 연산·`TableFilter` 연산자·`blanks`·`limit ≤ 100`·필터 ≤ 20 | 재사용하지 않는다(12.2). 필터 연산자 이름만 `FilterOperator`(6.4)로 남았다 |
+| `ApprovedJoin` | 재사용하지 않는다(12.2) |
 | `representation_version`, `embedding_contract` | `Representation`(5.1), `PublicationManifest`(4.2) |
 | `embedding_profile_id`, 임베딩 프로필(`ProfileDefinition`) | `embedding_model_id`(`ModelId`)와 `RegisteredModel`(`embedding`, 1.10). 값은 그대로 이전 |
 | `ParserRegistry`의 공급자 팩토리(`upstage`, `paddle_vl`), `ParserProfiles` | `ModelProvider.provider_kind`의 공급자 어댑터, 파서 프로필은 `ModelProvider` + `RegisteredModel`(`document_parser`) (1.10) |
@@ -2759,6 +2922,7 @@ api, tools, search ──> access ──> store.documents, store.security
 | 채팅 이력을 요청의 `history`로만 받음 | 서버에 대화·실행 이력이 남지 않음 | `ConversationStore`·`RunStore`(4.5) |
 | `ParseResult` 클래스 2개 | 이름 충돌 | 품질 단계 결과는 `ValidationResult`(3.7)로 대체 |
 | `chat` 응답 `coverage`(`scope_complete: null` 등 고정값) | 실제 확인 범위를 나타내지 않음 | `CoverageReport`(9.1) |
+| XLSX `QueryPlan` 질의(`xlsx_query`: 연산·`ColumnRef`·`TableFilter`·`ApprovedJoin`/`MappedJoin`)와 행마다 JSONB로 저장한 데이터셋 | XLSX만 데이터셋이 되고 다른 형식의 표는 질의할 수 없음. AND 필터·단일 그룹만 되고 OR·IN·중복 제외 개수·자유로운 조인이 없음. 모델이 DSL 계약을 반복해 어김. 큰 표 질의가 느림 | 표 데이터셋(Parquet 두 층과 카탈로그, 2.5.8)과 모델이 쓴 SQL의 검증·격리 실행(`TableQuery`·`TableQueryResult`, 6.5) |
 
 ### 12.3 작업 상태 대응
 
@@ -2815,7 +2979,7 @@ v0.1에서 확인이 필요하다고 남긴 쟁점 6개와 이후 원본 제공�
 | 번호 | 쟁점 | 결정 | 반영 |
 |---|---|---|---|
 | 1 | 사용자 수정·검토 기록의 행위자 | 앞단이 사용자 식별 정보와 역할을 전달한다. 업로드·검색·승인 등 모든 요청에서 필수 | `Actor`, `Role`, `Permission`, `RequestContext.actor`(1.7), `Document.owner`(2.4), 각 기록의 `*_by: Actor` |
-| 2 | 요청별·문서별 데이터 정책 결합 | 외부 전송 정책 유지, 더 제한적인 쪽 적용. 열 차단·최소 집단 크기 제거. 문서 단위 접근 제한 추가 | `DataPolicy`(1.7), `QueryResult`(6.5)의 관련 경고·제외 건수 삭제, 접근 판정(4.9) |
+| 2 | 요청별·문서별 데이터 정책 결합 | 외부 전송 정책 유지, 더 제한적인 쪽 적용. 열 차단·최소 집단 크기 제거. 문서 단위 접근 제한 추가 | `DataPolicy`(1.7), 질의 결과(당시 `QueryResult`, 현재 `TableQueryResult` 6.5)의 관련 경고·제외 건수 삭제, 접근 판정(4.9) |
 | 3 | 일반 탐색 미발견의 목표 판정 | `GoalVerdict.not_found` 유지. 접근 가능한 대상 범위를 기준으로 판정 | 7.2, 7.6, 9.2 |
 | 4 | 문서와 컬렉션의 관계 | 1:N 확정. 일반 문서 태그 추가 | `Document.collection_id`·`tags`(2.4), `SearchFilter`(5.3), `PUT .../tags`(10.2) |
 | 5 | 실행 중 접근 범위 변경 | 실행 시작 시 요청자의 접근 정보와 대상 집합 상한 고정. 문서 삭제·보안 상태 및 현재 문서 접근 속성에 따른 제한은 즉시 적용. 실시간 사용자 권한 변경은 향후 확장 | `ReadSnapshot.request_context`(4.4), 4.9, 8.5. `/v1/runs/{id}/context`와 `StopReason.scope_revoked` 삭제 |
@@ -2833,6 +2997,7 @@ v0.1에서 확인이 필요하다고 남긴 쟁점 6개와 이후 원본 제공�
 | 보안 분류 기준·등급 확장 | `SecurityClassification` 세 값. 기본 지침 버전과 추가 판별 지침(`SecurityAssessmentSettings`)으로 보완 |
 | 여러 컬렉션 소속(N:M) | `Document.collection_id` 하나 |
 | 보존 기간 값(게시 세대, 실행·대화·보안·제어 이력)과 저장 최적화 | 구현 단계에서 정한다. 계약은 보존 대상과 참조 규칙(4.6)만 정한다 |
+| 표 데이터셋 질의의 연속 조회(키셋 커서), 데이터셋 간 조인 미리보기 화면, 열 의미 확정 화면, 열 단위 공개 규칙 | 없음. 한도를 넘는 질의 결과는 `truncated`·`exhaustive = false`(6.5), 조인은 SQL로 쓴다 |
 
 ---
 
@@ -2861,6 +3026,8 @@ v0.1에서 확인이 필요하다고 남긴 쟁점 6개와 이후 원본 제공�
 | 덧씌움 | `Override` |
 | 처리 경로 `R_native`·`R_convert`·`R_pdf_tags`·`R_container`·`R_layout`·`R_table_geom`·`R_table_vlm`·`R_ocr_hi`·`R_chart_native`·`R_chart_vlm`·`R_diagram_native`·`R_diagram_geom`·`R_diagram_vlm`·`R_graph`·`R_form`·`R_math`·`R_meta`·`R_describe`·`R_dataset`·`R_exclude`·`R_review` | `native_extraction`·`format_conversion`·`pdf_tag_extraction`·`container_extraction`·`layout_analysis`·`table_geometry`·`table_vlm`·`high_res_ocr`·`chart_native`·`chart_vlm`·`diagram_native`·`diagram_geometry`·`diagram_vlm`·`semantic_relation_extraction`·`form_extraction`·`formula_extraction`·`metadata_only`·`image_description`·`dataset_load`·`exclusion`·`manual_review` |
 | 관계 층 L0·L1·L3 | `layer`: `structural`·`entity`·`semantic` |
+| 표 데이터셋(원본 셀 층·해석한 행 층) / 데이터셋 카탈로그 | `cells`·`records` 층(`DatasetFile.layer`) / `TableDataset`, `TableDatasetStore` |
+| 구조화 질의 / 질의 결과 / 계보 | `TableQuery` / `TableQueryResult` / `Lineage` |
 | 1차 게시 / 2차 정밀 처리 | `ProcessingPhase.basic_published` / `refining` |
 | 게시 목록 | `PublicationManifest` |
 | 읽기 스냅샷 | `ReadSnapshot` |
