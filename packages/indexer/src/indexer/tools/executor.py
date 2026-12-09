@@ -37,7 +37,7 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
-from typing import Any
+from typing import Any, Literal, NamedTuple
 
 from pydantic import ValidationError
 
@@ -65,6 +65,7 @@ from indexer.contract.values import CheckedRange, ElementRef, SourceRange
 from indexer.datasets.access import DatasetAccess
 from indexer.datasets.errors import DatasetQueryError
 from indexer.deadline import DeadlineExceeded, call_deadline
+from indexer.security import NOT_COMPLETED
 from indexer.security.elements import element_check_items
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
@@ -127,6 +128,15 @@ def default_method(tool: ToolName, data: Any) -> CheckType:
     return METHOD[ToolName(tool)]
 
 
+class Provision(NamedTuple):
+    """Step 9's result (`ToolExecutor._provide`)."""
+    items: list[Item]
+    dropped: bool  # something fell out: access, the document no longer provided, a policy refusal of its content
+    rerun: bool  # step 10 runs the call again (access or the document changed; never for a policy refusal)
+    unchecked: list[CheckedRange]
+    pending: Literal["retryable", "final"] | None  # a check did not complete (`_settled`)
+
+
 @dataclass
 class Executed:
     """A saved tool result and the items that passed provision (each with its evidence for the ledger)."""
@@ -161,13 +171,14 @@ class ToolExecutor:
             try:
                 if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL) and not self._late(
                         deadline):
-                    items, dropped, unchecked, pending = self._provide(scope, run.items, run.inputs)
-                    if dropped and not self._late(deadline):  # step 10: once more over what is valid now
+                    provided = self._provide(scope, run.items, run.inputs)
+                    if provided.rerun and not self._late(deadline):  # step 10: once more over what is valid now
                         run, items = self._attempt(call, scope, data, None, deadline)
                         if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
-                            items, dropped, unchecked, pending = self._provide(scope, run.items, run.inputs)
+                            provided = self._provide(scope, run.items, run.inputs)
                     if run.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY, ToolOutcome.PARTIAL):
-                        run = self._settled(call.tool, run, items, dropped, unchecked, pending)
+                        items = provided.items
+                        run = self._settled(call.tool, run, provided)
             except ToolFailure as failure:  # the deadline passed during the provision check
                 run, items = self._failed(call.tool, data, failure), []
             except (StoreError, DeadlineExceeded) as error:
@@ -204,11 +215,14 @@ class ToolExecutor:
             rebuilt, inputs = [], []
             lost = list(result.performed.target_ranges)
         lost += _unrebuilt(name, parsed, result.output, rebuilt)
-        items, dropped, unchecked, pending = self._provide(scope, rebuilt, inputs)
-        run = self._settled(name, ToolRun(result.outcome, result.performed, result.output, [], result.error), items,
-                            dropped, unchecked + [item for item in lost if item not in unchecked], pending)
+        provided = self._provide(scope, rebuilt, inputs)
+        provided = provided._replace(unchecked=provided.unchecked + [item for item in lost
+                                                                     if item not in provided.unchecked])
+        items = provided.items
+        run = self._settled(name, ToolRun(result.outcome, result.performed, result.output, [], result.error),
+                            provided)
         performed, output = run.performed, run.output
-        if dropped:  # no trace of documents no longer accessible (4.9)
+        if provided.dropped:  # no trace of documents no longer accessible (4.9)
             gone = self._inaccessible(scope, performed, output)
             performed, output = _without_documents(performed, gone), _output_without(output, gone)
         usable = result.model_copy(update={"outcome": run.outcome, "performed": performed, "output": output,
@@ -360,24 +374,25 @@ class ToolExecutor:
 
     # --- steps 9-11 -----------------------------------------------------------------------------------------
 
-    def _provide(self, scope: RunScope, items: list[Item], inputs: list[Input] = ()
-                 ) -> tuple[list[Item], bool, list[CheckedRange], bool]:
+    def _provide(self, scope: RunScope, items: list[Item], inputs: list[Input] = ()) -> Provision:
         """Step 9: access again with current values, then the pre-provision check per document — of the provided
-        items and of the checked input a result concludes about (`Input`). Returns the items that pass, whether
-        anything fell out because of access or assessment, the ranges that are not a completed check now
-        (request-only restrictions, input that did not pass) and whether a check could not be completed
-        (`incomplete`: no result in the time left, a request-only restriction)."""
+        items and of the checked input a result concludes about (`Input`). Returns `Provision`: the items that
+        pass; whether anything fell out (access, the document no longer provided, a policy refusal of its content)
+        and whether step 10 runs the call again for it (access and the document only: the same call would meet a
+        policy refusal again, #61 review R06); the ranges that are not a completed check now; and whether a check
+        did not complete (`pending`: `retryable` when only transient call failures were left, `final` otherwise —
+        a request-only restriction, another caller's assessment still running, the deadline)."""
         facts, context = Facts(self.documents), scope.request_context
-        dropped, unchecked, candidates = False, [], []
+        dropped, rerun, unchecked, candidates = False, False, [], []
         for item in items:
             if not accessible(context, facts, item.document_ids()):
-                dropped = True
+                dropped = rerun = True
                 continue
             candidates.append(item)
         checked_inputs = []
         for entry in inputs:
             if not accessible(context, facts, {assess.document_id for assess in entry.assess}):
-                dropped = True
+                dropped = rerun = True
                 unchecked += [item for item in entry.ranges if item not in unchecked]
                 continue
             checked_inputs.append(entry)
@@ -386,21 +401,24 @@ class ToolExecutor:
         statuses = self._assessed(scope, [(item.assess, generation(item)) for item in candidates]
                                   + [(entry.assess, entry.generation) for entry in checked_inputs])
         kept = []
-        pending = "incomplete" in statuses.values()
         for index, item in enumerate(candidates):
             status = statuses.get(index, "provisionable")
-            if status == "withheld":
+            if status in ("withheld", "unavailable"):
                 dropped = True
-            elif status == "incomplete":
+                rerun = rerun or status == "unavailable"
+            elif status in NOT_COMPLETED:
                 unchecked += [SourceRange(document_id=doc) for doc in item.document_ids()]
             else:
                 kept.append(item)
         for offset, entry in enumerate(checked_inputs, len(candidates)):
             status = statuses.get(offset, "provisionable")
             if status != "provisionable":
-                dropped = dropped or status == "withheld"
+                dropped = dropped or status in ("withheld", "unavailable")
+                rerun = rerun or status == "unavailable"
                 unchecked += [item for item in entry.ranges if item not in unchecked]
-        return kept, dropped, unchecked, pending
+        left = {status for status in statuses.values() if status in NOT_COMPLETED}
+        pending = None if not left else "retryable" if left == {"failed"} else "final"
+        return Provision(kept, dropped, rerun, unchecked, pending)
 
     def table_cards(self, scope: RunScope, refs: list[ElementRef], question: str) -> list[dict]:
         """Cards of the dataset tables among `refs` for writing SQL (design table-datasets §7.4): columns with
@@ -504,7 +522,7 @@ class ToolExecutor:
             for assess in assess_items:
                 by_document.setdefault(assess.document_id, []).append((index, assess, generation))
         worst: dict[int, str] = {}
-        order = {"provisionable": 0, "incomplete": 1, "withheld": 2}
+        order = {"provisionable": 0, "failed": 1, "timeout": 2, "incomplete": 3, "unavailable": 4, "withheld": 5}
         scope.check_deadline()
         context = contextvars.copy_context()
 
@@ -527,12 +545,13 @@ class ToolExecutor:
         return worst
 
     @staticmethod
-    def _settled(tool: ToolName, run: ToolRun, items: list[Item], dropped: bool,
-                 unchecked: list[CheckedRange], pending: bool = False) -> ToolRun:
+    def _settled(tool: ToolName, run: ToolRun, provided: Provision) -> ToolRun:
         """Step 10's settlement: what did not pass is not returned, and the ranges that are not a completed check
         now leave `completed_ranges` for `unprocessed_ranges`; the call is `partial`. When a pre-provision check
-        could not be completed (`pending`), the result says so (`SECURITY_CHECK_INCOMPLETE`, not retryable): the
-        same call in the same run would meet the same check (#61)."""
+        did not complete, the result says so (`SECURITY_CHECK_INCOMPLETE`): retryable only when what was left
+        were transient call failures; a request-only restriction, another caller's running assessment or the
+        deadline would meet the same call again in this run (#61 review R06)."""
+        items, dropped, unchecked = provided.items, provided.dropped, provided.unchecked
         if not dropped and not unchecked:
             return run
         output = _filtered_output(tool, run.output or {}, items)
@@ -542,9 +561,10 @@ class ToolExecutor:
             "completed_ranges": [item for item in done.completed_ranges if item not in unchecked],
             "unprocessed_ranges": unprocessed, "exhaustive": done.exhaustive and not unchecked and not dropped})
         error = run.error
-        if pending and error is None:
+        if provided.pending is not None and error is None:
             error = make_error(SECURITY_CHECK_INCOMPLETE, "the pre-provision check of some content did not complete",
-                               category=ErrorCategory.UNAVAILABLE).model_copy(update={"retryable": False})
+                               category=ErrorCategory.UNAVAILABLE).model_copy(
+                update={"retryable": provided.pending == "retryable"})
         # Content that lost access is left out without a trace of its document (4.9); the call is still not a
         # normal completion (plan A-01 step 10), so it is `partial`.
         return ToolRun(ToolOutcome.PARTIAL, performed, output, items, error, run.inputs)

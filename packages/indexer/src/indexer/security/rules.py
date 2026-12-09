@@ -118,7 +118,7 @@ def _ids(assessments: Iterable[SecurityAssessment]) -> list[str]:
 def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, history: Sequence[SecurityAssessment],
                       decisions: Sequence[SecurityDecision], owner: Actor, *, now: datetime,
                       initial_item_keys: Iterable[tuple[str, str, str]] | None = None,
-                      coverage: Completeness | None = None) -> DocumentSecurityState:
+                      coverage: Completeness | None = None, keep_approval: bool = False) -> DocumentSecurityState:
     """The state to record with `new` (3.13 분류 결합과 승인 유지, 최초 판별).
 
     `history` holds the document's recorded assessments in recording order, without `new`. While the state is
@@ -126,7 +126,13 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
     `not_evaluated` until all of them are settled. `coverage` replaces
     `assessment_coverage` when the caller knows it (otherwise it is kept). `state_version` and `updated_at`
     are set again by the store.
+
+    `keep_approval` (a query-time or direct-read result, #61 review R04): the approval state and its basis stay
+    as they are — a question never decides approval. Only a succeeded `general` result is recorded that way (it
+    never raises the combined classification); any other result of a question is not recorded at all.
     """
+    if keep_approval and (new.execution_status != "succeeded" or new.classification != GENERAL):
+        raise ValueError("only a general result is recorded without deciding the approval")
     ordered = [*history, new]
     valid = valid_assessments(ordered)
     combined = most_restrictive([state.classification, effective_classification(new)])
@@ -135,7 +141,11 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
     needing = [assessment for assessment in valid if needs_approval(assessment, owner)]
     pending_basis = _ids([*needing, new])
 
-    if state.approval_state == ApprovalState.NOT_EVALUATED:
+    if keep_approval:
+        if state.approval_state == ApprovalState.NOT_EVALUATED:
+            raise ValueError("the first assessment of a document runs in ingestion")
+        approval, basis = state.approval_state, list(state.approval_basis_assessment_ids)
+    elif state.approval_state == ApprovalState.NOT_EVALUATED:
         if initial_item_keys is None:
             raise ValueError("a not_evaluated document is settled only by its first assessment (3.13 최초 판별)")
         if not initial_settled(ordered, initial_item_keys):

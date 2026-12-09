@@ -42,7 +42,7 @@ from indexer.ingestion.runtime import IngestionRuntime, document_prefix
 from indexer.ingestion.scheduler.pipeline import extract_after
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
-from indexer.security import AssessmentItem, assessment_value, coverage_of, make_item
+from indexer.security import NOT_COMPLETED, AssessmentItem, assessment_value, coverage_of, make_item
 from indexer.security.elements import element_check_items, unit_label_item
 from indexer.security.gateway_assessor import items_have_content
 from indexer.store.base import new_uuid7
@@ -210,10 +210,11 @@ def run(ctx: JobContext) -> None:
     outcome = ctx.runtime.security.assess(ctx.document_id, items, trigger="upload",
                                           requested_by=record.document.owner, coverage=coverage,
                                           defer_transient=not last_attempt)
-    if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
+    # the document was deleted or the write lost its assessment lease
+    if {"withheld", "unavailable"} & set(outcome.statuses):
         ctx.document()
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
-    if "incomplete" in outcome.statuses:  # another caller still runs the same unit
+    if NOT_COMPLETED & set(outcome.statuses):  # another caller still runs the same unit
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
     ctx.checkpoint(approval_gate=False)
     if not items_have_content(items) and not parser_available(ctx.runtime.gateway, record.document):

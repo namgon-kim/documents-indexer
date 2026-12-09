@@ -207,7 +207,7 @@ def test_f10_request_only_restriction_is_incomplete_and_not_recorded(stores):
     ("MODEL_UNAVAILABLE", "MODEL_TYPE_MISMATCH"),  # missing capability
     ("EXTERNAL_PROCESSING_DISABLED", "EXTERNAL_PROCESSING_DISABLED,MODEL_UNAVAILABLE"),  # not request-only
 ])
-def test_f10_query_time_call_without_a_result_is_incomplete_and_not_recorded(stores, code, causes):
+def test_f10_query_time_call_without_a_result_is_failed_and_not_recorded(stores, code, causes):
     """#61 C9: no model (any cause) at query time is not a result of the document: nothing is recorded, the
     approval stays and the check is incomplete. At upload the same reply is a recorded failure (R13)."""
     published(stores)
@@ -216,17 +216,17 @@ def test_f10_query_time_call_without_a_result_is_incomplete_and_not_recorded(sto
                        details={"rule": 4, "causes": causes})
     check = service(stores, FakeGateway(AssessorReply(status="no_model", error=error))).ensure_assessed(
         "d1", [item("u2", "새 내용")], "query", context(USER, DENIED), generation=1, run_id="r1")
-    assert check.statuses == ("incomplete",)
+    assert check.statuses == ("failed",)  # no model: the call gave no result (#61 review R06)
     assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
 
 
-def test_f10_query_time_failed_call_is_incomplete_and_not_recorded(stores):
+def test_f10_query_time_call_past_the_deadline_is_a_timeout_and_not_recorded(stores):
     published(stores)
     before = stores.security.get_state("d1")
     reply = AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "timeout"))
     check = service(stores, FakeGateway(reply)).ensure_assessed(
         "d1", [item("u2", "새 내용")], "query", context(USER), generation=1, run_id="r1")
-    assert check.statuses == ("incomplete",)
+    assert check.statuses == ("timeout",)
     assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
 
 
@@ -255,7 +255,7 @@ def test_f10_pending_or_unstored_content_is_withheld_without_assessment(stores):
     published(stores, "undetermined")
     gateway = FakeGateway()
     check = service(stores, gateway).ensure_assessed("d1", [item("u2")], "direct_read", context(USER))
-    assert check.statuses == ("withheld",) and gateway.calls == []
+    assert check.statuses == ("unavailable",) and gateway.calls == []  # the document is not provided
     register(stores, "d2")
     upload_service = service(stores, FakeGateway("general"))
     upload_service.assess("d2", [item("u1", document_id="d2")], trigger="upload", requested_by=USER)
@@ -330,7 +330,7 @@ def test_f04_late_assessment_after_lease_expiry_is_rejected(stores):
     before = stores.security.get_state("d1")
     check = service(stores, FakeGateway("general", before=expire)).ensure_assessed(
         "d1", [changed], "direct_read", context(USER), generation=1)
-    assert check.statuses == ("withheld",)
+    assert check.statuses == ("unavailable",)
     assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
 
 
@@ -338,7 +338,7 @@ def test_i03_result_arriving_after_deletion_is_not_recorded(user_doc):
     """Appendix A case 38 (1-A part)."""
     gateway = FakeGateway("general", before=lambda request: user_doc.documents.mark_deleted("d1", USER))
     outcome = upload(service(user_doc, gateway), item("u1"))
-    assert outcome.statuses == ("withheld",) and user_doc.security.list_assessments("d1") == []
+    assert outcome.statuses == ("unavailable",) and user_doc.security.list_assessments("d1") == []
 
 
 def test_i01_explicit_reassessment_uses_current_criteria_and_resumes_without_new_calls(stores):

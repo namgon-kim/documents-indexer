@@ -1382,9 +1382,10 @@ class RunExecution:
         if outcome == ToolOutcome.UNSUPPORTED:
             state = CheckState.UNSUPPORTED
         elif outcome == ToolOutcome.PARTIAL and result.error is not None \
-                and result.error.code == SECURITY_CHECK_INCOMPLETE:
-            # A pre-provision check that did not complete would not complete on a retry in this run: what passed is
-            # kept and the check is not run again (#61).
+                and result.error.code == SECURITY_CHECK_INCOMPLETE and not result.error.retryable:
+            # A pre-provision check that did not complete for a reason this run would meet again (a request-only
+            # restriction, another caller's running assessment, the deadline): what passed is kept and the check
+            # is not run again. A transient call failure is retryable and goes the `failed` way (#61 review R06).
             state = CheckState.EXHAUSTED
         elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):
             state = CheckState.FAILED

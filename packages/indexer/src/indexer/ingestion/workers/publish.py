@@ -23,6 +23,7 @@ from indexer.ingestion.failures import JobStopped, RetryLater
 from indexer.ingestion.workers.context import JobContext
 from indexer.search.indexing import IndexWriter
 from indexer.search.overview import GENERATED_KINDS
+from indexer.security import NOT_COMPLETED
 from indexer.security.elements import generated_text_item
 from indexer.store.errors import StoreError
 
@@ -91,8 +92,9 @@ def assess_generated(ctx: JobContext, publication_id: str, generation: int) -> N
         requested_by=Actor.model_validate(requested) if requested else record.document.owner,
         request_policy=ctx.request_policy, generation=generation if reprocess else None,
         defer_transient=not last_attempt)
-    if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
+    # the document was deleted or the write lost its assessment lease
+    if {"withheld", "unavailable"} & set(outcome.statuses):
         ctx.document()
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
-    if "incomplete" in outcome.statuses:
+    if NOT_COMPLETED & set(outcome.statuses):
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))

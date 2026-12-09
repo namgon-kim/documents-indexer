@@ -6,7 +6,7 @@ from indexer.contract.values import SourceLocation, SourceRange
 from indexer.security import AssessorReply, assessment_value, make_item
 
 from tests.support.contract_suite import implementations
-from tests.support.store_data import USER
+from tests.support.store_data import ADMIN, USER
 from tests.support.stores import memory_stores, postgres_stores
 from tests.test_security_service import FakeGateway, context, register, service
 
@@ -76,6 +76,70 @@ def test_r02_row_parts_of_one_table_are_separate_targets(stores):
     assert state.approval_state == "pending" and sensitive and state.approval_basis_assessment_ids == sensitive
 
 
+# --- R04 ---------------------------------------------------------------------------------------------------------
+
+def test_r04_query_time_result_other_than_general_is_neither_recorded_nor_provided(stores):
+    """An approver's document is searchable with sensitive content; a query-time result that is not `general`
+    is still not recorded and not provided (only general data is recorded and provided at query time)."""
+    register(stores, owner=ADMIN)
+    svc = service(stores, MarkerGateway())
+    svc.assess("d1", [para("u1", 1, "기밀 본문")], trigger="upload", requested_by=ADMIN)
+    before = stores.security.get_state("d1")
+    assert before.approval_state == "not_required" and before.classification == "sensitive"
+    check = svc.ensure_assessed("d1", [para("u2", 1, "기밀 새 내용")], "query", context(USER), generation=1,
+                                run_id="r1")
+    assert check.statuses == ("withheld",)
+    assert len(stores.security.list_assessments("d1")) == 1
+
+
+def test_r04_query_time_general_result_keeps_the_approval_even_with_findings(stores):
+    register(stores)
+    svc = service(stores, MarkerGateway())
+    svc.assess("d1", [para("u1", 1, "기밀 본문")], trigger="upload", requested_by=USER)
+    state = stores.security.get_state("d1")
+    svc.decide(context(ADMIN), "d1", state.approval_basis_assessment_ids, state.state_version, "approved", "ok")
+    approved = stores.security.get_state("d1")
+    finding = AssessorReply(status="output", output={"classification": "general", "confidence": 0.5, "findings": [
+        {"category": "c", "reason": "r", "item_indexes": [0]}]})
+    check = service(stores, FakeGateway(finding)).ensure_assessed(
+        "d1", [para("u2", 1, "새 본문")], "query", context(USER), generation=1, run_id="r1")
+    after = stores.security.get_state("d1")
+    assert check.statuses == ("provisionable",)
+    assert (after.approval_state, after.approval_basis_assessment_ids, after.classification) == (
+        approved.approval_state, approved.approval_basis_assessment_ids, approved.classification)
+
+
+def test_r06_a_refusal_and_the_ways_of_not_completing_are_told_apart(stores):
+    """A query-time check tells a policy refusal (`withheld`, reused for the run) from a call that did not
+    complete: `failed` (a provider error), `timeout` (the deadline) and `incomplete` (a request-only
+    restriction). None of them is recorded."""
+    from indexer.contract.errors import make_error
+
+    register(stores)
+    service(stores, FakeGateway()).assess("d1", [para("u1", 1, "본문")], trigger="upload", requested_by=USER)
+
+    def check(reply, run_id="r1", text="새 본문"):
+        return service(stores, FakeGateway(reply)).ensure_assessed(
+            "d1", [para("u2", 1, text)], "query", context(USER), generation=1, run_id=run_id).statuses
+
+    failed = AssessorReply(status="failed", error=make_error("DEPENDENCY_UNAVAILABLE", "down"))
+    late = AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "late"))
+    only_request = AssessorReply(status="no_model", request_only=True)
+    assert check(failed) == ("failed",) and check(late) == ("timeout",)
+    restricted = service(stores, FakeGateway(only_request)).ensure_assessed(
+        "d1", [para("u2", 1, "새 본문")], "query", context(USER, {"external_transfer": "denied",
+                                                                  "policy_version": "p2"}),
+        generation=1, run_id="r1").statuses
+    assert restricted == ("incomplete",)
+    svc = service(stores, MarkerGateway())
+    first = svc.ensure_assessed("d1", [para("u3", 1, "기밀 내용")], "query", context(USER), generation=1, run_id="r9")
+    again = svc.ensure_assessed("d1", [para("u3", 1, "기밀 내용")], "query", context(USER), generation=1, run_id="r9")
+    assert first.statuses == again.statuses == ("withheld",) and len(svc._assessor.calls) == 1
+    other = svc.ensure_assessed("d1", [para("u3", 1, "기밀 내용")], "query", context(USER), generation=1, run_id="r10")
+    assert other.statuses == ("withheld",) and len(svc._assessor.calls) == 2  # another run judges for itself
+    assert len(stores.security.list_assessments("d1")) == 1
+
+
 # --- R07 ---------------------------------------------------------------------------------------------------------
 
 class CountingStore:
@@ -107,3 +171,66 @@ def test_r07_a_provision_check_of_assessed_items_is_one_read(stores):
     assert set(check.statuses) == {"provisionable"} and not gateway.calls
     assert counting.counts.get("item_states") == 1
     assert "list_assessments" not in counting.counts
+
+
+# --- worlds (ingestion, tools) ------------------------------------------------------------------------------------
+
+def _agent_world(backend):
+    from tests.support.agent import agent_world
+
+    return lambda request: agent_world(request, backend)
+
+
+agent = implementations(memory=_agent_world("memory"), postgres=_agent_world("postgres"))
+
+
+def _marked(world, before: int, marker: str) -> list:
+    return [request for request in world.assessor.calls[before:]
+            if marker in str([item.content for item in request.items])]
+
+
+# --- R06 ---------------------------------------------------------------------------------------------------------
+
+def test_r06_a_policy_withholding_is_not_assessed_again_in_the_run(agent):
+    """Content a query-time result does not pass is withheld by policy: the call is not run again for it, and the
+    run reuses that judgment instead of assessing the same item again."""
+    from indexer.element_types.bundle import element_ref
+
+    from tests.support.security import forget_assessments
+    from tests.test_tools import Runner, publish
+
+    document_id = publish(agent, "첫째 문단이다.", "교육혁신 둘째 문단이다.")
+    forget_assessments(agent, document_id)  # provided without a record: the query-time exception path
+    agent.assessor.marker = "교육혁신"
+    second = next(item for item in agent.stores.models.list_elements(document_id, 1).items if "교육혁신" in item.text)
+    runner = Runner(agent)
+    before = len(agent.assessor.calls)
+    first = runner.call("read", {"mode": "view", "element_ref": element_ref(second).to_contract()}).result
+    assert first.outcome != "ok" and len(_marked(agent, before, "교육혁신")) == 1
+    runner.call("read", {"mode": "view", "element_ref": element_ref(second).to_contract()})
+    assert len(_marked(agent, before, "교육혁신")) == 1  # the run's own judgment, not a second model call
+
+
+def test_r06_an_incomplete_check_is_retryable_only_after_a_transient_failure(agent, monkeypatch):
+    from indexer.contract.errors import make_error
+    from indexer.element_types.bundle import element_ref
+
+    from tests.support.ingestion import KeywordAssessor
+    from tests.support.security import forget_assessments
+    from tests.test_tools import Runner, publish
+
+    document_id = publish(agent, "첫째 문단이다.")
+    forget_assessments(agent, document_id)
+    element = agent.stores.models.list_elements(document_id, 1).items[0]
+    runner = Runner(agent)
+
+    def read_with(reply):
+        monkeypatch.setattr(KeywordAssessor, "__call__", lambda self, request: reply)
+        return runner.call("read", {"mode": "view", "element_ref": element_ref(element).to_contract()}).result
+
+    down = read_with(AssessorReply(status="failed", error=make_error("DEPENDENCY_UNAVAILABLE", "down")))
+    assert down.outcome == "partial" and down.error.code == "SECURITY_CHECK_INCOMPLETE" and down.error.retryable
+    late = read_with(AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "late")))
+    assert late.outcome == "partial" and late.error.code == "SECURITY_CHECK_INCOMPLETE" and not late.error.retryable
+    assert agent.ingestion.security.state(document_id).approval_state == "not_required"  # nothing recorded
+

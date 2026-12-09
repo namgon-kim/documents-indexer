@@ -18,17 +18,25 @@ to save assessment settings (the dependency test forbids calling the store's rec
   content that already passed `access` and get, per item, `provisionable`, `withheld` or `incomplete` — never
   the reason (4.9 비노출). Published content is assessed during ingestion (#61), so this is one read of the
   records (`item_states`) and the runner is not entered for content already assessed (#61 review R07); content
-  still unassessed is assessed here as an exception, and such a result never changes the document's approval state: it
-  is recorded only when it leaves the approval and the combined classification as they are, otherwise the
-  content is `withheld`; a call without a result (timeout, invalid output, no model) is `incomplete`.
+  still unassessed is assessed here as an exception, and such a result never decides the document's approval
+  (#61 review R04): only a `general` result is recorded, with the approval state kept as it is
+  (`rules.derive_next_state(keep_approval=True)`); any other result is not recorded and its content is
+  `withheld` — a policy refusal, which the run reuses instead of assessing the same item again (`withheld`
+  items of a run are remembered by run id, #61 review R06). What did not complete is told apart from that
+  refusal: `incomplete` (a request-only restriction, another caller's assessment still running in the time
+  left), `timeout` (the deadline passed before or during the call) and `failed` (the call gave no result: a
+  provider error, an output outside the format, no model). `unavailable`: the document itself is not provided now
+  (deleted, not searchable, the write found it gone).
 - `set_coverage`: the `assessment_coverage` of the generation a publication makes.
 - `decide`, `save_settings`, `settings`, `state`, `review_history`: approval and settings (I-02).
 
 The model call goes through an injected `Assessor` (the F-06 gateway wraps `TaskType.security_assessment`;
 it combines the data policies, picks the model and retries transient failures, so a `failed` reply is final).
 """
+import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -87,7 +95,12 @@ from indexer.store.security.interface import (
 )
 
 Trigger = Literal["upload", "reprocess", "query", "direct_read"]
-ItemStatus = Literal["provisionable", "withheld", "incomplete"]
+# A pre-provision check's result per item (module doc): provided; refused by policy (not retried); the document is
+# not provided now; and three ways of not completing.
+ItemStatus = Literal["provisionable", "withheld", "unavailable", "incomplete", "timeout", "failed"]
+NOT_COMPLETED = frozenset({"incomplete", "timeout", "failed"})
+# Runs whose policy refusals are remembered (`_Denials`), the most recent ones.
+DENIAL_RUNS = 256
 PROVISION_TRIGGERS = frozenset({"query", "direct_read"})
 
 # Implementation error registry (contract 3.15: codes outside the contract tables get one category each).
@@ -200,10 +213,11 @@ class AssessmentOutput(BaseModel):
 
 @dataclass(frozen=True)
 class AssessmentOutcome:
-    """Per-item result of `assess` by item index: `assessed` (recorded or reused), `incomplete` (request-only
-    policy restriction or a shared assessment still running), `withheld` (no stored content, the write was
-    rejected as stale or the document is gone)."""
-    statuses: tuple[Literal["assessed", "incomplete", "withheld"], ...]
+    """Per-item result of `assess` by item index: `assessed` (recorded or reused), `withheld` (no stored content;
+    a query-time result other than `general`, not recorded), `unavailable` (the write was rejected as stale or
+    the document is gone), `incomplete` (request-only policy restriction or a shared assessment still running),
+    `timeout`, `failed` (a query-time call without a result; ingestion records its failures)."""
+    statuses: tuple[Literal["assessed", "withheld", "unavailable", "incomplete", "timeout", "failed"], ...]
     recorded: tuple[SecurityAssessmentId, ...]
     state: DocumentSecurityState | None
 
@@ -242,6 +256,31 @@ class _Run:
     defer_transient: bool = False
 
 
+class _Denials:
+    """Policy refusals of query-time results by run (#61 review R06): such a result is not recorded, so without
+    this the same item would be assessed again by every call of the run. Kept for the most recent runs only."""
+
+    def __init__(self, runs: int = DENIAL_RUNS):
+        self._runs: OrderedDict[str, set[ItemKey]] = OrderedDict()
+        self._limit, self._lock = runs, threading.Lock()
+
+    def of(self, run_id: RunId | None) -> frozenset[ItemKey]:
+        if run_id is None:
+            return frozenset()
+        with self._lock:
+            return frozenset(self._runs.get(run_id, ()))
+
+    def add(self, run_id: RunId | None, keys: Iterable[ItemKey]) -> None:
+        keys = set(keys)
+        if run_id is None or not keys:
+            return
+        with self._lock:
+            self._runs.setdefault(run_id, set()).update(keys)
+            self._runs.move_to_end(run_id)
+            while len(self._runs) > self._limit:
+                self._runs.popitem(last=False)
+
+
 class SecurityService:
     def __init__(self, security: SecurityStore, documents: DocumentStore, base_instructions: BaseInstructions,
                  assessor: Assessor | None = None, *, clock: Clock = utc_now,
@@ -256,6 +295,7 @@ class SecurityService:
         self._clock, self._ttl, self._wait, self._poll, self._max_polls = clock, lease_ttl, wait, poll_seconds, max_polls
         self._cas_attempts, self._on_approved, self._transaction = cas_attempts, on_approved, transaction
         self._on_rejected = on_rejected
+        self._denials = _Denials()
 
     # --- state and settings ------------------------------------------------------------------------------
 
@@ -311,12 +351,11 @@ class SecurityService:
 
     def record(self, assessment: SecurityAssessment, *, fencing_token: int | None = None,
                initial_item_keys: Iterable[ItemKey] | None = None, coverage: Completeness | None = None,
-               keep_approval: bool = False) -> DocumentSecurityState | None:
+               keep_approval: bool = False) -> DocumentSecurityState:
         """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict).
 
-        `keep_approval` (query-time and direct-read results, #61): the assessment is recorded only when it leaves
-        the document's approval state and combined classification as they are; otherwise nothing is recorded and
-        None is returned (the content is not provided, the approval decision belongs to ingestion)."""
+        `keep_approval` (query-time and direct-read results, #61 review R04): a `general` result recorded with the
+        document's approval state and basis kept as they are (the approval decision belongs to ingestion)."""
         keys = list(initial_item_keys) if initial_item_keys is not None else None
         owner = self._owner(assessment.document_id)
         for _ in range(self._cas_attempts):
@@ -329,10 +368,8 @@ class SecurityService:
             history = self._security.list_assessments(assessment.document_id)
             next_state = derive_next_state(state, assessment, history,
                                            self._security.list_decisions(assessment.document_id), owner,
-                                           now=self._clock(), initial_item_keys=keys, coverage=coverage)
-            if keep_approval and (next_state.approval_state != state.approval_state
-                                  or next_state.classification != state.classification):
-                return None
+                                           now=self._clock(), initial_item_keys=keys, coverage=coverage,
+                                           keep_approval=keep_approval)
             try:
                 return self._security.record_assessment(assessment, state.state_version, next_state, fencing_token)
             except StoreError as error:
@@ -478,25 +515,28 @@ class SecurityService:
 
     def _run_batch(self, run: _Run, batch: list[tuple[ItemKey, AssessmentItem]], target: SecurityAssessmentTarget,
                    fencing_token: int, assessment_id: SecurityAssessmentId | None) -> None:
+        def mark(status: str) -> None:
+            for key, _ in batch:
+                run.statuses[key] = status
+
         provision = run.trigger in PROVISION_TRIGGERS
         assessment = self._run_assessor(run, target, [item for _, item in batch], assessment_id)
-        if assessment is None or (provision and assessment.execution_status == "failed"):
-            # A request-only restriction, or a query-time call that did not give a result (timeout, output
-            # outside the format, no model): nothing is recorded and the check stays incomplete (#61).
-            for key, _ in batch:
-                run.statuses[key] = "incomplete"
-            return
+        if assessment is None:  # a request-only restriction: no record, the check stays incomplete (3.13)
+            return mark("incomplete")
+        if provision and assessment.execution_status == "failed":
+            # a query-time call that did not give a result: nothing is recorded (#61)
+            return mark("timeout" if assessment.error and assessment.error.code == "DEADLINE_EXCEEDED" else "failed")
+        if provision and assessment.classification != SecurityClassification.GENERAL:
+            # Only general data is recorded and provided at query time (#61 review R04): a policy refusal of this
+            # content, not recorded and not provided, remembered for the run (R06).
+            return mark("withheld")
         try:
-            recorded = self.record(assessment, fencing_token=fencing_token, initial_item_keys=run.initial_item_keys,
-                                   coverage=run.coverage, keep_approval=provision)
+            self.record(assessment, fencing_token=fencing_token, initial_item_keys=run.initial_item_keys,
+                        coverage=run.coverage, keep_approval=provision)
         except StoreError as error:
             if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
                 raise
-            recorded = None
-        if recorded is None:  # stale or deleted, or a query-time result that would change the approval
-            for key, _ in batch:
-                run.statuses[key] = "withheld"
-            return
+            return mark("unavailable")  # the write lost its lease, or the document is gone
         run.recorded.append(assessment.assessment_id)
 
     def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem],
@@ -577,34 +617,33 @@ class SecurityService:
 
         An item is `provisionable` when it is assessed and the document is searchable (judgment 3): one read of
         the records for all items. Only items without any result and with stored content are assessed now
-        (`trigger` `query` or `direct_read`) without changing the document's approval (module doc): a result
-        recorded under that rule is reused afterwards, any other is `withheld`. `incomplete` marks a request-only
-        policy restriction, a call without a result or a shared assessment that did not finish in the time left;
-        nothing is recorded for them."""
+        (`trigger` `query` or `direct_read`), as the module doc says; the statuses are `ItemStatus`."""
         if trigger not in PROVISION_TRIGGERS:
             raise ValueError("pre-provision checks use the query or direct_read trigger")
         state = self._security.get_state(document_id)
         record = self._documents.get_document(document_id)
         if record is None or record.deleted_at is not None or not is_searchable(state):
-            return ProvisionCheck(tuple("withheld" for _ in items), state)
+            return ProvisionCheck(tuple("unavailable" for _ in items), state)
         keys = [item_key(item) for item in items]
+        denied = self._denials.of(run_id)
         found = self._security.item_states(document_id, keys)
         statuses: list[ItemStatus | None] = [
-            "provisionable" if value == "assessed" else "withheld" if value == "recorded" else None
-            for value in found]
+            "provisionable" if value == "assessed" else
+            "withheld" if value == "recorded" or key in denied else None
+            for key, value in zip(keys, found, strict=True)]
         unassessed = [index for index, status in enumerate(statuses) if status is None]
         if unassessed:  # the exception path: content published without a matching assessment record
             outcome = self.assess(document_id, [items[index] for index in unassessed], trigger=trigger,
                                   requested_by=context.actor, request_policy=context.data_policy,
                                   generation=generation, run_id=run_id)
-            state = self._security.get_state(document_id)
+            state = outcome.state
             searchable = is_searchable(state)
-            now = self._security.item_states(document_id, [keys[index] for index in unassessed])
-            for index, status, value in zip(unassessed, outcome.statuses, now, strict=True):
-                if status == "incomplete":
-                    statuses[index] = "incomplete"
+            for index, status in zip(unassessed, outcome.statuses, strict=True):
+                if status == "assessed":
+                    statuses[index] = "provisionable" if searchable else "unavailable"
                 else:
-                    statuses[index] = "provisionable" if searchable and value == "assessed" else "withheld"
+                    statuses[index] = status
+            self._denials.add(run_id, [keys[index] for index in unassessed if statuses[index] == "withheld"])
         return ProvisionCheck(tuple(statuses), state)
 
     # --- approval (I-02) ---------------------------------------------------------------------------------

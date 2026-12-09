@@ -60,7 +60,7 @@ from indexer.ingestion.workers.assess import (
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.ingestion.workers.layout_run import LayoutRun
-from indexer.security import AssessmentItem, coverage_of
+from indexer.security import NOT_COMPLETED, AssessmentItem, coverage_of
 from indexer.security.elements import (
     caption_item,
     element_cells,
@@ -276,10 +276,11 @@ def assess_generation(ctx: JobContext, record: DocumentRecord, output: ParserOut
         requested_by=Actor.model_validate(requested) if requested else record.document.owner,
         request_policy=ctx.request_policy, generation=generation if reprocess else None,
         defer_transient=not last_attempt)
-    if "withheld" in outcome.statuses:  # the document was deleted or the write lost its assessment lease
+    # the document was deleted or the write lost its assessment lease
+    if {"withheld", "unavailable"} & set(outcome.statuses):
         ctx.document()
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
-    if "incomplete" in outcome.statuses:  # another caller still runs the same items
+    if NOT_COMPLETED & set(outcome.statuses):  # another caller still runs the same items
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
     # A unit stays unconfirmed once it was: a reader that found nothing there (or only text) is no proof that
     # nothing else is there (a page without a text layer, an image). Pages the parser failed are added.
