@@ -101,10 +101,10 @@ from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopRea
 from indexer.contract.tools import ELEMENT_READ_MAX, OVERVIEW_DOCUMENTS, ToolCall, ToolName, ToolOutcome
 from indexer.contract.values import CharSpan, ElementRange, ElementRef, Provenance, SourceRange
 from indexer.deadline import run_deadline
+from indexer.security import SECURITY_CHECK_INCOMPLETE
 from indexer.store.errors import StoreError
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools.common import Facts, accessible, make_evidence
-from indexer.tools.executor import SECURITY_CHECK_INCOMPLETE
 from indexer.tools.query import unconfirmed_warnings
 
 LOG = logging.getLogger(__name__)

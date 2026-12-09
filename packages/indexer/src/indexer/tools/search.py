@@ -86,13 +86,19 @@ def _result(models: ModelStore, scope: RunScope, search: SearchInput,
     failed = [channel for channel in channels if channel.outcome in ("error", "partial")]
     normal = [channel for channel in channels if channel.outcome in ("ok", "empty", "partial")]
     target = _ranges(range_ for channel in channels for range_ in channel.target_ranges)
-    completed = _ranges(range_ for channel in normal for range_ in channel.completed_ranges)
-    unprocessed = _ranges(range_ for channel in failed for range_ in channel.target_ranges
-                          if channel.outcome == "error" or range_ not in channel.completed_ranges)
+    # documents whose candidates the search's pre-provision check could not complete (#61 review R06-1): not done
+    unchecked = list(response.unchecked_ranges or ())
+    left = {range_.document_id for range_ in unchecked}
+    completed = _ranges(range_ for channel in normal for range_ in channel.completed_ranges
+                        if range_.document_id not in left)
+    unprocessed = _ranges([*(range_ for channel in failed for range_ in channel.target_ranges
+                             if channel.outcome == "error" or range_ not in channel.completed_ranges),
+                           *unchecked])
     exact = response.mode == "exact_match"
     continuation = response.hits.continuation
     method = CheckType.EXACT_MATCH_SCAN if exact else CheckType.RANKED_SEARCH
-    exhaustive = bool(exact and response.exact_coverage.exhausted and not continuation.has_more and not failed)
+    exhaustive = bool(exact and response.exact_coverage.exhausted and not continuation.has_more and not failed
+                      and not unchecked)
     scope_done = performed(method, conditions=conditions_of(search), target=target, completed=completed,
                            unprocessed=unprocessed,
                            continuation=continuation if exact else Continuation(has_more=False, next_cursor=None),
@@ -102,8 +108,8 @@ def _result(models: ModelStore, scope: RunScope, search: SearchInput,
     error = next((channel.error for channel in failed if channel.error is not None), None)
     if failed and not normal:  # every channel failed: only `error` channels remain here
         return ToolRun(ToolOutcome.ERROR, scope_done.model_copy(update={"completed_ranges": []}), None, [], error)
-    if failed:
-        return ToolRun(ToolOutcome.PARTIAL, scope_done, output, items, error)
+    if failed or unchecked:  # a check that did not complete is never an empty result
+        return ToolRun(ToolOutcome.PARTIAL, scope_done, output, items, error or response.check_error)
     if items or continuation.has_more:
         return ToolRun(ToolOutcome.OK, scope_done, output, items)
     return ToolRun(ToolOutcome.EMPTY, scope_done, output, [])

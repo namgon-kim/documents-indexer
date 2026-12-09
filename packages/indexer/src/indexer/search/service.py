@@ -104,6 +104,7 @@ from indexer.search.lexical_rules import (
 )
 from indexer.search.overview import GENERATED_KINDS
 from indexer.search.scope import Scope
+from indexer.security import NOT_COMPLETED, check_incomplete_error
 from indexer.security.elements import element_check_items
 from indexer.store.base import decode_cursor, encode_cursor, utc_now
 from indexer.store.documents.interface import DocumentStore
@@ -478,12 +479,12 @@ class SearchService:
         for handle in ordered:  # what of the element matched: its best representations, in rank order
             candidates[handle]["matched"] = "\n".join(texts[key] for key in candidates[handle]["keys"][:MATCHED_KEYS])
         retrieved = len(ordered)
-        reranked_count, rerank_error = None, None
+        reranked_count, rerank_error, unchecked = None, None, {}
         if request.rerank and ordered:
             protected = [handle for handle in ordered
                          if _holds(wanted, [texts[key] for key in candidates[handle]["keys"]])]
-            ordered, reranked_count, rerank_error, allowed = self._rerank(request, ordered, elements, candidates,
-                                                                          rerank_top_n, run_id)
+            ordered, reranked_count, rerank_error, allowed, unchecked = self._rerank(
+                request, ordered, elements, candidates, rerank_top_n, run_id)
             # Identifier protection survives reranking: candidates holding the query's identifiers that passed
             # the checks stay first, whatever the reranker ranked or cut.
             first = [handle for handle in protected if handle in allowed]
@@ -514,20 +515,27 @@ class SearchService:
                                      total_count=None),
             channels_used=executions,
             counts=SearchCounts(retrieved_count=retrieved, reranked_count=reranked_count, returned_count=len(hits)),
-            **({"rerank_error": rerank_error} if rerank_error else {}))
+            **({"rerank_error": rerank_error} if rerank_error else {}),
+            **({"unchecked_ranges": [SourceRange(document_id=document_id) for document_id in sorted(unchecked)],
+                "check_error": check_incomplete_error(all(unchecked.values()))} if unchecked else {}))
 
     def _rerank(self, request: SearchRequest, ordered: list[tuple], elements: dict, candidates: dict,
-                rerank_top_n: int, run_id: str | None) -> tuple[list[tuple], int | None, Error | None, set]:
+                rerank_top_n: int, run_id: str | None
+                ) -> tuple[list[tuple], int | None, Error | None, set, dict[str, bool]]:
         """Pre-provision check (3.13, F-10) of every candidate, then the reranking model (1.10).
 
         The model receives exactly the content that was checked: the element's own content (`rerank_text`, the
         values of the check item), not its search representation, which may carry headings or captions of other
         elements. Skipped (no run to assess under, no fitting model) or failed reranking keeps the checked
-        candidates in their search order with `reranked_count = null`; a failure is returned as its error."""
+        candidates in their search order with `reranked_count = null`; a failure is returned as its error.
+
+        A candidate whose check did not complete (`security.NOT_COMPLETED`) is left out like one the check refused,
+        but it is not a refusal: its document comes back with whether trying again may complete it (the last value,
+        `ProvisionCheck.retryable`; #61 review R06-1), so the result is not taken for a verified absence."""
         if self.security is None or run_id is None:
-            return ordered, None, None, set(ordered)
+            return ordered, None, None, set(ordered), {}
         context = request.request_context
-        withheld = set()
+        withheld, unchecked = set(), {}
         by_document: dict[str, list[tuple]] = {}
         for handle in ordered:
             by_document.setdefault(handle[0], []).append(handle)
@@ -535,18 +543,23 @@ class SearchService:
             items = [item for handle in handles for item in element_check_items(elements[handle])]
             check = self.security.ensure_assessed(document_id, items, "query", context,
                                                   generation=handles[0][1], run_id=run_id)
-            statuses = list(check.statuses)
+            position = 0
             for handle in handles:  # an element passes only when all of its items do
                 count = len(element_check_items(elements[handle]))
-                mine, statuses = statuses[:count], statuses[count:]
-                if any(status != "provisionable" for status in mine):
+                mine = range(position, position + count)
+                position += count
+                if any(check.statuses[index] != "provisionable" for index in mine):
                     withheld.add(handle)
+                left = [index for index in mine if check.statuses[index] in NOT_COMPLETED]
+                if left:
+                    unchecked[document_id] = unchecked.get(document_id, True) and all(
+                        check.retryable_at(index) for index in left)
         # The checks ran document by document: access may have changed meanwhile. Right before the model call,
         # every input document is judged again with current values (4.9; the gateway's transfer policy does not
         # replace it); a document no longer allowed gives nothing to the model or the result.
         allowed = [handle for handle in ordered if handle not in withheld and self._still_allowed(request, handle[0])]
         if not allowed:
-            return [], None, None, set()
+            return [], None, None, set(), unchecked
         from indexer.model_gateway import ModelCall, ModelError
 
         call = ModelCall(TaskType.RERANKING, context.data_policy,
@@ -555,8 +568,8 @@ class SearchService:
             decision = self.gateway.decide(call) if self.gateway is not None else None
         except ModelError:
             decision = None
-        if decision is None:
-            return allowed, None, None, set(allowed)  # no reranking model fits the combined policy: skipped (5.5)
+        if decision is None:  # no reranking model fits the combined policy: skipped (5.5)
+            return allowed, None, None, set(allowed), unchecked
         take = min(rerank_top_n, len(allowed))
         # the part of each candidate the search matched (a long element's start would hide a match deep inside)
         documents = [focused_excerpt(rerank_text(elements[handle]), representation=candidates[handle].get("matched"),
@@ -571,10 +584,10 @@ class SearchService:
                 chosen.append(allowed[index])
                 candidates[allowed[index]]["rerank_score"] = score
         except Exception as error:  # noqa: BLE001 - the search results stay; the failure is reported (5.5)
-            return allowed, None, _error_of(error, "the reranking model failed"), set(allowed)
+            return allowed, None, _error_of(error, "the reranking model failed"), set(allowed), unchecked
         for handle in chosen:
             candidates[handle]["score"] = candidates[handle].pop("rerank_score")
-        return chosen, len(chosen), None, set(allowed)
+        return chosen, len(chosen), None, set(allowed), unchecked
 
     def _current(self, request: SearchRequest, targets: list[Target]) -> list[Target]:
         return [target for target in targets if self._still_allowed(request, target.document_id)]

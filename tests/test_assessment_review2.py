@@ -54,3 +54,78 @@ def test_r07_1_an_idempotent_retry_of_a_record_is_accepted(stores):
     state = svc.record(second)
     assert [record.previous_assessment_id for record in stores.security.list_assessments("d1")] == [None, "a1"]
     assert state.latest_assessment_id == "a2"
+
+
+# --- R06-1, R06-2 ------------------------------------------------------------------------------------------------
+
+def _agent_world(backend):
+    from tests.support.agent import agent_world
+
+    return lambda request: agent_world(request, backend)
+
+
+agent = implementations(memory=_agent_world("memory"), postgres=_agent_world("postgres"))
+
+
+def _answering(monkeypatch, reply):
+    from tests.support.ingestion import KeywordAssessor
+
+    monkeypatch.setattr(KeywordAssessor, "__call__", lambda self, request: reply)
+
+
+def test_r06_1_a_search_whose_checks_did_not_complete_is_partial_not_empty(agent, monkeypatch):
+    """Every candidate's check before reranking failed: the search is `partial` with the documents unprocessed and
+    the check's error, never an empty result (a verified absence)."""
+    from indexer.contract.errors import make_error
+    from indexer.security import AssessorReply
+
+    from tests.support.security import forget_assessments
+    from tests.test_tools import Runner, publish
+
+    document_id = publish(agent, "교육혁신 사업 예산은 1,200원이다.")
+    forget_assessments(agent, document_id)
+    _answering(monkeypatch, AssessorReply(status="failed", error=make_error("DEPENDENCY_UNAVAILABLE", "down")))
+    result = Runner(agent).call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5,
+                                           "rerank": True}).result
+    assert result.outcome == "partial" and result.error.code == "SECURITY_CHECK_INCOMPLETE"
+    assert result.error.retryable  # the provider failure is retryable
+    assert [item.document_id for item in result.performed.unprocessed_ranges] == [document_id]
+    assert document_id not in {item.document_id for item in result.performed.completed_ranges}
+    assert result.output["hits"]["items"] == []  # nothing unchecked reaches the reranker or the result
+
+
+def test_r06_1_a_refused_candidate_leaves_the_search_complete(agent, monkeypatch):
+    """A policy refusal is not an unfinished check: the search stays a normal result."""
+    from tests.support.security import forget_assessments
+    from tests.test_tools import Runner, publish
+
+    document_id = publish(agent, "교육혁신 사업 예산은 1,200원이다.")
+    forget_assessments(agent, document_id)
+    agent.assessor.marker = "교육혁신"
+    result = Runner(agent).call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5,
+                                           "rerank": True}).result
+    assert result.error is None and result.output["hits"]["items"] == []
+    assert not result.performed.unprocessed_ranges
+
+
+def test_r06_2_a_check_keeps_the_retryability_of_its_error(stores):
+    from indexer.contract.errors import ErrorCategory, make_error
+    from indexer.security import AssessorReply
+
+    from tests.test_security_service import context
+
+    register(stores)
+    service(stores, FakeGateway()).assess("d1", [para("u1", 1, "본문")], trigger="upload", requested_by=USER)
+
+    def check(reply):
+        found = service(stores, FakeGateway(reply)).ensure_assessed(
+            "d1", [para("u2", 1, "새 본문")], "query", context(USER), generation=1, run_id="r1")
+        return found.statuses[0], found.retryable_at(0)
+
+    assert check(AssessorReply(status="failed", error=make_error("DEPENDENCY_UNAVAILABLE", "down"))) == (
+        "failed", True)
+    assert check(AssessorReply(status="no_model", error=make_error(
+        "MODEL_UNAVAILABLE", "none", category=ErrorCategory.UNSUPPORTED))) == ("failed", False)
+    assert check(AssessorReply(status="output", output={"classification": "nonsense"})) == ("failed", False)
+    assert check(AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "late"))) == ("timeout", True)
+

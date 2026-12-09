@@ -79,7 +79,7 @@ from indexer.contract.ingestion import (
 )
 from indexer.contract.model_refs import ModelUsage
 from indexer.contract.values import Completeness, Origin, Provenance
-from indexer.deadline import model_expired, model_remaining
+from indexer.deadline import DeadlineExceeded, model_expired, model_remaining
 from indexer.security.items import AssessmentItem, content_size
 from indexer.security.rules import derive_next_state, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
@@ -106,6 +106,14 @@ PROVISION_TRIGGERS = frozenset({"query", "direct_read"})
 
 # Implementation error registry (contract 3.15: codes outside the contract tables get one category each).
 OUTPUT_INVALID = "SECURITY_OUTPUT_INVALID"
+# A result is partial because a pre-provision check of some of its content did not complete (category unavailable;
+# `retryable` is the checks' own: `ProvisionCheck.retryable`).
+SECURITY_CHECK_INCOMPLETE = "SECURITY_CHECK_INCOMPLETE"
+
+
+def check_incomplete_error(retryable: bool) -> Error:
+    return make_error(SECURITY_CHECK_INCOMPLETE, "the pre-provision check of some content did not complete",
+                      category=ErrorCategory.UNAVAILABLE).model_copy(update={"retryable": retryable})
 # Content one assessment call carries at most: the items of a processing unit (page, sheet, slide, section) are
 # assessed in consecutive batches of this size (3.13 처리 단위: 쪽·영역·행 묶음), so a large sheet or a long page
 # is never one oversized call. A single larger item is a batch of its own.
@@ -231,15 +239,24 @@ class AssessmentOutcome:
     statuses: tuple[Literal["assessed", "withheld", "unavailable", "incomplete", "timeout", "failed"], ...]
     recorded: tuple[SecurityAssessmentId, ...]
     state: DocumentSecurityState | None
+    # by item index: whether a check that did not complete may complete when tried again (`retryable_of`)
+    retryable: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True)
 class ProvisionCheck:
     statuses: tuple[ItemStatus, ...]
     state: DocumentSecurityState | None
+    # by item index, for the statuses in `NOT_COMPLETED`: whether trying again may complete the check — the
+    # `retryable` of the error the call gave (a provider failure, the deadline), true while another caller's
+    # assessment still runs, false for a request-only restriction (#61 review R06-2)
+    retryable: tuple[bool, ...] = ()
 
     def indexes(self, status: ItemStatus) -> list[int]:
         return [index for index, value in enumerate(self.statuses) if value == status]
+
+    def retryable_at(self, index: int) -> bool:
+        return index < len(self.retryable) and self.retryable[index]
 
 
 _REASSESSMENT_NAMESPACE = uuid.UUID("0f4d3a52-6f0e-5c1a-9a59-3d0c8a6b2e71")
@@ -262,6 +279,7 @@ class _Run:
     initial_item_keys: list[ItemKey] | None
     coverage: Completeness | None
     statuses: dict[ItemKey, str] = field(default_factory=dict)  # by item key: the same item given twice is one
+    retryable: dict[ItemKey, bool] = field(default_factory=dict)  # of the keys whose check did not complete
     recorded: list[SecurityAssessmentId] = field(default_factory=list)
     reassessment_id: str | None = None
     defer_transient: bool = False
@@ -456,7 +474,7 @@ class SecurityService:
         record = self._documents.get_document(document_id)
         state = self._security.get_state(document_id)
         if record is None or record.deleted_at is not None or state is None:
-            return AssessmentOutcome(tuple("withheld" for _ in items), (), state)
+            return AssessmentOutcome(tuple("unavailable" for _ in items), (), state, tuple(False for _ in items))
         keys = [item_key(item) for item in items]
         distinct: dict[ItemKey, AssessmentItem] = {}
         for key, item in zip(keys, items, strict=True):
@@ -478,7 +496,8 @@ class SecurityService:
         for batch in assessment_batches([item for _, item in pending]):
             self._assess_batch(run, [pending[index] for index, _ in batch])
         return AssessmentOutcome(tuple(run.statuses.get(key, "assessed") for key in keys),
-                                 tuple(run.recorded), self._security.get_state(document_id))
+                                 tuple(run.recorded), self._security.get_state(document_id),
+                                 tuple(run.retryable.get(key, False) for key in keys))
 
     def assessing(self, document_id: DocumentId, *, trigger: Trigger, requested_by: Actor,
                   request_policy: DataPolicy | None = None, generation: Generation | None = None,
@@ -544,8 +563,8 @@ class SecurityService:
             if lease is None:
                 if settled():
                     continue  # another caller settled (part of) it: look again at what is left
-                for pair_key, _ in remaining:
-                    run.statuses[pair_key] = "incomplete"
+                for pair_key, _ in remaining:  # another caller's assessment still runs: it settles them later
+                    run.statuses[pair_key], run.retryable[pair_key] = "incomplete", True
                 return
             try:
                 if settled():
@@ -577,19 +596,23 @@ class SecurityService:
 
     def _run_batch(self, run: _Run, batch: list[tuple[ItemKey, AssessmentItem]], target: SecurityAssessmentTarget,
                    fencing_token: int, assessment_id: SecurityAssessmentId | None) -> None:
-        def mark(status: str) -> None:
+        def mark(status: str, error: Error | None = None) -> None:
             for key, _ in batch:
                 run.statuses[key] = status
+                if status in NOT_COMPLETED:  # kept from the error itself (#61 review R06-2)
+                    run.retryable[key] = bool(error is not None and error.retryable)
 
         provision = run.trigger in PROVISION_TRIGGERS
         if provision and model_expired():
-            return mark("timeout")  # past the deadline no further assessment starts (#61 review R05)
+            # past the deadline no further assessment starts (#61 review R05)
+            return mark("timeout", DeadlineExceeded("the deadline passed before the assessment").error)
         assessment = self._run_assessor(run, target, [item for _, item in batch], assessment_id)
         if assessment is None:  # a request-only restriction: no record, the check stays incomplete (3.13)
             return mark("incomplete")
         if provision and assessment.execution_status == "failed":
             # a query-time call that did not give a result: nothing is recorded (#61)
-            return mark("timeout" if assessment.error and assessment.error.code == "DEADLINE_EXCEEDED" else "failed")
+            timeout = assessment.error is not None and assessment.error.code == "DEADLINE_EXCEEDED"
+            return mark("timeout" if timeout else "failed", assessment.error)
         if provision and assessment.classification != SecurityClassification.GENERAL:
             # Only general data is recorded and provided at query time (#61 review R04): a policy refusal of this
             # content, not recorded and not provided, remembered for the run (R06).
@@ -680,7 +703,7 @@ class SecurityService:
         state = self._security.get_state(document_id)
         record = self._documents.get_document(document_id)
         if record is None or record.deleted_at is not None or not is_searchable(state):
-            return ProvisionCheck(tuple("unavailable" for _ in items), state)
+            return ProvisionCheck(tuple("unavailable" for _ in items), state, tuple(False for _ in items))
         keys = [item_key(item) for item in items]
         denied = self._denials.of(run_id)
         found = self._security.item_states(document_id, keys)
@@ -689,19 +712,21 @@ class SecurityService:
             "withheld" if value == "recorded" or key in denied else None
             for key, value in zip(keys, found, strict=True)]
         unassessed = [index for index, status in enumerate(statuses) if status is None]
+        retryable = [False for _ in items]
         if unassessed:  # the exception path: content published without a matching assessment record
             outcome = self.assess(document_id, [items[index] for index in unassessed], trigger=trigger,
                                   requested_by=context.actor, request_policy=context.data_policy,
                                   generation=generation, run_id=run_id)
             state = outcome.state
             searchable = is_searchable(state)
-            for index, status in zip(unassessed, outcome.statuses, strict=True):
+            for index, status, again in zip(unassessed, outcome.statuses, outcome.retryable, strict=True):
                 if status == "assessed":
                     statuses[index] = "provisionable" if searchable else "unavailable"
                 else:
                     statuses[index] = status
+                retryable[index] = again
             self._denials.add(run_id, [keys[index] for index in unassessed if statuses[index] == "withheld"])
-        return ProvisionCheck(tuple(statuses), state)
+        return ProvisionCheck(tuple(statuses), state, tuple(retryable))
 
     # --- approval (I-02) ---------------------------------------------------------------------------------
 

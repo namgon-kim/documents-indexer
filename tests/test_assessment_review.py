@@ -379,8 +379,8 @@ def test_r06_a_policy_withholding_is_not_assessed_again_in_the_run(agent):
     assert len(_marked(agent, before, "교육혁신")) == 1  # the run's own judgment, not a second model call
 
 
-def test_r06_an_incomplete_check_is_retryable_only_after_a_transient_failure(agent, monkeypatch):
-    from indexer.contract.errors import make_error
+def test_r06_an_incomplete_check_is_retryable_only_when_its_error_is(agent, monkeypatch):
+    from indexer.contract.errors import ErrorCategory, make_error
     from indexer.element_types.bundle import element_ref
 
     from tests.support.ingestion import KeywordAssessor
@@ -399,7 +399,11 @@ def test_r06_an_incomplete_check_is_retryable_only_after_a_transient_failure(age
     down = read_with(AssessorReply(status="failed", error=make_error("DEPENDENCY_UNAVAILABLE", "down")))
     assert down.outcome == "partial" and down.error.code == "SECURITY_CHECK_INCOMPLETE" and down.error.retryable
     late = read_with(AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "late")))
-    assert late.outcome == "partial" and late.error.code == "SECURITY_CHECK_INCOMPLETE" and not late.error.retryable
+    assert late.outcome == "partial" and late.error.code == "SECURITY_CHECK_INCOMPLETE" and late.error.retryable
+    # the retryability is the error's own (#61 review R06-2): a missing model does not get better by retrying
+    missing = read_with(AssessorReply(status="no_model", error=make_error(
+        "MODEL_UNAVAILABLE", "none", category=ErrorCategory.UNSUPPORTED)))
+    assert missing.error.code == "SECURITY_CHECK_INCOMPLETE" and not missing.error.retryable
     assert agent.ingestion.security.state(document_id).approval_state == "not_required"  # nothing recorded
 
 

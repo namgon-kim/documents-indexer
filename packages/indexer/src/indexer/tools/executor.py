@@ -43,7 +43,7 @@ from pydantic import ValidationError
 
 from indexer.contract.common import access_fingerprint
 from indexer.contract.enums import CheckType
-from indexer.contract.errors import ErrorCategory, make_error
+from indexer.contract.errors import make_error
 from indexer.contract.model import read_relation
 from indexer.contract.search import SearchResponse
 from indexer.contract.tools import (
@@ -65,7 +65,7 @@ from indexer.contract.values import CheckedRange, ElementRef, SourceRange
 from indexer.datasets.access import DatasetAccess
 from indexer.datasets.errors import DatasetQueryError
 from indexer.deadline import DeadlineExceeded, call_deadline
-from indexer.security import NOT_COMPLETED
+from indexer.security import NOT_COMPLETED, check_incomplete_error
 from indexer.security.elements import element_check_items
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
@@ -90,8 +90,6 @@ from indexer.tools.search import exact_inputs, run_search, search_items
 
 LOG = logging.getLogger(__name__)
 MAX_CARDS = 4  # tables one assist request describes for SQL (`table_cards`)
-# Implementation error code (contract 3.15): a partial result because a pre-provision check did not complete.
-SECURITY_CHECK_INCOMPLETE = "SECURITY_CHECK_INCOMPLETE"
 ASSESS_PARALLEL = 4  # documents whose pre-provision checks run at the same time (`_assessed`)
 
 METHOD = {ToolName.SEARCH: CheckType.RANKED_SEARCH, ToolName.READ: CheckType.CONTENT_READ,
@@ -398,8 +396,8 @@ class ToolExecutor:
             checked_inputs.append(entry)
         def generation(item: Item) -> int | None:
             return item.evidence.element_ref.generation if item.evidence and item.evidence.element_ref else None
-        statuses = self._assessed(scope, [(item.assess, generation(item)) for item in candidates]
-                                  + [(entry.assess, entry.generation) for entry in checked_inputs])
+        statuses, again = self._checks(scope, [(item.assess, generation(item)) for item in candidates]
+                                       + [(entry.assess, entry.generation) for entry in checked_inputs])
         kept = []
         for index, item in enumerate(candidates):
             status = statuses.get(index, "provisionable")
@@ -416,8 +414,10 @@ class ToolExecutor:
                 dropped = dropped or status in ("withheld", "unavailable")
                 rerun = rerun or status == "unavailable"
                 unchecked += [item for item in entry.ranges if item not in unchecked]
-        left = {status for status in statuses.values() if status in NOT_COMPLETED}
-        pending = None if not left else "retryable" if left == {"failed"} else "final"
+        left = [index for index, status in statuses.items() if status in NOT_COMPLETED]
+        # retryable only when every check that did not complete may complete when tried again: the retryability
+        # of the errors themselves (#61 review R06-2)
+        pending = None if not left else "retryable" if all(again.get(index, False) for index in left) else "final"
         return Provision(kept, dropped, rerun, unchecked, pending)
 
     def table_cards(self, scope: RunScope, refs: list[ElementRef], question: str) -> list[dict]:
@@ -514,14 +514,22 @@ class ToolExecutor:
         return not self._assessed(scope, [(element_check_items(element), element.generation)])
 
     def _assessed(self, scope: RunScope, entries: list[tuple[list[Any], int | None]]) -> dict[int, str]:
-        """The worst pre-provision status of each entry (its check items, its generation), per document."""
+        """The worst pre-provision status of each entry (`_checks`)."""
+        return self._checks(scope, entries)[0]
+
+    def _checks(self, scope: RunScope, entries: list[tuple[list[Any], int | None]]
+                ) -> tuple[dict[int, str], dict[int, bool]]:
+        """The worst pre-provision status of each entry (its check items, its generation), per document, and for
+        an entry whose check did not complete whether trying again may complete it (every such item's
+        `ProvisionCheck.retryable`)."""
         if self.security is None:
-            return {}
+            return {}, {}
         by_document: dict[str, list[tuple[int, Any, int | None]]] = {}
         for index, (assess_items, generation) in enumerate(entries):
             for assess in assess_items:
                 by_document.setdefault(assess.document_id, []).append((index, assess, generation))
         worst: dict[int, str] = {}
+        again: dict[int, bool] = {}
         order = {"provisionable": 0, "failed": 1, "timeout": 2, "incomplete": 3, "unavailable": 4, "withheld": 5}
         scope.check_deadline()
         context = contextvars.copy_context()
@@ -538,11 +546,13 @@ class ToolExecutor:
         with ThreadPoolExecutor(max_workers=min(ASSESS_PARALLEL, len(by_document) or 1)) as pool:
             results = list(pool.map(lambda pair: context.copy().run(assess, pair), by_document.items()))
         for found, check in results:
-            for (index, _, _), status in zip(found, check.statuses, strict=True):
+            for position, ((index, _, _), status) in enumerate(zip(found, check.statuses, strict=True)):
                 if order[status] > order[worst.get(index, "provisionable")]:
                     worst[index] = status
+                if status in NOT_COMPLETED:
+                    again[index] = again.get(index, True) and check.retryable_at(position)
         scope.check_deadline()
-        return worst
+        return worst, again
 
     @staticmethod
     def _settled(tool: ToolName, run: ToolRun, provided: Provision) -> ToolRun:
@@ -562,9 +572,7 @@ class ToolExecutor:
             "unprocessed_ranges": unprocessed, "exhaustive": done.exhaustive and not unchecked and not dropped})
         error = run.error
         if provided.pending is not None and error is None:
-            error = make_error(SECURITY_CHECK_INCOMPLETE, "the pre-provision check of some content did not complete",
-                               category=ErrorCategory.UNAVAILABLE).model_copy(
-                update={"retryable": provided.pending == "retryable"})
+            error = check_incomplete_error(provided.pending == "retryable")
         # Content that lost access is left out without a trace of its document (4.9); the call is still not a
         # normal completion (plan A-01 step 10), so it is `partial`.
         return ToolRun(ToolOutcome.PARTIAL, performed, output, items, error, run.inputs)
