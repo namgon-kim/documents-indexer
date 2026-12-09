@@ -21,10 +21,9 @@ from typing import Any
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.model_refs import TaskType
 from indexer.deadline import model_timeout
-from indexer.embedding_input import split_text_ranges
 from indexer.model_gateway import ModelCall, ModelGateway
 from indexer.model_gateway.gateway import input_too_long
-from indexer.security.elements import table_parts
+from indexer.security.elements import InputTooSmall, split_text, table_parts
 from indexer.security.service import (
     AssessmentRequest,
     Assessor,
@@ -51,17 +50,14 @@ quote the content."""
 def _item_parts(content: dict[str, Any] | None, budget: int | None) -> list[str]:
     """An item's text for the model, in parts of at most `budget` bytes each (one part without a bound): a table
     part through `security.elements.table_parts`, whose structure decides the split and gives every part the
-    headers of its rows and columns (#61 review R09-2, R09-3); a text at line and word boundaries."""
+    headers its values are read with (#61 review R09-2, R09-3, R09-4); a text through `security.elements.split_text`.
+    `InputTooSmall` when a value's headers alone do not fit."""
     if not content:
         return [""]
-
-    def fits(text: str) -> bool:
-        return budget is None or _byte_size(text) <= budget
-
     if "cells" in content:
-        return table_parts(content, None if budget is None else fits)
+        return table_parts(content, budget)
     text = "\n".join(str(content[key]) for key in ("markup", "text") if content.get(key))
-    return [text] if fits(text) else _split(text, budget)
+    return [text] if budget is None or _byte_size(text) <= budget else split_text(text, budget)
 
 
 def _content_text(content: dict[str, Any] | None) -> str:
@@ -103,6 +99,8 @@ def _contract_error(error: Exception, fallback: str) -> Error:
 # replies are combined per item (`_combined`); one call without a result fails all.
 OUTPUT_RESERVE_TOKENS = 4096
 MIN_CALL_BYTES = 512
+# Implementation error code (contract 3.15): a value's context alone exceeds the model input (`InputTooSmall`).
+INPUT_TOO_SMALL = "SECURITY_INPUT_TOO_SMALL"
 _ORDER = {"general": 0, "undetermined": 1, "sensitive": 2}
 
 
@@ -111,24 +109,6 @@ def _byte_size(text: str) -> int:
 
 
 Piece = tuple[int, str, str]  # (request item index, evidence kind, the part's text)
-
-
-def _split(text: str, budget: int) -> list[str]:
-    """`text` in consecutive parts of at most `budget` bytes: lines whole while they fit, a longer line at word
-    boundaries (`embedding_input.split_text_ranges`)."""
-    parts, current = [], ""
-    for line in text.split("\n"):
-        pieces = [line] if _byte_size(line) <= budget else [
-            piece for piece, _, _ in split_text_ranges(line, max_bytes=budget)]
-        for piece in pieces:
-            joined = f"{current}\n{piece}" if current else piece
-            if current and _byte_size(joined) > budget:
-                parts.append(current)
-                joined = piece
-            current = joined
-    if current:
-        parts.append(current)
-    return parts
 
 
 def _calls(pieces: list[Piece], budget: int | None) -> list[list[Piece]]:
@@ -245,6 +225,11 @@ class GatewayAssessor:
                     continue
             if outcome[0] != "done":
                 error = outcome[2]
+                if isinstance(error, InputTooSmall):
+                    LOG.warning("document %s: security assessment input beyond the model's", request.document_id)
+                    return AssessorReply(status="failed", error=make_error(
+                        INPUT_TOO_SMALL, "판별할 내용의 문맥이 판별 모델의 입력 한도를 넘습니다.",
+                        category=ErrorCategory.LIMIT_EXCEEDED))
                 self._defer(request, error)
                 reply = AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))
                 LOG.warning("document %s: security assessment call failed: %s", request.document_id,
@@ -258,8 +243,13 @@ class GatewayAssessor:
     def _attempt(self, request: AssessmentRequest, decision, call: ModelCall, system: str, budget: int | None):
         """The calls of `request` at `budget`: ("done", pieces, outputs, usage), or ("too_long", the refused call's
         size, error) / ("failed", 0, error) at the first call that gave no result."""
-        pieces = [(index, str(item.evidence_kind), part) for index, item in enumerate(request.items)
-                  for part in _item_parts(item.content, budget)]
+        try:
+            pieces = [(index, str(item.evidence_kind), part) for index, item in enumerate(request.items)
+                      for part in _item_parts(item.content, budget)]
+        except InputTooSmall as error:
+            # a value's headers alone exceed the model input: it cannot be judged as what it is (#61 review R09-4)
+            return "failed", 0, error
+        
         outputs, usage = [], None
         for group in _calls(pieces, budget):
             payload = self._payload(system, group)

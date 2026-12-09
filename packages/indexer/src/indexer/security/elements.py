@@ -47,12 +47,16 @@ from indexer.contract.model import Element, TableCheckItem, TableExtension
 from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import AssessmentSubject, ElementRange, RowRange, SourceLocation, SourceRange
+from indexer.embedding_input import split_text_ranges
 from indexer.security.items import AssessmentItem, assessment_value, make_item
 
 # Rows of one table block: a block is one assessment target whatever its content (its rows are its identity).
 # The size of a model call is not decided here: the assessment batches items and splits one larger than the
 # model's input (`security.service`, `security.gateway_assessor`).
 TABLE_BLOCK_ROWS = 50
+# The least room a part of a cut value must have next to its headers; below it the value is not assessed with its
+# context (`InputTooSmall`).
+MIN_VALUE_BYTES = 32
 
 class TableCell(NamedTuple):
     """One cell of a table as its dataset's cells layer (or its element) holds it."""
@@ -197,92 +201,166 @@ def _rows(content: Mapping[str, Any]) -> list[_Row]:
     return rows
 
 
-def _lines(rows: Sequence[_Row], columns: Iterable[int] | None = None) -> list[str]:
-    """The model's text of `rows` (only `columns` of them, when given): the column headers in force first, then each
-    row with its row headers before its values."""
+class InputTooSmall(ValueError):
+    """The context a value must be read with does not fit the model input by itself: no part of it can be judged
+    as what it is, so the item is not assessed (`table_parts`; #61 review R09-4)."""
+
+
+def _byte_size(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def split_text(text: str, budget: int) -> list[str]:
+    """`text` in consecutive parts of at most `budget` bytes, nothing cut off: lines whole while they fit, a longer
+    line at word boundaries, a word longer than that at the byte bound (`embedding_input.split_text_ranges`)."""
+    parts, current = [], ""
+    for line in text.split("\n"):
+        pieces = [line] if _byte_size(line) <= budget else [
+            piece for piece, _, _ in split_text_ranges(line, max_bytes=budget)]
+        for piece in pieces:
+            joined = f"{current}\n{piece}" if current else piece
+            if current and _byte_size(joined) > budget:
+                parts.append(current)
+                joined = piece
+            current = joined
+    if current:
+        parts.append(current)
+    return parts
+
+
+def _cell_lines(cell: TableCell, role: str = "") -> list[tuple[str, str]]:
+    """(label, value) of one cell as the model reads it, the same for a value and a header (`role`): its shown text
+    and, apart, the value stored with it — whatever a query can serve of the cell is judged (#61 review N03)."""
+    lines = [(f"{role}{cell.row},{cell.col}", cell.text)]
+    if cell.raw is not None:
+        lines.append((f"{role}{cell.row},{cell.col} value", cell.raw))
+    return lines
+
+
+_COLUMN, _ROW = "[column header] ", "[row header] "
+
+
+def _labelled(rows: Sequence[_Row], columns: Iterable[int] | None = None
+              ) -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+    """(context, data) lines of `rows` (only `columns` of them, when given): the column headers in force for them;
+    then each row, a header row as column headers, a row of values with its row headers before its values."""
     wanted = set(columns) if columns is not None else None
 
     def kept(cell: TableCell) -> bool:
-        return wanted is None or cell.header or any(_covers(cell, col) for col in wanted)
+        return wanted is None or any(_covers(cell, col) for col in wanted)
 
     headers = {}
     for row in rows:
         for header in row.columns:
-            if wanted is None or any(_covers(header, col) for col in wanted):
+            if kept(header):
                 headers[(header.row, header.col)] = header
-    lines = [f"[column header] {cell.row},{cell.col}: {cell.text}" for _, cell in sorted(headers.items())]
+    context = [line for _, cell in sorted(headers.items()) for line in _cell_lines(cell, _COLUMN)]
+    data: list[tuple[str, str]] = []
     for row in rows:
         header_row = all(cell.header for cell in row.cells)
         for cell in row.cells:
             if header_row:
-                lines.append(f"[column header] {cell.row},{cell.col}: {cell.text}")
+                data += _cell_lines(cell, _COLUMN)
             elif cell.header:
-                lines.append(f"[row header] {cell.row},{cell.col}: {cell.text}")
+                data += _cell_lines(cell, _ROW)
             elif kept(cell):
-                lines.append(f"{cell.row},{cell.col}: {cell.text}")
-                if cell.raw is not None:
-                    lines.append(f"{cell.row},{cell.col} value: {cell.raw}")  # the value a query serves
-    return lines
+                data += _cell_lines(cell)
+    return context, data
 
 
-def table_parts(content: Mapping[str, Any], fits: Callable[[str], bool] | None = None) -> list[str]:
-    """The model input of a table block, in parts that each `fits` (all of it as one part without a bound): whole
-    rows while they fit, each part with the column headers of its rows and columns and every row with its row
-    headers; a row too large for one part is cut into groups of its columns, each with the headers of those
-    columns. Only a single cell whose own headers and text do not fit is cut further, as text."""
+def _text(lines: Iterable[tuple[str, str]]) -> str:
+    return "\n".join(f"{label}: {value}" for label, value in lines)
+
+
+def _whole(rows: Sequence[_Row], columns: Iterable[int] | None = None) -> str:
+    context, data = _labelled(rows, columns)
+    return _text([*context, *data])
+
+
+def table_parts(content: Mapping[str, Any], budget: int | None = None) -> list[str]:
+    """The model input of a table block, in parts of at most `budget` bytes each (all of it as one part without a
+    bound), every part with the headers its values are read with (#61 review R09-2, R09-3, R09-4): whole rows while
+    they fit, each part with the column headers of its rows and columns and every row with its row headers; a row
+    too large is cut into groups of its columns, each with the headers of those columns; a single cell too large
+    is cut as text, each part of it with the cell's headers. `InputTooSmall` when those headers alone do not fit."""
     rows = _rows(content)
-    if fits is None:
-        return ["\n".join(_lines(rows))]
+    if budget is None:
+        return [_whole(rows)]
+
+    def fits(text: str) -> bool:
+        return _byte_size(text) <= budget
+
     parts: list[str] = []
     current: list[_Row] = []
     for row in rows:
-        if fits("\n".join(_lines([*current, row]))):
+        if fits(_whole([*current, row])):
             current.append(row)
             continue
         if current:
-            parts.append("\n".join(_lines(current)))
+            parts.append(_whole(current))
             current = []
-        if fits("\n".join(_lines([row]))):
+        if fits(_whole([row])):
             current = [row]
             continue
-        parts += _column_parts(row, fits)
+        parts += _column_parts(row, budget)
     if current:
-        parts.append("\n".join(_lines(current)))
+        parts.append(_whole(current))
     return parts
 
 
-def _column_parts(row: _Row, fits: Callable[[str], bool]) -> list[str]:
+def _column_parts(row: _Row, budget: int) -> list[str]:
     columns = sorted({cell.col for cell in row.cells if not cell.header})
-    if not columns:  # a header row beyond the model input: its text is cut, nothing of it left out
-        return _text_parts("\n".join(_lines([row])), fits)
+    if not columns:  # a header row beyond the model input: its cells are values that need no context
+        return _split_lines([], _labelled([row])[1], budget)
     parts: list[str] = []
     group: list[int] = []
     for col in columns:
-        if fits("\n".join(_lines([row], [*group, col]))):
+        if _byte_size(_whole([row], [*group, col])) <= budget:
             group.append(col)
             continue
         if group:
-            parts.append("\n".join(_lines([row], group)))
+            parts.append(_whole([row], group))
         group = [col]
-        if not fits("\n".join(_lines([row], group))):  # one cell beyond the model input: its text is cut
-            parts += _text_parts("\n".join(_lines([row], group)), fits)
+        if _byte_size(_whole([row], group)) > budget:  # one cell beyond the model input
+            context, data = _labelled([row], group)
+            row_headers = [line for line in data if line[0].startswith(_ROW)]
+            values = [line for line in data if not line[0].startswith(_ROW)]
+            parts += _split_lines([*context, *row_headers], values, budget)
             group = []
     if group:
-        parts.append("\n".join(_lines([row], group)))
+        parts.append(_whole([row], group))
     return parts
 
 
-def _text_parts(text: str, fits: Callable[[str], bool]) -> list[str]:
-    """`text` in consecutive word-bounded parts that each fit (the last resort above)."""
-    parts, current = [], ""
-    for word in text.split(" "):
-        joined = f"{current} {word}" if current else word
-        if current and not fits(joined):
-            parts.append(current)
-            joined = word
-        current = joined
+def _split_lines(context: list[tuple[str, str]], values: list[tuple[str, str]], budget: int) -> list[str]:
+    """`values` in parts of at most `budget` bytes, each with all of `context`: whole lines while they fit, a value
+    too long cut as text (`split_text`), every cut part labelled with its cell and its place."""
+    head = _text(context)
+    base = _byte_size(head) + (1 if head else 0)
+
+    def part(lines: list[str]) -> str:
+        return "\n".join([*([head] if head else []), *lines])
+
+    parts: list[str] = []
+    current: list[str] = []
+    for label, value in values:
+        line = f"{label}: {value}"
+        if _byte_size(part([*current, line])) <= budget:
+            current.append(line)
+            continue
+        if current:
+            parts.append(part(current))
+            current = []
+        if _byte_size(part([line])) <= budget:
+            current = [line]
+            continue
+        room = budget - base - _byte_size(label) - 16  # the label and its "(k/n): "
+        if room < MIN_VALUE_BYTES:
+            raise InputTooSmall("the headers a value is read with do not fit the model input")
+        pieces = split_text(value, room)
+        parts += [part([f"{label} ({index}/{len(pieces)}): {piece}"]) for index, piece in enumerate(pieces, 1)]
     if current:
-        parts.append(current)
+        parts.append(part(current))
     return parts
 
 
