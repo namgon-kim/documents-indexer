@@ -230,6 +230,23 @@ class AssessmentOutput(BaseModel):
     findings: list[OutputFinding]
 
 
+class OutputInvalid(ValueError):
+    """A model output outside the fixed format (`parse_output`)."""
+
+
+def parse_output(raw: Any, item_count: int) -> AssessmentOutput:
+    """The one check of a model output (contract 3.13: output outside the fixed format is a failed assessment):
+    `AssessmentOutput`, every finding pointing at one of the `item_count` items of its request. Used for a reply
+    and for each call of a request the assessor split (#61 review N01)."""
+    try:
+        output = AssessmentOutput.model_validate(raw)
+    except (ValidationError, ValueError, TypeError) as error:
+        raise OutputInvalid("the output is outside the fixed format") from error
+    if any(index >= item_count for finding in output.findings for index in finding.item_indexes):
+        raise OutputInvalid("a finding points outside the request items")
+    return output
+
+
 @dataclass(frozen=True)
 class AssessmentOutcome:
     """Per-item result of `assess` by item index: `assessed` (recorded or reused), `withheld` (no stored content;
@@ -652,10 +669,8 @@ class SecurityService:
             error = reply.error or make_error("INTERNAL_ERROR", "보안 판별에 실패했습니다.")
             return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)
         try:
-            output = AssessmentOutput.model_validate(reply.output)
-            if any(index >= len(items) for finding in output.findings for index in finding.item_indexes):
-                raise ValueError("finding points outside the request items")
-        except (ValidationError, ValueError, TypeError):
+            output = parse_output(reply.output, len(items))
+        except OutputInvalid:
             error = make_error(OUTPUT_INVALID, "보안 판별 결과가 정해진 형식을 벗어났습니다.",
                                category=ErrorCategory.INTERNAL)
             return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)

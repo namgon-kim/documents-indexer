@@ -24,7 +24,7 @@ from indexer.deadline import model_timeout
 from indexer.embedding_input import split_text_ranges
 from indexer.model_gateway import ModelCall, ModelGateway
 from indexer.model_gateway.gateway import input_too_long
-from indexer.security.service import AssessmentRequest, Assessor, AssessorReply
+from indexer.security.service import AssessmentRequest, Assessor, AssessorReply, OutputInvalid, parse_output
 
 LOG = logging.getLogger(__name__)
 
@@ -149,23 +149,23 @@ def _calls(pieces: list[Piece], budget: int | None) -> list[list[Piece]]:
 
 def _combined(outputs: list[tuple[Any, list[int]]]) -> Any:
     """One output of the fixed format from the outputs of several calls (each with the request item index of each
-    of its items), or None when any of them is outside the format (the service records that as a failure)."""
-    classification, confidences, findings = "general", [], []
-    for output, indexes in outputs:
-        if not isinstance(output, dict) or output.get("classification") not in _ORDER \
-                or not isinstance(output.get("findings"), list):
+    of its items). Every output is checked by the same rule as a single reply (`service.parse_output`); one outside
+    the format makes the whole request's output invalid — None, which the service records as a failed assessment
+    (#61 review N01). Only checked outputs are combined."""
+    checked = []
+    for raw, indexes in outputs:
+        try:
+            checked.append((parse_output(raw, len(indexes)), indexes))
+        except OutputInvalid:
             return None
-        if _ORDER[output["classification"]] > _ORDER[classification]:
-            classification = output["classification"]
-        confidences.append(output.get("confidence"))
-        for finding in output["findings"]:
-            local = finding.get("item_indexes") if isinstance(finding, dict) else None
-            if not isinstance(local, list) or not all(isinstance(i, int) and 0 <= i < len(indexes) for i in local):
-                return None
-            findings.append({**finding, "item_indexes": sorted({indexes[i] for i in local})})
-    known = [value for value in confidences if isinstance(value, (int, float))]
-    return {"classification": classification,
-            "confidence": min(known) if known and len(known) == len(confidences) else None, "findings": findings}
+    if not checked:
+        return None
+    classification = max((output.classification for output, _ in checked), key=lambda value: _ORDER[value])
+    confidences = [output.confidence for output, _ in checked]
+    findings = [{**finding.model_dump(mode="json"), "item_indexes": sorted({indexes[i] for i in finding.item_indexes})}
+                for output, indexes in checked for finding in output.findings]
+    return {"classification": str(classification),
+            "confidence": None if None in confidences else min(confidences), "findings": findings}
 
 
 class GatewayAssessor:
