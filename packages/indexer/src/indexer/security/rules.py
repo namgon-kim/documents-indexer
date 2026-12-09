@@ -82,14 +82,15 @@ def _item_hashes(assessment: SecurityAssessment) -> dict[tuple[str, str], str]:
 
 
 def valid_assessments(ordered: Sequence[SecurityAssessment]) -> list[SecurityAssessment]:
-    """Assessments not superseded by a later one (recording order)."""
-    valid = []
-    for index, assessment in enumerate(ordered):
-        later: set[tuple[str, str]] = set()
-        for following in ordered[index + 1:]:
-            later |= item_keys(following)
-        if not item_keys(assessment) <= later:
+    """Assessments not superseded by a later one (recording order): one pass from the latest record back, keeping
+    the item keys already met, so each record's keys are read once (#61 review R07-1)."""
+    valid, later = [], set()
+    for assessment in reversed(ordered):
+        keys = item_keys(assessment)
+        if not keys <= later:
             valid.append(assessment)
+        later |= keys
+    valid.reverse()
     return valid
 
 

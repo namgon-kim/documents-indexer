@@ -135,6 +135,16 @@ def assessment_batches(items: Sequence[AssessmentItem]) -> list[list[tuple[int, 
     return batches
 
 
+def _with_previous(assessment: SecurityAssessment, history: Sequence[SecurityAssessment]) -> SecurityAssessment:
+    """`assessment` with its 3.13 `previous_assessment_id` (the latest recorded assessment of one of its targets),
+    found in the history `record` reads anyway, newest first."""
+    if assessment.previous_assessment_id is not None:
+        return assessment
+    keys = {identity_key(item) for item in assessment.target.items}
+    previous = next((earlier.assessment_id for earlier in reversed(history) if item_keys(earlier) & keys), None)
+    return assessment if previous is None else assessment.model_copy(update={"previous_assessment_id": previous})
+
+
 class SecurityServiceError(Exception):
     """A request rejected by the service (`error` is the contract `Error`). Store rejections stay `StoreError`."""
 
@@ -392,10 +402,16 @@ class SecurityService:
             state = self._security.get_state(assessment.document_id)
             if state is None:
                 raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
-            if self._security.get_assessment(assessment.assessment_id) is not None:
-                # Idempotent retry: the store compares the record and leaves the state as it is.
+            existing = self._security.get_assessment(assessment.assessment_id)
+            if existing is not None:
+                # Idempotent retry: the store compares the record and leaves the state as it is. Its
+                # `previous_assessment_id` was found when it was first recorded (`_with_previous`).
+                if assessment.previous_assessment_id is None:
+                    assessment = assessment.model_copy(
+                        update={"previous_assessment_id": existing.previous_assessment_id})
                 return self._security.record_assessment(assessment, state.state_version, state, fencing_token)
             history = self._security.list_assessments(assessment.document_id)
+            assessment = _with_previous(assessment, history)
             next_state = derive_next_state(state, assessment, history,
                                            self._security.list_decisions(assessment.document_id), owner,
                                            now=self._clock(), initial_item_keys=keys, coverage=coverage,
@@ -636,11 +652,6 @@ class SecurityService:
             confidence=finding.confidence, provenance=Provenance(origin=Origin.MODEL_GENERATED,
                                                                  confidence=finding.confidence))
             for finding in (output.findings if output else ())]
-        new_keys = {identity_key(item) for item in target.items}
-        previous = None  # the latest record of the same range (3.13 previous_assessment_id)
-        for assessment in self._security.list_assessments(document_id):
-            if item_keys(assessment) & new_keys:
-                previous = assessment.assessment_id
         values: dict[str, Any] = {
             "assessment_id": assessment_id or SecurityAssessmentId(new_uuid7()), "document_id": document_id, "trigger": run.trigger,
             "target": target, "execution_status": "failed" if error else "succeeded",
@@ -650,8 +661,6 @@ class SecurityService:
             "assessed_at": self._clock()}
         if error:
             values["error"] = error
-        if previous:
-            values["previous_assessment_id"] = previous
         if run.run_id is not None:
             values["run_id"] = run.run_id
         return SecurityAssessment(**values)
