@@ -24,7 +24,6 @@ from indexer.store.security.interface import (
     ItemState,
     TargetResult,
     apply_decision,
-    assessment_target_key,
     check_assessment_write,
     identity_key,
     initial_state,
@@ -61,16 +60,16 @@ class MemorySecurityStore:
             return states[document_id]
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_token: int | None = None,
-                          lease_target_key: str | None = None) -> DocumentSecurityState:
+                          next_state: DocumentSecurityState, fencing_tokens: Sequence[int] | None = None
+                          ) -> DocumentSecurityState:
         document_id = assessment.document_id
-        key = (document_id, lease_target_key or assessment_target_key(document_id, assessment.target))
         with self._db.transaction():
             state = self._db.table(STATES).get(document_id)
-            if check_assessment_write(assessment, self._db.table(ASSESSMENTS).get(assessment.assessment_id), state,
-                                      self._deleted_at(document_id), expected_state_version, next_state,
-                                      fencing_token, lambda token: self.assessment_leases.verify(key, token),
-                                      lambda: self.assessment_leases.current(key) is not None):
+            if check_assessment_write(
+                    assessment, self._db.table(ASSESSMENTS).get(assessment.assessment_id), state,
+                    self._deleted_at(document_id), expected_state_version, next_state, fencing_tokens,
+                    lambda key, token: self.assessment_leases.verify((document_id, key), token),
+                    lambda key: self.assessment_leases.current((document_id, key)) is not None):
                 return state
             self._db.table(ASSESSMENTS)[assessment.assessment_id] = assessment
             new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),

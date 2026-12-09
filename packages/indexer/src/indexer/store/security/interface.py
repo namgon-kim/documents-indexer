@@ -9,13 +9,14 @@
 - A decision is accepted only when the document is not deleted, `approval_state = pending`, and its
   `assessment_ids` and `expected_state_version` equal the current values (`SECURITY_DECISION_STALE`).
   Whether the decider holds `document_approval` is checked by `indexer.access` before the call.
-- Concurrent assessments of the same document range share one lease (`assessment_leases`, keyed by
-  document and `assessment_target_key` of the target the model call ran under; a record of part of that target
-  is checked against the same lease, never one of its own). Worker writes (`upload`, `reprocess`) must carry its
-  token. Any
-  assessment whose target has a lease record (query-time and direct-read ones included) was run under that
-  lease and must carry its current token too (`STALE_WORKER`): the token is optional in the contract only
-  for unleased query-time writes, so omitting it never skips the check.
+- Concurrent assessments of the same item share one lease (`assessment_leases`, keyed by document and
+  `item_lease_key`: the target and its content, the unit a record is reused by — #61 review N06): a caller
+  assesses only the items whose leases it holds, whatever batch it composed, and waits for the others. A record
+  carries the token of each of its items (`fencing_tokens`, in target order), checked in its write's transaction.
+  Worker writes (`upload`, `reprocess`) must carry them. Any assessment of an item with a lease record
+  (query-time and direct-read ones included) was run under that lease and must carry its current token too
+  (`STALE_WORKER`): the tokens are optional in the contract only for unleased query-time writes, so omitting
+  them never skips the check.
 """
 from collections.abc import Callable, Iterable, Sequence
 from datetime import datetime, timedelta
@@ -71,6 +72,11 @@ def item_key(item: Any) -> ItemKey:
     return (*identity_key(item), item.content_hash)
 
 
+def item_lease_key(item: Any) -> str:
+    """The lease key of one item (its target and content: `item_key`), within its document."""
+    return canonical_hash({"lease": "item", "item": list(item_key(item))})
+
+
 def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
     """Lease key of one assessment target: the same document, generation and set of items share a lease.
 
@@ -92,20 +98,25 @@ def initial_state(now: datetime) -> DocumentSecurityState:
 def check_assessment_write(assessment: SecurityAssessment, existing: SecurityAssessment | None,
                            state: DocumentSecurityState | None, deleted_at: datetime | None,
                            expected_state_version: int, next_state: DocumentSecurityState,
-                           fencing_token: int | None, verify_token: Callable[[int], None],
-                           target_leased: Callable[[], bool]) -> bool:
-    """Shared write rules. True when this assessment is already recorded (idempotent retry: no change)."""
+                           fencing_tokens: Sequence[int] | None, verify_token: Callable[[str, int], None],
+                           leased: Callable[[str], bool]) -> bool:
+    """Shared write rules. True when this assessment is already recorded (idempotent retry: no change).
+    `verify_token(lease key, token)` and `leased(lease key)` read the item leases (`item_lease_key`)."""
     if state is None:
         raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
     if same_or_conflict(existing, assessment, "security assessment"):
         return True
     ensure_not_deleted(deleted_at)
-    if fencing_token is not None:
-        verify_token(fencing_token)
+    keys = [item_lease_key(item) for item in assessment.target.items]
+    if fencing_tokens is not None:
+        if len(fencing_tokens) != len(keys):
+            raise store_error("INVALID_REQUEST", "an assessment carries the lease token of each of its items")
+        for key, token in zip(keys, fencing_tokens, strict=True):
+            verify_token(key, token)
     elif assessment.trigger in WORKER_TRIGGERS:
-        raise store_error("INVALID_REQUEST", "upload and reprocess assessments must carry the lease token")
-    elif target_leased():
-        raise store_error("STALE_WORKER", "the assessment target is leased; the write must carry its token")
+        raise store_error("INVALID_REQUEST", "upload and reprocess assessments must carry the lease tokens")
+    elif any(leased(key) for key in keys):
+        raise store_error("STALE_WORKER", "an item of the assessment is leased; the write must carry its token")
     if state.state_version != expected_state_version:
         raise store_error("STATE_VERSION_MISMATCH", "security state changed; derive the state again")
     if next_state.latest_assessment_id != assessment.assessment_id:
@@ -206,12 +217,11 @@ class SecurityStore(Protocol):
         """Creation operation (plan F-03); called by `registration.register_document`."""
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_token: int | None = None,
-                          lease_target_key: str | None = None) -> DocumentSecurityState:
-        """Append the assessment and replace the state (`state_version` and `updated_at` set by the store). The
-        token is checked, in the same transaction, against the lease of `lease_target_key` — the target the model
-        call ran under, when the assessment records only part of it (one classification of the call's items,
-        #61 review N04) — else of the assessment's own target."""
+                          next_state: DocumentSecurityState, fencing_tokens: Sequence[int] | None = None
+                          ) -> DocumentSecurityState:
+        """Append the assessment and replace the state (`state_version` and `updated_at` set by the store). Each
+        token (in target order) is checked, in the same transaction, against the lease of its item (module doc;
+        #61 review N04, N06)."""
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState: ...
 

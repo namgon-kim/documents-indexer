@@ -4,7 +4,9 @@
   query and direct-read assessments, the request. No decidable model → `no_model`, with `request_only` from
   `ModelGateway.request_only_restriction` (a question's own restriction is not the document's failure).
 - The request carries the base instructions, then the additional instructions as criteria only, then the
-  items; the model must answer the fixed JSON format (`service.AssessmentOutput`), which the service checks.
+  judgment units of the items (`security.elements.judgment_units`), each whole and judged on its own; the model
+  answers the fixed JSON format (`service.AssessmentOutput`) for the units of each call, every output is checked
+  by `service.parse_output`, and an item's result is gathered from its units' (#61 review N05).
 - A call failure after the gateway's retries is a final `failed` reply (for upload and reprocess the service
   records it and the approval table makes it `pending`; a query-time one is not recorded), except for a request
   with `defer_transient` (an upload/reprocess job attempt that is not the last): a retryable error is raised to
@@ -23,13 +25,13 @@ from indexer.contract.model_refs import TaskType
 from indexer.deadline import model_timeout
 from indexer.model_gateway import ModelCall, ModelGateway
 from indexer.model_gateway.gateway import input_too_long
-from indexer.security.elements import InputTooSmall, split_text, table_parts
+from indexer.security.elements import judgment_units
 from indexer.security.service import (
     AssessmentRequest,
     Assessor,
     AssessorReply,
     OutputInvalid,
-    effective_results,
+    item_results,
     parse_output,
 )
 
@@ -38,30 +40,16 @@ LOG = logging.getLogger(__name__)
 OUTPUT_FORMAT = """Answer with one JSON object only:
 {"classification": "general" | "sensitive" | "undetermined", "confidence": number 0-1 | null,
  "items": [{"index": integer, "classification": "general" | "sensitive" | "undetermined", "confidence": number | null}],
- "findings": [{"category": string, "reason": string, "item_indexes": [integer, ...], "confidence": number | null,
+ "findings": [{"category": string, "reason": string, "item_indexes": [integer], "confidence": number | null,
                "classification": "general" | "sensitive" | "undetermined" | null}]}
-`items` holds one entry for every numbered item, judged on its own content. When items are sensitive only
-together, name them together in one finding with the classification of their combination ("classification":
-"general" | "sensitive" | "undetermined", required in a finding naming several items). `classification` is the
-most restrictive of the items' results and of those findings. `item_indexes` point at the numbered items. Do not
-quote the content."""
-
-
-def _item_parts(content: dict[str, Any] | None, budget: int | None) -> list[str]:
-    """An item's text for the model, in parts of at most `budget` bytes each (one part without a bound): a table
-    part through `security.elements.table_parts`, whose structure decides the split and gives every part the
-    headers its values are read with (#61 review R09-2, R09-3, R09-4); a text through `security.elements.split_text`.
-    `InputTooSmall` when a value's headers alone do not fit."""
-    if not content:
-        return [""]
-    if "cells" in content:
-        return table_parts(content, budget)
-    text = "\n".join(str(content[key]) for key in ("markup", "text") if content.get(key))
-    return [text] if budget is None or _byte_size(text) <= budget else split_text(text, budget)
+Judge every numbered item on its own content only, never together with other items: `items` holds one entry for
+each. A finding names the one item it is about (`item_indexes` holds its index) and, when given, its
+`classification` is what that finding alone makes the item: the item's classification is at least as restrictive.
+`classification` is the most restrictive of the items. Do not quote the content."""
 
 
 def _content_text(content: dict[str, Any] | None) -> str:
-    return "\n".join(_item_parts(content, None))
+    return "\n".join(judgment_units(content))
 
 
 def items_have_content(items) -> bool:
@@ -89,18 +77,17 @@ def _contract_error(error: Exception, fallback: str) -> Error:
     return found if isinstance(found, Error) else make_error("DEPENDENCY_UNAVAILABLE", fallback)
 
 
-# The model's input (#61 review R09): a registered model's `context_tokens` (its context window) bounds what one call
-# carries. Tokens are counted as at most one per UTF-8 byte of the content (never fewer than the model counts), and
-# the instructions and the output (`max_output_tokens`, else `OUTPUT_RESERVE_TOKENS`) are kept out of it. A request
-# larger than that is split into calls: items whole while they fit, an item larger than one call into parts of the
-# whole size — a table part by its structure, every part with the headers its values are read with (context and
-# data together within the bound), a text at line and word boundaries; nothing is cut off. A provider that still
-# refuses a call as too long gets the request again with half that call's size, down to `MIN_CALL_BYTES`. The
-# replies are combined per item (`_combined`); one call without a result fails all.
+# The model's input (#61 review R09, N05): a registered model's `context_tokens` (its context window) bounds what one
+# call carries. Tokens are counted as at most one per UTF-8 byte of the content (never fewer than the model counts),
+# and the instructions and the output (`max_output_tokens`, else `OUTPUT_RESERVE_TOKENS`) are kept out of it. Calls
+# carry whole judgment units, as many as fit; a unit is never cut, so the composition of calls never changes a
+# result. A unit larger than one call cannot be judged (`INPUT_TOO_LARGE`, not retried): its item's assessment
+# fails, never completed from parts. A provider that refuses a call as too long gets the request again with calls
+# at most half that size, down to `MIN_CALL_BYTES`. Without a known context, all units go in one call.
 OUTPUT_RESERVE_TOKENS = 4096
 MIN_CALL_BYTES = 512
-# Implementation error code (contract 3.15): a value's context alone exceeds the model input (`InputTooSmall`).
-INPUT_TOO_SMALL = "SECURITY_INPUT_TOO_SMALL"
+# Implementation error code (contract 3.15): a judgment unit larger than the model's input.
+INPUT_TOO_LARGE = "SECURITY_INPUT_TOO_LARGE"
 _ORDER = {"general": 0, "undetermined": 1, "sensitive": 2}
 
 
@@ -108,42 +95,49 @@ def _byte_size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-Piece = tuple[int, str, str]  # (request item index, evidence kind, the part's text)
+Unit = tuple[int, str, str]  # (request item index, evidence kind, the unit as the model reads it)
 
 
-def _calls(pieces: list[Piece], budget: int | None) -> list[list[Piece]]:
-    """Consecutive pieces packed into calls of at most `budget` bytes."""
+class UnitTooLarge(Exception):
+    """A judgment unit larger than one call."""
+
+
+def _calls(units: list[Unit], budget: int | None) -> list[list[Unit]]:
+    """Whole units packed, in order, into calls of at most `budget` bytes (`UnitTooLarge` for one that never fits)."""
     if budget is None:
-        return [pieces]
-    calls: list[list[Piece]] = []
+        return [units]
+    calls: list[list[Unit]] = []
     size = 0
-    for piece in pieces:
-        length = _byte_size(piece[2]) + 64  # the item's JSON envelope
+    for unit in units:
+        length = _byte_size(unit[2]) + 64  # the unit's JSON envelope
+        if length > budget:
+            raise UnitTooLarge(length)
         if calls and size + length <= budget:
-            calls[-1].append(piece)
+            calls[-1].append(unit)
             size += length
         else:
-            calls.append([piece])
+            calls.append([unit])
             size = length
     return calls
 
 
-def _combined(outputs: list[tuple[Any, list[int]]], item_count: int) -> Any:
-    """One output of the fixed format for the request's `item_count` items from the outputs of several calls (each
-    with the request item index of each of its items). Every output is checked by the same rule as a single reply
-    (`service.parse_output`); one outside the format makes the whole request's output invalid — None, which the
-    service records as a failed assessment (#61 review N01). Only checked outputs are combined: an item split
-    over calls gets the most restrictive of its parts' results and their lowest confidence (#61 review N02)."""
-    checked = []
+def _gathered(outputs: list[tuple[Any, list[int]]], item_count: int) -> Any:
+    """The request's output, from the outputs of its calls (each with the request item index of each of its units).
+    Every output is checked by the one rule (`service.parse_output`); one outside the format makes the request's
+    output invalid — None, which the service records as a failed assessment (#61 review N01). An item's result is
+    the most restrictive of its units' (units are judged on their own), at their lowest confidence; each finding
+    stays with the item of its unit (#61 review N05, N08)."""
+    results: dict[int, list[tuple[str, float | None]]] = {}
+    findings = []
     for raw, indexes in outputs:
         try:
-            checked.append((parse_output(raw, len(indexes)), indexes))
+            output = parse_output(raw, len(indexes))
         except OutputInvalid:
             return None
-    results: dict[int, list[tuple[str, float | None]]] = {}
-    for output, indexes in checked:  # each output's meaning is fixed before it is merged (#61 review N02-1)
-        for local, (classification, confidence) in enumerate(effective_results(output, len(indexes))):
+        for local, (classification, confidence) in enumerate(item_results(output, len(indexes))):
             results.setdefault(indexes[local], []).append((str(classification), confidence))
+        findings += [{**finding.model_dump(mode="json"), "item_indexes": [indexes[finding.item_indexes[0]]]}
+                     for finding in output.findings]
     if sorted(results) != list(range(item_count)):
         return None  # an item without any result
     items = []
@@ -153,11 +147,17 @@ def _combined(outputs: list[tuple[Any, list[int]]], item_count: int) -> Any:
         items.append({"index": index,
                       "classification": max((value for value, _ in found), key=lambda value: _ORDER[value]),
                       "confidence": None if None in confidences else min(confidences)})
-    findings = [{**finding.model_dump(mode="json"), "item_indexes": sorted({indexes[i] for i in finding.item_indexes})}
-                for output, indexes in checked for finding in output.findings]
     confidences = [item["confidence"] for item in items]
     return {"classification": max((item["classification"] for item in items), key=lambda value: _ORDER[value]),
             "confidence": None if None in confidences else min(confidences), "items": items, "findings": findings}
+
+
+def _too_large(request: AssessmentRequest) -> AssessorReply:
+    """A judgment unit larger than the model takes: never cut, so not judged (module comment; not retried)."""
+    LOG.warning("document %s: a security judgment unit beyond the model's input", request.document_id)
+    return AssessorReply(status="failed", error=make_error(
+        INPUT_TOO_LARGE, "판별 단위가 판별 모델의 입력 한도를 넘어 판별할 수 없습니다.",
+        category=ErrorCategory.LIMIT_EXCEEDED))
 
 
 class GatewayAssessor:
@@ -173,8 +173,8 @@ class GatewayAssessor:
             system += "\n\n[Additional criteria]\n" + request.additional_instructions
         return system + "\n\n" + OUTPUT_FORMAT
 
-    def _payload(self, system: str, pieces: list[Piece]) -> dict[str, Any]:
-        items = [{"index": local, "evidence_kind": piece[1], "content": piece[2]} for local, piece in enumerate(pieces)]
+    def _payload(self, system: str, units: list[Unit]) -> dict[str, Any]:
+        items = [{"index": local, "evidence_kind": unit[1], "content": unit[2]} for local, unit in enumerate(units)]
         return {"messages": [{"role": "system", "content": system},
                              {"role": "user", "content": json.dumps({"items": items}, ensure_ascii=False)}],
                 **self._options()}
@@ -213,45 +213,38 @@ class GatewayAssessor:
             return reply
         system = self._system(request)
         budget = self._budget(decision, system)
+        units = [(index, str(item.evidence_kind), unit) for index, item in enumerate(request.items)
+                 for unit in judgment_units(item.content)]
         while True:
-            outcome = self._attempt(request, decision, call, system, budget)
+            try:
+                calls = _calls(units, budget)
+            except UnitTooLarge:
+                return _too_large(request)
+            outcome = self._attempt(decision, call, system, calls)
             if outcome[0] == "too_long":
                 # the provider refused a call as too long: the request again, each call at most half as large
-                # (always smaller than before, so this ends at `MIN_CALL_BYTES`)
+                # (always smaller than before, so this ends at `MIN_CALL_BYTES`, where a unit is still refused)
                 refused = outcome[1]
                 smaller = min(refused, budget if budget is not None else refused) // 2
-                if smaller >= MIN_CALL_BYTES:
-                    budget = smaller
-                    continue
+                if smaller < MIN_CALL_BYTES:
+                    return _too_large(request)
+                budget = smaller
+                continue
             if outcome[0] != "done":
                 error = outcome[2]
-                if isinstance(error, InputTooSmall):
-                    LOG.warning("document %s: security assessment input beyond the model's", request.document_id)
-                    return AssessorReply(status="failed", error=make_error(
-                        INPUT_TOO_SMALL, "판별할 내용의 문맥이 판별 모델의 입력 한도를 넘습니다.",
-                        category=ErrorCategory.LIMIT_EXCEEDED))
                 self._defer(request, error)
                 reply = AssessorReply(status="failed", error=_contract_error(error, "보안 판별 모델 호출에 실패했습니다."))
                 LOG.warning("document %s: security assessment call failed: %s", request.document_id,
                             reply.error.code)
                 return reply
-            _, pieces, outputs, usage = outcome
-            whole = len(outputs) == 1 and len(pieces) == len(request.items)  # one call with every item whole
-            output = outputs[0][0] if whole else _combined(outputs, len(request.items))
-            return AssessorReply(status="output", output=output, model=usage)
+            _, outputs, usage = outcome
+            return AssessorReply(status="output", output=_gathered(outputs, len(request.items)), model=usage)
 
-    def _attempt(self, request: AssessmentRequest, decision, call: ModelCall, system: str, budget: int | None):
-        """The calls of `request` at `budget`: ("done", pieces, outputs, usage), or ("too_long", the refused call's
-        size, error) / ("failed", 0, error) at the first call that gave no result."""
-        try:
-            pieces = [(index, str(item.evidence_kind), part) for index, item in enumerate(request.items)
-                      for part in _item_parts(item.content, budget)]
-        except InputTooSmall as error:
-            # a value's headers alone exceed the model input: it cannot be judged as what it is (#61 review R09-4)
-            return "failed", 0, error
-        
+    def _attempt(self, decision, call: ModelCall, system: str, calls: list[list[Unit]]):
+        """The calls: ("done", outputs, usage), or ("too_long", the refused call's size, error) / ("failed", 0,
+        error) at the first call that gave no result."""
         outputs, usage = [], None
-        for group in _calls(pieces, budget):
+        for group in calls:
             payload = self._payload(system, group)
             try:
                 # inside a tool call or a run the time left bounds the request (a query-time assessment, #61 R05)
@@ -259,13 +252,13 @@ class GatewayAssessor:
                     payload, timeout=model_timeout(self._timeout)))
             except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries
                 if input_too_long(error):
-                    return "too_long", sum(_byte_size(piece[2]) for piece in group), error
+                    return "too_long", sum(_byte_size(unit[2]) for unit in group), error
                 return "failed", 0, error
             try:
                 content = result.value["choices"][0]["message"]["content"]
                 output = json.loads(content) if isinstance(content, str) else content
             except (KeyError, IndexError, TypeError, ValueError):
                 output = None  # outside the fixed format: the service records an invalid output as a failure
-            outputs.append((output, [piece[0] for piece in group]))
+            outputs.append((output, [unit[0] for unit in group]))
             usage = result.usage
-        return "done", pieces, outputs, usage
+        return "done", outputs, usage

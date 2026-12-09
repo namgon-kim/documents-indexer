@@ -30,15 +30,20 @@ _IMAGE_KINDS = frozenset({EvidenceKind.IMAGE_TEXT, EvidenceKind.IMAGE_CONTENT})
 
 def assessment_value(evidence_kind: EvidenceKind, *, text: str | None = None,
                      table_cells: Sequence[Sequence[Any]] | None = None, markup: str | None = None,
-                     image_sha256: str | None = None, table_context: Sequence[Sequence[Any]] = ()) -> dict[str, Any]:
-    """The hashed value of one item (the per-kind choice above). `table_cells` / `table_context`: rows of
-    `security.elements.TableCell`."""
+                     image_sha256: str | None = None, table_context: Mapping[str, Any] | None = None
+                     ) -> dict[str, Any]:
+    """The hashed value of one item (the per-kind choice above). `table_cells`: rows of
+    `security.elements.TableCell`; `table_context`: what is in force where the part starts (`band`, `band_open`,
+    `reaching`)."""
     kind = EvidenceKind(evidence_kind)
     value: dict[str, Any] = {"evidence_kind": kind}
     if kind == EvidenceKind.TABLE_VALUE and table_cells is not None:
         value["cells"] = [list(cell) for cell in table_cells]
-        if table_context:
-            value["context"] = [list(cell) for cell in table_context]
+        band, reaching = (list((table_context or {}).get(key) or ()) for key in ("band", "reaching"))
+        if band or reaching:
+            value["context"] = {"band": [list(cell) for cell in band],
+                                "band_open": bool((table_context or {}).get("band_open")),
+                                "reaching": [list(cell) for cell in reaching]}
     elif kind == EvidenceKind.TABLE_VALUE:
         value["markup"], value["text"] = markup or "", text or ""
     else:
@@ -82,8 +87,9 @@ def content_size(item: AssessmentItem) -> int:
     """Characters of an item's content sent to the assessor (0 for an item without stored content)."""
     content = item.content or {}
     if "cells" in content:  # `TableCell` rows: the shown text and the stored value
+        context = content.get("context") or {}
         return sum(len(str(cell[4] or "")) + len(str(cell[5] or ""))
-                   for cell in [*content.get("context", ()), *content["cells"]])
+                   for cell in [*context.get("band", ()), *context.get("reaching", ()), *content["cells"]])
     return sum(len(str(content.get(key) or "")) for key in ("text", "markup"))
 
 

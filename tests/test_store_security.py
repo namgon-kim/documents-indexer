@@ -5,7 +5,7 @@ import pytest
 from indexer.contract.ingestion import SecurityAssessmentSettings
 from indexer.store.errors import StoreError
 from indexer.store.registration import register_document
-from indexer.store.security.interface import assessment_target_key
+from indexer.store.security.interface import item_lease_key
 
 from tests.support.contract_suite import implementations
 from tests.support.store_data import ADMIN, USER, assessment, decision, derived, meta
@@ -22,7 +22,8 @@ def registered(stores):
 
 
 def lease_for(stores, recorded, owner="w1"):
-    key = ("d1", assessment_target_key("d1", recorded.target))
+    """The lease of the record's one item (#61 review N06: a lease per item)."""
+    key = ("d1", item_lease_key(recorded.target.items[0]))
     return key, stores.security.assessment_leases.acquire(key, owner, TTL)
 
 
@@ -31,7 +32,7 @@ def record(stores, recorded, approval="not_required", *, token=None, expected=No
     if token is None and recorded.trigger in {"upload", "reprocess"}:
         token = lease_for(stores, recorded)[1].fencing_token
     return stores.security.record_assessment(recorded, state.state_version if expected is None else expected,
-                                             derived(state, recorded, approval), token)
+                                             derived(state, recorded, approval), None if token is None else [token])
 
 
 def make_pending(stores):
@@ -51,7 +52,7 @@ def test_3_13_duplicate_assessment_is_idempotent(registered):
     recorded = assessment("a1")
     _, lease = lease_for(registered, recorded)
     first = record(registered, recorded, token=lease.fencing_token)
-    again = registered.security.record_assessment(recorded, 1, first, lease.fencing_token)
+    again = registered.security.record_assessment(recorded, 1, first, [lease.fencing_token])
     assert again == first and len(registered.security.list_assessments("d1")) == 1
     with pytest.raises(StoreError):  # same id, different content
         record(registered, assessment("a1", classification="sensitive"), token=lease.fencing_token)

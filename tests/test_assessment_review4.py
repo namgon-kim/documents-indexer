@@ -1,5 +1,5 @@
 """#61 fourth review (N02-1, N03, N04, R09-4): the meaning of a result kept through merging, every value assessed as
-it is provided, the call's lease guarding every record of its results, and the same guarantees on every split."""
+it is provided, each item's lease guarding every record of its results, and no value assessed in part."""
 from datetime import timedelta
 
 from tests.support.contract_suite import implementations
@@ -14,13 +14,13 @@ stores = implementations(memory=memory_stores, postgres=postgres_stores)
 # --- N04 ---------------------------------------------------------------------------------------------------------
 
 def test_n04_records_of_a_call_whose_lease_was_reclaimed_are_rejected(stores):
-    """The call's lease expires and another worker takes the target while the model runs: none of the call's
-    records — one per classification of its items — is written, whatever its own target."""
-    from indexer.store.security.interface import assessment_target_key
+    """The leases expire and another worker takes an item while the model runs: none of the call's records — one
+    per classification of its items, each checked against its items' leases (#61 review N06) — is written."""
+    from indexer.store.security.interface import item_lease_key
 
     register(stores)
     items = [para("u1", 1, "제품 설명"), para("u1", 2, "기밀 개인정보")]
-    key = ("d1", assessment_target_key("d1", service(stores)._target(None, items)))
+    key = ("d1", item_lease_key(items[1]))
 
     class Reclaimed(MarkerGateway):
         def __call__(self, request):
@@ -56,18 +56,26 @@ def _groups(raw, count):
                                                                                          count)]
 
 
-def test_n02_1_a_combination_means_the_same_split_or_not():
-    from indexer.security.gateway_assessor import _combined
+def test_n02_1_a_result_means_the_same_whatever_the_calls():
+    """Each item's own result, gathered from its calls, is what a single call gives (#61 review N05)."""
+    from indexer.security.gateway_assessor import _gathered
 
-    general = {"classification": "general", "findings": []}
-    assert _groups(TOGETHER, 2) == [("sensitive", [0, 1])]
-    assert _groups(_combined([(TOGETHER, [0, 1]), (general, [2])], 3), 3) == [("general", [2]),
-                                                                                ("sensitive", [0, 1])]
-    assert _groups(_combined([(general, [0]), (TOGETHER, [1, 2])], 3), 3) == [("general", [0]),
-                                                                               ("sensitive", [1, 2])]
+    one = {"classification": "sensitive", "confidence": 0.9,
+           "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "sensitive"},
+                     {"index": 2, "classification": "general"}],
+           "findings": [{"category": "c", "reason": "r", "item_indexes": [1], "classification": "sensitive"}]}
+    first = {"classification": "sensitive", "confidence": 0.9,
+             "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "sensitive"}],
+             "findings": [{"category": "c", "reason": "r", "item_indexes": [1], "classification": "sensitive"}]}
+    general = {"classification": "general", "confidence": 0.9, "findings": []}
+    expected = [("general", [0, 2]), ("sensitive", [1])]
+    assert _groups(one, 3) == _groups(_gathered([(one, [0, 1, 2])], 3), 3) == expected
+    assert _groups(_gathered([(first, [0, 1]), (general, [2])], 3), 3) == expected
 
 
 def test_n02_1_an_output_that_does_not_explain_its_classification_is_no_result():
+    """#61 review N05, N08: a ground names one item and never says more than that item's result; the whole is
+    the most restrictive of the items."""
     import pytest
     from indexer.security.service import OutputInvalid, parse_output
 
@@ -75,7 +83,7 @@ def test_n02_1_an_output_that_does_not_explain_its_classification_is_no_result()
                    "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "general"}]}
     unstated = {**TOGETHER, "findings": [{"category": "c", "reason": "r", "item_indexes": [0, 1]}]}
     understated = {**TOGETHER, "classification": "general"}
-    for raw in (unexplained, unstated, understated):
+    for raw in (TOGETHER, unexplained, unstated, understated):
         with pytest.raises(OutputInvalid):
             parse_output(raw, 2)
 
@@ -93,30 +101,18 @@ def _block(*cells):
 
 def test_n03_a_header_is_judged_with_the_value_stored_with_it():
     """Column and row headers give the model their stored value as data cells do: what the hash covers is what
-    the model reads, whole or split."""
-    from indexer.security.gateway_assessor import _item_parts
+    the model reads."""
+    from indexer.security.elements import judgment_units
 
     block = _block((0, 0, 1, 1, "표시 머리글", "RAW_COLUMN", True), (1, 0, 1, 1, "행 머리글", "RAW_ROW", True),
                    (1, 1, 1, 1, "값", None, False))
-    for budget in (None, 128):
-        text = "\n".join(_item_parts(block.content, budget))
-        assert "RAW_COLUMN" in text and "RAW_ROW" in text
+    row = judgment_units(block.content)[1]
+    assert "RAW_COLUMN" in row and "RAW_ROW" in row
 
 
-def test_r09_4_a_cell_beyond_the_input_is_cut_with_its_headers_within_the_input():
-    from indexer.security.gateway_assessor import _byte_size, _item_parts
-
-    for value in ("가나다 " * 300, "x" * 1000):  # words, and one word longer than the input
-        block = _block((0, 0, 1, 1, "계좌번호", None, True), (1, 0, 1, 1, value, None, False))
-        parts = _item_parts(block.content, 512)
-        assert all(_byte_size(part) <= 512 and "계좌번호" in part for part in parts)
-        cut = [line.split("): ", 1)[1] for part in parts for line in part.splitlines() if line.startswith("1,0 (")]
-        assert "".join(cut).replace(" ", "") == value.replace(" ", "")  # nothing of the value lost
-
-
-def test_r09_4_a_value_whose_headers_exceed_the_input_is_not_assessed():
-    """The headers a value needs do not fit the model input on their own: no part without them is sent, and the
-    request is a failure (recorded: approval), never a complete assessment."""
+def test_r09_4_a_row_beyond_the_input_is_not_assessed():
+    """A row with its headers larger than the model input is never cut (#61 review N05): nothing of it is sent,
+    and the request is a failure (recorded: approval), never a complete assessment."""
     import json
     from types import SimpleNamespace
 
@@ -135,7 +131,7 @@ def test_r09_4_a_value_whose_headers_exceed_the_input_is_not_assessed():
             return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(
                 {"classification": "general", "findings": []})}}]}, usage=None)
 
-    block = _block((0, 0, 1, 1, "긴머리글 " * 200, None, True), (1, 0, 1, 1, "x" * 2000, None, False))
+    block = _block((0, 0, 1, 1, "계좌번호", None, True), (1, 0, 1, 1, "x" * 2000, None, False))
     request = AssessmentRequest(document_id="d1", trigger="upload", items=(block,),
                                 document_policy={"external_transfer": "allowed", "policy_version": "p1"},
                                 request_policy=None, base_instructions=BaseInstructions("b", "base"),
@@ -143,6 +139,6 @@ def test_r09_4_a_value_whose_headers_exceed_the_input_is_not_assessed():
                                 criteria=SecurityAssessmentCriteria(base_version="b",
                                                                     additional_instructions_version=None))
     reply = GatewayAssessor(Gateway())(request)
-    assert reply.status == "failed" and reply.error.code == "SECURITY_INPUT_TOO_SMALL" and not reply.error.retryable
+    assert reply.status == "failed" and reply.error.code == "SECURITY_INPUT_TOO_LARGE" and not reply.error.retryable
     assert calls == []
 

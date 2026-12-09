@@ -293,9 +293,10 @@ def test_r03_r09_a_streamed_sheet_is_assessed_from_the_cells_its_dataset_writes(
     assert raw.query("c", "select distinct raw from c where not header").fetchall() == [("123456.789123",)]
 
 
-def test_r09_an_item_larger_than_the_model_input_is_assessed_whole_in_parts():
-    """With the model's context known, a request larger than one call is split into calls at line and word
-    boundaries — nothing is cut off — and the replies are combined (the most restrictive classification)."""
+def test_r09_a_request_larger_than_the_model_input_is_packed_into_calls_of_whole_units():
+    """With the model's context known, a request larger than one call goes in several calls, each carrying whole
+    judgment units — nothing is cut off, every unit reaches the model once — and each item keeps its own result.
+    A unit larger than one call is never cut (#61 review N05): its assessment fails without a call."""
     from types import SimpleNamespace
 
     from indexer.contract.ingestion import SecurityAssessmentCriteria
@@ -325,23 +326,29 @@ def test_r09_an_item_larger_than_the_model_input_is_assessed_whole_in_parts():
                                    for index, flag in enumerate(marked) if flag]}
             return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(output)}}]}, usage=None)
 
-    words = [f"단어{index}" for index in range(2000)]
-    words[1500] = "기밀"
-    big = para("u1", 1, " ".join(words))
-    small = para("u1", 2, "짧은 본문")
-    request = AssessmentRequest(document_id="d1", trigger="upload", items=(small, big),
-                                document_policy={"external_transfer": "allowed", "policy_version": "p1"},
-                                request_policy=None, base_instructions=BaseInstructions("b", "base"),
-                                additional_instructions=None,
-                                criteria=SecurityAssessmentCriteria(base_version="b",
-                                                                    additional_instructions_version=None))
-    reply = GatewayAssessor(Gateway())(request)
-    assert len(sent) > 2 and all(len(" ".join(i["content"] for i in items).encode()) < 6000 for items in sent)
-    joined = " ".join(item["content"] for items in sent for item in items if item["content"] != "짧은 본문")
-    assert joined.split() == words  # every word of the large item reached the model, in order
-    assert reply.status == "output" and reply.output["classification"] == "sensitive"
-    assert [finding["item_indexes"] for finding in reply.output["findings"]] == [[1]]  # the large item
+    def request_of(items):
+        return AssessmentRequest(document_id="d1", trigger="upload", items=tuple(items),
+                                 document_policy={"external_transfer": "allowed", "policy_version": "p1"},
+                                 request_policy=None, base_instructions=BaseInstructions("b", "base"),
+                                 additional_instructions=None,
+                                 criteria=SecurityAssessmentCriteria(base_version="b",
+                                                                     additional_instructions_version=None))
 
+    texts = [" ".join(f"문단{index}-{word}" for word in range(40)) for index in range(40)]
+    texts[30] += " 기밀"
+    reply = GatewayAssessor(Gateway())(request_of([para("u1", index + 1, text) for index, text in enumerate(texts)]))
+    assert len(sent) > 1 and all(len(" ".join(i["content"] for i in items).encode()) < 6000 for items in sent)
+    assert [item["content"] for items in sent for item in items] == texts  # each whole, once, in order
+    assert reply.status == "output" and reply.output["classification"] == "sensitive"
+    assert [item["classification"] for item in reply.output["items"]] == ["general"] * 30 + ["sensitive"] + \
+        ["general"] * 9
+    assert [finding["item_indexes"] for finding in reply.output["findings"]] == [[30]]
+
+    sent.clear()
+    big = para("u1", 99, " ".join(f"단어{index}" for index in range(2000)))
+    reply = GatewayAssessor(Gateway())(request_of([para("u1", 1, "짧은 본문"), big]))
+    assert sent == [] and reply.status == "failed"
+    assert reply.error.code == "SECURITY_INPUT_TOO_LARGE" and not reply.error.retryable
 
 
 # --- worlds (ingestion, tools) ------------------------------------------------------------------------------------

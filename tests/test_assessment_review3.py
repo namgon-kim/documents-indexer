@@ -11,16 +11,16 @@ stores = implementations(memory=memory_stores, postgres=postgres_stores)
 
 # --- N01 ---------------------------------------------------------------------------------------------------------
 
-def test_n01_every_split_call_is_checked_like_a_single_reply():
-    from indexer.security.gateway_assessor import _combined
+def test_n01_every_call_is_checked_like_a_single_reply():
+    from indexer.security.gateway_assessor import _gathered
 
     valid = {"classification": "general", "confidence": 0.8, "findings": []}
-    assert _combined([({"classification": "general", "confidence": "invalid", "findings": []}, [0]),
+    assert _gathered([({"classification": "general", "confidence": "invalid", "findings": []}, [0]),
                       (valid, [1])], 2) is None
-    assert _combined([({"classification": "general", "confidence": 0.9, "findings": [
+    assert _gathered([({"classification": "general", "confidence": 0.9, "findings": [
         {"category": "c", "reason": "r", "item_indexes": [1]}]}, [0]), (valid, [1])], 2) is None  # outside its call
-    assert _combined([(valid, [0])], 2) is None  # an item without any result
-    combined = _combined([({"classification": "sensitive", "confidence": 0.9, "findings": [
+    assert _gathered([(valid, [0])], 2) is None  # an item without any result
+    combined = _gathered([({"classification": "sensitive", "confidence": 0.9, "findings": [
         {"category": "c", "reason": "r", "item_indexes": [0], "confidence": None}]}, [0]), (valid, [1])], 2)
     assert combined == {"classification": "sensitive", "confidence": 0.8,
                         "items": [{"index": 0, "classification": "sensitive", "confidence": 0.9},
@@ -69,7 +69,10 @@ def test_n02_an_item_is_provided_on_its_own_result_whatever_its_batch(stores):
     assert _query(svc, product, personal) == ("provisionable", "withheld") and len(gateway.calls) == 1
 
 
-def test_n02_items_sensitive_only_together_are_restricted_together(stores):
+def test_n02_a_finding_naming_several_items_is_outside_the_format(stores):
+    """Items are judged on their own (#61 review N05): a ground naming several items, whatever classification it
+    states, is not a result, so nothing of the call is provided — never a result that depends on which items
+    shared a call."""
     from indexer.security import AssessorReply
 
     _published(stores)
@@ -80,8 +83,7 @@ def test_n02_items_sensitive_only_together_are_restricted_together(stores):
         "findings": [{"category": "combination", "reason": "r", "item_indexes": [0, 1],
                       "classification": "sensitive"}]})
     name, number, other = para("u2", 1, "성명"), para("u2", 2, "번호"), para("u2", 3, "무관한 내용")
-    assert _query(service(stores, FakeGateway(together)), name, number, other) == (
-        "withheld", "withheld", "provisionable")
+    assert _query(service(stores, FakeGateway(together)), name, number, other) == ("failed", "failed", "failed")
 
 
 def test_n02_an_upload_records_each_items_own_classification(stores):
@@ -205,30 +207,28 @@ def _blocks(cells):
     return table_block_items(SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet"), "e1", cells)
 
 
-def _parts(item, budget):
-    from indexer.security.gateway_assessor import _byte_size, _item_parts
+def _units(item):
+    from indexer.security.elements import judgment_units
 
-    parts = _item_parts(item.content, budget)
-    assert all(_byte_size(part) <= budget for part in parts)  # context and data together within the input
-    return parts
+    return judgment_units(item.content)
 
 
-def test_r09_2_every_part_of_a_split_block_carries_its_headers():
-    """The first block holds its own header row; split for the model input, every part still has it (no block
-    is handled apart), and every value reaches the model once."""
+def test_r09_2_every_row_unit_of_a_block_carries_its_headers():
+    """The first block holds its own header row: every row of it is judged with that header (#61 review N05: a
+    row is a unit, never cut), and every value reaches the model once."""
     from indexer.security.elements import TABLE_BLOCK_ROWS
 
     cells = [_cell(0, 0, "계좌번호", True)] + [_cell(row, 0, f"{row:013d}") for row in range(1, TABLE_BLOCK_ROWS)]
     [first] = _blocks(cells)
-    parts = _parts(first, 300)
-    assert len(parts) > 2 and all(part.startswith("[column header] 0,0: 계좌번호") for part in parts)
-    values = [line for part in parts for line in part.splitlines() if not line.startswith("[")]
+    units = _units(first)
+    assert len(units) == TABLE_BLOCK_ROWS and all(unit.startswith("[column header] 0,0: 계좌번호") for unit in units)
+    values = [line for unit in units for line in unit.splitlines() if not line.startswith("[")]
     assert values == [f"{row},0: {row:013d}" for row in range(1, TABLE_BLOCK_ROWS)]
 
 
 def test_r09_3_the_headers_in_force_are_the_nearest_band_above_never_all_seen():
     """A second header band (a table whose columns change, a header repeated per page) replaces the first for the
-    rows below it: a block's context and a part's headers are the band in force, never every header seen."""
+    rows below it: a block's context and a row's headers are the band in force, never every header seen."""
     from indexer.security.elements import TABLE_BLOCK_ROWS
 
     cells = [_cell(0, 0, "성명", True), _cell(0, 1, "주민번호", True)]
@@ -236,27 +236,23 @@ def test_r09_3_the_headers_in_force_are_the_nearest_band_above_never_all_seen():
     cells += [_cell(30, 0, "품목", True), _cell(30, 1, "수량", True)]
     cells += [_cell(row, col, f"w{row}") for row in range(31, TABLE_BLOCK_ROWS + 5) for col in (0, 1)]
     first, second = _blocks(cells)
-    assert [cell[4] for cell in second.content["context"]] == ["품목", "수량"]
-    for part in _parts(first, 600):
-        headers = [line for line in part.splitlines() if line.startswith("[column header]")]
-        rows = {int(line.split(",")[0]) for line in part.splitlines() if not line.startswith("[")}
-        if rows and min(rows) > 30:
-            assert all("성명" not in line and "주민번호" not in line for line in headers)
+    assert [cell[4] for cell in second.content["context"]["band"]] == ["품목", "수량"]
+    for unit in _units(first)[31:]:
+        assert "성명" not in unit and "주민번호" not in unit and "[column header] 30,0: 품목" in unit
 
 
-def test_r09_3_a_row_too_large_is_cut_by_columns_each_with_its_headers():
-    """Wide headers larger than the input: a row is cut into groups of columns, each part with the column headers
-    of its own columns and the row's header, within the input."""
+def test_r09_3_a_wide_row_is_one_unit_with_the_headers_of_its_columns():
+    """However wide, a row is judged whole: every value with its column's header and the row's header."""
     from indexer.security.elements import TABLE_BLOCK_ROWS
 
     cells = [_cell(0, 0, "구분", True)] + [_cell(0, col, f"{col}열 " + "머리글" * 20, True) for col in range(1, 9)]
     for row in range(1, TABLE_BLOCK_ROWS + 3):
         cells += [_cell(row, 0, f"행{row}", True)] + [_cell(row, col, f"값{row}-{col}") for col in range(1, 9)]
     later = _blocks(cells)[1]
-    parts = _parts(later, 512)
-    for part in parts:
-        lines = part.splitlines()
+    for unit in _units(later):
+        lines = unit.splitlines()
         values = [line for line in lines if not line.startswith("[")]
+        assert len(values) == 8
         for line in values:
             row, col = (int(value) for value in line.split(":")[0].split(","))
             assert any(header.startswith(f"[column header] 0,{col}:") for header in lines)
@@ -266,9 +262,7 @@ def test_r09_3_a_row_too_large_is_cut_by_columns_each_with_its_headers():
 def test_r09_3_a_merged_header_applies_to_every_column_it_covers():
     cells = [_cell(0, 0, "연락처", True, col_span=2)] + [_cell(1, 0, "010"), _cell(1, 1, "1234")]
     [block] = _blocks(cells)
-    for budget in (40, 60):
-        for part in _parts(block, budget):
-            assert part.startswith("[column header] 0,0: 연락처")
+    assert _units(block)[1] == "[column header] 0,0: 연락처\n1,0: 010\n1,1: 1234"
 
 
 def test_r09_3_a_call_refused_as_too_long_is_sent_again_smaller_and_ends():
@@ -308,23 +302,28 @@ def test_r09_3_a_call_refused_as_too_long_is_sent_again_smaller_and_ends():
                  "items": [{"index": index, "classification": "general"} for index in range(len(items))]})}}]},
                 usage=None)
 
-    request = AssessmentRequest(document_id="d1", trigger="upload", items=(para("u1", 1, "낱말 " * 2000),),
-                                document_policy={"external_transfer": "allowed", "policy_version": "p1"},
-                                request_policy=None, base_instructions=BaseInstructions("b", "base"),
-                                additional_instructions=None,
-                                criteria=SecurityAssessmentCriteria(base_version="b",
-                                                                    additional_instructions_version=None))
+    def request_of(*items):
+        return AssessmentRequest(document_id="d1", trigger="upload", items=items,
+                                 document_policy={"external_transfer": "allowed", "policy_version": "p1"},
+                                 request_policy=None, base_instructions=BaseInstructions("b", "base"),
+                                 additional_instructions=None,
+                                 criteria=SecurityAssessmentCriteria(base_version="b",
+                                                                     additional_instructions_version=None))
+
+    request = request_of(*(para("u1", index, "낱말 " * 100) for index in range(1, 21)))  # 20 units of ~700 bytes
     fitting = Gateway(limit=3000)
     assert GatewayAssessor(fitting)(request).status == "output"
     refused = [size for size in fitting.sizes if size > 3000]
     assert refused and fitting.sizes[len(refused):] and all(size <= 3000 for size in fitting.sizes[len(refused):])
     never = Gateway(limit=10)  # no call can ever fit: it ends as a failure, not a loop
-    assert GatewayAssessor(never)(request).status == "failed" and len(never.sizes) < 20
+    reply = GatewayAssessor(never)(request)
+    assert reply.status == "failed" and reply.error.code == "SECURITY_INPUT_TOO_LARGE" and len(never.sizes) < 20
 
 
-def test_r09_3_a_header_row_beyond_the_input_is_cut_not_dropped():
+def test_r09_3_a_header_row_is_judged_whole_and_heads_only_the_columns_of_a_row():
     cells = [_cell(0, col, f"{col}번 " + "긴머리글 " * 20, True) for col in range(4)] + [_cell(1, 0, "값")]
     [block] = _blocks(cells)
-    text = " ".join(_parts(block, 512))
-    assert all(f"{col}번" in text for col in range(4)) and "1,0: 값" in text
+    header_row, row = _units(block)
+    assert all(f"{col}번" in header_row for col in range(4))
+    assert row.startswith("[column header] 0,0: 0번") and "1번" not in row and row.endswith("1,0: 값")
 

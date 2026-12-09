@@ -19,7 +19,7 @@ from indexer.security import (
 )
 from indexer.store.errors import StoreError
 from indexer.store.registration import register_document
-from indexer.store.security.interface import assessment_target_key
+from indexer.store.security.interface import item_lease_key
 
 from tests.support.contract_suite import implementations
 from tests.support.store_data import ADMIN, USER, meta
@@ -269,15 +269,14 @@ def test_f10_pending_or_unstored_content_is_withheld_without_assessment(stores):
 def test_f10_concurrent_assessment_of_the_same_item_calls_the_model_once(stores):
     published(stores)
     changed = item("u2", "동시 판별")
-    svc = service(stores, FakeGateway())
-    target = svc._target(1, [changed])
-    key = ("d1", assessment_target_key("d1", target))
+    key = ("d1", item_lease_key(changed))  # #61 review N06: a lease per item
     other = stores.security.assessment_leases.acquire(key, "other-worker", timedelta(minutes=5))
     other_service = service(stores, FakeGateway("general"))
 
-    def finish_other(seconds):  # the other caller finishes while this one waits for the lease
-        [assessment] = other_service._run_assessor(_run(other_service, stores), target, [changed])
-        other_service.record(assessment, fencing_token=other.fencing_token)
+    def finish_other(seconds):  # the other caller finishes while this one waits for the item
+        [assessment] = other_service._run_assessor(_run(other_service, stores), other_service._target(1, [changed]),
+                                                   [changed])
+        other_service.record(assessment, fencing_tokens=[other.fencing_token])
         stores.security.assessment_leases.release(key, other.fencing_token)
 
     gateway = FakeGateway()
@@ -287,24 +286,25 @@ def test_f10_concurrent_assessment_of_the_same_item_calls_the_model_once(stores)
     assert len(stores.security.list_assessments("d1")) == 2
 
 
-def test_f04_permuted_items_share_one_lease_and_one_model_call(stores):
-    """R15: the lease key does not depend on item order; the model still gets the caller's order."""
+def test_f04_overlapping_batches_share_each_items_lease_and_one_model_call(stores):
+    """R15, #61 review N06: leases are per item, so callers whose batches overlap (another order, other items
+    beside) never assess the same item at once; the model still gets the caller's order."""
     published(stores)
     first, second = item("u2", "가"), make_item(item("u2", "나").source_range, "table_value",
                                                  assessment_value("table_value", text="나"))
-    svc = service(stores)
-    forward, backward = svc._target(1, [first, second]), svc._target(1, [second, first])
-    assert forward != backward
-    assert assessment_target_key("d1", forward) == assessment_target_key("d1", backward)
-    key = ("d1", assessment_target_key("d1", backward))
-    other = stores.security.assessment_leases.acquire(key, "other-worker", timedelta(minutes=5))
+    keys = {name: ("d1", item_lease_key(target)) for name, target in (("first", first), ("second", second))}
+    leases = {name: stores.security.assessment_leases.acquire(key, "other-worker", timedelta(minutes=5))
+              for name, key in keys.items()}
     other_gateway = FakeGateway("general")
     other_service = service(stores, other_gateway)
 
-    def finish_other(seconds):  # the other caller assessed [second, first] under the shared lease
-        [assessment] = other_service._run_assessor(_run(other_service, stores), backward, [second, first])
-        other_service.record(assessment, fencing_token=other.fencing_token)
-        stores.security.assessment_leases.release(key, other.fencing_token)
+    def finish_other(seconds):  # the other caller assessed [second, first] under the items' leases
+        [assessment] = other_service._run_assessor(_run(other_service, stores),
+                                                   other_service._target(1, [second, first]), [second, first])
+        other_service.record(assessment, fencing_tokens=[leases["second"].fencing_token,
+                                                         leases["first"].fencing_token])
+        for name, lease in leases.items():
+            stores.security.assessment_leases.release(keys[name], lease.fencing_token)
 
     gateway = FakeGateway()
     check = service(stores, gateway, wait=finish_other).ensure_assessed(
@@ -323,7 +323,7 @@ def _run(svc, stores):
 def test_f04_late_assessment_after_lease_expiry_is_rejected(stores):
     published(stores)
     changed = item("u2", "늦은 판별")
-    key = ("d1", assessment_target_key("d1", service(stores)._target(1, [changed])))
+    key = ("d1", item_lease_key(changed))
 
     def expire(request):
         stores.clock.advance(minutes=6)

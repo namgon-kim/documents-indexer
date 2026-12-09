@@ -222,12 +222,13 @@ def test_r09_1_every_block_is_read_with_the_header_cells_of_its_table():
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet")
     first, second, third = table_block_items(location, "e1", _rows(3))
     assert "context" not in first.content  # its header is among its own cells
-    assert second.content["context"] == third.content["context"] == [[0, 0, 1, 1, "계좌번호", None, True]]
+    assert second.content["context"]["band"] == third.content["context"]["band"] == [
+        [0, 0, 1, 1, "계좌번호", None, True]]
     renamed = table_block_items(location, "e1", _rows(3, header="수량"))
     assert renamed[1].subject == second.subject and renamed[1].content_hash != second.content_hash  # judged again
 
 
-def test_r09_1_a_part_split_for_the_model_input_keeps_its_context():
+def test_r09_1_every_row_unit_sent_to_the_model_keeps_its_context():
     import json
     from types import SimpleNamespace
 
@@ -286,5 +287,6 @@ def test_r09_1_a_long_table_is_assessed_once_with_its_context(agent):
     assert agent.phase(document_id) == "basic_published" and len(agent.assessor.calls) == upload_calls
     contents = [item.content for request in agent.assessor.calls for item in request.items
                 if item.content and "cells" in item.content]
-    assert any(any(cell[4] == "사번" for cell in content.get("context", [])) for content in contents)
+    assert any(any(cell[4] == "사번" for cell in (content.get("context") or {}).get("band", []))
+               for content in contents)
 
