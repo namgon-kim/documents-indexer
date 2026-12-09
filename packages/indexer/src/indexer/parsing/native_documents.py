@@ -14,7 +14,7 @@ import zlib
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZipFile
 
 import httpx
 import olefile
@@ -71,6 +71,8 @@ class NativeExtractor:
         self.checkpoint, self.persist, self.progress = checkpoint or {}, persist, progress
         self.save_image = save_image
         self.elements, self.warnings, self.limitations, self.visuals = [], [], [], []
+        self.visual_count = 0
+        self.unlocated_attachments = False
         self.xlsx_sheets = []
         self.xlsx_metadata = {}
         self.xlsx_notices = []
@@ -144,19 +146,37 @@ class NativeExtractor:
 
     def image(self, data, suffix, location, layout=None, container=None, *, preview=False):
         suffix = suffix.lower().lstrip('.')
-        if len(self.visuals) >= MAX_IMAGES:
-            raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
-        if len(data) > MAX_IMAGE_BYTES or sum(len(item[0]) for item in self.visuals) + len(data) > MAX_IMAGES_BYTES:
-            raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지 크기가 직접 처리 범위를 넘습니다.', 413)
-        asset_id = hashlib.sha256(data).hexdigest()
-        if self.save_image:
-            self.save_image(asset_id, data)
-        self.elements.append({'_native_image_index': len(self.visuals), 'asset_id': asset_id,
+        index = self.visual_count
+        self.visual_count += 1
+        asset_id = None
+        if self.mode == 'native_visual':
+            if len(self.visuals) >= MAX_IMAGES:
+                raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
+            data = data() if callable(data) else data
+            if len(data) > MAX_IMAGE_BYTES or sum(len(item[0]) for item in self.visuals) + len(data) > MAX_IMAGES_BYTES:
+                raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지 크기가 직접 처리 범위를 넘습니다.', 413)
+            asset_id = hashlib.sha256(data).hexdigest()
+            if self.save_image:
+                self.save_image(asset_id, data)
+            self.visuals.append((data, suffix, location))
+        self.elements.append({'_native_image_index': index, 'asset_id': asset_id,
                               'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
                               '_image_is_preview': preview})
-        self.visuals.append((data, suffix, location))
 
     def extract(self, path, kind):
+        if self.mode == 'native_text' and kind in {'docx', 'pptx', 'xlsx'}:
+            from indexer.parsing.office_text_package import office_text_package
+
+            try:
+                with office_text_package(path) as structural_path:
+                    return self._extract(structural_path, kind)
+            except IndexerError:
+                raise
+            except (BadZipFile, ValueError, KeyError, ET.ParseError, zlib.error, EOFError, NotImplementedError) as error:
+                raise IndexerError('NATIVE_EXTRACTION_FAILED', 'Office 문서 구조를 읽을 수 없습니다.', 422) from error
+        return self._extract(path, kind)
+
+    def _extract(self, path, kind):
         if kind == 'xlsx':
             self._xlsx(path)
         elif kind == 'hwpx':
@@ -169,7 +189,7 @@ class NativeExtractor:
             self._docx(path)
         else:
             raise IndexerError('NATIVE_FORMAT_UNSUPPORTED', '이 문서 형식은 직접 추출을 지원하지 않습니다.', 415)
-        visual_count = len(self.visuals)
+        visual_count = self.visual_count
         analyzed = {}
         if self.mode == 'native_text' and visual_count:
             self.warning(f'이미지 {visual_count}개는 분석하지 않았습니다.')
@@ -251,6 +271,7 @@ class NativeExtractor:
         return ParseResult('native_' + kind, self.elements,
                            {'provider': 'native_' + kind, 'mode': self.mode,
                             'warnings': self.warnings, 'limitations': self.limitations, 'visual_count': visual_count,
+                            'unlocated_attachments': self.unlocated_attachments,
                             **({'xlsx_sheets': self.xlsx_sheets, 'xlsx_notices': self.xlsx_notices, **self.xlsx_metadata} if kind == 'xlsx' else {})},
                            incomplete=any(message not in self.xlsx_notices for message in self.warnings))
 
@@ -285,8 +306,8 @@ class NativeExtractor:
                     if part is None or not part.content_type.startswith('image/'):
                         self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
                         continue
-                    self.image(part.blob, Path(str(part.partname)).suffix, location, container=container)
-        except IndexerError:
+                    self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, container=container)
+        except (IndexerError, OSError):
             raise
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'DOCX 본문 또는 이미지를 읽을 수 없습니다.', 422) from error
@@ -311,7 +332,8 @@ class NativeExtractor:
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                             shapes(shape.shapes, location, True)
                         elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
-                            self.image(shape.image.blob, shape.image.ext, location, layout)
+                            image_part = shape.part.related_part(shape._pic.blip_rId)
+                            self.image(lambda image_part=image_part: image_part.blob, Path(str(image_part.partname)).suffix, location, layout)
                         elif shape.has_table:
                             table = shape.table
                             if len(table.rows) > 5000 or len(table.columns) > 100 or len(table.rows) * len(table.columns) > 25000:
@@ -338,7 +360,7 @@ class NativeExtractor:
                         elif shape.shape_type != MSO_SHAPE_TYPE.PLACEHOLDER:
                             self.warning('PPTX에 추출하지 못한 도형 또는 차트가 있습니다.')
                 shapes(slide.shapes)
-        except IndexerError:
+        except (IndexerError, OSError):
             raise
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'PPTX 슬라이드를 읽을 수 없습니다.', 422) from error
@@ -352,6 +374,12 @@ class NativeExtractor:
             with olefile.OleFileIO(str(path)) as doc:
                 for name in doc.listdir():
                     if not name or name[0].lower() != 'bindata':
+                        continue
+                    if self.mode == 'native_text':
+                        suffix = Path(name[-1]).suffix.lstrip('.').lower()
+                        # A picture reference establishes the unassessed range even when
+                        # its storage extension does not identify the embedded format.
+                        assets[name[-1].casefold()] = (None, suffix)
                         continue
                     if doc.get_size(name) > 20 * 1024 * 1024:
                         self.warning('너무 큰 HWP 첨부 요소는 분석하지 않았습니다.')
@@ -521,13 +549,16 @@ class NativeExtractor:
                         layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title,
                                    'start_row': anchor.row + 1, 'start_column': anchor.col + 1,
                                    **({'end_row': end.row + 1, 'end_column': end.col + 1} if end else {})} if anchor else None)
-                        self.image(image._data(), image.format, location, layout)
+                        # The structural package uses placeholder pixels; its
+                        # decoded image format is not evidence about the source.
+                        suffix = '' if self.mode == 'native_text' else image.format
+                        self.image(image._data, suffix, location, layout)
                 relations, complete = row_candidates(self.xlsx_sheets)
                 self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,
                                       'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),
                                       'xlsx_row_relations': relations, 'xlsx_row_relations_complete': complete,
                                       **({'xlsx_review_state': review_state} if review_state else {})}
-        except IndexerError:
+        except (IndexerError, OSError):
             raise
         except Exception as error:
             LOG.error('XLSX native extraction failed (%s)\n%s', type(error).__name__,
@@ -722,7 +753,7 @@ class NativeExtractor:
                     if not name:
                         self.warning('원본을 찾을 수 없는 이미지가 있습니다.')
                     else:
-                        self.image(archive.read(name), Path(name).suffix, location, container=container)
+                        self.image(lambda name=name: archive.read(name), Path(name).suffix, location, container=container)
                 if not refs:
                     self.warning('참조를 확인할 수 없는 이미지가 있습니다.')
                 return

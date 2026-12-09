@@ -141,6 +141,10 @@ def assessment_items(document_id: DocumentId, document: Document, units: list[So
     sampled = set(content.notes.get("partial_sheets", ()))
     image_units += [unit.source_unit_id for unit in units
                     if unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled]
+    if content.notes.get("unlocated_attachments"):
+        # The source does not identify a section for the attachment, so no
+        # section can be ruled out as containing unassessed content.
+        image_units += [unit.source_unit_id for unit in units]
     items, unconfirmed = content_items(document_id, units, output, image_units)
     if not items:  # nothing readable: one empty item, which the assessor reports as a failed assessment
         first = units[0]
