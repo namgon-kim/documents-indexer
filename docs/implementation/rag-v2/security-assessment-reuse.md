@@ -110,7 +110,7 @@
 
 ## 8. 리뷰 R01–R10 반영 (2026-12-09)
 
-판별 대상 식별·판별 실행·제공 판단을 나눈다: 원본 범위(`source_range`) + 요소(`element_id`) + 부분(`element_range`, 표 블록의 행)이 **대상**, 내용 해시는 그 대상의 **내용 변경**, 묶음(batch)은 **모델 입력 구성**, 판별 기록은 **대상별 결과**, 승인은 문서 승인, 제공 여부는 요청마다 판단한다.
+판별 대상 식별·판별 실행·제공 판단을 나눈다: 원본 범위(`source_range`)는 내용이 있는 **위치**, 판별 대상(`subject`, §9 R02-1)이 **대상**, 내용 해시는 그 대상의 **내용 변경**, 묶음(batch)은 **모델 입력 구성**, 판별 기록은 **대상별 결과**, 승인은 문서 승인, 제공 여부는 요청마다 판단한다.
 
 | 항목 | 바꾼 것 | 확인 |
 | --- | --- | --- |
@@ -127,9 +127,26 @@
 
 ### 계약 변경과 전환 조건
 
-- 구현이 계약 문서보다 먼저 둔 필드: `SecurityAssessmentTargetItem.element_id`·`element_range`, `TableCheckItem.element_id`·`element_range`, `TableExtension.check_items`(데이터셋 표에서 생략 가능, 다른 표에는 금지). 판별 항목 키(`targets.source_range_key` 열 값)는 범위 + 요소 + 부분의 키다. 저장소 메서드 `assessed_items` → `item_states`. 표 확장 버전 1.0.0 → 1.1.0.
+- 구현이 계약 문서보다 먼저 둔 필드: `AssessmentSubject`(§9), `SecurityAssessmentTargetItem.subject`, `TableCheckItem.subject`, `SearchResponse.unchecked_ranges`·`check_error`, `TableExtension.check_items`(데이터셋 표에서 생략 가능, 다른 표에는 금지). 판별 항목 키(`targets.source_range_key` 열 값)는 범위 + 판별 대상의 키다. 저장소 메서드 `assessed_items` → `item_states`. 표 확장 버전 1.0.0 → 1.2.0.
 - 재처리 조건: 이 변경 전에 색인된 문서는 모두 재처리한다(판별 항목 키·표 항목 규칙이 바뀌었고, 기존 판별 기록은 이전하지 않는다).
-- 식별: 세대의 `model_version.extensions.table`이 1.1.0보다 낮은 세대, 그리고 `check_items`가 없는 데이터셋 표 요소(`security.elements.needs_reprocess`).
-- 재처리 전 검색 가능 여부: `check_items` 없는 데이터셋 표는 판별되지 않은 항목 하나로 확인되어 제공하지 않는다(읽기는 실패하지 않는다). 다른 요소는 새 키의 판별 기록이 없으므로 질문 시점 예외 경로로 판별된다(일반만 기록·제공). 전체 재색인을 전제로 하므로 기존 기록을 새 키로 옮기는 호환 코드는 두지 않는다.
+- 식별: 세대의 `model_version.extensions.table`이 1.2.0보다 낮은 세대, 그리고 `check_items`가 없거나 비었거나 판별 대상이 없는 데이터셋 표 요소(`security.elements.needs_reprocess`).
+- 재처리 전 검색 가능 여부: 그런 데이터셋 표는 판별되지 않은 항목 하나로 확인되어 제공하지 않는다(읽기는 실패하지 않는다). 다른 요소는 새 키의 판별 기록이 없으므로 질문 시점 예외 경로로 판별된다(일반만 기록·제공). 전체 재색인을 전제로 하므로 기존 기록을 새 키로 옮기는 호환 코드는 두지 않는다.
 - 계약 문서(3.13 판별 대상 식별·최초 판별 완료 기준·질문 시점 기록, 4.9 상태 구분, 6.1 실행 절대 기한, 2.5.2 `check_items`)는 `docs/rag-implementation-plan` 브랜치에서 반영한다.
+
+## 9. 2차 리뷰 반영 (2026-12-09)
+
+원칙: 원본 요소와 논리적 판별 대상을 구분하고, 판별 상태와 오류 정보를 단계 사이에서 잃지 않으며, 모델 입력을 나눠도 판단 문맥을 유지한다.
+
+| 항목 | 바꾼 것 | 확인 |
+| --- | --- | --- |
+| R02-1 논리적 판별 대상 | 판별 대상을 `AssessmentSubject` 하나로 둔다: `element`(요소 내용, 표 블록은 행 범위), `generated`(생성 텍스트: 표현 종류 + 요약하는 절, 개요는 절 없음), `unit_label`. 범위는 내용의 위치, 해시는 같은 대상의 내용 변경이다. 표는 한 가지 읽기만 대상으로 판별한다(업로드도 데이터셋 격자만). 생성 요약은 자기 대상이고, 만든 요소(`made_from`)와는 의존 관계로 제공 때 함께 확인한다 | `test_r02_1_*` 3개 |
+| R06-1 재순위의 판별 상태 | 재순위 전 판별이 끝나지 않은 후보의 문서를 `SearchResponse.unchecked_ranges`로, 오류를 `check_error`로 돌려준다. 검색 도구는 그 결과를 `partial`과 미처리 범위로 보고하고 `empty`로 만들지 않는다. 정책 거부는 흔적을 남기지 않는다 | `test_r06_1_*` 2개 |
+| R06-2 재시도 가능 여부 | `ProvisionCheck`·`AssessmentOutcome`에 항목별 `retryable`을 둔다: 호출이 준 오류의 `retryable`, 다른 호출의 판별이 진행 중이면 참, 요청 정책 제한은 거짓. 실행기는 상태 이름으로 추정하지 않는다 | `test_r06_2_*`, `test_r06_an_incomplete_check_is_retryable_only_when_its_error_is` |
+| R07-1 이력 계산 비용 | `valid_assessments`를 최신 기록부터 한 번 역순 순회(누적 집합)로 계산한다. `previous_assessment_id`는 기록 때 읽은 이력에서 구해 이력을 한 번만 읽는다 | `test_r07_1_*` 3개 |
+| R09-1 표 문맥 | 블록 내용에 그 블록 앞의 머리글 셀(표 구조가 표시한 것: cells 층 `header`, 요소 셀 `is_header`)을 문맥으로 넣는다. 문맥은 해시에 들어가 머리글이 바뀌면 다시 판별한다. 모델 입력을 나눌 때는 본문만 나누고 조각마다 문맥을 붙인다 | `test_r09_1_*` 3개 |
+| 빈 `check_items` | 비었거나 판별 대상이 없는 데이터셋 표도 판별되지 않은 표로 보아 제공하지 않는다 | `test_r02_1_a_dataset_table_with_no_check_items_is_not_provided` |
+
+### 실행 기한과 저장소 조회
+
+질문 실행의 절대 기한은 모델 작업(모델 요청 시한, 공급자 슬롯 대기·재시도, 판별 임대 대기, 기한 뒤 판별 시작 금지)에 적용한다. 저장소 문장은 도구 호출의 기한만 따른다: 실행 단계의 체크포인트·종료 기록이 실행 기한에 끊기면 한도 도달로 끝나야 할 실행이 기록 실패로 끝나기 때문이다. 도구 호출 밖의 저장소 조회는 짧은 읽기(상태 조회 한 번, 요소 읽기)이고 그 사이에 기한이 지나면 다음 모델 작업이 시작되지 않는다.
 
