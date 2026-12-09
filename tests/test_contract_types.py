@@ -39,7 +39,7 @@ CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-
 # its structure was read (table-datasets design §13, 2.5.2; the contract text follows on its own branch).
 ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reprocess, warnings",
                         "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra rerank_error",
-                        "TableExtension: extra dataset_structure"]
+                        "TableExtension: extra check_items"]
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": 0.9}

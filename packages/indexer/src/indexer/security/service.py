@@ -282,6 +282,35 @@ class _Denials:
                 self._runs.popitem(last=False)
 
 
+class AssessmentStream:
+    """Items assessed as they come (`SecurityService.assessing`; #61 review R09): they are held until about one
+    batch of content (`ASSESS_BATCH_CHARS`) is pending, then assessed like `assess` does (one read of their
+    states, model calls for the unsettled ones), so a table streamed from its source is never held whole.
+    `close` assesses the rest and gives the set of statuses met (`AssessmentOutcome.statuses`)."""
+
+    def __init__(self, service: "SecurityService", document_id: DocumentId, options: dict[str, Any]):
+        self._service, self._document_id, self._options = service, document_id, options
+        self._pending: list[AssessmentItem] = []
+        self._size = 0
+        self.statuses: set[str] = set()
+
+    def add(self, item: AssessmentItem) -> None:
+        self._pending.append(item)
+        self._size += content_size(item)
+        if self._size >= ASSESS_BATCH_CHARS:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._pending:
+            outcome = self._service.assess(self._document_id, self._pending, **self._options)
+            self.statuses.update(outcome.statuses)
+        self._pending, self._size = [], 0
+
+    def close(self) -> frozenset[str]:
+        self.flush()
+        return frozenset(self.statuses)
+
+
 class SecurityService:
     def __init__(self, security: SecurityStore, documents: DocumentStore, base_instructions: BaseInstructions,
                  assessor: Assessor | None = None, *, clock: Clock = utc_now,
@@ -434,6 +463,21 @@ class SecurityService:
             self._assess_batch(run, [pending[index] for index, _ in batch])
         return AssessmentOutcome(tuple(run.statuses.get(key, "assessed") for key in keys),
                                  tuple(run.recorded), self._security.get_state(document_id))
+
+    def assessing(self, document_id: DocumentId, *, trigger: Trigger, requested_by: Actor,
+                  request_policy: DataPolicy | None = None, generation: Generation | None = None,
+                  defer_transient: bool = False) -> AssessmentStream:
+        """An ingestion assessment of items that come one at a time (`AssessmentStream`): the content of a
+        generation read from the source as a stream. Not for a document's first assessment, which settles only
+        with all its items given at once."""
+        if trigger not in WORKER_TRIGGERS:
+            raise ValueError("a streamed assessment belongs to ingestion (upload or reprocess)")
+        state = self._security.get_state(document_id)
+        if state is not None and state.approval_state == ApprovalState.NOT_EVALUATED:
+            raise ValueError("the first assessment of a document takes all its items at once")
+        return AssessmentStream(self, document_id, {"trigger": trigger, "requested_by": requested_by,
+                                                    "request_policy": request_policy, "generation": generation,
+                                                    "defer_transient": defer_transient})
 
     @staticmethod
     def _target(generation: Generation | None, items: Iterable[AssessmentItem]) -> SecurityAssessmentTarget:

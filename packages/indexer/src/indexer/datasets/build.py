@@ -8,6 +8,11 @@ its grid) and the document goes on; failures of the store (a lost lease) are not
 
 A streamed XLSX sheet (too large to hold as a grid) is read twice from the source: once to profile the columns,
 once to write.
+
+`cells` (optional) receives every cell of the cells layer as it is written — grid row, column, shown text and
+stored value, in row order — so the check items of what the dataset stores are made in the same pass, never by
+reading the source again (`security.elements.TableItems`; #61 review R03, R09). Its failures are not the table's:
+they leave the build as they are.
 """
 import json
 import logging
@@ -58,6 +63,22 @@ SMALL_TABLE_CELLS = 5_000
 _FAILED = "TABLE_DATASET_FAILED"
 
 StreamRows = Iterator[tuple[int, bool, Mapping[int, Mapping[str, Any]]]]
+CellSink = Callable[[int, int, str, str | None], None]  # (grid row, column, shown text, stored value)
+
+
+class _SinkFailed(Exception):
+    """A failure of the `cells` sink, carried through the table's own error handling unchanged."""
+
+
+def _tapped(rows, sink: CellSink | None):
+    """The cells-layer rows, each handed to `sink` (row, column, text, raw) before it is written."""
+    for row in rows:
+        if sink is not None:
+            try:
+                sink(row[0], row[1], row[4], row[5])
+            except Exception as error:
+                raise _SinkFailed() from error
+        yield row
 
 
 @dataclass(frozen=True)
@@ -95,8 +116,9 @@ class DatasetBuilder:
 
     def build(self, document_id: DocumentId, generation: Generation, element_id: ElementId,
               location: SourceLocation, source: TableGrid | StreamSource | Callable[[], TableGrid],
-              fencing_token: int) -> BuiltTable:
-        """`source`: the grid, a streamed sheet, or a function that makes the grid (its failure is this table's)."""
+              fencing_token: int, cells: CellSink | None = None) -> BuiltTable:
+        """`source`: the grid, a streamed sheet, or a function that makes the grid (its failure is this table's).
+        `cells`: the sink of the cells written (module doc)."""
         dataset_id = dataset_id_for(document_id, generation, element_id)
         base = {"dataset_id": dataset_id, "document_id": document_id, "generation": generation,
                 "element_id": element_id, "rules_version": RULES_VERSION, "source_location": location}
@@ -106,12 +128,14 @@ class DatasetBuilder:
                 if not isinstance(source, (TableGrid, StreamSource)):
                     source = source()
                 if isinstance(source, StreamSource):
-                    built = self._stream(base, source, workdir)
+                    built = self._stream(base, source, workdir, cells)
                 else:
-                    built = self._grid(base, source, workdir)
+                    built = self._grid(base, source, workdir, cells)
                 dataset = self._upload(built.dataset, workdir)
             except StoreError:
                 raise
+            except _SinkFailed as failure:
+                raise failure.__cause__ from None
             except Exception as error:  # noqa: BLE001 - one table's failure must not fail the document
                 LOG.warning("dataset of element %s (document %s) failed: %s", element_id, document_id,
                             type(error).__name__)
@@ -127,10 +151,11 @@ class DatasetBuilder:
 
     # --- grids ------------------------------------------------------------------------------------------------
 
-    def _grid(self, base: dict, grid: TableGrid, workdir: Path) -> BuiltTable:
+    def _grid(self, base: dict, grid: TableGrid, workdir: Path, sink: CellSink | None = None) -> BuiltTable:
         structure = analyze(grid)
         layers = build_layers(grid, structure)
-        cells = _write(workdir / "cells.parquet", CELL_COLUMNS, layers.cells)
+        ordered = sorted(layers.cells, key=lambda row: (row[0], row[1]))  # row order, as the sink reads them
+        cells = _write(workdir / "cells.parquet", CELL_COLUMNS, _tapped(ordered, sink))
         files = {"cells": cells}
         if layers.layout != "none":
             files["records"] = _write(workdir / "records.parquet",
@@ -153,7 +178,7 @@ class DatasetBuilder:
 
     # --- streamed sheets --------------------------------------------------------------------------------------
 
-    def _stream(self, base: dict, source: StreamSource, workdir: Path) -> BuiltTable:
+    def _stream(self, base: dict, source: StreamSource, workdir: Path, sink: CellSink | None = None) -> BuiltTable:
         columns = list(range(source.left, source.right + 1))
         names = _unique([label(str((source.headers.get(col) or {}).get("display_text") or "")) or f"열{index + 1}"
                          for index, col in enumerate(columns)])
@@ -174,7 +199,7 @@ class DatasetBuilder:
         records = LayerWriter(workdir / "records.parquet",
                               [(spec.physical, spec.sql_type) for spec in (*SYSTEM_RECORD_COLUMNS, *specs)])
         cells_writer = LayerWriter(workdir / "cells.parquet", CELL_COLUMNS)
-        cells_writer.write(_stream_header_cells(source, columns))
+        cells_writer.write(_tapped(_stream_header_cells(source, columns), sink))
         hidden_rows, last_row, formulas = [], 0, 0
         with source.rows() as rows:
             for index, (sheet_row, hidden, cells) in enumerate(rows):
@@ -183,7 +208,7 @@ class DatasetBuilder:
                 records.write([(index, [grid_row], "data", hidden, "accepted",
                                 *(convert(spec, value, text) for spec, (value, text) in zip(specs, values,
                                                                                          strict=True)))])
-                cells_writer.write(_stream_cells(source, columns, grid_row, hidden, cells, specs, units))
+                cells_writer.write(_tapped(_stream_cells(source, columns, grid_row, hidden, cells, specs, units), sink))
                 last_row = max(last_row, grid_row)
                 formulas += sum(1 for record in cells.values() if record.get("formula") and
                                 record.get("cache_status") != "missing")

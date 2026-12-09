@@ -5,13 +5,19 @@
   or retried job and the `extract` job reuse it instead of reading the source again.
 - What is assessed is what will be provided: a document model is built from the local content (`build_model`,
   never stored) and its check items are assessed (`model_items`: every element's and every source unit label's,
-  `security.elements`). The extraction of an original format builds the same model from the same content, so its
-  items are already assessed; content read later (the layout parser, OCR, a streamed sheet's rows) is assessed by
-  `extract` before its generation is published (#61).
-- Units the assessment does not cover (`unconfirmed_units`: no content, images, figures, charts and diagrams,
-  regions not processed, image-layer pages, XLSX sheets read as a stream) are the `unconfirmed_ranges` of a
-  `partial` `assessment_coverage`. When nothing at all can be read, one empty item per document is passed; the
-  assessor reports it as a failed assessment, which needs approval (3.13 승인 필요 판정 "실패").
+  `security.elements`), with the cells each table's dataset will store (`table_items`: the same grids the
+  extraction builds the datasets from, `ingestion.table_sources`; #61 review R03). The extraction of an original
+  format builds the same model and grids from the same content, so its items are already assessed; content read
+  later (the layout parser, OCR, a streamed sheet's rows) is assessed by `extract` before its generation is
+  published (#61).
+- Units the assessment does not cover are the `unconfirmed_ranges` of a `partial` `assessment_coverage`, each for
+  a cause (#61 review R08): the generation's own (`unconfirmed_units`: no content, figures, charts and diagrams,
+  regions not processed, image-layer pages, items not assessed) and the source's (`source_unconfirmed`: pages
+  that draw pictures or have no text layer and attachments the source does not place — no later reading
+  confirms them — and XLSX sheets only sampled here, which the extraction confirms once their rows are
+  assessed). When nothing at all can
+  be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
+  approval (3.13 승인 필요 판정 "실패").
 - Nothing readable and no parser the document can use (`routes.layout.parser_available`): the approval rule above
   is unchanged, and `PARSER_UNAVAILABLE_WARNING` is set on the processing state so the status shows why nothing
   will be extracted after the decision (the `extract` job sets the warnings again).
@@ -21,6 +27,7 @@
   and the document waits in `assessing_security` until the decision (`IngestionControl.on_approved`).
 """
 import json
+import logging
 from collections.abc import Collection, Sequence
 from io import BytesIO
 
@@ -40,15 +47,18 @@ from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_a
 from indexer.ingestion.routes.local import LOCAL_CONTENT_VERSION, LocalContent, read_local
 from indexer.ingestion.runtime import IngestionRuntime, document_prefix
 from indexer.ingestion.scheduler.pipeline import extract_after
+from indexer.ingestion.table_sources import table_sources
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
 from indexer.security import NOT_COMPLETED, AssessmentItem, assessment_value, coverage_of, make_item
-from indexer.security.elements import element_check_items, unit_label_item
+from indexer.security.elements import caption_item, element_check_items, table_block_items, unit_label_item
 from indexer.security.gateway_assessor import items_have_content
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
+from indexer.tables.structure import analyze
 
+LOG = logging.getLogger("indexer.ingestion.assess")
 _FIGURES = {"figure", "chart", "image"}
 
 
@@ -147,25 +157,59 @@ def unconfirmed_units(build: ModelBuild, units: list[SourceUnit], covered: set[s
             or unit.source_unit_id not in covered or unit.source_layer == SourceLayer.IMAGE]
 
 
+def source_unconfirmed(units: list[SourceUnit], content: LocalContent) -> tuple[set[str], set[str]]:
+    """Units the source leaves unconfirmed (module doc), by cause:
+
+    - no later reading confirms them: pages that draw pictures and pages without a text layer (their content is
+      read only from their rendering, so what they show besides the text recognized is not assessed: #51 — the
+      presence of text never confirms a whole page), and, when the source does not place an attachment in a
+      section, every unit;
+    - the XLSX sheets the local reading only sampled (a streamed sheet: its header and a few rows), which the
+      extraction confirms once their rows are assessed (returned apart)."""
+    if content.notes.get("unlocated_attachments"):
+        # The source does not identify a section for the attachment, so no
+        # section can be ruled out as containing unassessed content.
+        return {unit.source_unit_id for unit in units}, set()
+    image_pages = set(content.notes.get("image_pages", ()))
+    text_pages = {item.get("page") for item in content.elements if str((item.get("content") or {}).get("text") or "").strip()}
+    sampled = set(content.notes.get("partial_sheets", ()))
+    return ({unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.PAGE
+             and (unit.ordinal in image_pages or unit.ordinal not in text_pages)},
+            {unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled})
+
+
+def table_items(output: ParserOutput, build: ModelBuild) -> list[AssessmentItem]:
+    """The items of the cells each table's dataset will store (`ingestion.table_sources`: XLSX regions with their
+    stored values, tables merged across pages), and of the dataset's caption. A streamed sheet's rows are read by
+    the extraction only; a grid that cannot be made is that table's failure: its element's own items stand."""
+    by_id = {element.element_id: element for element in build.elements}
+    items: list[AssessmentItem] = []
+    for element_id, source in table_sources(output, build).items():
+        if not callable(source):
+            continue  # a streamed sheet
+        try:
+            grid = source()
+            caption = analyze(grid).caption
+        except Exception as error:  # noqa: BLE001 - the dataset of this table fails the same way; its element stands
+            LOG.info("table %s: no grid for the upload assessment (%s)", element_id, type(error).__name__)
+            continue
+        location = by_id[element_id].source_locations[0]
+        items += table_block_items(location, [(cell.row, cell.col, cell.text, cell.raw) for cell in grid.cells])
+        if caption:
+            items.append(caption_item(location, caption))
+    return items
+
+
 def assessment_items(document_id: DocumentId, document: Document, units: list[SourceUnit], content: LocalContent
                      ) -> tuple[list[AssessmentItem], Completeness]:
     """Items and coverage of the upload assessment over the locally read content (module doc)."""
     # items depend on the elements only, never on the generation or the document's metadata options
-    build = build_or_fail(local_output(document_id, document.format, content, units),
-                          BuildOptions(generation=Generation(0), attempt_id=AttemptId(new_uuid7())))
-    items, covered = model_items([item for element in build.elements for item in element_check_items(element)],
-                                 units)
-    image_pages = set(content.notes.get("image_pages", ()))
-    # Streamed XLSX sheets: only the header and a sample of rows were read for the assessment (`routes.local`).
-    sampled = set(content.notes.get("partial_sheets", ()))
-    extra = [unit.source_unit_id for unit in units
-             if (unit.unit_kind == SourceUnitKind.PAGE and unit.ordinal in image_pages)
-             or (unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled)]
-    if content.notes.get("unlocated_attachments"):
-        # The source does not identify a section for the attachment, so no
-        # section can be ruled out as containing unassessed content.
-        extra = [unit.source_unit_id for unit in units]
-    unconfirmed = unconfirmed_units(build, units, covered, items, extra=extra)
+    output = local_output(document_id, document.format, content, units)
+    build = build_or_fail(output, BuildOptions(generation=Generation(0), attempt_id=AttemptId(new_uuid7())))
+    items, covered = model_items([*(item for element in build.elements for item in element_check_items(element)),
+                                  *table_items(output, build)], units)
+    unread, sampled = source_unconfirmed(units, content)
+    unconfirmed = unconfirmed_units(build, units, covered, items, extra=unread | sampled)
     if not items:  # nothing readable: one empty item, which the assessor reports as a failed assessment
         first = units[0]
         items.append(make_item(SourceRange(document_id=document_id, source_unit_ids=[first.source_unit_id]),

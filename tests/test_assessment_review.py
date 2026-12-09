@@ -63,16 +63,17 @@ def test_r01_first_assessment_settles_whatever_batches_the_items_fell_into(store
 # --- R02 ---------------------------------------------------------------------------------------------------------
 
 def test_r02_row_parts_of_one_table_are_separate_targets(stores):
-    """A table's row parts assessed in separate records: a later general part never replaces an earlier sensitive
+    """A table's row blocks assessed in separate records: a later general block never replaces an earlier sensitive
     one, which stays the ground of the approval it needs."""
-    from indexer.security.elements import table_part_items
+    from indexer.security.elements import TABLE_BLOCK_ROWS, table_block_items
 
     register(stores)
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.SHEET,
-                              sheet_name="S", a1_range="A1:B3")
-    cells = [(0, 0, "항목"), (0, 1, "값"), (1, 0, "기밀" + "가" * 7000), (2, 0, "나" * 7000)]
-    parts = table_part_items(location, cells)
-    assert len(parts) >= 2
+                              sheet_name="S", a1_range="A1:B200")
+    cells = [(0, 0, "항목", None), (0, 1, "값", None), (1, 0, "기밀" + "가" * 7000, None),
+             (TABLE_BLOCK_ROWS + 1, 0, "나" * 7000, None)]
+    parts = table_block_items(location, cells)
+    assert len(parts) == 2 and parts[0].element_range != parts[1].element_range
     service(stores, MarkerGateway()).assess("d1", parts, trigger="upload", requested_by=USER)
     state = stores.security.get_state("d1")
     sensitive = [record.assessment_id for record in stores.security.list_assessments("d1")
@@ -226,6 +227,100 @@ def test_r07_a_provision_check_of_assessed_items_is_one_read(stores):
     assert "list_assessments" not in counting.counts
 
 
+# --- R03, R09 ----------------------------------------------------------------------------------------------------
+
+def test_r03_r09_a_streamed_sheet_is_assessed_from_the_cells_its_dataset_writes(tmp_path):
+    """The items of a streamed sheet come from the cells layer the builder writes in its one writing pass — the
+    shown text and the stored value a query serves — and go out block by block: the source is read twice (profile,
+    write), never a third time, and no block is held after it is emitted."""
+    from contextlib import contextmanager
+
+    import duckdb
+    from indexer.datasets.build import DatasetBuilder, StreamSource
+    from indexer.security.elements import TABLE_BLOCK_ROWS, TableItems
+    from indexer.store.base import MemoryDatabase
+    from indexer.store.datasets.memory import MemoryTableDatasetStore
+    from indexer.store.objects.filesystem import FileSystemObjectStore
+
+    from tests.test_dataset_build import Models
+
+    rows_count, opened = TABLE_BLOCK_ROWS * 2 + 5, []
+
+    @contextmanager
+    def rows():
+        opened.append(1)
+        yield iter([(2 + index, False, {1: {"display_text": "123457", "value": 123456.789123, "value_type": "number",
+                                            "address": f"A{2 + index}"}})
+                    for index in range(rows_count)])
+
+    source = StreamSource(sheet="S", header_row=1, left=1, right=1, headers={1: {"display_text": "금액",
+                                                                                 "address": "A1"}},
+                          row_count=rows_count, rows=rows)
+    location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet", sheet_name="S",
+                              a1_range=f"A1:A{rows_count + 1}")
+    emitted = []
+    items = TableItems(location, emitted.append)
+    builder = DatasetBuilder(FileSystemObjectStore(tmp_path / "objects"),
+                             MemoryTableDatasetStore(MemoryDatabase(), Models()))
+    built = builder.build("d1", 1, "e1", location, source, 1, cells=items.add)
+    recorded = items.close(caption=built.dataset.caption)
+    assert built.dataset.status == "ready" and len(opened) == 2
+    assert len(emitted) == len(recorded) == 3 and all(item.content is None for item in recorded)
+    first = dict(map(tuple, emitted[0].content["cells"]))
+    assert first["0,0"] == "금액" and first["1,0"] == "123457" and first["1,0 value"] == "123456.789123"
+    [cells] = [file for file in built.dataset.files if file.layer == "cells"]
+    raw = duckdb.read_parquet(str(builder.objects.local_path(cells.object_key)))
+    assert raw.query("c", "select distinct raw from c where not header").fetchall() == [("123456.789123",)]
+
+
+def test_r09_an_item_larger_than_the_model_input_is_assessed_whole_in_parts():
+    """With the model's context known, a request larger than one call is split into calls at line and word
+    boundaries — nothing is cut off — and the replies are combined (the most restrictive classification)."""
+    from types import SimpleNamespace
+
+    from indexer.contract.ingestion import SecurityAssessmentCriteria
+    from indexer.security import AssessmentRequest, BaseInstructions
+    from indexer.security.gateway_assessor import GatewayAssessor
+
+    sent = []
+
+    class Gateway:
+        def decide(self, call):
+            return SimpleNamespace(model=SimpleNamespace(settings={"context_tokens": 6000,
+                                                                   "max_output_tokens": 1000}))
+
+        def run(self, decision, call, operation):
+            return operation(self)
+
+        def complete(self, payload, timeout):
+            import json
+
+            items = json.loads(payload["messages"][1]["content"])["items"]
+            sent.append(items)
+            text = " ".join(item["content"] for item in items)
+            output = {"classification": "sensitive" if "기밀" in text else "general", "confidence": 0.9,
+                      "findings": [{"category": "c", "reason": "r", "item_indexes": [0]}] if "기밀" in text else []}
+            return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(output)}}]}, usage=None)
+
+    words = [f"단어{index}" for index in range(2000)]
+    words[1500] = "기밀"
+    big = para("u1", 1, " ".join(words))
+    small = para("u1", 2, "짧은 본문")
+    request = AssessmentRequest(document_id="d1", trigger="upload", items=(small, big),
+                                document_policy={"external_transfer": "allowed", "policy_version": "p1"},
+                                request_policy=None, base_instructions=BaseInstructions("b", "base"),
+                                additional_instructions=None,
+                                criteria=SecurityAssessmentCriteria(base_version="b",
+                                                                    additional_instructions_version=None))
+    reply = GatewayAssessor(Gateway())(request)
+    assert len(sent) > 2 and all(len(" ".join(i["content"] for i in items).encode()) < 6000 for items in sent)
+    joined = " ".join(item["content"] for items in sent for item in items if item["content"] != "짧은 본문")
+    assert joined.split() == words  # every word of the large item reached the model, in order
+    assert reply.status == "output" and reply.output["classification"] == "sensitive"
+    assert [finding["item_indexes"] for finding in reply.output["findings"]] == [[1]]  # the large item
+
+
+
 # --- worlds (ingestion, tools) ------------------------------------------------------------------------------------
 
 def _agent_world(backend):
@@ -311,3 +406,24 @@ def test_r05_every_check_of_a_run_shares_the_run_deadline(agent, monkeypatch):
     assert any(not inside for inside, _ in seen)  # a check outside any tool call (before the answer)
     assert all(left is not None and 0 < left <= limit for _, left in seen)
 
+
+# --- R10 ---------------------------------------------------------------------------------------------------------
+
+def test_r10_a_dataset_table_published_before_its_check_items_is_withheld_not_failed(agent):
+    """A dataset table element without check items (published before #61) is not provided until its document is
+    reprocessed, and reading it does not fail."""
+    from indexer.security.elements import element_check_items
+
+    from tests.support.dataset_files import budget_xlsx
+
+    document_id = agent.upload(budget_xlsx(), name="budget.xlsx").document_id
+    agent.run()
+    table = next(item for item in agent.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset")
+    data = {key: value for key, value in table.extension.data.items() if key != "check_items"}
+    old = table.model_copy(update={"extension": table.extension.model_copy(update={"data": data})})
+    items = element_check_items(old)
+    assert items and all(item.content is None for item in items)
+    check = agent.ingestion.security.ensure_assessed(document_id, items, "query", context(USER), generation=1,
+                                                     run_id="r1")
+    assert set(check.statuses) == {"withheld"}

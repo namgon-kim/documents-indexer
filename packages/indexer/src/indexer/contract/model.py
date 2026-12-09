@@ -218,15 +218,19 @@ class TableExtension(ContractModel):
     # how the dataset's structure was read (design table-datasets §4): `source`, `inferred` or `unresolved`
     dataset_structure: Literal["source", "inferred", "unresolved"] | None = None
     # the check items of a dataset table's whole content (all its rows, every part of a table merged across
-    # pages): required with `representation = "dataset"`, since the element keeps only some of its cells
+    # pages), since the element keeps only some of its cells: written with every dataset table (table extension
+    # 1.1.0). A dataset table without them was published before (#61 review R10): it reads as before, is not
+    # provided (`security.elements.needs_reprocess`) and is replaced when its document is reprocessed.
     check_items: list[TableCheckItem] | None = None
 
     @model_validator(mode="after")
     def _check(self):
         if self.table_complexity != table_complexity(self.traits):
             raise ValueError("table_complexity is the highest grade among the traits")
-        if self.representation == "dataset" and (self.dataset_id is None or self.check_items is None):
-            raise ValueError("dataset representation requires dataset_id and check_items")
+        if self.representation == "dataset" and self.dataset_id is None:
+            raise ValueError("dataset representation requires dataset_id")
+        if self.check_items is not None and self.representation != "dataset":
+            raise ValueError("check_items belong to a dataset table")
         if any(cell.row + cell.row_span > self.row_count or cell.col + cell.col_span > self.column_count
                for cell in self.cells):
             raise ValueError("cells must lie inside the grid")

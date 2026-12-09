@@ -7,18 +7,24 @@ and every provision check (search hits, read views, relations, query results, ta
 document API). What is provided is an element of the document model, so an item is made from an element:
 
 - an element other than a table: one `body_text` item of its text (none when the text is empty);
-- a table: `table_value` items of its cells in row parts (`table_part_items`): rows in order, a part holding at
-  most `TABLE_PART_CHARS` of cell values, so the same cells always give the same parts;
-- a dataset table: the element keeps only some of its cells, so its items are the ones recorded with it when its
-  dataset was built (`TableExtension.check_items`, hashes only). They cover every row and every part of a table
-  merged across pages; whatever is derived from the table (a query result, a card's values, a range of cells, its
-  summary text) depends on that content and is checked by these items, never by an item of its own.
+- a table: `table_value` items of its cells in blocks of `TABLE_BLOCK_ROWS` rows (`table_block_items`). A block
+  is one target: the table's location and its rows (`element_range`), so the blocks of one table never replace
+  each other and a block's identity does not depend on its content (#61 review R02). A cell gives its shown text
+  and, when it differs, the value stored with it (`TableCell`);
+- a dataset table: its items are made from the cells its dataset stores — the cells layer the builder writes,
+  each cell's shown text and stored value, the values its SQL views serve (#61 review R03) — while the builder
+  writes them (`TableItems`, one block at a time, #61 review R09), and recorded with the element
+  (`TableExtension.check_items`, hashes only), since the element keeps only some of its cells. They cover every
+  row and every part of a table merged across pages; whatever is derived from the table (a query result, a
+  card's values, a range of cells, its summary text) depends on that content and is checked by these items, never
+  by an item of its own. A dataset table element without them was published before they existed: its items are
+  one item that is never assessed (`needs_reprocess`), so it is not provided until the document is reprocessed
+  (#61 review R10).
 
 The range of an item is the element's first location (`source_range_key` leaves out fields without a value).
 A source unit's label (an XLSX sheet name, an HWP/HWPX section label) is content too (`unit_label_item`).
 """
-from collections.abc import Iterable, Sequence
-from itertools import groupby
+from collections.abc import Callable, Iterable, Sequence
 
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, TableCheckItem, TableExtension
@@ -27,11 +33,16 @@ from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import ElementRange, RowRange, SourceLocation, SourceRange
 from indexer.security.items import AssessmentItem, assessment_value, make_item
 
-# Cell values (with their addresses) one row part holds at most: rows are never split, so a longer row is a part
-# of its own. Sized so that a part is one readable unit of a table for the assessment model.
-TABLE_PART_CHARS = 6_000
+# Rows of one table block: a block is one assessment target whatever its content (its rows are its identity).
+# The size of a model call is not decided here: the assessment batches items and splits one larger than the
+# model's input (`security.service`, `security.gateway_assessor`).
+TABLE_BLOCK_ROWS = 50
 
-Cells = Iterable[tuple[int, int, str]]  # (row, col, value) in row order
+TableCell = tuple[int, int, str, str | None]  # (grid row, column, shown text, stored value or None)
+
+# The hash of the one item of a dataset table published before its check items (`needs_reprocess`): never
+# recorded by any assessment, so its table is withheld until the document is reprocessed.
+UNASSESSED_TABLE = "unassessed:dataset-table-without-check-items"
 
 
 def location_range(location: SourceLocation) -> SourceRange:
@@ -39,29 +50,71 @@ def location_range(location: SourceLocation) -> SourceRange:
                        source_locations=[location])
 
 
-def table_part_items(location: SourceLocation, cells: Cells) -> list[AssessmentItem]:
-    """`table_value` items of `cells` in row parts (module doc), each with its content and its rows as its part
-    (`element_range`): the parts of one table are separate targets (#61 review R02). `cells` come in row order
-    (a row's cells in any order), so a streamed sheet is read once without holding its rows twice."""
-    source_range = location_range(location)
-    parts: list[tuple[int, int, list[tuple[str, str]]]] = []
-    size = 0
-    for row, row_cells in groupby(cells, key=lambda cell: cell[0]):
-        values = [(f"{row},{col}", value or "") for _, col, value in sorted(row_cells, key=lambda cell: cell[1])]
-        length = sum(len(address) + len(value) for address, value in values)
-        if parts and size + length <= TABLE_PART_CHARS:
-            first, _, part = parts[-1]
-            parts[-1] = (first, row, part + values)
-            size += length
-        else:
-            parts.append((row, row, values))
-            size = length
-    return [make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=part),
-                      element_range=rows_range(first, last)) for first, last, part in parts]
+def block_range(block: int) -> ElementRange:
+    """The rows of block `block` (from 0)."""
+    first = block * TABLE_BLOCK_ROWS
+    return ElementRange(kind="row_range", row_range=RowRange(start_row=first, end_row=first + TABLE_BLOCK_ROWS - 1))
 
 
-def rows_range(first: int, last: int) -> ElementRange:
-    return ElementRange(kind="row_range", row_range=RowRange(start_row=first, end_row=last))
+def _block_item(location: SourceLocation, block: int, cells: Sequence[TableCell]) -> AssessmentItem:
+    values: list[tuple[str, str]] = []
+    for row, col, text, raw in sorted(cells, key=lambda cell: (cell[0], cell[1])):
+        values.append((f"{row},{col}", text or ""))
+        if raw is not None and raw != (text or ""):
+            values.append((f"{row},{col} value", raw))  # the stored value a query serves, judged with the text
+    return make_item(location_range(location), EvidenceKind.TABLE_VALUE,
+                     assessment_value(EvidenceKind.TABLE_VALUE, cells=values), element_range=block_range(block))
+
+
+class TableItems:
+    """A table's check items made from its cells as they come, in row order (module doc): each block's item, with
+    its content, goes to `emit` as soon as the cells move past the block, so a streamed table is never held whole
+    (#61 review R09). `close` gives the items without their content, as the element records them."""
+
+    def __init__(self, location: SourceLocation, emit: Callable[[AssessmentItem], None] = lambda item: None):
+        self._location, self._emit = location, emit
+        self._block: int | None = None
+        self._cells: list[TableCell] = []
+        self._items: list[AssessmentItem] = []
+
+    def add(self, row: int, col: int, text: str | None, raw: str | None) -> None:
+        block = row // TABLE_BLOCK_ROWS
+        if self._block is not None and block < self._block:
+            raise ValueError("table cells must come in row order")
+        if self._block is not None and block != self._block:
+            self._flush()
+        self._block = block
+        self._cells.append((row, col, text or "", raw))
+
+    def _flush(self) -> None:
+        if self._block is not None and self._cells:
+            item = _block_item(self._location, self._block, self._cells)
+            self._emit(item)
+            self._items.append(without_content(item))
+        self._cells = []
+
+    def close(self, caption: str | None = None) -> list[AssessmentItem]:
+        self._flush()
+        self._block = None
+        if caption:
+            item = caption_item(self._location, caption)
+            self._emit(item)
+            self._items.append(without_content(item))
+        return list(self._items)
+
+
+def table_block_items(location: SourceLocation, cells: Iterable[TableCell]) -> list[AssessmentItem]:
+    """The items of a table held whole (an element's cells, a grid), with their content."""
+    found: list[AssessmentItem] = []
+    items = TableItems(location, found.append)
+    for cell in sorted(cells, key=lambda cell: (cell[0], cell[1])):
+        items.add(*cell)
+    items.close()
+    return found
+
+
+def without_content(item: AssessmentItem) -> AssessmentItem:
+    return AssessmentItem(item.source_range, item.evidence_kind, item.content_hash, None, item.element_range)
 
 
 def table_check_items(items: Sequence[AssessmentItem]) -> list[TableCheckItem]:
@@ -77,21 +130,36 @@ def caption_item(location: SourceLocation, caption: str) -> AssessmentItem:
                      assessment_value(EvidenceKind.BODY_TEXT, text=caption))
 
 
-def element_cells(extension: TableExtension) -> list[tuple[int, int, str]]:
-    """An element's cells in row order (the input of `table_part_items`)."""
-    return sorted((cell.row, cell.col, cell.value.raw or "") for cell in extension.cells)
+def element_cells(extension: TableExtension) -> list[TableCell]:
+    """An element's cells as a table grid reads them (`tables.sources.grid_from_element`): the shown text is the
+    cell's raw text, or its value when it has none; an element stores no other value."""
+    cells = []
+    for cell in extension.cells:
+        value = cell.value
+        text = value.raw if value.raw is not None else ("" if value.value is None else str(value.value))
+        cells.append((cell.row, cell.col, text, None))
+    return cells
+
+
+def needs_reprocess(element: Element) -> bool:
+    """A dataset table element published before its check items were recorded (#61 review R10)."""
+    data = element.extension.data if element.extension is not None and element.element_type == ElementType.TABLE \
+        else {}
+    return data.get("representation") == "dataset" and data.get("check_items") is None
 
 
 def element_check_items(element: Element) -> list[AssessmentItem]:
     """The check items of a whole element (module doc)."""
     location = element.source_locations[0]
+    if needs_reprocess(element):
+        return [AssessmentItem(location_range(location), EvidenceKind.TABLE_VALUE, UNASSESSED_TABLE)]
     if element.element_type == ElementType.TABLE and element.extension is not None:
         extension = TableExtension.model_validate(element.extension.data)
         if extension.representation == "dataset":
             return [AssessmentItem(location_range(item.source_location), item.evidence_kind, item.content_hash,
                                    element_range=item.element_range) for item in extension.check_items or ()]
         if extension.cells:
-            return table_part_items(location, element_cells(extension))
+            return table_block_items(location, element_cells(extension))
     if not element.text:
         return []
     return [make_item(location_range(location), EvidenceKind.BODY_TEXT,

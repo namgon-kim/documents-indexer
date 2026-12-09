@@ -2,7 +2,7 @@
 the assessment records instead of assessing (memory and PostgreSQL stores, fake assessor and layout parser)."""
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import SourceLocation
-from indexer.security.elements import TABLE_PART_CHARS, element_check_items, table_part_items
+from indexer.security.elements import TABLE_BLOCK_ROWS, element_check_items, table_block_items
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, USER, context, docx_bytes, memory_world, pdf_bytes, postgres_world
@@ -21,14 +21,20 @@ def _run_jobs(w, count):
         worker.run_once()
 
 
-def test_table_parts_are_rows_in_order_cut_at_the_part_size():
+def test_table_blocks_are_fixed_row_ranges_whatever_their_content():
+    """#61 review R02/R03: a block is the rows `TABLE_BLOCK_ROWS * k ...`; its identity does not move with its
+    content, and a cell's stored value is judged with its shown text when they differ."""
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.SHEET)
-    row = "가" * (TABLE_PART_CHARS // 2)
-    cells = [(0, 0, "부서"), (0, 1, "금액"), (1, 0, row), (2, 0, row), (3, 0, "짧은 값")]
-    parts = table_part_items(location, cells)
-    assert [[address for address, _ in part.content["cells"]] for part in parts] == [
-        ["0,0", "0,1", "1,0"], ["2,0", "3,0"]]  # a row is never split, rows keep their order
-    assert [part.content_hash for part in table_part_items(location, cells)] == [part.content_hash for part in parts]
+    cells = [(0, 0, "부서", None), (0, 1, "금액", None), (1, 1, "123457", "123456.789123"),
+             (TABLE_BLOCK_ROWS, 0, "다음 블록", None)]
+    first, second = table_block_items(location, cells)
+    assert [address for address, _ in first.content["cells"]] == ["0,0", "0,1", "1,1", "1,1 value"]
+    assert ["1,1 value", "123456.789123"] in first.content["cells"]
+    assert (first.element_range.row_range.start_row, second.element_range.row_range.start_row) == (
+        0, TABLE_BLOCK_ROWS)
+    changed = table_block_items(location, [(0, 0, "부서", None), (TABLE_BLOCK_ROWS, 0, "바뀐 값", None)])
+    assert [item.element_range for item in changed] == [first.element_range, second.element_range]
+    assert table_block_items(location, list(reversed(cells))) == [first, second]  # the same cells, the same items
 
 
 def test_an_original_format_is_not_assessed_again_by_extraction(world):
