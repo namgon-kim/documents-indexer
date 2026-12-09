@@ -108,7 +108,6 @@ class ToolFailure(Exception):
 TOOL_CODES: dict[str, ErrorCategory] = {
     "TOOL_INPUT_INVALID": ErrorCategory.INVALID_REQUEST,
     "CURSOR_INVALID": ErrorCategory.INVALID_REQUEST,
-    "QUERY_AMBIGUOUS": ErrorCategory.INVALID_REQUEST,
     "QUERY_LIMIT": ErrorCategory.LIMIT_EXCEEDED,
     "SQL_INVALID": ErrorCategory.INVALID_REQUEST,
     "SQL_NOT_ALLOWED": ErrorCategory.INVALID_REQUEST,
