@@ -9,7 +9,6 @@ from indexer.contract.base import ContractModel
 from indexer.contract.common import (
     Actor,
     DocumentId,
-    ElementId,
     Generation,
     RunId,
     SecurityAssessmentId,
@@ -19,8 +18,8 @@ from indexer.contract.errors import Error
 from indexer.contract.model_refs import ModelUsage
 from indexer.contract.placeholders import EvidenceKind, RegionStatus
 from indexer.contract.values import (
+    AssessmentSubject,
     Completeness,
-    ElementRange,
     Fraction,
     Origin,
     Provenance,
@@ -130,11 +129,9 @@ class SecurityAssessmentTargetItem(ContractModel):
     source_range: SourceRange
     evidence_kind: EvidenceKind
     content_hash: str
-    # Which element the item is and which part of it (a table's row block): #61 review R02, implementation fields
-    # ahead of the contract text. Elements that share a location (DOCX paragraphs of one file, the summaries of
-    # sections on one page) and the parts of one element are separate targets, never replacing each other.
-    element_id: ElementId | None = None
-    element_range: ElementRange | None = None
+    # Which logical target the item is (`AssessmentSubject`, #61 review R02-1; implementation field ahead of the
+    # contract text): none only for an item that is its range as a whole (nothing readable at upload).
+    subject: AssessmentSubject | None = None
 
 
 class SecurityAssessmentTarget(ContractModel):

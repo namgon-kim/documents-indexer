@@ -195,12 +195,10 @@ def test_items_are_judged_by_the_assessment_records(api, world):  # R02-1
     document_id = published(api, world)
     [assessment] = world.stores.security.list_assessments(document_id)
     target = assessment.target.items[0]
-    recorded = AssessmentItem(target.source_range, target.evidence_kind, target.content_hash,
-                              element_range=target.element_range, element_id=target.element_id)
+    recorded = AssessmentItem(target.source_range, target.evidence_kind, target.content_hash, subject=target.subject)
     changed = make_item(target.source_range, target.evidence_kind,
-                        assessment_value(EvidenceKind.BODY_TEXT, text="바뀐 본문입니다."),
-                        element_range=target.element_range, element_id=target.element_id)
-    # per record (target: range, element and part, kind; hash), whatever the page or sheet coverage
+                        assessment_value(EvidenceKind.BODY_TEXT, text="바뀐 본문입니다."), subject=target.subject)
+    # per record (target: range and subject, kind; hash), whatever the page or sheet coverage
     assert world.ingestion.security.assessed(document_id, [recorded, changed]) == [True, False]
 
 

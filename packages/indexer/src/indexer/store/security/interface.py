@@ -31,7 +31,7 @@ from indexer.contract.ingestion import (
     SecurityClassification,
     SecurityDecision,
 )
-from indexer.contract.values import Completeness, CoverageGapReason, ElementRange, Page, SourceRange
+from indexer.contract.values import AssessmentSubject, Completeness, CoverageGapReason, Page, SourceRange
 from indexer.store.base import AccessPredicate, ensure_not_deleted, same_or_conflict
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence  # the fence `set_coverage` checks (re-used by `security`)
@@ -42,19 +42,17 @@ INITIAL_STATE_VERSION = 1
 LIST_PENDING = "security.list_pending"
 
 
-def source_range_key(source_range: SourceRange, element_range: ElementRange | None = None,
-                     element_id: str | None = None) -> str:
+def source_range_key(source_range: SourceRange, subject: AssessmentSubject | None = None) -> str:
     """The key of an item's range (3.13 판별 여부: same range, kind and content hash): the source range with the
     fields without a value left out, so a location built with explicit `None` values and one that omits them are
-    the same range, and — for a part of an element (a table's row block) — that part, so the parts of one element
-    are separate targets, and the element (its `ElementId`, stable across reprocessing), so elements sharing a
-    location (the paragraphs of a DOCX file, the summaries of sections on one page) are separate targets too
-    (#61 review R02). The content hash is never part of it: it tells whether a target's content changed, not
-    which target it is. The `targets.source_range_key` column holds this key."""
+    the same range, with the item's logical target (`AssessmentSubject`: an element or a part of it, a generated
+    text, a unit label), so contents sharing a location — the paragraphs of a DOCX file, a table's row blocks, the
+    document overview and a section summary made from the same element — are separate targets (#61 review R02,
+    R02-1). The content hash is never part of it: it tells whether a target's content changed, not which target it
+    is. The `targets.source_range_key` column holds this key."""
     value = source_range.model_dump(mode="json", exclude_none=True)
-    if element_range is not None or element_id is not None:
-        value = {"source_range": value, "element_id": element_id,
-                 "element_range": element_range.model_dump(mode="json", exclude_none=True) if element_range else None}
+    if subject is not None:
+        value = {"source_range": value, "subject": subject.model_dump(mode="json", exclude_none=True)}
     return canonical_hash(value)
 
 
@@ -63,8 +61,7 @@ ItemKey = tuple[str, str, str]  # (range key, evidence kind, content hash): one 
 
 def identity_key(item: Any) -> tuple[str, str]:
     """Which target an item (`AssessmentItem`, `SecurityAssessmentTargetItem`) is: its range key and evidence kind."""
-    return (source_range_key(item.source_range, getattr(item, "element_range", None),
-                             getattr(item, "element_id", None)), str(item.evidence_kind))
+    return source_range_key(item.source_range, getattr(item, "subject", None)), str(item.evidence_kind)
 
 
 def item_key(item: Any) -> ItemKey:

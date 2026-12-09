@@ -72,8 +72,8 @@ def test_r02_row_parts_of_one_table_are_separate_targets(stores):
                               sheet_name="S", a1_range="A1:B200")
     cells = [(0, 0, "항목", None), (0, 1, "값", None), (1, 0, "기밀" + "가" * 7000, None),
              (TABLE_BLOCK_ROWS + 1, 0, "나" * 7000, None)]
-    parts = table_block_items(location, cells)
-    assert len(parts) == 2 and parts[0].element_range != parts[1].element_range
+    parts = table_block_items(location, "e1", cells)
+    assert len(parts) == 2 and parts[0].subject != parts[1].subject
     service(stores, MarkerGateway()).assess("d1", parts, trigger="upload", requested_by=USER)
     state = stores.security.get_state("d1")
     sensitive = [record.assessment_id for record in stores.security.list_assessments("d1")
@@ -279,7 +279,7 @@ def test_r03_r09_a_streamed_sheet_is_assessed_from_the_cells_its_dataset_writes(
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet", sheet_name="S",
                               a1_range=f"A1:A{rows_count + 1}")
     emitted = []
-    items = TableItems(location, emitted.append)
+    items = TableItems(location, "e1", emitted.append)
     builder = DatasetBuilder(FileSystemObjectStore(tmp_path / "objects"),
                              MemoryTableDatasetStore(MemoryDatabase(), Models()))
     built = builder.build("d1", 1, "e1", location, source, 1, cells=items.add)

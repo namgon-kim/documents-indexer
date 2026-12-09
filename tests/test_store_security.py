@@ -170,13 +170,13 @@ def test_3_13_item_states_need_same_range_kind_and_hash(registered):
 
 def test_3_13_parts_of_one_element_are_separate_targets(registered):
     """#61 review R02: the same range with another part (a table's row block) is another target."""
-    from indexer.contract.values import ElementRange, RowRange
+    from indexer.contract.values import AssessmentSubject, ElementRange, RowRange
     from indexer.store.security.interface import identity_key, item_key
 
     record(registered, assessment("a1"))
     item = assessment("a1").target.items[0]
-    part = item.model_copy(update={"element_range": ElementRange(kind="row_range",
-                                                                 row_range=RowRange(start_row=0, end_row=9))})
+    part = item.model_copy(update={"subject": AssessmentSubject(kind="element", element_id="e1", element_range=(
+        ElementRange(kind="row_range", row_range=RowRange(start_row=0, end_row=9))))})
     assert identity_key(part) != identity_key(item)
     assert registered.security.item_states("d1", [item_key(part)]) == ["none"]
 

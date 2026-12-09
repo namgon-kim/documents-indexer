@@ -567,12 +567,20 @@ def direct_refs(request: ReadInput) -> tuple[list[ElementRef], list[str]]:
 # --- overview (beyond 6.4) -------------------------------------------------------------------------------------
 
 
-def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, generation: int, entry: dict) -> Item | None:
+def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, generation: int, entry: dict,
+                    elements: dict[str, Element] | None = None) -> Item | None:
     """One entry of an overview read: a generated summary (context, never evidence: its sources lead to the
     content), a section title of the outline, or the content no summary covers. The text is checked before
-    provision like any content of the document (4.9, 6.9). `Item.key` names the entry itself (its representation),
-    so provision is decided per entry even when two entries point at the same element."""
-    anchor = models.get_element(document_id, generation, entry["anchor"])
+    provision like any content of the document (4.9, 6.9); a generated text is a target of its own and depends on
+    the elements it was made from (`made_from`), which are checked with it (#61 review R02-1). `Item.key` names
+    the entry itself (its representation), so provision is decided per entry even when two entries point at the
+    same element. `elements`: the document's elements by id, when the caller has them."""
+    def element(element_id: str) -> Element | None:
+        if elements is not None:
+            return elements.get(element_id)
+        return models.get_element(document_id, generation, element_id)
+
+    anchor = element(entry["anchor"])
     if anchor is None:
         return None
     text = entry["text"]
@@ -583,7 +591,9 @@ def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, gener
                                  excerpt=text[:EXCERPT_CHARS], values=[],
                                  provenance=Provenance(origin=Origin.MODEL_GENERATED, confidence=None),
                                  quality_status=anchor.quality_status)
-        assess = [generated_text_item(anchor, text)]
+        sources = [found for element_id in entry.get("made_from", []) if (found := element(element_id)) is not None]
+        assess = [generated_text_item(anchor, text, entry["kind"], entry.get("section")),
+                  *(item for source in sources for item in element_check_items(source))]
     else:
         evidence, assess = element_evidence(anchor, scope.snapshot_id), element_check_items(anchor)
     content = {"kind": entry["kind"], "document_id": document_id, "text": text[:EXCERPT_CHARS],
@@ -665,11 +675,12 @@ def overview_entries(models: ModelStore, publication: PublicationStore, scope: R
     for item in overviews:
         own = [element_id for element_id in item.element_ids if element_id not in summarized]
         entries.append({"kind": "document_overview", "representation_id": item.representation_id,
-                        "anchor": item.element_ids[0], "text": item.text,
+                        "anchor": item.element_ids[0], "text": item.text, "made_from": list(item.element_ids),
                         "sources": _sources(own, "", under, taken, every=True)})
     for item in summaries:
         entries.append({"kind": "section_summary", "representation_id": item.representation_id,
                         "anchor": item.element_ids[0], "section": item.section_element_id, "text": item.text,
+                        "made_from": list(item.element_ids),
                         "sources": _sources(item.element_ids, item.text, under, taken)})
     covered = summarized | {element_id for item in overviews for element_id in item.element_ids}
     uncovered = [element.element_id for element in content if element.element_id not in covered]
@@ -745,8 +756,13 @@ def overview_items(models: ModelStore, scope: RunScope, output: dict) -> list[It
     """The items of an overview read, rebuilt from its saved output and the stored elements (also on resume)."""
     items = []
     for document in output.get("documents", []):
-        for entry in document.get("entries", []):
-            item = _overview_entry(models, scope, document["document_id"], document["generation"], entry)
+        entries = document.get("entries", [])
+        elements = None
+        if any(entry.get("made_from") for entry in entries):  # the sources of the generated texts: one read
+            elements = {element.element_id: element for element in models.list_elements(
+                document["document_id"], document["generation"], limit=100_000).items}
+        for entry in entries:
+            item = _overview_entry(models, scope, document["document_id"], document["generation"], entry, elements)
             if item is not None:
                 items.append(item)
     return items

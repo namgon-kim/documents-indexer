@@ -65,6 +65,35 @@ class ElementRange(ContractModel):
         return self
 
 
+class AssessmentSubject(ContractModel):
+    """Which logical target an assessment item is (contract 3.13 판별 대상; implementation model ahead of the
+    contract text, #61 review R02-1). It is told apart from where the content lies (the item's `SourceRange`) and
+    from what the content is (its content hash, which only tells a change of the same target):
+
+    - `element`: the content of an element of the document model (`element_id`) — one target, whichever reading
+      of it is assessed (a table's cells as its dataset stores them, its element's own cells); a part of it is a
+      target of its own (`element_range`: a table's row block);
+    - `generated`: a text generated from the document (`representation_kind`: a section summary, the document
+      overview; `element_id`: the section it summarizes, none for the whole document). It is provided on its own
+      and depends on the elements it was made from, which are checked with it, never one of its targets;
+    - `unit_label`: the label of a source unit (the unit is the item's range).
+    """
+    kind: Literal["element", "generated", "unit_label"]
+    element_id: ElementId | None = None
+    element_range: ElementRange | None = None
+    representation_kind: str | None = None
+
+    @model_validator(mode="after")
+    def _fields_for_kind(self):
+        if self.kind == "element" and (self.element_id is None or self.representation_kind is not None):
+            raise ValueError("an element subject names its element only")
+        if self.kind == "generated" and (self.representation_kind is None or self.element_range is not None):
+            raise ValueError("a generated subject names its representation kind")
+        if self.kind == "unit_label" and (self.element_id or self.element_range or self.representation_kind):
+            raise ValueError("a unit label subject is its range")
+        return self
+
+
 class LogicalElementRef(ContractModel):
     document_id: DocumentId
     element_id: ElementId

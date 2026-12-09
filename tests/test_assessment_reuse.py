@@ -27,14 +27,14 @@ def test_table_blocks_are_fixed_row_ranges_whatever_their_content():
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.SHEET)
     cells = [(0, 0, "부서", None), (0, 1, "금액", None), (1, 1, "123457", "123456.789123"),
              (TABLE_BLOCK_ROWS, 0, "다음 블록", None)]
-    first, second = table_block_items(location, cells)
+    first, second = table_block_items(location, "e1", cells)
     assert [address for address, _ in first.content["cells"]] == ["0,0", "0,1", "1,1", "1,1 value"]
     assert ["1,1 value", "123456.789123"] in first.content["cells"]
-    assert (first.element_range.row_range.start_row, second.element_range.row_range.start_row) == (
+    assert (first.subject.element_range.row_range.start_row, second.subject.element_range.row_range.start_row) == (
         0, TABLE_BLOCK_ROWS)
-    changed = table_block_items(location, [(0, 0, "부서", None), (TABLE_BLOCK_ROWS, 0, "바뀐 값", None)])
-    assert [item.element_range for item in changed] == [first.element_range, second.element_range]
-    assert table_block_items(location, list(reversed(cells))) == [first, second]  # the same cells, the same items
+    changed = table_block_items(location, "e1", [(0, 0, "부서", None), (TABLE_BLOCK_ROWS, 0, "바뀐 값", None)])
+    assert [item.subject for item in changed] == [first.subject, second.subject]
+    assert table_block_items(location, "e1", list(reversed(cells))) == [first, second]  # the same cells, items
 
 
 def test_an_original_format_is_not_assessed_again_by_extraction(world):

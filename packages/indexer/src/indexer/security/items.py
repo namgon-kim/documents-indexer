@@ -1,9 +1,9 @@
 """Assessment items and their content hash (group 1 I-01 구현 결정; contract 3.13 판별 여부와 재사용).
 
 An item is `{ source_range, evidence_kind, content }` at the size of what is provided (one element, or one part of
-an element: a table's row block, `element_range`). Its identity (which target it is) is its range, element
-(`element_id`: elements sharing a location, such as the paragraphs of a DOCX file, stay apart) and part and
-evidence kind; its content hash only tells whether that target's content changed (#61 review R02). Which
+an element: a table's row block). Its identity (which target it is) is its range, its logical target
+(`subject`: `contract.values.AssessmentSubject` — an element or a part of it, a generated text, a unit label) and
+its evidence kind; its content hash only tells whether that target's content changed (#61 review R02). Which
 values of the content enter the hash is decided here only, per evidence kind, so the assessment record (I-01),
 the pre-provision check (F-10 / I-04) and the publication keys (I-03) compute the same key; normalization and
 serialization are the single rule of F-01 (`canonical_hash`):
@@ -18,9 +18,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from indexer.contract.base import canonical_hash
-from indexer.contract.common import DocumentId, ElementId
+from indexer.contract.common import DocumentId
 from indexer.contract.source_units import EvidenceKind
-from indexer.contract.values import Completeness, CoverageGapReason, ElementRange, SourceRange
+from indexer.contract.values import AssessmentSubject, Completeness, CoverageGapReason, SourceRange
 
 _IMAGE_KINDS = frozenset({EvidenceKind.IMAGE_TEXT, EvidenceKind.IMAGE_CONTENT})
 
@@ -54,8 +54,7 @@ class AssessmentItem:
     evidence_kind: EvidenceKind
     content_hash: str
     content: Mapping[str, Any] | None = None
-    element_range: ElementRange | None = None  # the part of the element at `source_range` (a table's row block)
-    element_id: ElementId | None = None  # the element the item is: elements sharing a location stay apart
+    subject: AssessmentSubject | None = None  # the logical target (none: the range as a whole)
 
     @property
     def document_id(self) -> DocumentId:
@@ -68,10 +67,9 @@ class AssessmentItem:
 
 
 def make_item(source_range: SourceRange, evidence_kind: EvidenceKind, value: Mapping[str, Any], *,
-              stored: bool = True, element_range: ElementRange | None = None,
-              element_id: ElementId | None = None) -> AssessmentItem:
+              stored: bool = True, subject: AssessmentSubject | None = None) -> AssessmentItem:
     return AssessmentItem(source_range, EvidenceKind(evidence_kind), content_hash(value),
-                          dict(value) if stored else None, element_range, element_id)
+                          dict(value) if stored else None, subject)
 
 
 def content_size(item: AssessmentItem) -> int:

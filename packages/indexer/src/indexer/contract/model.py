@@ -35,9 +35,9 @@ from indexer.contract.enums import (
 )
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import (
+    AssessmentSubject,
     BoundingBox,
     CellRange,
-    ElementRange,
     ElementRef,
     Provenance,
     QualityStatus,
@@ -155,8 +155,9 @@ class TableCheckItem(ContractModel):
     source_location: SourceLocation
     evidence_kind: EvidenceKind
     content_hash: str
-    element_id: ElementId | None = None  # the table element (merged tables: their first part)
-    element_range: ElementRange | None = None  # the rows of the table the item is (its own target, #61 review R02)
+    # the table's element and the rows of the block, or the element (its caption). None: recorded before the
+    # subjects (table extension < 1.2.0): such a table is reprocessed (`security.elements.needs_reprocess`)
+    subject: AssessmentSubject | None = None
 
 
 class SourceCell(ContractModel):

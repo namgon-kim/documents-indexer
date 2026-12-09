@@ -129,3 +129,77 @@ def test_r06_2_a_check_keeps_the_retryability_of_its_error(stores):
     assert check(AssessorReply(status="output", output={"classification": "nonsense"})) == ("failed", False)
     assert check(AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "late"))) == ("timeout", True)
 
+
+# --- R02-1 -------------------------------------------------------------------------------------------------------
+
+def test_r02_1_texts_generated_from_one_element_are_separate_targets_and_depend_on_it(agent):
+    """The overview and the first section's summary, anchored at the same element, are two targets of their own;
+    an overview entry is checked with the elements it was made from."""
+    from indexer.security.elements import element_check_items, generated_text_item
+    from indexer.store.security.interface import identity_key
+    from indexer.tools.read import _overview_entry
+
+    from tests.test_tools import Runner, publish
+
+    document_id = publish(agent, "가 문단", "나 문단")
+    elements = agent.stores.models.list_elements(document_id, 1).items
+    anchor = elements[-1]
+    overview = generated_text_item(anchor, "문서 개요", "document_overview", None)
+    summary = generated_text_item(anchor, "첫 절 요약", "section_summary", elements[0].element_id)
+    assert identity_key(overview) != identity_key(summary)
+    assert identity_key(overview) not in {identity_key(item) for item in element_check_items(anchor)}
+    entry = {"kind": "section_summary", "representation_id": "rep1", "anchor": anchor.element_id,
+             "section": elements[0].element_id, "text": "첫 절 요약", "sources": [],
+             "made_from": [element.element_id for element in elements]}
+    item = _overview_entry(agent.stores.models, Runner(agent).scope(), document_id, 1, entry)
+    assert item.assess[0] == summary
+    assert item.assess[1:] == [found for element in elements for found in element_check_items(element)]
+
+
+def test_r02_1_a_table_has_one_reading_as_targets(agent):
+    """The upload assessment reads a table as the grid its dataset is built from, never also as its element's
+    cells: no target is recorded with two contents, and extraction assesses nothing again."""
+    from collections import defaultdict
+
+    from indexer.store.security.interface import identity_key
+
+    from tests.support.dataset_files import budget_xlsx
+
+    document_id = agent.upload(budget_xlsx(), name="budget.xlsx").document_id
+    worker = agent.ingestion.worker(owner="w")
+    worker.run_once()  # inspect
+    worker.run_once()  # assess
+    upload_calls = len(agent.assessor.calls)
+    agent.run()
+    assert agent.phase(document_id) == "basic_published" and len(agent.assessor.calls) == upload_calls
+    contents = defaultdict(set)
+    for record in agent.stores.security.list_assessments(document_id):
+        for item in record.target.items:
+            contents[identity_key(item)].add(item.content_hash)
+    assert contents and all(len(hashes) == 1 for hashes in contents.values())
+
+
+def test_r02_1_a_dataset_table_with_no_check_items_is_not_provided(agent):
+    from indexer.security.elements import element_check_items
+
+    from tests.support.dataset_files import budget_xlsx
+    from tests.test_security_service import context
+
+    document_id = agent.upload(budget_xlsx(), name="budget.xlsx").document_id
+    agent.run()
+    table = next(item for item in agent.stores.models.list_elements(document_id, 1, element_type="table").items
+                 if item.extension and item.extension.data.get("representation") == "dataset")
+    from indexer.contract.model import TableExtension
+
+    older = [{key: value for key, value in item.items() if key != "subject"}
+             for item in table.extension.data["check_items"]]  # recorded before the subjects
+    for check_items in ([], older):
+        stored = table.model_copy(update={"extension": table.extension.model_copy(
+            update={"data": {**table.extension.data, "check_items": check_items}})})
+        TableExtension.model_validate(stored.extension.data)  # it still reads
+        items = element_check_items(stored)
+        assert items and all(item.content is None for item in items)
+        check = agent.ingestion.security.ensure_assessed(document_id, items, "query", context(USER), generation=1,
+                                                         run_id="r1")
+        assert set(check.statuses) == {"withheld"}
+

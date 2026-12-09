@@ -178,12 +178,13 @@ def source_unconfirmed(units: list[SourceUnit], content: LocalContent) -> tuple[
             {unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled})
 
 
-def table_items(output: ParserOutput, build: ModelBuild) -> list[AssessmentItem]:
-    """The items of the cells each table's dataset will store (`ingestion.table_sources`: XLSX regions with their
-    stored values, tables merged across pages), and of the dataset's caption. A streamed sheet's rows are read by
-    the extraction only; a grid that cannot be made is that table's failure: its element's own items stand."""
+def table_items(output: ParserOutput, build: ModelBuild) -> dict[str, list[AssessmentItem]]:
+    """By table element: the items of the cells its dataset will store (`ingestion.table_sources`: XLSX regions with
+    their stored values, tables merged across pages) and of the dataset's caption — the one reading of the table
+    assessed as its targets (#61 review R02-1). A streamed sheet's rows are read by the extraction only; a grid that
+    cannot be made is that table's failure: its element's own items stand."""
     by_id = {element.element_id: element for element in build.elements}
-    items: list[AssessmentItem] = []
+    items: dict[str, list[AssessmentItem]] = {}
     for element_id, source in table_sources(output, build).items():
         if not callable(source):
             continue  # a streamed sheet
@@ -194,10 +195,11 @@ def table_items(output: ParserOutput, build: ModelBuild) -> list[AssessmentItem]
             LOG.info("table %s: no grid for the upload assessment (%s)", element_id, type(error).__name__)
             continue
         location = by_id[element_id].source_locations[0]
-        items += table_block_items(location, [(cell.row, cell.col, cell.text, cell.raw) for cell in grid.cells],
-                                   element_id)
+        found = table_block_items(location, element_id, [(cell.row, cell.col, cell.text, cell.raw)
+                                                         for cell in grid.cells])
         if caption:
-            items.append(caption_item(location, caption, element_id))
+            found.append(caption_item(location, caption, element_id))
+        items[element_id] = found
     return items
 
 
@@ -207,8 +209,11 @@ def assessment_items(document_id: DocumentId, document: Document, units: list[So
     # items depend on the elements only, never on the generation or the document's metadata options
     output = local_output(document_id, document.format, content, units)
     build = build_or_fail(output, BuildOptions(generation=Generation(0), attempt_id=AttemptId(new_uuid7())))
-    items, covered = model_items([*(item for element in build.elements for item in element_check_items(element)),
-                                  *table_items(output, build)], units)
+    # a table whose dataset grid is made is assessed as that grid only, never also as its element's cells: one
+    # reading of the same data is one target (#61 review R02-1)
+    tables = table_items(output, build)
+    items, covered = model_items([item for element in build.elements
+                                  for item in tables.get(element.element_id) or element_check_items(element)], units)
     unread, sampled = source_unconfirmed(units, content)
     unconfirmed = unconfirmed_units(build, units, covered, items, extra=unread | sampled)
     if not items:  # nothing readable: one empty item, which the assessor reports as a failed assessment

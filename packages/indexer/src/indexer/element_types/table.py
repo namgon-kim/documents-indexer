@@ -54,9 +54,10 @@ from indexer.element_types.html_content import (
 from indexer.element_types.identity import ElementKey
 from indexer.element_types.represent import RepresentContext, table_represent
 
-# 1.1.0: a dataset table records its check items (`TableExtension.check_items`, #61); generations written with
-# an earlier version are reprocessed (their tables are not provided before).
-VERSION = "1.1.0"
+# 1.1.0: a dataset table records its check items (`TableExtension.check_items`, #61); 1.2.0: each names its
+# subject (`AssessmentSubject`, #61 review R02-1). Generations written with an earlier version are reprocessed
+# (their dataset tables are not provided before).
+VERSION = "1.2.0"
 _NUMBER = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
 _PERCENT = re.compile(r"^([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*%$")
 CONFIRMED = (QualityStatus.ACCEPTED, QualityStatus.USER_VERIFIED)
