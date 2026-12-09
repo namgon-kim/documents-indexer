@@ -148,7 +148,7 @@ def _build_datasets(ctx: JobContext, record: DocumentRecord, output: ParserOutpu
     built, checks = {}, {}
     for element_id, source in sources.items():
         element = by_id[element_id]
-        items = TableItems(element.source_locations[0], assessing.add)
+        items = TableItems(element.source_locations[0], assessing.add, element_id=element_id)
         built[element_id] = builder.build(ctx.document_id, generation, element_id, element.source_locations[0],
                                           source, fencing_token, cells=items.add)
         dataset = built[element_id].dataset

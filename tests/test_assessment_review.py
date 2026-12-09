@@ -81,6 +81,26 @@ def test_r02_row_parts_of_one_table_are_separate_targets(stores):
     assert state.approval_state == "pending" and sensitive and state.approval_basis_assessment_ids == sensitive
 
 
+def test_r02_elements_sharing_a_location_are_separate_targets(agent):
+    """DOCX paragraphs carry only the whole-file location: each paragraph is still its own target (its element),
+    so a record of one paragraph never replaces another's, and the upload's items are the published ones."""
+    from collections import Counter
+
+    from indexer.security.elements import element_check_items
+    from indexer.store.security.interface import identity_key
+
+    from tests.test_tools import publish
+
+    calls_before = len(agent.assessor.calls)
+    document_id = publish(agent, "가 문단", "나 문단", "다 문단")
+    elements = agent.stores.models.list_elements(document_id, 1).items
+    items = [item for element in elements for item in element_check_items(element)]
+    assert len({location.model_dump_json() for element in elements for location in element.source_locations}) == 1
+    assert max(Counter(identity_key(item) for item in items).values()) == 1
+    assert all(agent.ingestion.security.assessed(document_id, items))
+    assert len(agent.assessor.calls) == calls_before + 1  # assessed once, at upload
+
+
 # --- R04 ---------------------------------------------------------------------------------------------------------
 
 def test_r04_query_time_result_other_than_general_is_neither_recorded_nor_provided(stores):

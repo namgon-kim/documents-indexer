@@ -42,15 +42,19 @@ INITIAL_STATE_VERSION = 1
 LIST_PENDING = "security.list_pending"
 
 
-def source_range_key(source_range: SourceRange, element_range: ElementRange | None = None) -> str:
+def source_range_key(source_range: SourceRange, element_range: ElementRange | None = None,
+                     element_id: str | None = None) -> str:
     """The key of an item's range (3.13 판별 여부: same range, kind and content hash): the source range with the
     fields without a value left out, so a location built with explicit `None` values and one that omits them are
     the same range, and — for a part of an element (a table's row block) — that part, so the parts of one element
-    are separate targets (#61 review R02). The content hash is never part of it: it tells whether a target's
-    content changed, not which target it is. The `targets.source_range_key` column holds this key."""
+    are separate targets, and the element (its `ElementId`, stable across reprocessing), so elements sharing a
+    location (the paragraphs of a DOCX file, the summaries of sections on one page) are separate targets too
+    (#61 review R02). The content hash is never part of it: it tells whether a target's content changed, not
+    which target it is. The `targets.source_range_key` column holds this key."""
     value = source_range.model_dump(mode="json", exclude_none=True)
-    if element_range is not None:
-        value = {"source_range": value, "element_range": element_range.model_dump(mode="json", exclude_none=True)}
+    if element_range is not None or element_id is not None:
+        value = {"source_range": value, "element_id": element_id,
+                 "element_range": element_range.model_dump(mode="json", exclude_none=True) if element_range else None}
     return canonical_hash(value)
 
 
@@ -59,7 +63,8 @@ ItemKey = tuple[str, str, str]  # (range key, evidence kind, content hash): one 
 
 def identity_key(item: Any) -> tuple[str, str]:
     """Which target an item (`AssessmentItem`, `SecurityAssessmentTargetItem`) is: its range key and evidence kind."""
-    return source_range_key(item.source_range, getattr(item, "element_range", None)), str(item.evidence_kind)
+    return (source_range_key(item.source_range, getattr(item, "element_range", None),
+                             getattr(item, "element_id", None)), str(item.evidence_kind))
 
 
 def item_key(item: Any) -> ItemKey:

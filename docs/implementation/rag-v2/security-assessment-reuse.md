@@ -110,12 +110,12 @@
 
 ## 8. 리뷰 R01–R10 반영 (2026-12-09)
 
-판별 대상 식별·판별 실행·제공 판단을 나눈다: 원본 범위(`source_range`) + 부분(`element_range`, 표 블록의 행)이 **대상**, 내용 해시는 그 대상의 **내용 변경**, 묶음(batch)은 **모델 입력 구성**, 판별 기록은 **대상별 결과**, 승인은 문서 승인, 제공 여부는 요청마다 판단한다.
+판별 대상 식별·판별 실행·제공 판단을 나눈다: 원본 범위(`source_range`) + 요소(`element_id`) + 부분(`element_range`, 표 블록의 행)이 **대상**, 내용 해시는 그 대상의 **내용 변경**, 묶음(batch)은 **모델 입력 구성**, 판별 기록은 **대상별 결과**, 승인은 문서 승인, 제공 여부는 요청마다 판단한다.
 
 | 항목 | 바꾼 것 | 확인 |
 | --- | --- | --- |
 | R01 묶음과 완료 기준 | 최초 판별 완료를 묶음 대상 키가 아니라 항목 키(`item_key` = 범위 키·근거 종류·내용 해시)로 정한다(`rules.initial_settled`). 같은 항목은 한 번만 보낸다. 대기 중 다른 호출이 일부를 정산하면 남은 항목이 새 대상·임대가 된다 | `test_r01_first_assessment_settles_whatever_batches_the_items_fell_into`, `test_security_rules.py` |
-| R02 표 행 배치 | 표 항목을 고정 50행 블록으로 만들고 블록 행 범위를 대상 식별자(`SecurityAssessmentTargetItem.element_range`)에 넣는다. 대체(supersede)는 같은 대상끼리만 | `test_r02_row_parts_of_one_table_are_separate_targets`, `test_3_13_parts_of_one_element_are_separate_targets`, `test_table_blocks_are_fixed_row_ranges_whatever_their_content` |
+| R02 표 행 배치 | 표 항목을 고정 50행 블록으로 만들고 블록 행 범위를 대상 식별자(`SecurityAssessmentTargetItem.element_range`)에 넣는다. 점검에서 같은 위치를 공유하는 요소(DOCX 문단은 위치가 파일 전체뿐)도 같은 대상이 되는 것을 찾아, 요소 식별자(`element_id`, 재처리에도 유지되는 `ElementId`)도 대상 식별자에 넣었다. 대체(supersede)는 같은 대상끼리만 | `test_r02_row_parts_of_one_table_are_separate_targets`, `test_r02_elements_sharing_a_location_are_separate_targets`, `test_3_13_parts_of_one_element_are_separate_targets`, `test_table_blocks_are_fixed_row_ranges_whatever_their_content` |
 | R03 제공 데이터와 판별 대상 | 데이터셋 표 항목은 빌더가 cells 층에 쓰는 셀(표시 문자열 + 다르면 저장값)에서 만든다. 업로드도 같은 격자(`ingestion.table_sources`)로 만든다 | `test_r03_r09_a_streamed_sheet_is_assessed_from_the_cells_its_dataset_writes`, `test_an_original_format_is_not_assessed_again_by_extraction` |
 | R04 판별 결과와 승인 | 질문 시점에는 `general`만 승인 상태·근거를 유지한 채 기록·제공하고, 그 밖은 기록·제공하지 않는다. 승인 유지는 기록 조건이 아니다 | `test_r04_*` 2개 |
 | R05 전체 기한 | 질문 실행의 절대 기한을 실행 단계마다(`finalize`·`cancel`·`fail` 제외) 설정. 모델 요청 시한, 공급자 슬롯 대기·재시도, 판별 임대 대기가 따른다. 기한이 지나면 판별을 시작하지 않는다(`timeout`). 저장소 문장은 호출 기한만 따른다 | `test_r05_*` 4개 |
@@ -127,7 +127,7 @@
 
 ### 계약 변경과 전환 조건
 
-- 구현이 계약 문서보다 먼저 둔 필드: `SecurityAssessmentTargetItem.element_range`, `TableCheckItem.element_range`, `TableExtension.check_items`(데이터셋 표에서 생략 가능, 다른 표에는 금지). 판별 항목 키(`targets.source_range_key` 열 값)는 범위 + 부분의 키다. 저장소 메서드 `assessed_items` → `item_states`. 표 확장 버전 1.0.0 → 1.1.0.
+- 구현이 계약 문서보다 먼저 둔 필드: `SecurityAssessmentTargetItem.element_id`·`element_range`, `TableCheckItem.element_id`·`element_range`, `TableExtension.check_items`(데이터셋 표에서 생략 가능, 다른 표에는 금지). 판별 항목 키(`targets.source_range_key` 열 값)는 범위 + 요소 + 부분의 키다. 저장소 메서드 `assessed_items` → `item_states`. 표 확장 버전 1.0.0 → 1.1.0.
 - 재처리 조건: 이 변경 전에 색인된 문서는 모두 재처리한다(판별 항목 키·표 항목 규칙이 바뀌었고, 기존 판별 기록은 이전하지 않는다).
 - 식별: 세대의 `model_version.extensions.table`이 1.1.0보다 낮은 세대, 그리고 `check_items`가 없는 데이터셋 표 요소(`security.elements.needs_reprocess`).
 - 재처리 전 검색 가능 여부: `check_items` 없는 데이터셋 표는 판별되지 않은 항목 하나로 확인되어 제공하지 않는다(읽기는 실패하지 않는다). 다른 요소는 새 키의 판별 기록이 없으므로 질문 시점 예외 경로로 판별된다(일반만 기록·제공). 전체 재색인을 전제로 하므로 기존 기록을 새 키로 옮기는 호환 코드는 두지 않는다.

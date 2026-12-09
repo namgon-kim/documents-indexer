@@ -21,11 +21,14 @@ document API). What is provided is an element of the document model, so an item 
   one item that is never assessed (`needs_reprocess`), so it is not provided until the document is reprocessed
   (#61 review R10).
 
-The range of an item is the element's first location (`source_range_key` leaves out fields without a value).
+The range of an item is the element's first location (`source_range_key` leaves out fields without a value), and
+the item names its element (`element_id`): elements that share a location — the paragraphs of a DOCX file, whose
+locations are the whole file — are separate targets (#61 review R02).
 A source unit's label (an XLSX sheet name, an HWP/HWPX section label) is content too (`unit_label_item`).
 """
 from collections.abc import Callable, Iterable, Sequence
 
+from indexer.contract.common import ElementId
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, TableCheckItem, TableExtension
 from indexer.contract.regions import SourceUnit
@@ -56,14 +59,16 @@ def block_range(block: int) -> ElementRange:
     return ElementRange(kind="row_range", row_range=RowRange(start_row=first, end_row=first + TABLE_BLOCK_ROWS - 1))
 
 
-def _block_item(location: SourceLocation, block: int, cells: Sequence[TableCell]) -> AssessmentItem:
+def _block_item(location: SourceLocation, block: int, cells: Sequence[TableCell],
+                element_id: ElementId | None) -> AssessmentItem:
     values: list[tuple[str, str]] = []
     for row, col, text, raw in sorted(cells, key=lambda cell: (cell[0], cell[1])):
         values.append((f"{row},{col}", text or ""))
         if raw is not None and raw != (text or ""):
             values.append((f"{row},{col} value", raw))  # the stored value a query serves, judged with the text
     return make_item(location_range(location), EvidenceKind.TABLE_VALUE,
-                     assessment_value(EvidenceKind.TABLE_VALUE, cells=values), element_range=block_range(block))
+                     assessment_value(EvidenceKind.TABLE_VALUE, cells=values), element_range=block_range(block),
+                     element_id=element_id)
 
 
 class TableItems:
@@ -71,8 +76,9 @@ class TableItems:
     its content, goes to `emit` as soon as the cells move past the block, so a streamed table is never held whole
     (#61 review R09). `close` gives the items without their content, as the element records them."""
 
-    def __init__(self, location: SourceLocation, emit: Callable[[AssessmentItem], None] = lambda item: None):
-        self._location, self._emit = location, emit
+    def __init__(self, location: SourceLocation, emit: Callable[[AssessmentItem], None] = lambda item: None, *,
+                 element_id: ElementId | None = None):
+        self._location, self._emit, self._element_id = location, emit, element_id
         self._block: int | None = None
         self._cells: list[TableCell] = []
         self._items: list[AssessmentItem] = []
@@ -88,7 +94,7 @@ class TableItems:
 
     def _flush(self) -> None:
         if self._block is not None and self._cells:
-            item = _block_item(self._location, self._block, self._cells)
+            item = _block_item(self._location, self._block, self._cells, self._element_id)
             self._emit(item)
             self._items.append(without_content(item))
         self._cells = []
@@ -97,16 +103,17 @@ class TableItems:
         self._flush()
         self._block = None
         if caption:
-            item = caption_item(self._location, caption)
+            item = caption_item(self._location, caption, self._element_id)
             self._emit(item)
             self._items.append(without_content(item))
         return list(self._items)
 
 
-def table_block_items(location: SourceLocation, cells: Iterable[TableCell]) -> list[AssessmentItem]:
+def table_block_items(location: SourceLocation, cells: Iterable[TableCell], element_id: ElementId | None = None
+                      ) -> list[AssessmentItem]:
     """The items of a table held whole (an element's cells, a grid), with their content."""
     found: list[AssessmentItem] = []
-    items = TableItems(location, found.append)
+    items = TableItems(location, found.append, element_id=element_id)
     for cell in sorted(cells, key=lambda cell: (cell[0], cell[1])):
         items.add(*cell)
     items.close()
@@ -114,20 +121,22 @@ def table_block_items(location: SourceLocation, cells: Iterable[TableCell]) -> l
 
 
 def without_content(item: AssessmentItem) -> AssessmentItem:
-    return AssessmentItem(item.source_range, item.evidence_kind, item.content_hash, None, item.element_range)
+    return AssessmentItem(item.source_range, item.evidence_kind, item.content_hash, None, item.element_range,
+                          item.element_id)
 
 
 def table_check_items(items: Sequence[AssessmentItem]) -> list[TableCheckItem]:
     """What a dataset table records of its items (`TableExtension.check_items`)."""
     return [TableCheckItem(source_location=item.source_range.source_locations[0], evidence_kind=item.evidence_kind,
-                           content_hash=item.content_hash, element_range=item.element_range) for item in items]
+                           content_hash=item.content_hash, element_id=item.element_id,
+                           element_range=item.element_range) for item in items]
 
 
-def caption_item(location: SourceLocation, caption: str) -> AssessmentItem:
+def caption_item(location: SourceLocation, caption: str, element_id: ElementId | None = None) -> AssessmentItem:
     """The item of a dataset table's caption (shown with its summary, its cards and query results): it may come
     from outside the table's cells (an XLSX title cell, a caption element), so it is checked as text of its own."""
     return make_item(location_range(location), EvidenceKind.BODY_TEXT,
-                     assessment_value(EvidenceKind.BODY_TEXT, text=caption))
+                     assessment_value(EvidenceKind.BODY_TEXT, text=caption), element_id=element_id)
 
 
 def element_cells(extension: TableExtension) -> list[TableCell]:
@@ -152,26 +161,29 @@ def element_check_items(element: Element) -> list[AssessmentItem]:
     """The check items of a whole element (module doc)."""
     location = element.source_locations[0]
     if needs_reprocess(element):
-        return [AssessmentItem(location_range(location), EvidenceKind.TABLE_VALUE, UNASSESSED_TABLE)]
+        return [AssessmentItem(location_range(location), EvidenceKind.TABLE_VALUE, UNASSESSED_TABLE,
+                               element_id=element.element_id)]
     if element.element_type == ElementType.TABLE and element.extension is not None:
         extension = TableExtension.model_validate(element.extension.data)
         if extension.representation == "dataset":
             return [AssessmentItem(location_range(item.source_location), item.evidence_kind, item.content_hash,
-                                   element_range=item.element_range) for item in extension.check_items or ()]
+                                   element_range=item.element_range, element_id=item.element_id)
+                    for item in extension.check_items or ()]
         if extension.cells:
-            return table_block_items(location, element_cells(extension))
+            return table_block_items(location, element_cells(extension), element.element_id)
     if not element.text:
         return []
     return [make_item(location_range(location), EvidenceKind.BODY_TEXT,
-                      assessment_value(EvidenceKind.BODY_TEXT, text=element.text))]
+                      assessment_value(EvidenceKind.BODY_TEXT, text=element.text), element_id=element.element_id)]
 
 
 def generated_text_item(anchor: Element, text: str) -> AssessmentItem:
     """The item of a text generated from the document (a section summary, the document overview: contract 5.1),
-    by the source units of the element it is anchored at. Assessed when its publication is made (`publish`)."""
+    by the source units of the element it is anchored at and that element (two sections on one page are two
+    targets). Assessed when its publication is made (`publish`)."""
     units = sorted({location.source_unit_id for location in anchor.source_locations})
     return make_item(SourceRange(document_id=anchor.document_id, source_unit_ids=units), EvidenceKind.BODY_TEXT,
-                     assessment_value(EvidenceKind.BODY_TEXT, text=text))
+                     assessment_value(EvidenceKind.BODY_TEXT, text=text), element_id=anchor.element_id)
 
 
 def unit_label_item(unit: SourceUnit) -> AssessmentItem | None:

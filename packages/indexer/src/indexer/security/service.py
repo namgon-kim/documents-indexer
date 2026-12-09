@@ -483,7 +483,8 @@ class SecurityService:
     def _target(generation: Generation | None, items: Iterable[AssessmentItem]) -> SecurityAssessmentTarget:
         return SecurityAssessmentTarget(generation=generation, items=[
             SecurityAssessmentTargetItem(source_range=item.source_range, evidence_kind=item.evidence_kind,
-                                         content_hash=item.content_hash, element_range=item.element_range)
+                                         content_hash=item.content_hash, element_range=item.element_range,
+                                         element_id=item.element_id)
             for item in items])
 
     def _unsettled(self, run: _Run, pairs: Sequence[tuple[ItemKey, AssessmentItem]]

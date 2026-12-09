@@ -194,9 +194,10 @@ def table_items(output: ParserOutput, build: ModelBuild) -> list[AssessmentItem]
             LOG.info("table %s: no grid for the upload assessment (%s)", element_id, type(error).__name__)
             continue
         location = by_id[element_id].source_locations[0]
-        items += table_block_items(location, [(cell.row, cell.col, cell.text, cell.raw) for cell in grid.cells])
+        items += table_block_items(location, [(cell.row, cell.col, cell.text, cell.raw) for cell in grid.cells],
+                                   element_id)
         if caption:
-            items.append(caption_item(location, caption))
+            items.append(caption_item(location, caption, element_id))
     return items
 
 

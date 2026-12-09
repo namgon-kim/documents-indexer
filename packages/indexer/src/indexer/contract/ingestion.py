@@ -9,6 +9,7 @@ from indexer.contract.base import ContractModel
 from indexer.contract.common import (
     Actor,
     DocumentId,
+    ElementId,
     Generation,
     RunId,
     SecurityAssessmentId,
@@ -129,8 +130,10 @@ class SecurityAssessmentTargetItem(ContractModel):
     source_range: SourceRange
     evidence_kind: EvidenceKind
     content_hash: str
-    # The part of the element at `source_range` the item is (a table's row block, #61 review R02; implementation
-    # field ahead of the contract text): parts of one element are separate targets, never replacing each other.
+    # Which element the item is and which part of it (a table's row block): #61 review R02, implementation fields
+    # ahead of the contract text. Elements that share a location (DOCX paragraphs of one file, the summaries of
+    # sections on one page) and the parts of one element are separate targets, never replacing each other.
+    element_id: ElementId | None = None
     element_range: ElementRange | None = None
 
 

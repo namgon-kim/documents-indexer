@@ -155,6 +155,7 @@ class TableCheckItem(ContractModel):
     source_location: SourceLocation
     evidence_kind: EvidenceKind
     content_hash: str
+    element_id: ElementId | None = None  # the table element (merged tables: their first part)
     element_range: ElementRange | None = None  # the rows of the table the item is (its own target, #61 review R02)
 
 
