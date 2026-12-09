@@ -121,3 +121,69 @@ def test_n02_a_resumed_reassessment_finds_the_records_of_each_classification(sto
     assert len(first.calls) == 1 and again.calls == []
     assert len(stores.security.list_assessments("d1")) == 4  # two classifications, twice (upload, re-assessment)
 
+
+# --- R02-2 -------------------------------------------------------------------------------------------------------
+
+def test_r02_2_summaries_of_one_section_are_told_apart_by_what_they_were_made_from(stores):
+    """A long section's part summaries and the summary combining them share kind, section and range: each is the
+    target its representation is (the elements it was made from). The same range summarized again is the same
+    target with new content, and records of different parts never replace each other."""
+    from types import SimpleNamespace
+
+    from indexer.contract.values import AssessmentSubject, SourceLocation
+    from indexer.security.elements import generated_text_item
+    from indexer.security.rules import valid_assessments
+    from indexer.store.security.interface import identity_key
+
+    register(stores)
+    anchor = SimpleNamespace(document_id="d1", source_locations=[
+        SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="whole_file")])
+    AssessmentSubject(kind="generated", representation_kind="section_summary")  # recorded before R02-2: reads
+    first = generated_text_item(anchor, "기밀 첫 부분 요약", "section_summary", "s1", ["e1", "e2"])
+    second = generated_text_item(anchor, "둘째 부분 요약", "section_summary", "s1", ["e3"])
+    combined = generated_text_item(anchor, "통합 요약", "section_summary", "s1", ["e1", "e2", "e3"])
+    again = generated_text_item(anchor, "다시 만든 첫 부분 요약", "section_summary", "s1", ["e1", "e2"])
+    assert len({identity_key(item) for item in (first, second, combined)}) == 3
+    assert identity_key(again) == identity_key(first) and again.content_hash != first.content_hash
+    from tests.test_assessment_review import MarkerGateway
+
+    svc = service(stores, MarkerGateway())
+    svc.assess("d1", [first], trigger="upload", requested_by=USER)
+    svc.assess("d1", [second, combined], trigger="upload", requested_by=USER)
+    records = stores.security.list_assessments("d1")
+    sensitive = [record for record in records if record.classification == "sensitive"]
+    assert sensitive and sensitive[0] in valid_assessments(records)  # the combined summary replaces nothing
+    assert sensitive[0].assessment_id in stores.security.get_state("d1").approval_basis_assessment_ids
+
+
+def test_r02_2_the_summaries_a_read_provides_are_the_targets_publish_assessed(request):
+    """A section longer than one summarization call gets part summaries and a combining summary; each is its own
+    target, assessed when the publication was made, and the overview read checks exactly those targets."""
+    import io
+
+    from docx import Document as DocxDocument
+    from indexer.contract.tools import ReadInput
+    from indexer.search.overview import INPUT_CHARS
+    from indexer.store.security.interface import identity_key
+    from indexer.tools.read import read_overview
+
+    from tests.test_overview_completeness import _publish, _scope, _world
+
+    book = DocxDocument()
+    book.add_heading("교육혁신 계획", level=1)
+    book.add_heading("긴 절", level=2)
+    for index in range(INPUT_CHARS // 300 * 3):  # paragraphs of about 300 characters, three calls' worth
+        book.add_paragraph(f"{index}번 과제: " + "교육 과정을 개편한다. " * 25)
+    data = io.BytesIO()
+    book.save(data)
+    world = _world(request)
+    document_id = _publish(world, data.getvalue())
+    stores = world.stores
+    run = read_overview(stores.models, stores.publication, _scope(world),
+                        ReadInput(mode="overview", document_ids=[document_id]))
+    summaries = [item for item in run.items if item.generated and item.content["kind"] == "section_summary"]
+    targets = [item.assess[0] for item in summaries]
+    assert len(targets) >= 3  # parts and the combination
+    assert len({identity_key(target) for target in targets}) == len(targets)
+    assert all(world.ingestion.security.assessed(document_id, targets))
+

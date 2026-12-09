@@ -73,23 +73,31 @@ class AssessmentSubject(ContractModel):
     - `element`: the content of an element of the document model (`element_id`) — one target, whichever reading
       of it is assessed (a table's cells as its dataset stores them, its element's own cells); a part of it is a
       target of its own (`element_range`: a table's row block);
-    - `generated`: a text generated from the document (`representation_kind`: a section summary, the document
-      overview; `element_id`: the section it summarizes, none for the whole document). It is provided on its own
-      and depends on the elements it was made from, which are checked with it, never one of its targets;
+    - `generated`: a text generated from the document, identified as its representation is (contract 5.1
+      `Representation`): its kind (`representation_kind`: a section summary, the document overview), the section
+      it summarizes (`element_id`, none for the whole document) and the elements it was made from (`element_ids`,
+      its source range: the summary of one part of a long section and the summary combining the parts are two
+      targets; the same range summarized again is the same target with new content). It is provided on its own
+      and depends on those elements, which are checked with it, never one of its targets (#61 review R02-2);
     - `unit_label`: the label of a source unit (the unit is the item's range).
     """
     kind: Literal["element", "generated", "unit_label"]
     element_id: ElementId | None = None
     element_range: ElementRange | None = None
     representation_kind: str | None = None
+    element_ids: list[ElementId] | None = None
 
     @model_validator(mode="after")
     def _fields_for_kind(self):
-        if self.kind == "element" and (self.element_id is None or self.representation_kind is not None):
+        if self.kind == "element" and (self.element_id is None or self.representation_kind is not None
+                                       or self.element_ids is not None):
             raise ValueError("an element subject names its element only")
-        if self.kind == "generated" and (self.representation_kind is None or self.element_range is not None):
-            raise ValueError("a generated subject names its representation kind")
-        if self.kind == "unit_label" and (self.element_id or self.element_range or self.representation_kind):
+        # `element_ids` is always written; a record of an earlier subject without it still reads (another target)
+        if self.kind == "generated" and (self.representation_kind is None or self.element_range is not None
+                                         or self.element_ids == []):
+            raise ValueError("a generated subject names its representation kind and the elements it was made from")
+        if self.kind == "unit_label" and (self.element_id or self.element_range or self.representation_kind
+                                          or self.element_ids):
             raise ValueError("a unit label subject is its range")
         return self
 

@@ -591,8 +591,9 @@ def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, gener
                                  excerpt=text[:EXCERPT_CHARS], values=[],
                                  provenance=Provenance(origin=Origin.MODEL_GENERATED, confidence=None),
                                  quality_status=anchor.quality_status)
-        sources = [found for element_id in entry.get("made_from", []) if (found := element(element_id)) is not None]
-        assess = [generated_text_item(anchor, text, entry["kind"], entry.get("section")),
+        made_from = entry.get("made_from") or [entry["anchor"]]  # an output saved before `made_from`: its anchor
+        sources = [found for element_id in made_from if (found := element(element_id)) is not None]
+        assess = [generated_text_item(anchor, text, entry["kind"], entry.get("section"), made_from),
                   *(item for source in sources for item in element_check_items(source))]
     else:
         evidence, assess = element_evidence(anchor, scope.snapshot_id), element_check_items(anchor)

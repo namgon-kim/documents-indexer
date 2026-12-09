@@ -145,8 +145,9 @@ def test_r02_1_texts_generated_from_one_element_are_separate_targets_and_depend_
     document_id = publish(agent, "가 문단", "나 문단")
     elements = agent.stores.models.list_elements(document_id, 1).items
     anchor = elements[-1]
-    overview = generated_text_item(anchor, "문서 개요", "document_overview", None)
-    summary = generated_text_item(anchor, "첫 절 요약", "section_summary", elements[0].element_id)
+    every = [element.element_id for element in elements]
+    overview = generated_text_item(anchor, "문서 개요", "document_overview", None, every)
+    summary = generated_text_item(anchor, "첫 절 요약", "section_summary", elements[0].element_id, every)
     assert identity_key(overview) != identity_key(summary)
     assert identity_key(overview) not in {identity_key(item) for item in element_check_items(anchor)}
     entry = {"kind": "section_summary", "representation_id": "rep1", "anchor": anchor.element_id,

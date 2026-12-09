@@ -78,7 +78,7 @@ def assess_generated(ctx: JobContext, publication_id: str, generation: int) -> N
         anchor = stores.models.get_element(ctx.document_id, generation, representation.element_ids[0])
         if anchor is not None:
             items.append(generated_text_item(anchor, representation.text, representation.kind,
-                                             representation.section_element_id))
+                                             representation.section_element_id, representation.element_ids))
     if not items:
         return
     record = ctx.document()

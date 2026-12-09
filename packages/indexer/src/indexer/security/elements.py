@@ -197,18 +197,18 @@ def element_check_items(element: Element) -> list[AssessmentItem]:
                       subject=element_subject(element.element_id))]
 
 
-def generated_text_item(anchor: Element, text: str, representation_kind: str,
-                        section_element_id: ElementId | None) -> AssessmentItem:
+def generated_text_item(anchor: Element, text: str, representation_kind: str, section_element_id: ElementId | None,
+                        element_ids: Sequence[ElementId]) -> AssessmentItem:
     """The item of a text generated from the document (a section summary, the document overview: contract 5.1):
-    its range is the source units of the element it is anchored at, its target is the text itself — its kind and
-    the section it summarizes (none: the whole document) — never that element, so the overview and the summary
-    of the first section, anchored at the same element, are two targets (#61 review R02-1). Assessed when its
+    its range is the source units of the element it is anchored at; its target is the generated representation
+    as the representation identifies it — its kind, the section it summarizes (none: the whole document) and the
+    elements it was made from (`element_ids`) — never that element (#61 review R02-1, R02-2). Assessed when its
     publication is made (`publish`)."""
     units = sorted({location.source_unit_id for location in anchor.source_locations})
     return make_item(SourceRange(document_id=anchor.document_id, source_unit_ids=units), EvidenceKind.BODY_TEXT,
                      assessment_value(EvidenceKind.BODY_TEXT, text=text),
                      subject=AssessmentSubject(kind="generated", representation_kind=str(representation_kind),
-                                               element_id=section_element_id))
+                                               element_id=section_element_id, element_ids=list(element_ids)))
 
 
 def unit_label_item(unit: SourceUnit) -> AssessmentItem | None:
