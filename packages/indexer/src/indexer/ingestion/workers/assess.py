@@ -56,9 +56,11 @@ from indexer.security.gateway_assessor import items_have_content
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
+from indexer.tables.layers import CELL_COLUMNS, cell_rows
 from indexer.tables.structure import analyze
 
 LOG = logging.getLogger("indexer.ingestion.assess")
+_HEADER = next(index for index, (name, _) in enumerate(CELL_COLUMNS) if name == "header")
 _FIGURES = {"figure", "chart", "image"}
 
 
@@ -190,13 +192,17 @@ def table_items(output: ParserOutput, build: ModelBuild) -> dict[str, list[Asses
             continue  # a streamed sheet
         try:
             grid = source()
-            caption = analyze(grid).caption
+            structure = analyze(grid)
+            # the cells layer the dataset builder writes from this grid (`tables.layers.cell_rows`): the same
+            # cells, values and header marks, so extraction finds them assessed
+            rows = list(cell_rows(grid, structure))
         except Exception as error:  # noqa: BLE001 - the dataset of this table fails the same way; its element stands
             LOG.info("table %s: no grid for the upload assessment (%s)", element_id, type(error).__name__)
             continue
+        caption = structure.caption
         location = by_id[element_id].source_locations[0]
-        found = table_block_items(location, element_id, [(cell.row, cell.col, cell.text, cell.raw)
-                                                         for cell in grid.cells])
+        found = table_block_items(location, element_id, [(row[0], row[1], row[4], row[5], bool(row[_HEADER]))
+                                                         for row in rows])
         if caption:
             found.append(caption_item(location, caption, element_id))
         items[element_id] = found

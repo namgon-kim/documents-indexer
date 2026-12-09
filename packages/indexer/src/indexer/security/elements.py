@@ -10,7 +10,9 @@ document API). What is provided is an element of the document model, so an item 
 - a table: `table_value` items of its cells in blocks of `TABLE_BLOCK_ROWS` rows (`table_block_items`). A block
   is one target: the table's element and its rows (`AssessmentSubject.element_range`), so the blocks of one table
   never replace each other and a block's identity does not depend on its content (#61 review R02). A cell gives
-  its shown text and, when it differs, the value stored with it (`TableCell`). A table has one reading as targets:
+  its shown text and, when it differs, the value stored with it (`TableCell`). A block is read in its context:
+  the header cells of the table outside it, as the table's structure marks them (never guessed here), so a value
+  of a later block is judged with the column it belongs to (#61 review R09-1). A table has one reading as targets:
   the cells its dataset stores when it gets one (the upload assessment reads the same grids), else its element's
   cells (#61 review R02-1);
 - a dataset table: its items are made from the cells its dataset stores — the cells layer the builder writes,
@@ -46,7 +48,8 @@ from indexer.security.items import AssessmentItem, assessment_value, make_item
 # model's input (`security.service`, `security.gateway_assessor`).
 TABLE_BLOCK_ROWS = 50
 
-TableCell = tuple[int, int, str, str | None]  # (grid row, column, shown text, stored value or None)
+# (grid row, column, shown text, stored value or None, a header cell as the table's structure marks it)
+TableCell = tuple[int, int, str, str | None, bool]
 
 # The hash of the one item of a dataset table published before its check items (`needs_reprocess`): never
 # recorded by any assessment, so its table is withheld until the document is reprocessed.
@@ -68,15 +71,16 @@ def element_subject(element_id: ElementId, element_range: ElementRange | None = 
     return AssessmentSubject(kind="element", element_id=element_id, element_range=element_range)
 
 
-def _block_item(location: SourceLocation, block: int, cells: Sequence[TableCell],
-                element_id: ElementId) -> AssessmentItem:
+def _block_item(location: SourceLocation, block: int, cells: Sequence[TableCell], element_id: ElementId,
+                headers: Sequence[tuple[int, int, str]]) -> AssessmentItem:
     values: list[tuple[str, str]] = []
-    for row, col, text, raw in sorted(cells, key=lambda cell: (cell[0], cell[1])):
+    for row, col, text, raw, _ in sorted(cells, key=lambda cell: (cell[0], cell[1])):
         values.append((f"{row},{col}", text or ""))
         if raw is not None and raw != (text or ""):
             values.append((f"{row},{col} value", raw))  # the stored value a query serves, judged with the text
+    context = [(f"{row},{col}", text) for row, col, text in headers]  # the header cells before the block
     return make_item(location_range(location), EvidenceKind.TABLE_VALUE,
-                     assessment_value(EvidenceKind.TABLE_VALUE, cells=values),
+                     assessment_value(EvidenceKind.TABLE_VALUE, cells=values, context=context),
                      subject=element_subject(element_id, block_range(block)))
 
 
@@ -91,21 +95,24 @@ class TableItems:
         self._block: int | None = None
         self._cells: list[TableCell] = []
         self._items: list[AssessmentItem] = []
+        self._headers: list[tuple[int, int, str]] = []  # header cells of the blocks already emitted
 
-    def add(self, row: int, col: int, text: str | None, raw: str | None) -> None:
+    def add(self, row: int, col: int, text: str | None, raw: str | None, header: bool = False) -> None:
         block = row // TABLE_BLOCK_ROWS
         if self._block is not None and block < self._block:
             raise ValueError("table cells must come in row order")
         if self._block is not None and block != self._block:
             self._flush()
         self._block = block
-        self._cells.append((row, col, text or "", raw))
+        self._cells.append((row, col, text or "", raw, bool(header)))
 
     def _flush(self) -> None:
         if self._block is not None and self._cells:
-            item = _block_item(self._location, self._block, self._cells, self._element_id)
+            item = _block_item(self._location, self._block, self._cells, self._element_id, self._headers)
             self._emit(item)
             self._items.append(without_content(item))
+            self._headers += [(row, col, text) for row, col, text, _, header
+                              in sorted(self._cells, key=lambda cell: (cell[0], cell[1])) if header]
         self._cells = []
 
     def close(self, caption: str | None = None) -> list[AssessmentItem]:
@@ -148,12 +155,13 @@ def caption_item(location: SourceLocation, caption: str, element_id: ElementId) 
 
 def element_cells(extension: TableExtension) -> list[TableCell]:
     """An element's cells as a table grid reads them (`tables.sources.grid_from_element`): the shown text is the
-    cell's raw text, or its value when it has none; an element stores no other value."""
+    cell's raw text, or its value when it has none; an element stores no other value; its header cells are the
+    ones its markup marks (`is_header`)."""
     cells = []
     for cell in extension.cells:
         value = cell.value
         text = value.raw if value.raw is not None else ("" if value.value is None else str(value.value))
-        cells.append((cell.row, cell.col, text, None))
+        cells.append((cell.row, cell.col, text, None, bool(cell.is_header)))
     return cells
 
 

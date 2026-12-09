@@ -34,12 +34,23 @@ OUTPUT_FORMAT = """Answer with one JSON object only:
 `item_indexes` point at the numbered items. Do not quote the content."""
 
 
-def _content_text(content: dict[str, Any] | None) -> str:
+def _content_parts(content: dict[str, Any] | None) -> tuple[str, str]:
+    """(context, body) of an item's content as the model reads it: a table part's context is the header cells it
+    is read in (`security.elements`), marked as such; the body is its cells, or the text."""
     if not content:
-        return ""
+        return "", ""
     if "cells" in content:
-        return "\n".join(f"{address}: {value}" for address, value in content["cells"])
-    return "\n".join(str(content[key]) for key in ("markup", "text") if content.get(key))
+        context = "\n".join(f"[header] {address}: {value}" for address, value in content.get("context") or ())
+        return context, "\n".join(f"{address}: {value}" for address, value in content["cells"])
+    return "", "\n".join(str(content[key]) for key in ("markup", "text") if content.get(key))
+
+
+def _joined(context: str, body: str) -> str:
+    return f"{context}\n{body}" if context and body else context or body
+
+
+def _content_text(content: dict[str, Any] | None) -> str:
+    return _joined(*_content_parts(content))
 
 
 def items_have_content(items) -> bool:
@@ -71,7 +82,9 @@ def _contract_error(error: Exception, fallback: str) -> Error:
 # carries. Tokens are counted as at most one per UTF-8 byte of the content (never fewer than the model counts), and
 # the instructions and the output (`max_output_tokens`, else `OUTPUT_RESERVE_TOKENS`) are kept out of it. A request
 # larger than that is split into calls: items whole while they fit, an item larger than one call into consecutive
-# parts at line and word boundaries — nothing is cut off. A provider that still refuses a call as too long gets
+# parts at line and word boundaries — nothing is cut off; each part of a table part carries its context (the
+# header cells it is read in), so splitting never changes what a value is judged as (#61 review R09-1). A
+# provider that still refuses a call as too long gets
 # it again in halves, down to `MIN_CALL_BYTES`. The replies are combined: the most restrictive classification,
 # every finding (pointing at the request's items), the lowest confidence; one call without a result fails all.
 OUTPUT_RESERVE_TOKENS = 4096
@@ -83,11 +96,12 @@ def _byte_size(text: str) -> int:
     return len(text.encode("utf-8"))
 
 
-def _pieces(index: int, text: str, budget: int | None) -> list[tuple[int, str]]:
-    """(request item index, content) parts of one item, each at most `budget` bytes: lines whole while they fit,
-    a longer line at word boundaries (`embedding_input.split_text_ranges`)."""
-    if budget is None or _byte_size(text) <= budget:
-        return [(index, text)]
+Piece = tuple[int, str, str, str]  # (request item index, evidence kind, context, body part)
+
+
+def _split(text: str, budget: int) -> list[str]:
+    """`text` in consecutive parts of at most `budget` bytes: lines whole while they fit, a longer line at word
+    boundaries (`embedding_input.split_text_ranges`)."""
     parts, current = [], ""
     for line in text.split("\n"):
         pieces = [line] if _byte_size(line) <= budget else [
@@ -95,22 +109,35 @@ def _pieces(index: int, text: str, budget: int | None) -> list[tuple[int, str]]:
         for piece in pieces:
             joined = f"{current}\n{piece}" if current else piece
             if current and _byte_size(joined) > budget:
-                parts.append((index, current))
+                parts.append(current)
                 joined = piece
             current = joined
     if current:
-        parts.append((index, current))
+        parts.append(current)
     return parts
 
 
-def _calls(pieces: list[tuple[int, str, str]], budget: int | None) -> list[list[tuple[int, str, str]]]:
-    """Consecutive (item index, evidence kind, content) pieces packed into calls of at most `budget` bytes."""
+def _pieces(index: int, kind: str, context: str, body: str, budget: int | None) -> list[Piece]:
+    """The parts of one item, each at most `budget` bytes with its context: the body is split, the context goes
+    with every part (module comment)."""
+    if budget is None or _byte_size(_joined(context, body)) <= budget:
+        return [(index, kind, context, body)]
+    room = max(MIN_CALL_BYTES // 2, budget - _byte_size(context) - 1)
+    return [(index, kind, context, part) for part in _split(body, room)]
+
+
+def _text(piece: Piece) -> str:
+    return _joined(piece[2], piece[3])
+
+
+def _calls(pieces: list[Piece], budget: int | None) -> list[list[Piece]]:
+    """Consecutive pieces packed into calls of at most `budget` bytes."""
     if budget is None:
         return [pieces]
-    calls: list[list[tuple[int, str, str]]] = []
+    calls: list[list[Piece]] = []
     size = 0
     for piece in pieces:
-        length = _byte_size(piece[2]) + 64  # the item's JSON envelope
+        length = _byte_size(_text(piece)) + 64  # the item's JSON envelope
         if calls and size + length <= budget:
             calls[-1].append(piece)
             size += length
@@ -154,9 +181,9 @@ class GatewayAssessor:
             system += "\n\n[Additional criteria]\n" + request.additional_instructions
         return system + "\n\n" + OUTPUT_FORMAT
 
-    def _payload(self, system: str, pieces: list[tuple[int, str, str]]) -> dict[str, Any]:
-        items = [{"index": local, "evidence_kind": kind, "content": content}
-                 for local, (_, kind, content) in enumerate(pieces)]
+    def _payload(self, system: str, pieces: list[Piece]) -> dict[str, Any]:
+        items = [{"index": local, "evidence_kind": piece[1], "content": _text(piece)}
+                 for local, piece in enumerate(pieces)]
         return {"messages": [{"role": "system", "content": system},
                              {"role": "user", "content": json.dumps({"items": items}, ensure_ascii=False)}],
                 **self._options()}
@@ -195,8 +222,8 @@ class GatewayAssessor:
             return reply
         system = self._system(request)
         budget = self._budget(decision, system)
-        pieces = [(index, str(item.evidence_kind), part) for index, item in enumerate(request.items)
-                  for _, part in _pieces(index, _content_text(item.content), budget)]
+        pieces = [piece for index, item in enumerate(request.items)
+                  for piece in _pieces(index, str(item.evidence_kind), *_content_parts(item.content), budget)]
         outputs, usage = [], None
         pending = [(group, budget) for group in _calls(pieces, budget)]
         while pending:
@@ -207,12 +234,12 @@ class GatewayAssessor:
                 result = self._gateway.run(decision, call, lambda adapter, payload=payload: adapter.complete(
                     payload, timeout=model_timeout(self._timeout)))
             except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries
-                current = size or sum(_byte_size(content) for _, _, content in group)
+                current = size or sum(_byte_size(_text(piece)) for piece in group)
                 if input_too_long(error) and current // 2 >= MIN_CALL_BYTES:
                     # the provider refused the call as too long: the same content again in halves (module comment)
                     half = current // 2
-                    again = [(index, kind, part) for index, kind, content in group
-                             for _, part in _pieces(index, content, half)]
+                    again = [smaller for index, kind, context, body in group
+                             for smaller in _pieces(index, kind, context, body, half)]
                     pending[:0] = [(smaller, half) for smaller in _calls(again, half)]
                     continue
                 self._defer(request, error)
@@ -225,7 +252,7 @@ class GatewayAssessor:
                 output = json.loads(content) if isinstance(content, str) else content
             except (KeyError, IndexError, TypeError, ValueError):
                 output = None  # outside the fixed format: the service records an invalid output as a failure
-            outputs.append((output, [index for index, _, _ in group]))
+            outputs.append((output, [piece[0] for piece in group]))
             usage = result.usage
         whole = len(outputs) == 1 and len(pieces) == len(request.items)  # one call with every item whole
         output = outputs[0][0] if whole else _combined(outputs)

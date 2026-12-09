@@ -9,8 +9,8 @@ its grid) and the document goes on; failures of the store (a lost lease) are not
 A streamed XLSX sheet (too large to hold as a grid) is read twice from the source: once to profile the columns,
 once to write.
 
-`cells` (optional) receives every cell of the cells layer as it is written — grid row, column, shown text and
-stored value, in row order — so the check items of what the dataset stores are made in the same pass, never by
+`cells` (optional) receives every cell of the cells layer as it is written — grid row, column, shown text, stored
+value and whether the table's structure marks it a header cell, in row order — so the check items of what the dataset stores are made in the same pass, never by
 reading the source again (`security.elements.TableItems`; #61 review R03, R09). Its failures are not the table's:
 they leave the build as they are.
 """
@@ -63,7 +63,7 @@ SMALL_TABLE_CELLS = 5_000
 _FAILED = "TABLE_DATASET_FAILED"
 
 StreamRows = Iterator[tuple[int, bool, Mapping[int, Mapping[str, Any]]]]
-CellSink = Callable[[int, int, str, str | None], None]  # (grid row, column, shown text, stored value)
+CellSink = Callable[[int, int, str, str | None, bool], None]  # (grid row, column, shown text, stored value, header)
 
 
 class _SinkFailed(Exception):
@@ -71,11 +71,11 @@ class _SinkFailed(Exception):
 
 
 def _tapped(rows, sink: CellSink | None):
-    """The cells-layer rows, each handed to `sink` (row, column, text, raw) before it is written."""
+    """The cells-layer rows, each handed to `sink` (row, column, text, raw, header) before it is written."""
     for row in rows:
         if sink is not None:
             try:
-                sink(row[0], row[1], row[4], row[5])
+                sink(row[0], row[1], row[4], row[5], bool(row[_HEADER]))
             except Exception as error:
                 raise _SinkFailed() from error
         yield row

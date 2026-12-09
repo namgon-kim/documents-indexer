@@ -203,3 +203,83 @@ def test_r02_1_a_dataset_table_with_no_check_items_is_not_provided(agent):
                                                          run_id="r1")
         assert set(check.statuses) == {"withheld"}
 
+
+# --- R09-1 -------------------------------------------------------------------------------------------------------
+
+def _rows(count, header="계좌번호"):
+    from indexer.security.elements import TABLE_BLOCK_ROWS
+
+    return [(0, 0, header, None, True)] + [(row, 0, "1234567890", None, False)
+                                            for row in range(1, TABLE_BLOCK_ROWS * 2 + count)]
+
+
+def test_r09_1_every_block_is_read_with_the_header_cells_of_its_table():
+    from indexer.contract.values import SourceLocation
+    from indexer.security.elements import table_block_items
+
+    location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet")
+    first, second, third = table_block_items(location, "e1", _rows(3))
+    assert "context" not in first.content  # its header is among its own cells
+    assert second.content["context"] == third.content["context"] == [["0,0", "계좌번호"]]
+    renamed = table_block_items(location, "e1", _rows(3, header="수량"))
+    assert renamed[1].subject == second.subject and renamed[1].content_hash != second.content_hash  # judged again
+
+
+def test_r09_1_a_part_split_for_the_model_input_keeps_its_context():
+    import json
+    from types import SimpleNamespace
+
+    from indexer.contract.ingestion import SecurityAssessmentCriteria
+    from indexer.contract.values import SourceLocation
+    from indexer.security import AssessmentRequest, BaseInstructions
+    from indexer.security.elements import table_block_items
+    from indexer.security.gateway_assessor import GatewayAssessor
+
+    sent = []
+
+    class Gateway:
+        def decide(self, call):
+            return SimpleNamespace(model=SimpleNamespace(settings={"context_tokens": 1700, "max_output_tokens": 500}))
+
+        def run(self, decision, call, operation):
+            return operation(self)
+
+        def complete(self, payload, timeout):
+            sent.extend(json.loads(payload["messages"][1]["content"])["items"])
+            return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(
+                {"classification": "general", "confidence": 0.9, "findings": []})}}]}, usage=None)
+
+    location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet")
+    second = table_block_items(location, "e1", _rows(3))[1]
+    request = AssessmentRequest(document_id="d1", trigger="upload", items=(second,),
+                                document_policy={"external_transfer": "allowed", "policy_version": "p1"},
+                                request_policy=None, base_instructions=BaseInstructions("b", "base"),
+                                additional_instructions=None,
+                                criteria=SecurityAssessmentCriteria(base_version="b",
+                                                                    additional_instructions_version=None))
+    reply = GatewayAssessor(Gateway())(request)
+    assert reply.status == "output" and len(sent) > 1
+    assert all(item["content"].startswith("[header] 0,0: 계좌번호\n") for item in sent)
+    cells = [line for item in sent for line in item["content"].splitlines()[1:]]
+    assert cells == [f"{address}: {value}" for address, value in second.content["cells"]]  # nothing lost
+
+
+def test_r09_1_a_long_table_is_assessed_once_with_its_context(agent):
+    """A table of more than one block: the upload reads the cells its dataset will store, header marks included,
+    so the extraction finds every block assessed; the later blocks carry the header."""
+    from indexer.security.elements import TABLE_BLOCK_ROWS
+
+    from tests.support.ingestion import docx_bytes
+
+    rows = [["사번", "부서"]] + [[f"{index:06d}", "총무"] for index in range(TABLE_BLOCK_ROWS + 10)]
+    document_id = agent.upload(docx_bytes("인사 표", table=rows)).document_id
+    worker = agent.ingestion.worker(owner="w")
+    worker.run_once()  # inspect
+    worker.run_once()  # assess
+    upload_calls = len(agent.assessor.calls)
+    agent.run()
+    assert agent.phase(document_id) == "basic_published" and len(agent.assessor.calls) == upload_calls
+    contents = [item.content for request in agent.assessor.calls for item in request.items
+                if item.content and "cells" in item.content]
+    assert any(["0,0", "사번"] in content.get("context", []) for content in contents)
+
