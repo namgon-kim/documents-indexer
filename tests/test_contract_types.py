@@ -35,8 +35,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-정의.md"
 # Decided ahead of the contract text: every document has its uploader as owner (the text still says `Y?`), and
 # the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text) and the
-# state of the latest reprocess apart from the searchable active generation (3.12). A dataset table records how
-# its structure was read (table-datasets design §13, 2.5.2; the contract text follows on its own branch).
+# state of the latest reprocess apart from the searchable active generation (3.12).
 ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reprocess, warnings",
                         "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra check_error, rerank_error, unchecked_ranges",
                         "TableExtension: extra check_items"]

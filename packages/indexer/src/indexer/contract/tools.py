@@ -1,7 +1,7 @@
 """Contract 6 tools: 6.1 common call and result, 6.2 the model view, 6.3–6.8 tool inputs and outputs.
 
 `search` takes `SearchRequest` (5.3) without `snapshot_id`·`request_context` and returns `SearchResponse` (5.4);
-`query` takes `QueryPlan` and returns `QueryResult` (6.5, `contract.query`). The other inputs and outputs are here.
+`query` takes `TableQuery` and returns `TableQueryResult` (6.5, `contract.query`). The other inputs and outputs are here.
 """
 from decimal import Decimal
 from enum import StrEnum
