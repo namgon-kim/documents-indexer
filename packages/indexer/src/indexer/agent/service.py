@@ -15,6 +15,7 @@ import time
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from indexer.access import has_permission, permission_denied_error
@@ -109,7 +110,10 @@ class AgentService:
 
     def create_run(self, context: RequestContext, question: str, *, conversation_id: str | None = None,
                    requested_scope: dict | None = None, answer_options: dict | None = None,
-                   model_options: dict | None = None) -> Run:
+                   model_options: dict | None = None,
+                   snapshot_expires_at: datetime | None = None) -> Run:
+        """`snapshot_expires_at`: when the run's read snapshot stops pinning publications (default: never; an
+        evaluation's snapshot expires)."""
         if not has_permission(context, Permission.DOCUMENT_SEARCH):
             raise AgentError(permission_denied_error())
         try:
@@ -128,7 +132,7 @@ class AgentService:
                 raise AgentError(error.error) from error
         embedding = (models.model_selection or {}).get(TaskType.EMBEDDING) if models else None
         try:
-            snapshot = self.search.capture_snapshot(context, embedding)
+            snapshot = self.search.capture_snapshot(context, embedding, expires_at=snapshot_expires_at)
         except SearchError as error:
             raise AgentError(error.error) from error
         if conversation_id is not None:
