@@ -16,7 +16,7 @@
   space is recorded `failed` with its error and does not stop the others or the publication.
 All writes are idempotent, so a retried job resumes without embedding again.
 """
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
@@ -95,6 +95,8 @@ class IndexWriter:
     clock: Callable[[], datetime] | None = None
     registry: BundleRegistry | None = None
     checkpoint: Callable[[], object] | None = None  # renews the job lease between generation calls
+    # the text the overview reads of the generation's tables (their header and first rows, contract 2.10 #51)
+    table_texts: Callable[[Sequence[Element]], Mapping[str, str]] | None = None
 
     def _now(self) -> datetime:
         from indexer.store.base import utc_now
@@ -122,8 +124,9 @@ class IndexWriter:
 
         overview = self.models.get_overview(manifest.document_id, manifest.generation)
         representations = represent_elements(elements, registry.get)
+        texts = self.table_texts(elements) if self.table_texts is not None else None
         representations += OverviewWriter(self.gateway, lambda: self._generated(manifest), self.checkpoint,
-                                          record).write(document, elements, overview.title if overview else None)
+                                          record, texts).write(document, elements, overview.title if overview else None)
         memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],

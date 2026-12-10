@@ -1,0 +1,162 @@
+"""#51 review: the document assessment records what it judged, judges a table by its real rows, registers every
+document the disabled mode left unassessed, and judges a document version once (contract 3.13, 2.10)."""
+import io
+
+import pytest
+from indexer.config import Config
+from indexer.contract.values import Completeness
+from openpyxl import Workbook
+
+from apps.api.main import create_app
+from tests.support.api import Api, signed_in
+from tests.support.contract_suite import implementations
+from tests.support.ingestion import ADMIN, USER, context, docx_bytes, memory_world, postgres_world, use_mode
+from tests.support.store_data import USER as STORE_USER
+from tests.support.stores import memory_stores, postgres_stores
+from tests.test_security_service import FakeGateway, item, register, service
+
+world = implementations(memory=memory_world, postgres=postgres_world)
+stores = implementations(memory=memory_stores, postgres=postgres_stores)
+
+
+def staff_sheet(rows: int = 300) -> bytes:
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["사번", "성명", "부서"])
+    for index in range(rows):
+        sheet.append([f"E{index:05d}", f"이름{index}", "개발"])
+    data = io.BytesIO()
+    book.save(data)
+    return data.getvalue()
+
+
+def _judged_by(stores, gateway, units, seen):
+    def coverage(judged):
+        seen.append(None if judged is None else sorted(judged))
+        return Completeness(state="complete", reasons=[])
+
+    return service(stores, gateway).assess_document("d1", units, trigger="upload", requested_by=STORE_USER,
+                                                    generation=1, coverage=coverage)
+
+
+# --- 1: the coverage is what was judged ----------------------------------------------------------------------------
+
+def test_a_unit_without_a_result_is_not_recorded_as_judged_even_when_the_document_is_sensitive(stores):
+    from indexer.contract.errors import make_error
+    from indexer.security import AssessorReply
+
+    register(stores, mode="document")
+    reply = AssessorReply(status="output", output={
+        "classification": "sensitive", "confidence": 0.9, "findings": [],
+        "items": [{"index": 1, "classification": "sensitive"}]},
+        failures={0: make_error("DEPENDENCY_UNAVAILABLE", "down")})
+    seen = []
+    outcome = _judged_by(stores, FakeGateway(reply), [item("u1", "가"), item("u2", "나")], seen)
+    assert outcome.state.classification == "sensitive" and seen == [[1]]
+    [record] = stores.security.list_assessments("d1")
+    assert [target.source_range.source_unit_ids for target in record.target.items] == [["u2"]]
+
+
+def test_a_reused_judgment_covers_only_the_content_it_judged(stores):
+    """A re-read of the same source reads more: the judgment is reused (no call), the new content is not judged."""
+    register(stores, mode="document")
+    first, seen = FakeGateway(), []
+    _judged_by(stores, first, [item("u1", "처음 읽은 내용")], seen)
+    again = FakeGateway()
+    outcome = _judged_by(stores, again, [item("u1", "처음 읽은 내용"), item("u2", "새로 읽은 내용")], seen)
+    assert outcome.status == "reused" and again.calls == [] and seen == [[0], [0]]
+
+
+def test_a_skipped_document_processed_again_under_disabled_stays_unknown(world):
+    use_mode(world.stores, "disabled")
+    document_id = world.upload(docx_bytes("본문")).document_id
+    world.run()
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.run()
+    state = world.stores.security.get_state(document_id)
+    assert state.assessment_state == "skipped" and state.assessment_coverage.state == "unknown"
+
+
+# --- 3: a table is read as its header and first rows ---------------------------------------------------------------
+
+def test_a_large_table_is_judged_by_its_header_and_first_fifty_rows(world):
+    document_id = world.upload(staff_sheet(), name="staff.xlsx").document_id
+    world.run()
+    [request] = world.assessor.calls
+    text = "\n".join(str(unit.content.get("text")) for unit in request.items)
+    assert "사번 | 성명 | 부서" in text and "E00049 | 이름49 | 개발" in text and "E00050" not in text
+    assert "… (250행 생략)" in text and "300행" not in text  # never the search summary of the table
+    ranges = world.stores.security.get_state(document_id).assessment_coverage.unconfirmed_ranges
+    [rows] = [item.range.row_range for item in ranges if getattr(item, "range", None) is not None]
+    assert (rows.start_row, rows.end_row) == (51, 300)
+
+
+def test_the_overview_reads_a_large_table_as_its_header_and_first_rows(request):
+    from tests.test_overview_completeness import _publish, _world
+
+    w = _world(request)
+    _publish(w, staff_sheet(), name="staff.xlsx")
+    inputs = "\n".join(w.summarizer.inputs)
+    assert "사번 | 성명 | 부서" in inputs and "E00000 | 이름0 | 개발" in inputs and "… (250행 생략)" in inputs
+
+
+# --- 2: no skipped document misses its re-assessment ---------------------------------------------------------------
+
+def test_a_document_processing_when_the_assessment_is_turned_on_is_judged_when_it_ends(world):
+    use_mode(world.stores, "disabled")
+    document_id = world.upload(docx_bytes("본문")).document_id
+    worker = world.ingestion.worker(owner="w")
+    worker.run_once()  # inspect
+    worker.run_once()  # extract: skipped; its publication waits in the queue
+    assert world.stores.security.get_state(document_id).assessment_state == "skipped"
+    world.ingestion.security.save_settings(None, ADMIN, mode="document")
+    assert world.ingestion.control.reassess_skipped() == []  # still processing: registered when it ends
+    world.run()
+    state = world.stores.security.get_state(document_id)
+    assert state.assessment_state == "succeeded" and state.classification == "general"
+
+
+@pytest.fixture
+def api(world, tmp_path):
+    app = create_app(Config(tmp_path / "data", access_key="k" * 32, web_dir=tmp_path / "no-web"),
+                     ingestion=world.ingestion)
+    client, csrf = signed_in(app)
+    yield Api(client, csrf)
+    client.__exit__(None, None, None)
+
+
+def test_a_save_whose_registration_fails_is_not_saved(api, world, monkeypatch):
+    use_mode(world.stores, "disabled")
+    document_id = world.upload(docx_bytes("본문")).document_id
+    world.run()
+
+    def broken():
+        raise RuntimeError("registration failed")
+
+    monkeypatch.setattr(world.ingestion.control, "reassess_skipped", broken)
+    response = api.send("PUT", "/v1/security-assessment-settings", ADMIN, additional_instructions=None,
+                        mode="document")
+    assert response.status_code == 500
+    assert world.ingestion.security.mode() == "disabled"  # the save went back with the registration
+    assert world.stores.security.get_state(document_id).assessment_state == "skipped"
+
+
+# --- 4: one judgment per document version ---------------------------------------------------------------------------
+
+def test_a_judgment_finished_while_waiting_for_the_lease_is_reused(stores):
+    register(stores, mode="document")
+    other, seen = service(stores, FakeGateway()), []
+    leases = stores.security.assessment_leases
+    acquire, raced = leases.acquire, []
+
+    def racing(key, owner, ttl):
+        if not raced:  # another caller judges the same version between the reuse check and this lease
+            raced.append(True)
+            other.assess_document("d1", [item("u1", "가")], trigger="upload", requested_by=STORE_USER,
+                                  generation=1, coverage=lambda judged: Completeness(state="complete", reasons=[]))
+        return acquire(key, owner, ttl)
+
+    leases.acquire = racing
+    late = FakeGateway()
+    outcome = _judged_by(stores, late, [item("u1", "가")], seen)
+    assert outcome.status == "reused" and late.calls == [] and len(stores.security.list_assessments("d1")) == 1

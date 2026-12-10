@@ -147,8 +147,8 @@ class MemorySecurityStore:
                                         and access(document), cursor, limit, conditions=conditions,
                                         operation=LIST_PENDING)
 
-    def get_settings(self) -> SecurityAssessmentSettings | None:
-        with self._db.transaction():
+    def get_settings(self, *, lock: bool = False) -> SecurityAssessmentSettings | None:
+        with self._db.transaction():  # one transaction at a time: `lock` holds by itself
             revisions = self._db.table(SETTINGS)
             return revisions[max(revisions)] if revisions else None
 

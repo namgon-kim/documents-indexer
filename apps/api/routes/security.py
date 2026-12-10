@@ -119,11 +119,12 @@ def put_settings(context: RequestContextDep, s: ServicesDep, body: SettingsBody)
         raise SecurityServiceError(make_error(
             "DEPENDENCY_UNAVAILABLE", "기본 판별 지침이 설정되지 않아 판별 설정을 저장할 수 없습니다."))
     text = body.additional_instructions.strip() if body.additional_instructions else None
-    before = s.ingestion.security.mode()
-    saved = s.ingestion.security.save_settings(
-        text or None, context.actor, check_revision="expected_updated_at" in body.model_fields_set,
-        expected_updated_at=body.expected_updated_at, mode=body.mode)
-    if before == SecurityAssessmentMode.DISABLED and saved.mode == SecurityAssessmentMode.DOCUMENT:
-        # 3.13 방식 전환: the documents only the disabled mode handled are judged again
-        s.ingestion.control.reassess_skipped()
+    # 3.13 방식 전환 (#51): the save and the registration of the documents only the disabled mode handled are one
+    # transaction, so a save never stands without them (documents still processing register when they end)
+    with s.ingestion.runtime.stores.db.transaction():
+        saved = s.ingestion.security.save_settings(
+            text or None, context.actor, check_revision="expected_updated_at" in body.model_fields_set,
+            expected_updated_at=body.expected_updated_at, mode=body.mode)
+        if saved.mode == SecurityAssessmentMode.DOCUMENT:
+            s.ingestion.control.reassess_skipped()
     return saved.to_contract()

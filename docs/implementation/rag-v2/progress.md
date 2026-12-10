@@ -869,3 +869,12 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 - #61의 요소 단위 판별 코드는 `content` 방식으로 남기고, 그 테스트는 저장소에 `content`를 직접 넣어 계속 실행한다(`tests.support.ingestion.use_mode`, `content_world`).
 - 설정 화면에 판별 방식 선택을 추가했다(`content`는 "예정"으로 비활성).
 - 테스트 `tests/test_document_assessment.py`. PostgreSQL 변형은 미실행.
+
+### #51 리뷰 반영 (2026-12-10)
+
+계약 `reports/02` 3.13·2.10을 먼저 고쳤다(3750ac1). 리뷰 5건을 재현한 뒤 구현했다.
+- 판별 범위: `assess_document`가 판별 결과를 받은 뒤 범위를 계산한다(`coverage(judged)`). 기록의 대상은 결과가 있는 단위만이다. 판별을 재사용하면 같은 내용 해시의 단위만 판별한 범위이고, 같은 원본을 다시 읽어 새로 나온 내용은 판별하지 않은 범위로 남는다(재판별·재승인 없음). 생략 기록만 있는 문서는 다시 처리해도 `unknown`이다.
+- 표: 개요와 판별이 표를 머리줄과 앞 50행 실제 셀 값, 그 뒤 `… (N행 생략)`으로 읽는다(`tables.preview`, `ingestion.table_preview`; 큰 데이터셋 표는 셀 저장 층에서 `DatasetAccess.leading_cells`로 읽는다). 검색용 표 요약은 쓰지 않는다. 생략한 행은 표의 행 범위(`ElementRef` + `row_range`)로 판별하지 않은 범위에 기록한다. 앞 행을 읽지 못한 데이터셋 표는 표 전체를 판별하지 않은 범위로 둔다.
+- 재판별 등록: 설정 저장과 재판별 작업 등록을 한 트랜잭션으로 묶었다. 처리 중이던 문서는 게시 확정·품질 보류 시점에 등록한다(`scheduler.reassess`). 둘 다 설정을 잠금과 함께 먼저 읽어(PostgreSQL `SHARE`, 저장은 `SHARE ROW EXCLUSIVE`) 서로 엇갈리지 않는다.
+- 같은 문서 버전의 판별은 임대를 얻은 뒤 재사용할 판별을 다시 확인한다.
+- 테스트 `tests/test_document_assessment_review.py`. PostgreSQL 변형은 미실행.

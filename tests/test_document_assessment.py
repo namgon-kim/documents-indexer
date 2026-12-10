@@ -154,19 +154,24 @@ def test_questions_never_assess_in_the_document_mode(world):
 
 # --- the document's result from its units --------------------------------------------------------------------------
 
+def _complete(judged):
+    from indexer.contract.values import Completeness
+
+    return Completeness(state="complete", reasons=[])
+
+
 def _units(*texts):
     return [item(f"u{index}", text) for index, text in enumerate(texts, 1)]
 
 
 def _judge(stores, reply_of_units, *texts):
-    from indexer.contract.values import Completeness
     from indexer.security import AssessorReply
 
     register(stores, mode="document")
     gateway = FakeGateway(AssessorReply(status="output", **reply_of_units))
     outcome = service(stores, gateway).assess_document(
         "d1", _units(*texts), trigger="upload", requested_by=STORE_USER, generation=1,
-        coverage=Completeness(state="complete", reasons=[]))
+        coverage=_complete)
     return outcome, stores.security.list_assessments("d1")
 
 
@@ -206,7 +211,6 @@ def test_the_most_restrictive_unit_result_is_the_documents(stores):
 def test_one_caller_judges_a_document_version_at_a_time(stores):
     from datetime import timedelta
 
-    from indexer.contract.values import Completeness
     from indexer.store.security.interface import document_lease_key
 
     register(stores, mode="document")
@@ -215,7 +219,7 @@ def test_one_caller_judges_a_document_version_at_a_time(stores):
     gateway = FakeGateway()
     outcome = service(stores, gateway).assess_document(
         "d1", _units("가"), trigger="upload", requested_by=STORE_USER, generation=1,
-        coverage=Completeness(state="complete", reasons=[]))
+        coverage=_complete)
     assert outcome.status == "incomplete" and gateway.calls == []
 
 
@@ -278,7 +282,6 @@ def test_a_lost_lease_records_nothing_and_leaves_the_retry_to_the_job(stores):
     """The judgment outlives the document version's lease and another caller takes it: nothing is recorded."""
     from datetime import timedelta
 
-    from indexer.contract.values import Completeness
     from indexer.store.security.interface import document_lease_key
 
     register(stores, mode="document")
@@ -290,5 +293,5 @@ def test_a_lost_lease_records_nothing_and_leaves_the_retry_to_the_job(stores):
 
     outcome = service(stores, FakeGateway("general", before=outlive)).assess_document(
         "d1", _units("가"), trigger="upload", requested_by=STORE_USER, generation=1,
-        coverage=Completeness(state="complete", reasons=[]))
+        coverage=_complete)
     assert outcome.status == "unavailable" and stores.security.list_assessments("d1") == []

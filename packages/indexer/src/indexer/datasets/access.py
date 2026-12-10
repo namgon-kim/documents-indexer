@@ -110,6 +110,29 @@ class DatasetAccess:
             found[(int(row), int(col))] = text
         return dict(sorted(found.items())[:limit])
 
+    def leading_cells(self, ref: ElementRef, element: Element, dataset: TableDataset, rows: int
+                      ) -> tuple[Cells, set[tuple[int, int]]]:
+        """(the header cells and the cells of the first `rows` data rows, the positions of the header cells), read
+        from the cells layer — a large table's element may keep none of them (the preview a model reads of a table,
+        `tables.preview`, contract 2.10 and 3.13 #51)."""
+        found: Cells = {}
+        headers: set[tuple[int, int]] = set()
+        for row, col, text in self._internal_rows(
+                ref, element, dataset, f"SELECT _row, col, text FROM t__cells WHERE header ORDER BY _row, col "
+                                       f"LIMIT {int(MAX_CELLS)}"):
+            found[(int(row), int(col))] = text
+            headers.add((int(row), int(col)))
+        leading = [int(item[0]) for item in self._internal_rows(
+            ref, element, dataset, f"SELECT DISTINCT _row FROM t__cells WHERE NOT header ORDER BY _row "
+                                   f"LIMIT {int(rows)}")]
+        if leading:
+            for row, col, text in self._internal_rows(
+                    ref, element, dataset, f"SELECT _row, col, text FROM t__cells WHERE NOT header AND _row "
+                                           f"BETWEEN {leading[0]} AND {leading[-1]} ORDER BY _row, col "
+                                           f"LIMIT {int(MAX_CELLS)}"):
+                found[(int(row), int(col))] = text
+        return found, headers
+
     def candidates(self, ref: ElementRef, element: Element, dataset: TableDataset, values: Sequence[str],
                    limit: int = MAX_CELLS) -> Cells:
         keys = [key for key in {search_key(value) for value in values} if key]

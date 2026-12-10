@@ -31,7 +31,7 @@ from indexer.access import (
     not_found_error,
 )
 from indexer.contract.access import DocumentStatusView, ReprocessStatus
-from indexer.contract.common import Actor, DataPolicy, DocumentId, RequestContext
+from indexer.contract.common import DataPolicy, DocumentId, RequestContext
 from indexer.contract.errors import Error, make_error
 from indexer.contract.ingestion import (
     DocumentControlAction,
@@ -58,6 +58,7 @@ from indexer.ingestion.scheduler.pipeline import (
     reprocess_status,
     retry_inspect,
 )
+from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.workers.layout_run import extraction_progress
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
@@ -282,26 +283,18 @@ class IngestionControl:
         return self._control(context, document_id, "reprocess", apply, rule)
 
     def reassess_skipped(self) -> list[str]:
-        """3.13 방식 전환 (#51), `disabled` → `document`: every document only the disabled mode handled (its latest
-        record a skipped one) gets a system reprocess from `assess_security` (reason `policy_change`) that judges it.
-        A document still in its first pass or with unfinished jobs is left as it is (a reprocess is not accepted
-        then, 3.12). Returns the enqueued job ids."""
+        """3.13 방식 전환 (#51), `disabled` → `document`, run in the settings save's transaction: every document only
+        the disabled mode handled (its latest record a skipped one) and reprocessable now gets a system reprocess
+        from `assess_security` (`scheduler.reassess`); a document still processing is registered when that
+        processing ends. Returns the enqueued job ids."""
         stores = self.runtime.stores
-        actor = Actor(actor_type="system", system_component="security_assessment_settings").to_contract()
-        key = {"region_ids": None, "reason": "policy_change", "requested_route": None, "model_selection": None,
-               "from_step": "assess_security"}
         enqueued = []
-        for document_id in self.runtime.security.skipped_documents():
-            with stores.db.transaction():
-                record = stores.documents.get_document(document_id)
-                processing = stores.documents.get_processing_state(document_id, lock=True)
-                if (record is None or record.deleted_at is not None or processing is None
-                        or processing.phase not in REPROCESSABLE
-                        or any(job.status in _WAITING for job in stores.jobs.list_for_document(document_id))):
-                    continue
-                job = stores.jobs.enqueue(reprocess_extract(document_id, str(new_uuid7()), key,
-                                                            record.document.data_policy, actor))
-                enqueued.append(job.job_id)
+        with stores.db.transaction():
+            mode = self.runtime.security.mode(lock=True)
+            for document_id in self.runtime.security.skipped_documents():
+                job = skipped_reassessment(self.runtime, document_id, mode)
+                if job is not None:
+                    enqueued.append(stores.jobs.enqueue(job).job_id)
         return enqueued
 
     # --- document attributes (10.2 tags, access tags; 4.9 변경 요청) ---

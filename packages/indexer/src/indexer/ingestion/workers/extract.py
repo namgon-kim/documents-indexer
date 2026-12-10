@@ -38,11 +38,12 @@ from contextlib import contextmanager
 
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
+from indexer.contract.enums import ElementType
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase, SecurityAssessmentMode
 from indexer.contract.model import TableFragment
 from indexer.contract.source_units import SourceUnitKind
-from indexer.contract.values import Completeness, RowRange
+from indexer.contract.values import Completeness, CoverageGapReason, ElementRange, ElementRef, RowRange
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import RetryLater
@@ -52,6 +53,8 @@ from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
 from indexer.ingestion.scheduler.pipeline import publish_after
+from indexer.ingestion.scheduler.reassess import skipped_reassessment
+from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.table_sources import continuation_chains, table_sources
 from indexer.ingestion.workers.assess import (
     build_or_fail,
@@ -195,11 +198,12 @@ def _rest_items(elements, in_units: set[str]) -> list[AssessmentItem]:
     """The text the overview's units leave out (headings without content of their own, page headers and footers,
     captions and other roles the overview does not summarize) as units of their own: it is content too and may
     carry a marking (3.13 #51: the whole document is judged). Each distinct text once, in reading order, in units of
-    at most `REST_CHARS`."""
+    at most `REST_CHARS`. A table is read only as its preview (`table_preview`), never as its search summary."""
     units, lines, held, size, seen = [], [], [], 0, set()
     for element in document_order(elements):
         text = " ".join((element.text or "").split())
-        if element.element_id in in_units or not text or text in seen:
+        if (element.element_id in in_units or element.element_type == ElementType.TABLE or not text
+                or text in seen):
             continue
         seen.add(text)
         if lines and size + len(text) > REST_CHARS:
@@ -213,24 +217,57 @@ def _rest_items(elements, in_units: set[str]) -> list[AssessmentItem]:
     return units
 
 
+def _table_ranges(previews, elements, generation) -> list[ElementRef]:
+    """The rows of each table its preview left out (3.13 #51: the header and first rows are judged), and every
+    dataset table whose rows could not be read, as unassessed table ranges."""
+    by_id = {element.element_id: element for element in elements}
+
+    def ref(element_id, rows=None):
+        element = by_id[element_id]
+        return ElementRef(document_id=element.document_id, generation=generation, element_id=element_id,
+                          element_type=element.element_type,
+                          range=ElementRange(kind="row_range", row_range=RowRange(start_row=rows[0], end_row=rows[1]))
+                          if rows else None)
+
+    ranges = [ref(element_id, (preview.first_omitted_row, preview.last_row))
+              for element_id, preview in previews.previews.items()
+              if preview.omitted_rows and preview.first_omitted_row is not None
+              and preview.first_omitted_row <= preview.last_row]
+    return ranges + [ref(element_id) for element_id in previews.unread]
+
+
 def classify_document(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build, checks: dict,
                       generation, content):
     """The `document`/`disabled`-mode assessment of the generation (contract 3.13 #51; module doc): the content in
-    the overview's units (`search.overview.content_units`) and the source units' labels, judged as one document
-    version by `SecurityService.assess_document`, with the generation's coverage of what those units do not hold
-    (pictures, unread regions, rows outside a large table's sample, failed pages). Returns (coverage, state)."""
+    the overview's units (`search.overview.content_units`, each table as its header and first rows:
+    `ingestion.table_preview`), the text those units leave out and the source units' labels, judged as one document
+    version by `SecurityService.assess_document`. The coverage is the generation's by what was judged successfully
+    (or the reused judgment covers): every other unit, the rows a table preview left out, pictures, unread regions,
+    failed pages stay unassessed. Returns (coverage, state)."""
     security = ctx.runtime.security
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
-    found = content_units(build.elements)
+    previews = table_previews(ctx.runtime.stores, build.elements)
+    found = content_units(build.elements, previews.texts())
     judged = [content_unit_item(unit.heading, unit.text, unit.elements, unit.section_id) for unit in found]
     judged += _rest_items(build.elements, {element.element_id for unit in found for element in unit.elements})
     judged += [item for unit in units if (item := unit_label_item(unit)) is not None]
-    covered = {unit_id for item in judged if item.subject is not None and item.subject.kind == "content_unit"
-               for unit_id in item.source_range.source_unit_ids or ()}
-    # a large table is judged by what its element holds (header and sample): its other rows stay unconfirmed, so
-    # no dataset counts as covering its sheet here (`checks` would)
-    coverage = coverage_of_generation(ctx.document_id, build, units, covered, judged, None, content,
-                                      output.failed_pages, {})
+    table_ranges = _table_ranges(previews, build.elements, generation)
+
+    def coverage(done) -> Completeness:
+        if done is None:  # nothing of the document was ever judged (the disabled mode)
+            return Completeness(state="unknown", reasons=[CoverageGapReason.NOT_CLASSIFIED])
+        done = set(done)
+        covered = {unit_id for index, item in enumerate(judged) if index in done and item.subject is not None
+                   and item.subject.kind == "content_unit" for unit_id in item.source_range.source_unit_ids or ()}
+        base = coverage_of_generation(ctx.document_id, build, units, covered, judged,
+                                      [index in done for index in range(len(judged))], content,
+                                      output.failed_pages, checks)
+        if not table_ranges:
+            return base
+        return Completeness(state="partial", reasons=list(dict.fromkeys([*base.reasons,
+                                                                         CoverageGapReason.UNPROCESSED])),
+                            unconfirmed_ranges=[*(base.unconfirmed_ranges or []), *table_ranges])
+
     options = _assessing_options(ctx, record, generation)
     reprocess = ctx.payload.get("reprocess") or {}
     outcome = security.assess_document(
@@ -243,9 +280,7 @@ def classify_document(ctx: JobContext, record: DocumentRecord, output: ParserOut
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
     if outcome.status == "incomplete":  # another caller runs the same assessment, or no model the request allows
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 문서의 보안 판별이 진행 중입니다."))
-    if outcome.status == "skipped":  # the disabled mode judged nothing: the coverage is unknown (3.13 #51)
-        return outcome.state.assessment_coverage, outcome.state
-    return coverage, outcome.state
+    return outcome.coverage, outcome.state
 
 
 def _settled(ctx: JobContext, statuses) -> None:
@@ -352,8 +387,14 @@ def run(ctx: JobContext) -> None:
         ctx.finish(result | {"held_for_review": True})
         return
     if report.held:
-        ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
-                   expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
+        with ctx.runtime.stores.db.transaction():
+            mode = ctx.runtime.security.mode(lock=True)  # first: the lock order of a settings save (3.13 #51)
+            ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
+                       expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
+            # a first pass only the disabled mode handled, held after the mode was turned back on
+            reassess = skipped_reassessment(ctx.runtime, ctx.document_id, mode)
+            if reassess is not None:
+                ctx.runtime.stores.jobs.enqueue(reassess)
         return
     reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy") if key in ctx.payload}
     publish = publish_after(ctx.document_id, ctx.record.job_id, generation, {

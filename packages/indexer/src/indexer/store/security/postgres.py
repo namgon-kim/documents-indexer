@@ -213,8 +213,10 @@ class PostgresSecurityStore:
                                         and access(document), cursor, limit, conditions=conditions,
                                         operation=LIST_PENDING)
 
-    def get_settings(self) -> SecurityAssessmentSettings | None:
+    def get_settings(self, *, lock: bool = False) -> SecurityAssessmentSettings | None:
         with self._db.transaction() as conn:
+            if lock:
+                self._db.run(conn, "LOCK TABLE {security}.settings_revisions IN SHARE MODE")
             row = self._db.one(conn, "SELECT record FROM {security}.settings_revisions ORDER BY revision DESC LIMIT 1")
             return SecurityAssessmentSettings.model_validate(row["record"]) if row else None
 

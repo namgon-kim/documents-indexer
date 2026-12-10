@@ -424,6 +424,9 @@ class DocumentAssessment:
     status: Literal["assessed", "reused", "skipped", "kept", "incomplete", "unavailable"]
     state: DocumentSecurityState | None
     assessment_id: SecurityAssessmentId | None = None
+    # the generation's `assessment_coverage` by what was judged (`assess_document`'s `coverage`); None when nothing
+    # was assessed now nor reused (incomplete, unavailable)
+    coverage: Completeness | None = None
 
 
 # The coverage of a document only the disabled mode handled: nothing was assessed (contract 3.13 #51).
@@ -560,9 +563,10 @@ class SecurityService:
                                            additional_instructions_version=saved.additional_instructions_version
                                            if saved and additional is not None else None), additional)
 
-    def mode(self) -> SecurityAssessmentMode:
-        """The assessment mode in force (contract 3.13 #51): the saved one, `document` when nothing is saved."""
-        saved = self._security.get_settings()
+    def mode(self, *, lock: bool = False) -> SecurityAssessmentMode:
+        """The assessment mode in force (contract 3.13 #51): the saved one, `document` when nothing is saved.
+        `lock`: read in the caller's transaction so that no settings save crosses it (`SecurityStore.get_settings`)."""
+        saved = self._security.get_settings(lock=lock)
         return saved.mode if saved is not None else SecurityAssessmentMode.DOCUMENT
 
     def skipped_documents(self) -> list[DocumentId]:
@@ -710,20 +714,26 @@ class SecurityService:
                                  tuple(run.retryable.get(key, False) for key in keys))
 
     def assess_document(self, document_id: DocumentId, units: Sequence[AssessmentItem], *, trigger: Trigger,
-                        requested_by: Actor, generation: Generation, coverage: Completeness,
+                        requested_by: Actor, generation: Generation,
+                        coverage: Callable[[Collection[int] | None], Completeness],
                         request_policy: DataPolicy | None = None, reassessment_id: str | None = None,
                         defer_transient: bool = False) -> DocumentAssessment:
         """The `document`- or `disabled`-mode assessment of one document version (contract 3.13 #51), by the mode in
         force when it starts. `units`: the content units of the generation, each judged whole in one item.
+        `coverage(judged)`: the generation's `assessment_coverage` when the units at the indexes `judged` are the
+        ones judged successfully (None: nothing of the document was ever judged) — computed from what was judged,
+        never from what was extracted (3.13 판별 범위).
 
         - `document`: the source file's final assessment (succeeded or finally failed) is reused unless
           `reassessment_id` names an explicit re-assessment (3.12 `from_step = assess_security`, whose record id it
-          fixes so a resumed job finds it). Otherwise every unit goes to the assessor; the document's result is the
+          fixes so a resumed job finds it); it is looked for again once the document version's lease is held. A
+          reused record covers the units it judged with the same content (a re-read of the same source may read
+          more, which stays unassessed). Otherwise every unit goes to the assessor; the document's result is the
           units' combined by rule: the most restrictive, `sensitive` when any unit is; a unit without a result
           (and no sensitive unit) fails the assessment, and no content at all is a failure too. One record, written
-          under the document version's lease.
+          under the document version's lease, naming the units judged.
         - `disabled`: a document without any record gets a skipped one (`not_required`, not assessed); a document
-          already assessed is kept as it is.
+          already assessed is kept as it is, its coverage the one of its document record.
         `defer_transient` (a job attempt that is not the last): a retryable failure is raised to the job
         (`AssessmentDeferred`) instead of being recorded."""
         if trigger not in WORKER_TRIGGERS:
@@ -736,48 +746,67 @@ class SecurityService:
         if mode == SecurityAssessmentMode.CONTENT:
             raise ValueError("the content mode is not implemented")
         source = record.document.file.sha256
-        history = self._security.list_assessments(document_id)
-        if mode == SecurityAssessmentMode.DISABLED and history:
-            return DocumentAssessment("kept", state)
-        if mode == SecurityAssessmentMode.DOCUMENT:
-            if reassessment_id is None:
-                found = next((item for item in reversed(history) if item.mode == SecurityAssessmentMode.DOCUMENT
-                              and item.target.source_sha256 == source
-                              and item.execution_status in ("succeeded", "failed")), None)
-            else:
-                found = self._security.get_assessment(reassessment_record_id(reassessment_id, document_id,
-                                                                             "document"))
-            if found is not None:
-                return DocumentAssessment("reused", state, found.assessment_id)
+
+        def matching(found: SecurityAssessment | None) -> Collection[int] | None:
+            if found is None:
+                return None
+            hashes = {item.content_hash for item in found.target.items}
+            return [index for index, unit in enumerate(units) if unit.content_hash in hashes]
+
+        if mode == SecurityAssessmentMode.DISABLED and self._security.list_assessments(document_id):
+            kept = self._reusable(document_id, source, None)
+            return DocumentAssessment("kept", state, kept.assessment_id if kept else None,
+                                      coverage(matching(kept)))
+        found = self._reusable(document_id, source, reassessment_id) \
+            if mode == SecurityAssessmentMode.DOCUMENT else None
+        if found is not None:
+            return DocumentAssessment("reused", state, found.assessment_id, coverage(matching(found)))
         key = (document_id, document_lease_key(source))
         lease = self._security.assessment_leases.acquire(key, f"security:{new_uuid7()}", self._ttl)
         if lease is None:
             return DocumentAssessment("incomplete", state)  # another caller assesses this document version
         try:
+            if mode == SecurityAssessmentMode.DOCUMENT:
+                # 3.13: another caller may have finished the same judgment before this one held the lease
+                found = self._reusable(document_id, source, reassessment_id)
+                if found is not None:
+                    return DocumentAssessment("reused", self._security.get_state(document_id), found.assessment_id,
+                                              coverage(matching(found)))
             try:
                 if mode == SecurityAssessmentMode.DISABLED:
-                    assessment = self._skipped(record.document, trigger, requested_by, generation)
-                    coverage = NOT_ASSESSED
+                    assessment, judged = self._skipped(record.document, trigger, requested_by, generation), None
                 else:
-                    assessment = self._judged(record.document, list(units), trigger=trigger,
-                                              requested_by=requested_by, generation=generation,
-                                              request_policy=request_policy, reassessment_id=reassessment_id,
-                                              defer_transient=defer_transient,
-                                              renew=lambda: self._security.assessment_leases.renew(
-                                                  key, lease.fencing_token, self._ttl))
-                    if assessment is None:
+                    made = self._judged(record.document, list(units), trigger=trigger,
+                                        requested_by=requested_by, generation=generation,
+                                        request_policy=request_policy, reassessment_id=reassessment_id,
+                                        defer_transient=defer_transient,
+                                        renew=lambda: self._security.assessment_leases.renew(
+                                            key, lease.fencing_token, self._ttl))
+                    if made is None:
                         return DocumentAssessment("incomplete", state)  # a request-only restriction (3.13)
+                    assessment, judged = made
+                covered = coverage(judged)
                 self._security.assessment_leases.renew(key, lease.fencing_token, self._ttl)  # for the recording
-                state = self.record(assessment, coverage=coverage, fencing_tokens=[lease.fencing_token])
+                state = self.record(assessment, coverage=covered, fencing_tokens=[lease.fencing_token])
             except StoreError as error:
                 # the lease was lost while the units were judged or before the record, or the document is gone
                 if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
                     raise
                 return DocumentAssessment("unavailable", self._security.get_state(document_id))
             return DocumentAssessment("skipped" if mode == SecurityAssessmentMode.DISABLED else "assessed", state,
-                                      assessment.assessment_id)
+                                      assessment.assessment_id, covered)
         finally:
             self._release(key, lease.fencing_token)
+
+    def _reusable(self, document_id: DocumentId, source: str, reassessment_id: str | None
+                  ) -> SecurityAssessment | None:
+        """The document record a judgment of this source file reuses: the explicit re-assessment's own record, else
+        the latest final `document` record of the same source file."""
+        if reassessment_id is not None:
+            return self._security.get_assessment(reassessment_record_id(reassessment_id, document_id, "document"))
+        return next((item for item in reversed(self._security.list_assessments(document_id))
+                     if item.mode == SecurityAssessmentMode.DOCUMENT and item.target.source_sha256 == source
+                     and item.execution_status in ("succeeded", "failed")), None)
 
     def _skipped(self, document: Document, trigger: Trigger, requested_by: Actor, generation: Generation
                  ) -> SecurityAssessment:
@@ -792,9 +821,10 @@ class SecurityService:
 
     def _judged(self, document: Document, units: list[AssessmentItem], *, trigger: Trigger, requested_by: Actor,
                 generation: Generation, request_policy: DataPolicy | None, reassessment_id: str | None,
-                defer_transient: bool, renew: Callable[[], Any]) -> SecurityAssessment | None:
-        """The document's record from one assessor request over its units (`assess_document`); None: a
-        request-only restriction."""
+                defer_transient: bool, renew: Callable[[], Any]) -> tuple[SecurityAssessment, list[int]] | None:
+        """The document's record from one assessor request over its units (`assess_document`) and the indexes of the
+        units judged successfully — the record's target names those only (3.13 판별 범위); None: a request-only
+        restriction."""
         if self._assessor is None:
             raise ValueError("no assessor configured (F-06 gateway)")
         criteria, additional = self.criteria()
@@ -827,6 +857,7 @@ class SecurityService:
         if lost:
             raise store_error("STALE_WORKER", "the document assessment's lease was lost")
         results = item_results(output, count, failures) if output is not None else {}
+        judged = sorted(results)
         sensitive = any(value == SecurityClassification.SENSITIVE for value, _ in results.values())
         error = None
         if not count:
@@ -849,9 +880,11 @@ class SecurityService:
             "document_id": document.document_id, "trigger": trigger,
             "target": SecurityAssessmentTarget(
                 generation=generation, source_sha256=document.file.sha256,
-                items=[SecurityAssessmentTargetItem(source_range=unit.source_range, evidence_kind=unit.evidence_kind,
-                                                    content_hash=unit.content_hash, subject=unit.subject)
-                       for unit in units]),
+                items=[SecurityAssessmentTargetItem(source_range=units[index].source_range,
+                                                    evidence_kind=units[index].evidence_kind,
+                                                    content_hash=units[index].content_hash,
+                                                    subject=units[index].subject)
+                       for index in judged]),
             "execution_status": "failed" if error else "succeeded",
             "classification": None if error else _restrictive(value for value, _ in results.values()),
             "provenance": Provenance(origin=Origin.MODEL_GENERATED,
@@ -860,7 +893,7 @@ class SecurityService:
             "assessed_at": self._clock(), "mode": SecurityAssessmentMode.DOCUMENT}
         if error:
             values["error"] = error
-        return SecurityAssessment(**values)
+        return SecurityAssessment(**values), judged
 
     def assessing(self, document_id: DocumentId, *, trigger: Trigger, requested_by: Actor,
                   request_policy: DataPolicy | None = None, generation: Generation | None = None,

@@ -271,7 +271,11 @@ class SecurityStore(Protocol):
         """Non-deleted documents waiting for approval that `access` accepts; the cursor is bound to
         `conditions` as in `DocumentStore.list_documents`."""
 
-    def get_settings(self) -> SecurityAssessmentSettings | None: ...
+    def get_settings(self, *, lock: bool = False) -> SecurityAssessmentSettings | None:
+        """The latest settings revision. `lock`: inside the caller's transaction, a read that waits for a settings
+        save in progress and holds the next one off until the caller commits (PostgreSQL `SHARE` on the revisions,
+        which a save's `SHARE ROW EXCLUSIVE` excludes) — so a decision made on the mode is never made on a mode being
+        replaced (contract 3.13 #51 방식 전환)."""
 
     def put_settings(self, settings: SecurityAssessmentSettings, *, check_revision: bool = False,
                      expected_updated_at: datetime | None = None) -> SecurityAssessmentSettings: ...

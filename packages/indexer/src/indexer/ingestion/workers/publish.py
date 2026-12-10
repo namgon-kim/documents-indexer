@@ -20,6 +20,8 @@ from indexer.contract.jobs import JobStatus
 from indexer.contract.publication import PublicationComponents, PublicationStatus
 from indexer.contract.values import Completeness
 from indexer.ingestion.failures import JobStopped, RetryLater
+from indexer.ingestion.scheduler.reassess import skipped_reassessment
+from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.workers.context import JobContext
 from indexer.search.indexing import IndexWriter
 from indexer.search.overview import GENERATED_KINDS
@@ -42,8 +44,10 @@ def run(ctx: JobContext) -> None:
                                        capabilities=True, lineage=False)
     manifest = stores.publication.prepare(ctx.document_id, generation, components, ctx.fence)
     if manifest.status == PublicationStatus.PREPARING and stores.indexes is not None:
+        # the overview reads a table as its header and first rows, never its search summary (2.10 #51)
         writer = IndexWriter(stores.publication, stores.models, stores.indexes, ctx.runtime.gateway,
-                             ctx.runtime.clock, checkpoint=ctx.checkpoint)
+                             ctx.runtime.clock, checkpoint=ctx.checkpoint,
+                             table_texts=lambda elements: table_previews(stores, elements).texts())
         manifest = writer.index(manifest, ctx.processing_document(ctx.document()), ctx.fence)
         ctx.checkpoint()
     if manifest.status != PublicationStatus.ACTIVE:
@@ -57,6 +61,8 @@ def run(ctx: JobContext) -> None:
     coverage = ctx.payload.get("assessment_coverage")
     try:
         with stores.db.transaction():
+            # the mode first, under the settings lock (`scheduler.reassess`: the lock order of a settings save)
+            mode = ctx.runtime.security.mode(lock=True)
             stores.documents.transition(ctx.document_id, ProcessingPhase.BASIC_PUBLISHED, expected=PUBLISHING_FROM,
                                         fence=ctx.fence, quality_warnings=warnings)
             if coverage is not None:  # the coverage of the generation this publication makes (`extract`)
@@ -65,6 +71,10 @@ def run(ctx: JobContext) -> None:
                                                   manifest.base_generation, ctx.fence)
             stores.jobs.complete(ctx.fence, {"publication_id": committed.publication_id,
                                              "generation": committed.generation})
+            # a document only the disabled mode handled, published after the mode was turned back on (3.13 #51)
+            reassess = skipped_reassessment(ctx.runtime, ctx.document_id, mode)
+            if reassess is not None:
+                stores.jobs.enqueue(reassess)
     except StoreError as error:
         if error.code in _STOPS:
             raise JobStopped(_STOPS[error.code]) from error
