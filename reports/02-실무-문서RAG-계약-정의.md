@@ -942,6 +942,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `summary` | `{ text: string, provenance: Provenance } \| null` | Y? | |
 | `capabilities` | `DocumentCapabilities` (3.10) | Y | |
 
+- 보안 판별의 `document` 방식(3.13)은 문서 개요·섹션 요약과 같은 내용 단위 분할을 쓰지만, 개요 생성과 별개인 판별 호출이며 결과는 `SecurityAssessment`로 기록한다. 개요·요약 텍스트를 판별 대상으로 삼지 않고, 개요 생성의 실패·생략·호출 한도는 판별에 영향을 주지 않는다.
 - `summary`, `outline`, 섹션 요약, 문서 개요 표현은 이 문서 자신의 요소로만 만든다. 하위 문서의 내용을 상위 문서의 개요·요약·표현에 넣지 않는다(구조 방안 2장 하위 문서 규칙). 하위 문서 목록은 접근 판정(4.9)을 통과한 하위 문서만 보인다.
 
 ---
@@ -971,6 +972,9 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 uploaded → inspecting → assessing_security ──(승인 불필요 또는 승인)──→ extracting ─┬→ basic_published → refining → completed
               │                │                                        │       └→ held_for_review ──(검토 후 게시)──→ basic_published
               └────────────────┴────────────────────────────────────────┴──→ failed
+(보안 판별 document·disabled 방식, 3.13)
+uploaded → inspecting → extracting ─┬──(판별·승인 불필요)──→ basic_published (위와 같음)
+                                    └──(승인 필요)──→ assessing_security ──(승인)──→ basic_published
 basic_published | completed ──(재처리·개정·정책 변경)──→ refining
 failed ──(재시도)──→ inspecting
 deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단)──→ deleting → deleted
@@ -980,8 +984,8 @@ deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단
 |---|---|
 | `uploaded` | 원본 저장 완료, 처리 대기 |
 | `inspecting` | 사전 검사·변환·분리 |
-| `assessing_security` | 판별용 내용 추출, 보안 판별, 승인 결정 대기(3.13). 승인 대기·거부는 단계 값이 아니라 `DocumentSecurityState.approval_state`로 나타내며, 그동안 이 단계에 머문다. 검색되지 않음 |
-| `extracting` | 1차 추출·모델 구성·품질 게이트 |
+| `assessing_security` | 승인 결정 대기(3.13). `content` 방식에서는 판별용 내용 추출과 보안 판별도 이 단계에서 한다. `document`·`disabled` 방식에서는 추출 단계의 문서 판별이 승인을 요구할 때 결정까지 머문다. 승인 대기·거부는 단계 값이 아니라 `DocumentSecurityState.approval_state`로 나타낸다. 검색되지 않음 |
+| `extracting` | 1차 추출·모델 구성·품질 게이트. `document` 방식에서는 세대를 구성한 뒤의 문서 보안 판별(3.13)을 포함한다 |
 | `held_for_review` | 품질 게이트 미달로 검토 후 게시 대기(운영자 정책). 추출 품질 검토이며 보안 승인과 무관하다. 검색되지 않음 |
 | `basic_published` | 1차 게시 완료(검색 가능). 정밀 처리 대상 없음 또는 대기 |
 | `refining` | 2차 정밀 처리 중. 검색은 이전 활성 세대로 계속됨 |
@@ -1349,7 +1353,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `requested_by` | `{ actor: Actor, run_id?: RunId }` | Y | 질문 경로는 실행의 요청자와 `run_id`, 정책·모델 변경은 `system` |
 | `data_policy` | `DataPolicy` (1.7) | N | 사용자 요청·질문에서 발생한 재처리는 요청의 정책을 전달하거나 `run_id`로 확인하여 문서 정책과 결합한다. 시스템 작업은 문서·운영 정책을 적용한다 |
 | `requested_route` | `RouteId` | N | 사용자·운영자가 경로를 지정한 경우 |
-| `from_step` | `assess_security` \| `extract` \| `build_model` \| `represent` \| `embed` | N | 다시 처리를 시작할 처리 단계(`JobKind`). 생략하면 `extract`. 앞 단계의 유효한 결과는 재사용한다. `assess_security`는 내용이 같아도 현재 판별 지침으로 다시 판별하며(3.13 판별 여부와 재사용의 예외), 결과는 "분류 결합과 승인 유지"를 따른다 |
+| `from_step` | `assess_security` \| `extract` \| `build_model` \| `represent` \| `embed` | N | 다시 처리를 시작할 처리 단계(`JobKind`). 생략하면 `extract`. 앞 단계의 유효한 결과는 재사용한다. `assess_security`는 내용이 같아도 현재 판별 지침으로 다시 판별하며(3.13 판별 여부와 재사용의 예외), 결과는 "분류 결합과 승인 유지"를 따른다. `document` 방식에서는 같은 원본이어도 문서를 다시 판별한다 |
 | `model_selection` | `ModelSelection` (1.10) | N | 이 재처리에 쓸 모델. `embedding`을 고르면 그 모델의 임베딩 공간 색인을 추가하며 기존 공간을 지우지 않는다(구조 방안 5.1 신규 모델 추가) |
 
 - 대상 영역·사유·`requested_route`·`model_selection`·`from_step`이 모두 같은 대기 중 요청만 합친다. 응답은 `{ accepted: boolean, job_ids: JobId[], merged_into?: JobId }`다. 질문 경로는 결과를 기다리지 않는다.
@@ -1360,6 +1364,22 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 
 구조 방안 3.9를 정한다. 판별 결과와 결정은 바꾸지 않는 기록이며, 문서의 현재 상태(`DocumentSecurityState`)는 기록에서 파생된다. 보안 분류, 판별 실행 상태, 승인 상태를 서로 다른 필드로 둔다.
 
+**목적과 공통 원칙 (#51)**
+
+- 보안 판별의 목적은 문서 분류에 따른 승인 필요 여부와 접근 결정이다. 정보 유출 방지를 목적으로 하지 않는다.
+- 보안 판별과 외부 전송 정책(1.7 `DataPolicy`)은 별개다. 판별·승인 여부는 외부 전송 허용 여부를 바꾸지 않으며, 승인 전에도 문서·요청 정책이 허용하는 파싱·처리를 한다. 승인으로 외부 전송 금지를 풀지 않는다.
+- 승인 단위는 문서다. 승인 필요 여부는 판별 결과(분류)와 업로더 역할로 정한다(아래 승인 필요 판정). 판별하지 않은 범위가 있다는 사실만으로 승인 대기로 전환하지 않는다. 판별하지 않은 범위는 `assessment_coverage`에 기록하고 보여 주는 정보다.
+- 수동 승인의 효력은 같은 원본 파일(`Document.file.sha256`) 전체에 미친다. 같은 원본을 다시 파싱·추출·색인하여 생긴 내용을 이유로 다시 승인을 요구하지 않는다.
+- 승인 대기·거부 문서는 신규 게시와 검색 제공을 하지 않는다(4.9 판정 3). 기존 접근 권한, 소유권, 원본 열람·다운로드 규칙(4.9)은 판별 방식과 관계없이 유지한다.
+
+**`SecurityAssessmentMode`** 열거값 — 판별 방식. 운영 설정 `SecurityAssessmentSettings.mode`로 정한다.
+
+| 값 | 판별 대상과 시점 | 질문·열람 시점 | 상태 |
+|---|---|---|---|
+| `disabled` | 자동 판별을 하지 않는다. 판별 기록이 없는 문서에는 생략 기록을 남긴다(아래 `disabled` 방식) | 판별하지 않는다 | 구현 |
+| `document` | 문서 버전(원본 파일) 단위. 추출이 세대를 구성한 뒤, 게시 전에 문서 내용 전체를 판별한다(아래 `document` 방식) | 판별하지 않는다. 승인 상태와 접근 판정(4.9)만 확인한다 | 구현, 기본값 |
+| `content` | 요소·표 행 묶음·생성 텍스트 단위. 업로드 판별과 추출 단계 판별(아래 `content` 방식) | 판별되지 않은 실제 제공 내용을 제공 전에 판별한다(4.9 공통 제공 전 판별) | 예정. 계약만 정하며 구현 전에는 설정할 수 없다 |
+
 **`SecurityClassification`** 열거값: `general`(일반), `sensitive`(보안), `undetermined`(미확정). 등급을 더 나누지 않는다.
 
 **`SecurityAssessment`** — 판별 실행 하나의 결과. 대용량 문서는 쪽·영역·행 묶음 등 처리 단위마다 하나씩 만들 수 있다.
@@ -1369,9 +1389,10 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `assessment_id` | `SecurityAssessmentId` | Y | |
 | `document_id` | `DocumentId` | Y | |
 | `trigger` | `upload` \| `reprocess` \| `query` \| `direct_read` | Y | 업로드, 재처리, 질문 중, 일반 직접 열람 |
-| `target` | `{ generation: Generation \| null, items: { source_range: SourceRange, evidence_kind: EvidenceKind, content_hash: string }[] }` | Y | 실제로 판별한 원본 범위·근거 종류와 그 내용의 해시. 이 범위만 판별된 것이며 문서 전체를 뜻하지 않는다. 업로드 판별은 `generation = null` |
-| `execution_status` | `succeeded` \| `failed` | Y | 실행 결과. 분류와 별개 |
-| `classification` | `SecurityClassification \| null` | Y? | `target` 범위의 판별 결과. `failed`면 `null` |
+| `mode` | `SecurityAssessmentMode` | Y | 이 기록을 만든 판별 방식. 판별을 실행한 시점의 설정 |
+| `target` | `{ generation: Generation \| null, source_sha256: string \| null, items: { source_range: SourceRange, evidence_kind: EvidenceKind, content_hash: string, subject: AssessmentSubject }[] }` | Y | 실제로 판별한 원본 범위·근거 종류와 그 내용의 해시. `content` 방식에서는 이 범위만 판별된 것이며 문서 전체를 뜻하지 않는다. 업로드 판별은 `generation = null`. `document` 방식에서는 판별한 세대, 원본 파일 해시와 판별한 내용 단위(`subject.kind = content_unit`)이며 기록 하나가 문서 버전 전체의 판별이다. 생략 기록은 `items`가 빈 목록이다 |
+| `execution_status` | `succeeded` \| `failed` \| `skipped` | Y | 실행 결과. 분류와 별개. `skipped`는 `disabled` 방식의 생략 기록이다 |
+| `classification` | `SecurityClassification \| null` | Y? | `target` 범위의 판별 결과. `failed`·`skipped`면 `null` |
 | `provenance` | `Provenance` (1.4) | Y | 판별 출처(`model_generated`)와 결과 전체의 확실성(`confidence`) |
 | `findings` | `SecurityFinding[]` | Y | 보안 요소. 없으면 빈 목록 |
 | `criteria` | `{ base_version: string, additional_instructions_version: string \| null }` | Y | 적용한 기본 판별 지침 버전과 추가 판별 지침 버전. 추가 지침이 없으면 `null` |
@@ -1382,6 +1403,8 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `requested_by` | `Actor` | Y | 업로드 판별은 업로더, 재처리는 요청자, 질문 중 판별은 실행의 요청자, 일반 직접 열람은 해당 요청자 |
 | `assessed_at` | `timestamp` | Y | |
 
+**`AssessmentSubject`**: `{ kind: element | generated | unit_label | content_unit, element_id?: ElementId, element_range?: ElementRange, representation_kind?: string, element_ids?: ElementId[] }`. 판별 항목이 어떤 대상인지(원본 범위·내용 해시와 구분). `element`는 문서 모델 요소 또는 그 일부(`element_range`, 표 행 묶음), `generated`는 문서에서 생성한 텍스트, `unit_label`은 원본 단위의 이름, `content_unit`은 `document` 방식에서 함께 판별한 내용 단위(섹션이면 `element_id`, 단위에 든 요소는 `element_ids`)다.
+
 **`SecurityFinding`**: `{ category: string, reason: string, source_locations: SourceLocation[], confidence: number | null, provenance: Provenance }`. `category`는 판별 지침이 정한 값이다. 원문 발췌는 저장하지 않고 원본 위치로 연결한다. `provenance.origin`은 `model_generated`다.
 
 **`ApprovalState`** 열거값: `not_evaluated`(판별 전), `not_required`, `pending`, `approved`, `rejected`.
@@ -1391,8 +1414,8 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `classification` | `SecurityClassification \| null` | Y? | 판별 결과들의 결합(아래). 판별 전이면 `null` |
-| `assessment_coverage` | `Completeness` (1.5) | Y | 현재 문서 내용 중 판별한 범위. 아직 판별하지 않은 내용(업로드 판별 뒤 확보한 내용, 아직 추출하지 않아 판별할 수 없는 이미지 속 글자 등)이 있으면 `partial`이며 `unconfirmed_ranges`에 그 범위를 둔다. 판별한 범위에서 보안 요소가 없다는 것을 문서 전체의 결과로 쓰지 않는다. `complete`가 아니어도 기본 게시를 막지 않는다 |
-| `assessment_state` | `pending` \| `running` \| `succeeded` \| `failed` | Y | 가장 최근 판별 실행의 상태 |
+| `assessment_coverage` | `Completeness` (1.5) | Y | 현재 문서 내용 중 판별한 범위. 아직 판별하지 않은 내용(업로드 판별 뒤 확보한 내용, 아직 추출하지 않아 판별할 수 없는 이미지 속 글자, 표본만 남은 큰 표의 나머지 행 등)이 있으면 `partial`이며 `unconfirmed_ranges`에 그 범위를 둔다. 판별한 범위에서 보안 요소가 없다는 것을 문서 전체의 결과로 쓰지 않는다. `complete`가 아니어도 기본 게시를 막지 않으며 승인 대기 조건도 아니다(#51). `disabled` 방식의 생략 기록만 있는 문서는 `unknown`이다 |
+| `assessment_state` | `pending` \| `running` \| `succeeded` \| `failed` \| `skipped` | Y | 가장 최근 판별 실행의 상태. `skipped`는 `disabled` 방식으로 판별을 생략했다는 뜻이며 판별 완료가 아니다 |
 | `latest_assessment_id` | `SecurityAssessmentId \| null` | Y? | |
 | `approval_state` | `ApprovalState` | Y | |
 | `approval_basis_assessment_ids` | `SecurityAssessmentId[]` | Y | 현재 승인 상태를 판정할 때 근거로 삼은 판별 결과. 판별 전이면 빈 목록 |
@@ -1408,7 +1431,9 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | 성공, `undetermined` | `pending` | `pending` |
 | 실패 | `pending` | `pending` |
 
-**분류 결합과 승인 유지** — 판별 결과를 기록할 때 다음 순서로 `DocumentSecurityState`를 갱신한다. 판별 결과 기록과 상태 갱신은 한 번에 반영한다(`SecurityStore.record_assessment`, 4.5). 최초 판별용 범위의 결과가 아직 정산되지 않았으면 아래 판정은 잠정 결합에만 쓰며 승인 필요 여부는 아래 판별 실행 규칙의 최초 판별 조건에서 확정한다.
+- 위 표는 판별 방식과 관계없이 같다. 판별 결과가 아닌 사실(판별하지 않은 범위가 있음, 개요 생성 실패 등)로 승인 대기로 전환하지 않는다. `disabled` 방식의 생략은 판별 결과가 아니며 아래 `disabled` 방식 규칙을 따른다.
+
+**분류 결합과 승인 유지** — 판별 결과를 기록할 때 다음 순서로 `DocumentSecurityState`를 갱신한다. `document` 방식의 분류는 아래 `document` 방식 규칙이 정하고, 승인 유지(3·4)는 두 방식에 같이 적용한다. 판별 결과 기록과 상태 갱신은 한 번에 반영한다(`SecurityStore.record_assessment`, 4.5). 최초 판별용 범위의 결과가 아직 정산되지 않았으면 아래 판정은 잠정 결합에만 쓰며 승인 필요 여부는 아래 판별 실행 규칙의 최초 판별 조건에서 확정한다.
 
 1. **결합:** `classification`은 성공한 판별 결과들 중 가장 제한적인 값이다(`general` < `undetermined` < `sensitive`). 재시도 후의 최종 실패는 결합에서 `undetermined`로 다룬다. 일부 범위의 결과로 분류를 낮추지 않는다.
 2. **실패·미확정 우선:** 새 판별이 최종 실패이거나 `undetermined`면, 기존 분류와 승인 상태에 관계없이 위 표의 해당 행을 적용해 `pending`으로 둔다. 분류가 이전과 같아도 생략하지 않는다.
@@ -1444,24 +1469,49 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `base_instructions_version` | `string` | Y | 시스템 기본 판별 지침의 버전. 지침 내용은 제품이 정하며 설정으로 바꾸지 않는다 |
 | `additional_instructions` | `string \| null` | Y? | 기업·업무별 판별 기준을 보완하는 추가 지침. 없으면 `null` |
 | `additional_instructions_version` | `string \| null` | Y? | 추가 지침을 저장할 때마다 바뀐다 |
+| `mode` | `SecurityAssessmentMode` | Y | 판별 방식. 기본값 `document`. 저장한 설정이 없으면 `document`다. `content`는 구현 전까지 저장을 `INVALID_REQUEST`로 거부한다 |
 | `updated_by` | `Actor` | Y | |
 | `updated_at` | `timestamp` | Y | |
 
 - 판별 모델은 `TaskModelDefault(security_assessment)`(1.10)로 지정한다.
 - 추가 지침은 기본 지침 뒤에 판단 기준으로만 덧붙인다. 판별 결과의 형식은 시스템이 정하며, 코드는 정해진 형식을 벗어난 출력을 판별 실패로 처리한다. 추가 지침으로 승인 필요 판정·접근 판정을 바꾸지 않는다.
 - 지침이 바뀌어도 기존 문서를 자동으로 다시 판별하지 않는다. 기존 판별 기록은 그대로 두며, 필요하면 기존 재처리(3.12)를 쓴다.
+- 설정 저장은 기존 설정 개정 기록에 남으며(변경자·시각), 판별 방식 변경도 같다. 판별은 판별을 시작하는 시점의 방식을 따르고 그 방식을 기록(`SecurityAssessment.mode`)에 남긴다. 실행 중인 판별은 시작할 때의 방식으로 끝낸다.
 
-**판별 실행 규칙**
+**`document` 방식** (#51)
+
+- **시점과 순서:** 1차 처리는 `inspect → extract → publish`다. 추출 작업이 세대를 구성하고 봉인한 뒤, 게시 작업을 만들기 전에 문서를 판별한다. 승인이 필요하면 문서는 `assessing_security` 단계(3.1)에서 결정을 기다리며 게시 작업은 결정 전까지 실행되지 않는다(3.12 임대 조건). 승인이 불필요하거나 승인되면 게시한다. 품질 게이트(3.1 `held_for_review`)는 판별과 별개로 적용한다.
+- **대상:** 판별 대상은 문서 버전(원본 파일) 하나다. 문서 모델 요소의 내용을 문서 개요·섹션 요약(2.10, 5.1)과 같은 단위 분할(섹션 또는 연속한 요소 묶음, 빈틈·겹침 없음)로 나누어 단위마다 판별 모델에 보낸다. 단위 안의 내용은 함께 판별하므로 단위 안에서 함께 드러나는 민감성도 판별한다. 개요·요약 텍스트는 판별 대상이 아니다. 큰 표는 요소에 남은 내용(머리글·표본)만 판별하며, 읽지 못했거나 판별하지 않은 내용(외부 전송 금지로 읽지 않은 그림, 표본 밖의 행 등)은 `assessment_coverage`의 `unconfirmed_ranges`에 남긴다.
+- **호출:** 판별은 `TaskType.security_assessment` 모델을 모델 결정 규칙(1.10)과 문서·요청 정책 결합으로 고르는 별도 호출이다. 개요 생성 모델·정책과 묶지 않는다. 판별 지침·출력 형식·형식 검증은 아래 판별 실행 규칙과 같다. 단위를 한 호출에 넣을 수 없어 공급자가 거부하면 그 단위를 판별 단위(문단·표 행)로 나누어 판별하며, 나눈 조각 중 하나라도 `sensitive`면 그 단위는 `sensitive`이고 아니면 그 단위의 판별은 실패다(조각 사이를 함께 판별하지 못했으므로).
+- **결과 결합:** 문서의 분류는 단위 결과를 규칙으로 합친 값이다. 모델에게 문서 전체 분류를 다시 묻지 않는다. 가장 제한적인 값(`general` < `undetermined` < `sensitive`)이며, 단위 하나라도 `sensitive`면 `sensitive`다. `sensitive` 단위 없이 최종 실패한 단위가 있으면 판별은 `failed`이고, 판별할 내용이 없으면 `failed`(`SECURITY_CONTENT_UNAVAILABLE`)다. 둘 다 승인 대기다(위 표). 판별하지 않은 범위가 있는 것과 문서의 성격을 판단하지 못한 것(`undetermined`·실패)은 구분하며 후자만 승인 대기로 이끈다.
+- **기록:** 문서 버전의 판별 하나를 `SecurityAssessment` 하나(`mode = document`)로 기록한다. 보안 요소(`findings`)는 모든 단위의 것을 원본 위치와 함께 담는다. 상태의 `classification`은 가장 최근의 유효한 `document` 판별의 분류다. 문서 전체의 판별이므로 이전 `document` 판별을 대체하며, 결합 1의 "일부 범위의 결과로 분류를 낮추지 않는다"는 적용하지 않는다. 승인 필요 여부는 최초 판별이면 위 표를, 이후 판별이면 승인 유지 3·4를 따른다.
+- **재사용:** 같은 문서·같은 원본 파일 해시의 확정 판별(성공 또는 최종 실패)이 있으면 재파싱·재추출·재색인·재처리에서 다시 판별하지 않고 그 기록과 승인 상태를 유지한다. 원본이 바뀌었거나(새 문서 버전) 재처리 `from_step = assess_security`(3.12)를 요청한 경우에만 다시 판별한다. 지침이 바뀌어도 자동으로 다시 판별하지 않는다.
+- **질문·열람 시점:** 판별 모델을 호출하지 않는다. 접근 판정(4.9 판정 1–5)을 통과한 게시 문서의 내용은 개별 판별 기록을 제공 조건으로 쓰지 않는다.
+- **동시 실행과 재시도:** 같은 문서 버전의 판별은 문서 단위 임대 하나로 한 번만 실행하고, 결과는 그 임대의 토큰으로 검증하여 기록한다. 일시 오류는 작업 재시도(3.12)로 다시 하며, 마지막 시도가 최종 실패를 기록한다.
+
+**`disabled` 방식** (#51)
+
+- 판별 기록이 없는 문서는 자동 판별을 하지 않고 생략 기록(`execution_status = skipped`, `mode = disabled`, `classification = null`, 빈 `findings`)을 남긴다. 상태는 `assessment_state = skipped`, `classification = null`, `assessment_coverage = unknown`, `approval_state = not_required`이며 승인 대기 없이 처리·게시한다. 판별하지 않은 문서를 `general`이나 판별 완료로 기록하지 않는다.
+- 이미 판별 기록이 있는 문서(판별·승인·거부)는 그 상태와 기록을 유지한다. 재처리에서도 새로 판별하지 않는다.
+- 질문·열람 시점에도 판별하지 않는다.
+
+**방식 전환**
+
+- `disabled` → `document`: 가장 최근 판별 기록이 생략 기록인 문서를 재판별 대상으로 등록한다(시스템 재처리, `from_step = assess_security`, 사유 `policy_change`). 재판별이 끝나기 전까지 그 문서의 상태는 바뀌지 않으며 판별 완료로 보지 않는다(`assessment_state = skipped`). 재판별 결과는 `document` 방식 규칙을 따른다.
+- `document` → `disabled`: 기존 문서의 판별·승인·거부 상태를 유지한다.
+- `content`(예정)와의 전환은 `content` 방식을 구현할 때 정한다. `content`로 바꾸면 요소 단위 판별 기록이 없는 문서는 재처리로 판별하는 것을 원칙으로 한다.
+
+**판별 실행 규칙** (방식 공통. "`content` 방식"이라고 적은 항목은 그 방식에만 적용한다)
 
 - 모든 판별은 `TaskType.security_assessment` 모델을 모델 결정 규칙(1.10)으로 고르며, 문서·요청의 `DataPolicy`를 결합해 적용한다. 문서 자체의 정책과 설정으로 고를 모델이 없으면 `execution_status = failed`다. 질문·직접 열람 요청에만 추가된 정책 제한으로 호출할 모델이 없으면 해당 요청에서 필요한 확인을 미완료로 두고, 실행하지 않은 판별을 문서의 최종 판별 실패로 기록하지 않는다. 실제 판별의 최종 실패·미확정은 기존 승인 규칙을 따른다. 판별 요청에는 현재 `SecurityAssessmentSettings`의 지침과 버전을 쓴다.
-- **판별 여부와 재사용:** 어떤 내용이 판별 절차를 통과했는지는 원본 범위·근거 종류·내용 해시가 모두 같은 확정 판별 결과 또는 그 범위·내용을 대상으로 유효하게 승인된 실패·미확정 결과가 있는지로 정한다(`SecurityStore.is_assessed(document_id, source_range, evidence_kind, content_hash)`). 위치와 근거 종류가 같아도 재파싱·사용자 수정·정밀 처리로 내용 해시가 바뀌면 판별되지 않은 것이다. 승인된 실패·미확정은 성공 판별로 변경하지 않되 같은 내용에 대해 자동으로 다시 승인 대기로 전환하지 않는다. 판별 기준 버전이 달라도 내용이 같으면 기존 결과를 쓰며, 결과의 `criteria`로 과거 기준과 현재 기준의 결과를 구분한다. 현재 지침으로 다시 판별하려면 재처리에서 `from_step = assess_security`를 고른다(3.12).
-- 같은 문서·범위·내용의 동시 추가 판별은 유효한 진행 중 판별 또는 확정 결과를 공유한다. 완료 결과는 현재 유효한 대상 내용과 상태 버전으로 다시 확인하여 기록한다. 오래된 판별 결과가 더 새로운 승인·거부나 삭제 상태를 덮어쓰거나 같은 결과를 반복 등록해 재승인 대기를 만들지 않는다. 현재 게시와 준비 중 세대에 필요한 판별 기록은 범위·내용·세대로 구분한다.
-- **업로드:** `assess_security` 작업이 판별용 내용(원본 구조·텍스트 계층 글자, 필요하면 기본 OCR)을 추출해 처리 단위별로 판별한다. 업로드 때 추출한 범위의 판별이 모두 끝나면 승인 필요 판정을 한다. 추출 결과는 `extract`가 재사용한다. 승인 필요 판정 전에는 `extract` 이후 작업을 만들지 않는다.
-- 최초 판별에서는 업로드 판별용으로 확정한 모든 처리 단위의 판별 결과가 정산되기 전까지 `approval_state = not_evaluated`를 유지한다. 개별 묶음의 성공만으로 `not_required`·`approved`가 되지 않는다. 모든 묶음의 결과가 정산되면 결합 분류와 실패·미확정 우선 규칙으로 승인 필요 여부를 한 번 확정한다. 이는 최초 판별용 범위의 완료를 뜻하며 아직 추출하지 않은 원본 전체의 완전성을 요구하지 않는다. 이후 추가 판별은 기존 승인 유지 규칙을 따른다.
-- **재처리:** 재처리로 이미 판별한 범위의 내용 해시가 바뀌면 바뀐 내용을 판별한다. 그 세대의 게시 목록은 이 판별이 끝나고 승인 상태가 `not_required`·`approved`일 때만 확정한다(4.2).
-- **판별되지 않은 내용의 제공 전 판별:** 일반 검색·직접 열람·인용 및 모델 입력(재순위 5.5, Agent 판정, 답변 생성 등)은 4.9의 공통 제공 전 판별을 적용한다. 실제 제공하려는 내용 및 파생 결과의 원본 의존 내용에 대해 `is_assessed`로 확인하고 필요한 저장된 내용만 `trigger = query` 또는 `direct_read`로 판별한다. 문서 접근 판정(4.9)을 먼저 통과해야 하며 질문 중 원본을 재파싱하지 않는다. 결과는 위 "분류 결합과 승인 유지"를 따른다.
+- **판별 여부와 재사용(`content` 방식):** 어떤 내용이 판별 절차를 통과했는지는 원본 범위·근거 종류·내용 해시가 모두 같은 확정 판별 결과 또는 그 범위·내용을 대상으로 유효하게 승인된 실패·미확정 결과가 있는지로 정한다(`SecurityStore.is_assessed(document_id, source_range, evidence_kind, content_hash)`). 위치와 근거 종류가 같아도 재파싱·사용자 수정·정밀 처리로 내용 해시가 바뀌면 판별되지 않은 것이다. 승인된 실패·미확정은 성공 판별로 변경하지 않되 같은 내용에 대해 자동으로 다시 승인 대기로 전환하지 않는다. 판별 기준 버전이 달라도 내용이 같으면 기존 결과를 쓰며, 결과의 `criteria`로 과거 기준과 현재 기준의 결과를 구분한다. 현재 지침으로 다시 판별하려면 재처리에서 `from_step = assess_security`를 고른다(3.12).
+- (`content` 방식) 같은 문서·범위·내용의 동시 추가 판별은 유효한 진행 중 판별 또는 확정 결과를 공유한다. 완료 결과는 현재 유효한 대상 내용과 상태 버전으로 다시 확인하여 기록한다. 오래된 판별 결과가 더 새로운 승인·거부나 삭제 상태를 덮어쓰거나 같은 결과를 반복 등록해 재승인 대기를 만들지 않는다. 현재 게시와 준비 중 세대에 필요한 판별 기록은 범위·내용·세대로 구분한다.
+- **업로드(`content` 방식):** `assess_security` 작업이 판별용 내용(원본 구조·텍스트 계층 글자, 필요하면 기본 OCR)을 추출해 처리 단위별로 판별한다. 업로드 때 추출한 범위의 판별이 모두 끝나면 승인 필요 판정을 한다. 추출 결과는 `extract`가 재사용한다. 승인 필요 판정 전에는 `extract` 이후 작업을 만들지 않는다.
+- (`content` 방식) 최초 판별에서는 업로드 판별용으로 확정한 모든 처리 단위의 판별 결과가 정산되기 전까지 `approval_state = not_evaluated`를 유지한다. 개별 묶음의 성공만으로 `not_required`·`approved`가 되지 않는다. 모든 묶음의 결과가 정산되면 결합 분류와 실패·미확정 우선 규칙으로 승인 필요 여부를 한 번 확정한다. 이는 최초 판별용 범위의 완료를 뜻하며 아직 추출하지 않은 원본 전체의 완전성을 요구하지 않는다. 이후 추가 판별은 기존 승인 유지 규칙을 따른다.
+- **재처리(`content` 방식):** 재처리로 이미 판별한 범위의 내용 해시가 바뀌면 바뀐 내용을 판별한다. 그 세대의 게시 목록은 이 판별이 끝나고 승인 상태가 `not_required`·`approved`일 때만 확정한다(4.2).
+- **판별되지 않은 내용의 제공 전 판별(`content` 방식):** 일반 검색·직접 열람·인용 및 모델 입력(재순위 5.5, Agent 판정, 답변 생성 등)은 4.9의 공통 제공 전 판별을 적용한다. 실제 제공하려는 내용 및 파생 결과의 원본 의존 내용에 대해 `is_assessed`로 확인하고 필요한 저장된 내용만 `trigger = query` 또는 `direct_read`로 판별한다. 문서 접근 판정(4.9)을 먼저 통과해야 하며 질문 중 원본을 재파싱하지 않는다. 결과는 위 "분류 결합과 승인 유지"를 따른다.
 - **하위 문서:** 하위 문서마다 따로 판별·승인한다. 상위 문서의 승인 상태를 상속하지 않는다.
-- **표 데이터셋:** 업로드 판별 범위는 표 데이터셋 도입으로 바뀌지 않는다. 원본에서 직접 추출한 표는 표 전체를, 스트리밍으로 읽는 큰 시트는 머리글과 표본을 판별하며, 레이아웃 파서의 표는 업로드 시점에 없으므로 기존 범위 갱신 경로를 따른다. 표 데이터셋에서 모델이나 사용자에게 가는 값은 모두 제공 전 판별(4.9)을 거친다. 표 카드의 대표값·질문과 일치하는 저장값·각주 표시(6.5), 질의 결과 보기(6.5), 큰 표의 머리글 셀, 큰 표의 범위 열람 셀과 대조로 찾은 셀(6.4)은 그 표의 원본 단위의 `table_value` 항목으로, 카드와 결과에 붙는 주변 문맥(캡션·연결된 각주·주변 글)은 그 요소 단위로 판별한다. 통과하지 못한 카드 값은 빼고 카드에 `values_withheld`만 표시하며, 통과하지 못한 문맥 요소는 뺀다. 큰 표의 전체 행을 판별하려고 읽지 않는다.
+- **표 데이터셋(`content` 방식):** 업로드 판별 범위는 표 데이터셋 도입으로 바뀌지 않는다. 원본에서 직접 추출한 표는 표 전체를, 스트리밍으로 읽는 큰 시트는 머리글과 표본을 판별하며, 레이아웃 파서의 표는 업로드 시점에 없으므로 기존 범위 갱신 경로를 따른다. 표 데이터셋에서 모델이나 사용자에게 가는 값은 모두 제공 전 판별(4.9)을 거친다. 표 카드의 대표값·질문과 일치하는 저장값·각주 표시(6.5), 질의 결과 보기(6.5), 큰 표의 머리글 셀, 큰 표의 범위 열람 셀과 대조로 찾은 셀(6.4)은 그 표의 원본 단위의 `table_value` 항목으로, 카드와 결과에 붙는 주변 문맥(캡션·연결된 각주·주변 글)은 그 요소 단위로 판별한다. 통과하지 못한 카드 값은 빼고 카드에 `values_withheld`만 표시하며, 통과하지 못한 문맥 요소는 뺀다. 큰 표의 전체 행을 판별하려고 읽지 않는다.
 
 **판별 결과의 열람:** `SecurityAssessment`·`SecurityDecision`은 `document_approval` 권한 사용자만 관리 경로(4.9)로 본다. 문서 소유자는 보안 판별 정보 중 자기 문서의 `assessment_state`·`approval_state`만 본다. 원본 자체의 열람·다운로드는 4.9의 별도 원본 제공 규칙을 따른다. 일반 검색 경로는 이 정보를 쓰지 않는다.
 
@@ -1673,7 +1723,9 @@ preparing → ready → committing → active → superseded → retired
 - 검색 경로는 요청자의 권한에 `document_search`가 있어야 한다. 없으면 요청 전체를 `PERMISSION_DENIED`로 거부한다.
 - 접근할 수 있는 것과 검색 가능한 것은 다르다. 접근할 수 있으나 `visible_generation = null`인 문서는 문서 목록(4.4)에 남아 원본 처리 완전성(7.6)에 반영된다. 접근할 수 없는 문서는 목록에도 넣지 않는다.
 
-**공통 제공 전 판별** — 구조 방안 5.4와 3.13. `can_access`는 문서 단위의 허용 여부이며 실제 내용의 제공 조건을 대신하지 않는다. 최초 판별 완료 전에는 판정 3을 통과하지 않는다. 기존 게시 문서가 추가 판별 중이면 이미 판별·승인된 내용은 계속 사용하되, 아직 판별되지 않은 실제 제공 내용과 그 파생 정보는 제공 전에 3.13의 판별 또는 해당 범위의 유효한 승인을 확인한다. 이 규칙은 검색·직접 열람·인용·이미지·모델 입력·캐시·이력·진행 이벤트의 실제 문서 내용 및 파생 정보에 적용한다. 새로운 영역별·셀별 접근 권한을 도입하지 않는다. 개별 원본 파일 자체의 열람·다운로드는 아래 별도 접근 규칙을 따른다. 결과의 사용자 제공 직전에는 현재 문서 접근 상태를 다시 확인한다. 별도로 정의한 단순 진행 상태·승인 상태 조회는 문서 내용 제공이 아니다. 승인 검토 경로는 예외이며 검색 근거로 사용하지 않는다.
+**판별 방식별 제공 조건 (#51)** — `document`·`disabled` 방식(3.13)에서는 `can_access`(판정 1–5, 승인 상태 포함)를 통과한 문서의 게시 내용을 제공하며, 개별 내용의 판별 기록을 제공 조건으로 쓰지 않고 검색·열람·표 질의·인용·모델 입력 과정에서 보안 판별 모델을 호출하지 않는다. 아래 공통 제공 전 판별은 `content` 방식(예정)의 규칙이다.
+
+**공통 제공 전 판별** (`content` 방식) — 구조 방안 5.4와 3.13. `can_access`는 문서 단위의 허용 여부이며 실제 내용의 제공 조건을 대신하지 않는다. 최초 판별 완료 전에는 판정 3을 통과하지 않는다. 기존 게시 문서가 추가 판별 중이면 이미 판별·승인된 내용은 계속 사용하되, 아직 판별되지 않은 실제 제공 내용과 그 파생 정보는 제공 전에 3.13의 판별 또는 해당 범위의 유효한 승인을 확인한다. 이 규칙은 검색·직접 열람·인용·이미지·모델 입력·캐시·이력·진행 이벤트의 실제 문서 내용 및 파생 정보에 적용한다. 새로운 영역별·셀별 접근 권한을 도입하지 않는다. 개별 원본 파일 자체의 열람·다운로드는 아래 별도 접근 규칙을 따른다. 결과의 사용자 제공 직전에는 현재 문서 접근 상태를 다시 확인한다. 별도로 정의한 단순 진행 상태·승인 상태 조회는 문서 내용 제공이 아니다. 승인 검토 경로는 예외이며 검색 근거로 사용하지 않는다.
 
 - 직접 제공할 이미지·구조값 등 실제 내용에 유효한 판별 또는 승인이 있는지 확인한다. 저장된 내용만으로 확인할 수 없으면 해당 내용의 제공을 보류한다. 일반 직접 조회에서 안전하게 분리할 수 없으면 해당 요청만 `DOCUMENT_NOT_FOUND`(근거는 `EVIDENCE_NOT_FOUND`)로 처리한다. 판별 자체가 실패·미확정이면 3.13의 승인 대기 규칙을 따른다. 아직 판별용 내용이 없다는 사실만으로 문서 전체를 자동 승인 대기로 전환하지 않는다. 파일의 바이트·비내용 자산 전체에 대한 판별을 요구하지 않는다. 개별 원본 파일 자체의 열람·다운로드는 아래 별도 접근 규칙을 따른다. 기본 게시·검색의 조건을 강화하지 않는다.
 - 과거 세대의 근거·구조화 내용을 다시 제공할 때도 현재 문서 접근 판정과 실제 제공 내용의 유효한 판별·승인을 함께 확인한다. 새로운 내용이 일반으로 분류되었다는 이유만으로 다른 과거 내용의 보안 제한을 해제하지 않는다. 같은 범위·내용에 대해 유효한 보안·미확정 판별이 남아 있으면 승인 조건을 적용한다. 원본 파일 자체는 아래 별도 규칙을 따른다.
