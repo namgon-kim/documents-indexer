@@ -15,7 +15,9 @@ found inside it. `readings` gives what lies inside the range, however the elemen
   rows are. The range is cut to the rows of the table's fragments on the evidence's pages or slides, then to the
   evidence's row, column and A1 range (a sheet cell's position is the table's origin plus its table position). A
   range is read in tiles that stay under the read limit of the cells layer (`datasets.access.MAX_CELLS`), and a
-  read the store reports as cut is split until every part was read whole;
+  read the store cuts — by count, or by refusing a result over its size or cell length limits (`QUERY_LIMIT`) — is
+  split until every part was read whole; a piece the store cannot return even alone is `Unreadable` (the evidence
+  is not judged, and the case says so);
 - any other element: the lines of its text (`search.service.rerank_text`) — but never for an evidence that names
   a row or a column: a cell is only in an element that has cells.
 
@@ -29,9 +31,10 @@ from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, TableExtension
 from indexer.contract.values import ElementRef
 from indexer.datasets.access import MAX_CELLS, DatasetAccess
+from indexer.datasets.errors import QUERY_LIMIT, DatasetQueryError
 from indexer.datasets.query import HEADER_ROLES
 from indexer.evaluation.cases import Evidence, a1_bounds
-from indexer.evaluation.session import EvaluationError
+from indexer.evaluation.session import Unreadable
 from indexer.search.service import rerank_text
 from indexer.store.model.coordinates import table_origin
 from indexer.store.model.interface import ModelStore
@@ -65,7 +68,7 @@ class ElementContent:
     def __init__(self, models: ModelStore, datasets: DatasetAccess):
         self.models, self.datasets = models, datasets
         self._elements: dict[tuple[str, int, str], Element | None] = {}
-        self._bands: dict[str, list[Named]] = {}
+        self._bands: dict[tuple[str, int, int], list[Named]] = {}
 
     def _element(self, ref: Mapping[str, Any]) -> Element | None:
         key = (ref["document_id"], ref["generation"], ref["element_id"])
@@ -132,7 +135,6 @@ class ElementContent:
             band = [cell for cell in grid if cell.row < data_start]
             texts = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells}
         else:
-            band = self._band(dataset)
             row_headers = sorted({col for column in dataset.columns if column.role in HEADER_ROLES
                                   for col in column.src_cols})
         for top in range(first, last + 1, height):
@@ -141,6 +143,8 @@ class ElementContent:
                 Named(*cell) for cell in self._context(dataset, (top, bottom), row_headers)]
             for left in range(first_col, last_col + 1, width):
                 right = min(left + width - 1, last_col)
+                if dataset is not None:
+                    band = self._band(dataset, (left, right))
                 if dataset is None:
                     tile = {key: text for key, text in texts.items()
                             if top <= key[0] <= bottom and left <= key[1] <= right}
@@ -149,21 +153,38 @@ class ElementContent:
                 for (row, col), text in sorted(tile.items()):
                     yield " ".join([*labels(row, col, band, named), text])
 
-    def _band(self, dataset: TableDataset) -> list[Named]:
-        if dataset.dataset_id not in self._bands:
-            found, cut = self.datasets.header_band(dataset)
-            if cut:
-                raise EvaluationError("the header cells of the source table are too many to read from the cells "
-                                      "layer")
-            self._bands[dataset.dataset_id] = [Named(int(row), int(col), int(row_span), int(col_span), text or "")
-                                               for row, col, row_span, col_span, text in found]
-        return self._bands[dataset.dataset_id]
+    @staticmethod
+    def _limited(read):
+        """`read()` as (found, cut): a refusal for the result's size or cell length is a cut like the count's."""
+        try:
+            return read()
+        except DatasetQueryError as error:
+            if error.code != QUERY_LIMIT:
+                raise
+            return None, True
+
+    def _band(self, dataset: TableDataset, columns: tuple[int, int]) -> list[Named]:
+        """The header band over `columns`, split by columns when the store cut the read."""
+        key = (dataset.dataset_id, *columns)
+        if key not in self._bands:
+            found, cut = self._limited(lambda: self.datasets.header_band(dataset, columns))
+            if not cut:
+                self._bands[key] = [Named(int(row), int(col), int(row_span), int(col_span), text or "")
+                                    for row, col, row_span, col_span, text in found]
+            elif columns[0] == columns[1]:
+                raise Unreadable("the header cells over a column of the source table cannot be read")
+            else:
+                middle = (columns[0] + columns[1]) // 2
+                parts = [*self._band(dataset, (columns[0], middle)), *self._band(dataset, (middle + 1, columns[1]))]
+                self._bands[key] = list(dict.fromkeys(parts))  # a header spanning both parts is one
+        return self._bands[key]
 
     def _cells(self, ref: ElementRef, element: Element, dataset: TableDataset, rows: tuple[int, int],
                columns: tuple[int, int]) -> dict[tuple[int, int], str]:
-        """The cells of a range from the dataset; a read the store cut (its count limit) is split until every part
-        was read whole — a cut read is never taken for the range."""
-        found, cut = self.datasets.read_cells(ref, element, dataset, rows=rows, columns=columns)
+        """The cells of a range from the dataset; a cut read is split until every part was read whole — a cut read
+        is never taken for the range."""
+        found, cut = self._limited(lambda: self.datasets.read_cells(ref, element, dataset, rows=rows,
+                                                                    columns=columns))
         if not cut:
             return dict(found)
         if rows[0] < rows[1]:
@@ -173,17 +194,17 @@ class ElementContent:
             middle = (columns[0] + columns[1]) // 2
             parts = [(rows, (columns[0], middle)), (rows, (middle + 1, columns[1]))]
         else:
-            raise EvaluationError("a cell of the source table is too large to read from the cells layer")
+            raise Unreadable("a cell of the source table cannot be read from the cells layer")
         return {key: text for part_rows, part_columns in parts
                 for key, text in self._cells(ref, element, dataset, part_rows, part_columns).items()}
 
     def _context(self, dataset: TableDataset, rows: tuple[int, int], row_headers: Sequence[int]) -> list[tuple]:
-        """The cells naming the rows (`DatasetAccess.row_context`), split by rows when the store cut the read."""
-        found, cut = self.datasets.row_context(dataset, rows, row_headers)
+        """The cells naming the rows (`DatasetAccess.row_context`), split by rows when the read was cut."""
+        found, cut = self._limited(lambda: self.datasets.row_context(dataset, rows, row_headers))
         if not cut:
             return found
         if rows[0] == rows[1]:
-            raise EvaluationError("the cells naming a row of the source table are too many to read")
+            raise Unreadable("the cells naming a row of the source table cannot be read")
         middle = (rows[0] + rows[1]) // 2
         merged = {(cell[0], cell[1]): cell for part in ((rows[0], middle), (middle + 1, rows[1]))
                   for cell in self._context(dataset, part, row_headers)}

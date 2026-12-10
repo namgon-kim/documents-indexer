@@ -17,6 +17,9 @@ every step:
 - `failed`: a requested step did not run (a failed or missing channel or space, a skipped or failed reranking).
 A variant in which no case `completed` is not what it names, and stops the evaluation.
 
+A case whose evidence could not be read from the store even in its smallest piece (`Unreadable`) is listed under
+`unreadable_cases`: its evidence was not judged, so its score is a lower bound.
+
 The report keeps what two runs need to be compared — the snapshot's documents and generations, the requester's
 context, the embedding spaces, the models each variant really used and its channels — and no content: no query,
 excerpt or cell text; only ids and ranks of what was provided.
@@ -31,7 +34,7 @@ from typing import Any
 from indexer.evaluation.cases import Case
 from indexer.evaluation.location import Content, evidence_matches, locates
 from indexer.evaluation.metrics import score_hits, summarize
-from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall
+from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall, Unreadable
 
 LEXICAL, DENSE = "lexical", "dense"
 # in the order of what they say about a case's search: each is worse than the one before
@@ -92,20 +95,35 @@ def execution(variant: Variant, call: SearchCall) -> tuple[str, str | None]:
     return status, None if status == COMPLETED else reason
 
 
+def score_case(case: Case, call: SearchCall, content: Content) -> tuple[dict[str, Any], int]:
+    """The case's scores and how many of its judgments could not be made (`Unreadable`: neither a hit nor a miss
+    of the search)."""
+    unreadable = 0
+
+    def matches(evidence, hit):
+        nonlocal unreadable
+        try:
+            return evidence_matches(evidence, hit, content)
+        except Unreadable:
+            unreadable += 1
+            return False
+    scored = score_hits(case.evidence, call.hits, matches, locates)
+    return scored, unreadable
+
+
 def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, variant: Variant,
                 content: Content) -> dict[str, Any]:
     rows, channels, outcomes = [], Counter(), Counter()
     for case in cases:
         call = session.search(case.query, top_k, channels=variant.channels, rerank=variant.rerank)
-        scored = score_hits(case.evidence, call.hits, lambda evidence, hit: evidence_matches(evidence, hit, content),
-                            locates)
+        scored, unreadable = score_case(case, call, content)
         status, reason = execution(variant, call)
         for item in call.channels_used:
             channels[(item["channel"], item.get("embedding_contract"), item["outcome"])] += 1
         outcomes[call.outcome] += 1
         rows.append({"id": case.case_id, "group": case.group, "expected": len(case.evidence), **scored,
                      "latency_ms": round(call.elapsed_ms, 2), "outcome": call.outcome, "execution": status,
-                     "execution_reason": reason,
+                     "execution_reason": reason, "unreadable": unreadable,
                      "returned": [{"rank": hit.get("rank"), "document_id": hit["element_ref"]["document_id"],
                                    "element_id": hit["element_ref"]["element_id"]} for hit in call.hits]})
     counts = Counter(row["execution"] for row in rows)
@@ -118,6 +136,7 @@ def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, v
             "channel_outcomes": [{"channel": channel, "embedding_contract": contract, "outcome": outcome,
                                   "cases": count} for (channel, contract, outcome), count in sorted(
                                       channels.items(), key=lambda item: tuple(map(str, item[0])))],
+            "unreadable_cases": [row["id"] for row in rows if row["unreadable"]],
             "overall": summarize(rows), "cases": rows}
 
 

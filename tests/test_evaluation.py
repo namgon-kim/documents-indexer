@@ -9,8 +9,8 @@ from indexer.evaluation.cases import CaseError, Evidence, parse_cases
 from indexer.evaluation.content import ElementContent
 from indexer.evaluation.location import evidence_matches, locates, matches_terms
 from indexer.evaluation.metrics import score_hits, summarize
-from indexer.evaluation.runner import comparison, evaluate, execution, run_variant, variants
-from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall
+from indexer.evaluation.runner import comparison, evaluate, execution, run_variant, score_case, variants
+from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall, Unreadable
 
 from tests.support.agent import agent_world
 from tests.support.dataset_files import budget_xlsx
@@ -441,7 +441,7 @@ def test_a_cut_read_is_split_until_every_part_is_whole_and_never_taken_for_the_r
     assert content._cells(ref, table, dataset, (0, 6), (0, 4)) == whole
     assert len(calls) > 3
     monkeypatch.setattr(content.datasets, "read_cells", lambda *a, **k: ({}, True))  # a cell the store cannot read
-    with pytest.raises(EvaluationError, match="too large"):
+    with pytest.raises(Unreadable):
         content._cells(ref, table, dataset, (0, 0), (0, 0))
 
 
@@ -505,3 +505,57 @@ def test_a_grid_tables_cells_are_labelled_like_a_dataset_tables_by_header_cells_
     assert labels(2, 3, band, named) == ["2026년", "설비"]  # the merged name reaches its second row
     assert labels(3, 3, band, named) == ["2026년"]  # and stops there
     assert labels(0, 2, band, named) == []  # a header cell is read alone
+
+
+def test_a_refusal_for_the_results_size_is_a_cut_that_is_split_like_the_count_limit(world, monkeypatch):
+    from indexer.datasets.errors import QUERY_LIMIT, DatasetQueryError
+    content, table, ref = budget_table(world)
+    dataset, read = content.datasets.dataset(table), content.datasets.read_cells
+    whole = content._cells(ref, table, dataset, (0, 6), (0, 4))
+
+    def refuses_large(ref_, element, dataset_, *, rows=None, columns=None, limit=None):
+        if (rows[1] - rows[0] + 1) * (columns[1] - columns[0] + 1) > 3:  # the store refuses results over its size
+            raise DatasetQueryError(QUERY_LIMIT, "result too large")
+        return read(ref_, element, dataset_, rows=rows, columns=columns)
+    monkeypatch.setattr(content.datasets, "read_cells", refuses_large)
+    assert content._cells(ref, table, dataset, (0, 6), (0, 4)) == whole
+    monkeypatch.setattr(content.datasets, "read_cells", lambda *a, **k: (_ for _ in ()).throw(
+        DatasetQueryError(QUERY_LIMIT, "cell over its length limit")))
+    with pytest.raises(Unreadable):  # a cell the store cannot return alone: not judged
+        content._cells(ref, table, dataset, (0, 0), (0, 0))
+    other = DatasetQueryError("QUERY_TIMEOUT", "slow")
+    monkeypatch.setattr(content.datasets, "read_cells", lambda *a, **k: (_ for _ in ()).throw(other))
+    with pytest.raises(DatasetQueryError):  # any other failure is the store's, and is not hidden as a cut
+        content._cells(ref, table, dataset, (0, 0), (0, 0))
+
+
+def test_the_header_band_is_read_per_columns_and_split_when_cut(world, monkeypatch):
+    content, table, _ref = budget_table(world)
+    dataset, read = content.datasets.dataset(table), content.datasets.header_band
+    whole = content._band(dataset, (0, 4))
+    assert [cell.text for cell in whole] == ["부서", "품목", "금액(원)", "수량", "일자"]
+    content._bands.clear()
+
+    def cut_over_two_columns(dataset_, columns=None):
+        found, cut = read(dataset_, columns)
+        return found, cut or (columns[1] - columns[0] + 1 > 2)
+    monkeypatch.setattr(content.datasets, "header_band", cut_over_two_columns)
+    assert content._band(dataset, (0, 4)) == whole
+    content._bands.clear()
+    monkeypatch.setattr(content.datasets, "header_band", lambda *a, **k: ([], True))
+    with pytest.raises(Unreadable):
+        content._band(dataset, (0, 4))
+
+
+def test_an_unreadable_evidence_is_neither_a_hit_nor_the_end_of_the_evaluation():
+    class Unreading:
+        def readings(self, *_):
+            raise Unreadable("a cell")
+    cases = numbered(1)
+    call = search_call()
+    cases = parse_cases([{"id": "x", "query": "q", "evidence": [{"document_id": DOC, "page": 1, "row": 1,
+                                                                 "contains_line": ["a"]}]}])
+    scored, unreadable = score_case(cases[0], call, Unreading())
+    assert unreadable == 1 and not scored["hit"] and scored["located_hit"]
+    result = run_variant(Fake([call]), cases, 5, variants("lexical", "off")[0], Unreading())
+    assert result["unreadable_cases"] == ["x"] and result["cases"][0]["unreadable"] == 1

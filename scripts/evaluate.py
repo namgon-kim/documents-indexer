@@ -19,6 +19,7 @@ from pathlib import Path
 from indexer.contract.common import RequestContext
 from indexer.contract.search import MAX_RANKED_LIMIT
 from indexer.datasets.access import close_shared
+from indexer.datasets.errors import DatasetQueryError
 from indexer.evaluation.assembly import evaluation_agent
 from indexer.evaluation.cases import CaseError, load_cases
 from indexer.evaluation.content import ElementContent
@@ -64,7 +65,8 @@ def summary(report: dict) -> str:
              + f"{report['case_count']} cases, top-{report['top_k']}", "all cases, as each variant served them:"]
     for variant in report["variants"]:
         lines.append(_line(variant["name"], variant["overall"])
-                     + f"  execution {variant['execution']}")
+                     + f"  execution {variant['execution']}"
+                     + (f"  unreadable {variant['unreadable_cases']}" if variant["unreadable_cases"] else ""))
     compared = report["comparison"]
     lines.append(f"the same {compared['case_count']} cases for every variant "
                  f"({len(compared['excluded'])} left out: a step did not run as requested):")
@@ -95,7 +97,7 @@ def main(argv: list[str] | None = None) -> int:
         session = EvaluationSession(agent, context, embedding_model_ids=args.embedding_models)
         report = evaluate(session, cases, args.top_k, variants(args.channels, args.rerank),
                           ElementContent(agent.deps.models, agent.deps.datasets), models)
-    except EvaluationError as error:
+    except (EvaluationError, DatasetQueryError) as error:
         print(f"evaluate: {error}", file=sys.stderr)
         return 1
     finally:

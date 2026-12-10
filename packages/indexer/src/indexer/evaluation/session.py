@@ -32,6 +32,12 @@ class EvaluationError(RuntimeError):
     that did not run what it names)."""
 
 
+class Unreadable(EvaluationError):
+    """A part of the source the store cannot return even in its smallest piece (one cell over its result size or
+    cell length limits): the evidence cannot be judged. Not a miss of the search, and not the end of the evaluation:
+    the case records it (`runner`)."""
+
+
 @dataclass
 class ModelUseLog:
     """The models the gateway really called (`ModelGateway.usage_sink`): what a result's embedding and

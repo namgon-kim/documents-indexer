@@ -174,17 +174,20 @@ class DatasetAccess:
 
     def _layout_read(self, dataset: TableDataset, sql: str) -> tuple[list[tuple], bool]:
         """(the rows of a read of the cells layer's layout view, whether `MAX_CELLS` cut it): one row past the cap
-        comes back, so a cut is told from a table that ends there (as `leading_cells`)."""
+        comes back, so a cut is told from a table that ends there (as `leading_cells`). A read over the store's
+        result size or cell length limits raises `DatasetQueryError` (`QUERY_LIMIT`), as every read here does."""
         cap = int(MAX_CELLS)
         reader = QueryService(self.objects, self.pool, QueryLimits(max_rows=cap + 1, max_bytes=16 * 1024 * 1024))
         [rows] = reader.read_cells(dataset, [f"{sql} LIMIT {cap + 1}"])
         return rows[:cap], len(rows) > cap
 
-    def header_band(self, dataset: TableDataset) -> tuple[list[tuple], bool]:
+    def header_band(self, dataset: TableDataset, columns: tuple[int, int] | None = None) -> tuple[list[tuple], bool]:
         """The header cells above the table's first data row — the column headers, whatever the layout of its records
-        — as `(_row, col, row_span, col_span, text)`, with whether the cap cut them. The cells layer only."""
+        — as `(_row, col, row_span, col_span, text)`, those spanning a column of `columns` (None: all), with whether
+        the cap or the store's limits cut them. The cells layer only."""
+        spanning = "" if columns is None else f" AND col <= {int(columns[1])} AND col + col_span > {int(columns[0])}"
         return self._layout_read(dataset, (
-            f"SELECT _row, col, row_span, col_span, text FROM {CELL_LAYOUT} WHERE header AND _row < "
+            f"SELECT _row, col, row_span, col_span, text FROM {CELL_LAYOUT} WHERE header{spanning} AND _row < "
             f"(SELECT COALESCE(MIN(_row), 9223372036854775807) FROM {CELL_LAYOUT} WHERE NOT header) "
             "ORDER BY _row, col"))
 
