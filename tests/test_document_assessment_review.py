@@ -369,3 +369,55 @@ def test_a_reassessment_whose_publication_fails_after_a_disabled_step_is_registe
     monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, failing_once)
     world.run()
     assert failed and world.stores.security.get_state(document_id).assessment_state == "succeeded"
+
+
+# --- fourth review: a source cells read is the cells layer alone; the rows left out start where the source says ----
+
+def test_a_source_cells_read_never_touches_the_records_layer(world, monkeypatch):
+    """The records layer's file cannot be read: the source cells are read all the same, without fetching it."""
+    from indexer.datasets import query
+    from indexer.datasets.access import shared_access
+
+    document_id = world.upload(staff_sheet(), name="staff.xlsx").document_id
+    world.run()
+    [table] = world.stores.models.list_elements(document_id, 1, element_type="table").items
+    records = {file.object_key for file in shared_access(world.stores).dataset(table).files if file.layer == "records"}
+    assert records
+    fetched, original = [], query.local_file
+
+    def local_file(objects, key):
+        fetched.append(key)
+        if key in records:
+            raise OSError("the records layer is unavailable")
+        return original(objects, key)
+
+    monkeypatch.setattr(query, "local_file", local_file)
+    preview = _preview_of(world, document_id)
+    assert "50,0: E00049" in preview.text and preview.omitted_rows == 250
+    assert fetched and not records & set(fetched)
+
+
+def test_rows_none_of_which_was_read_are_left_out_from_the_first_one(world, monkeypatch):
+    """The cell cap leaves room for the header cells only: no data row is read, and the rows left out start at the
+    first data row the source has (never after a header row's position)."""
+    from indexer.datasets import access
+
+    document_id = world.upload(staff_sheet(), name="staff.xlsx").document_id
+    world.run()
+    monkeypatch.setattr(access, "MAX_CELLS", 3)  # the 3 header cells
+    preview = _preview_of(world, document_id)
+    assert (preview.shown_rows, preview.omitted_rows, preview.first_omitted_row, preview.last_row) == (0, 300, 1, 300)
+    assert "[column header] 0,0: 사번" in preview.text and "… (300행 생략)" in preview.text
+
+
+def test_the_rows_left_out_are_the_ones_the_source_names():
+    """A header row after the data (a repeated header) says nothing of where the unread rows start."""
+    from indexer.ingestion.table_preview import preview
+    from indexer.security.elements import TableCell
+
+    cells = [TableCell(0, 0, 1, 1, "사번", None, True), TableCell(40, 0, 1, 1, "사번", None, True)]
+    found = preview(cells, data_rows=98, first_omitted=1, last_row=99)
+    assert (found.shown_rows, found.omitted_rows, found.first_omitted_row) == (0, 98, 1)
+    assert "40,0" not in found.text  # a header past the rows shown heads rows not shown
+    with pytest.raises(ValueError):
+        preview(cells, data_rows=98, first_omitted=None, last_row=99)  # rows left out need their start

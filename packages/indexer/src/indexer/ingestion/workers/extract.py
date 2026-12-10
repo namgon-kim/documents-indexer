@@ -229,9 +229,7 @@ def _table_ranges(previews, elements, generation) -> list[ElementRef]:
                           if rows else None)
 
     ranges = [ref(element_id, (preview.first_omitted_row, preview.last_row))
-              for element_id, preview in previews.previews.items()
-              if preview.omitted_rows and preview.first_omitted_row is not None
-              and preview.first_omitted_row <= preview.last_row]
+              for element_id, preview in previews.previews.items() if preview.omitted_rows]
     return ranges + [ref(element_id) for element_id in previews.unread]
 
 

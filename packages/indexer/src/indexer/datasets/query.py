@@ -119,9 +119,12 @@ class QueryService:
     def read_cells(self, dataset: TableDataset, statements: Sequence[str]) -> list[list[tuple]]:
         """System reads of a dataset's cells layer with what the model's views leave out: `CELL_LAYOUT` (each cell's
         position, spans, shown text, stored value and header mark), a view only these jobs get — model SQL never
-        names it (`run` builds the model's views alone). Each statement is fixed text and integers written by the
-        caller; one sandbox job per statement, in order."""
-        table = table_views("t", dataset, 0)
+        names it (`run` builds the model's views alone). Only the cells layer is loaded (`_needed`): a read of the
+        source cells neither fetches nor depends on the records layer. Each statement is fixed text and integers
+        written by the caller; one sandbox job per statement, in order."""
+        table = _needed(table_views("t", dataset, 0), frozenset({"t__cells"}))
+        if not table.dataset.files:
+            raise DatasetQueryError("데이터셋에 원본 셀 층이 없습니다.")
         layout = (CELL_LAYOUT, f"SELECT r AS _row, c AS col, row_span, col_span, text, raw, header FROM {table.cells}")
         with ExitStack() as stack:
             sources = self._sources(stack, [table])
