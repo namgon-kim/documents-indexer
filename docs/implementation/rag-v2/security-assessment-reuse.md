@@ -247,5 +247,5 @@
 - `GatewayAssessor`는 호출 실패로 예외를 올리지 않는다. 작업 재시도는 서비스가 `AssessmentDeferred`(`.error`를 작업 실행기가 읽음)로 한다. 모델 결정 오류의 재시도 예외는 그대로다.
 - 오류 코드 `SECURITY_COMBINATION_UNCONFIRMED`(구현 오류 코드, `limit_exceeded`, 재시도 불가)를 추가했다.
 - 표 블록 해시는 그대로다. 병합 셀 행 판정이 바뀐 표는 블록 문맥(`band`, `reaching`)이 달라져 해시가 바뀌고, 재처리 때 다시 판별한다.
-- 저장소 계약은 바뀌지 않았다. PostgreSQL 변형 테스트는 이 세션에서 실행하지 못했다.
+- 저장소 계약은 바뀌지 않았다. PostgreSQL 변형(`test_assessment_review3·5·6`, `test_security_service`, `test_store_security`의 `-k postgres`, 73개)은 사용자가 실행해 모두 통과했다(2026-12-10).
 - §12의 "판별 단위는 각자 판별하며 여러 단위에 걸친 결합은 판별 결과가 아니다", "한 호출보다 큰 단위는 호출 없이 실패", "대상 결과는 단위 결과 중 가장 제한적인 것"은 이 절이 대체한다.
