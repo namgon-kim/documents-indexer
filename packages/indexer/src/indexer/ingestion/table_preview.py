@@ -5,9 +5,10 @@ position, with the column headers and the merged cells that apply to its row, it
 its stored value), then — when the table has more — an ellipsis with the count of the rows left out. Never the
 search summary of a large table, which says what the table is shaped like but not what it holds.
 
-The cells are an element's own (a table that keeps all its cells) or, a large dataset table whose element keeps
-none of its rows, the ones its cells layer holds (`DatasetAccess.leading_cells`). Only rows read whole are shown and
-counted: a row a read limit cut is left out with the rest. A dataset table whose rows cannot be read gets no preview
+The cells are the source table's: a dataset table's, small or large, are read from its cells layer
+(`DatasetAccess.leading_cells`: every cell with its spans and stored value), and its rows are counted there — never
+from the SQL `records` layer, whose records are not the table's rows; a table without a dataset has its element's
+cells. Only rows read whole are shown: a row a read limit cut is left out with the rest. A dataset table whose rows cannot be read gets no preview
 (`unread`): it is neither summarized from its search summary nor judged, and the assessment records it unassessed.
 """
 import logging
@@ -16,7 +17,7 @@ from dataclasses import dataclass, field
 
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, TableExtension
-from indexer.datasets.access import keeps_all_cells, shared_access
+from indexer.datasets.access import shared_access
 from indexer.security.elements import TableCell, element_cells, judgment_units
 
 LOG = logging.getLogger(__name__)
@@ -73,6 +74,12 @@ def preview(cells: Sequence[TableCell], *, total: int | None = None, through: in
                         max(last_row, max(cell.row for cell in cells)))
 
 
+def _source_cells(leading) -> list[TableCell]:
+    return [TableCell(int(row), int(col), max(1, int(row_span or 1)), max(1, int(col_span or 1)), text or "",
+                      None if raw is None or raw == (text or "") else str(raw), bool(header))
+            for row, col, row_span, col_span, text, raw, header in leading.cells]
+
+
 def table_previews(stores, elements: Sequence[Element]) -> TablePreviews:
     previews, unread = {}, []
     access = None
@@ -81,30 +88,25 @@ def table_previews(stores, elements: Sequence[Element]) -> TablePreviews:
             continue
         extension = TableExtension.model_validate(element.extension.data)
         last_row = max(extension.row_count - 1, 0)
-        if extension.representation == "dataset":
-            access = access or shared_access(stores)
-            dataset = access.dataset(element) if access is not None else None
-            if dataset is None:
-                unread.append(element.element_id)
-                continue
-            if not keeps_all_cells(element, dataset):
-                try:
-                    leading = access.leading_cells(dataset, DOCUMENT_TABLE_ROWS)
-                except Exception as error:  # noqa: BLE001 - the table is then unread, never summarized instead
-                    LOG.warning("table %s: its first rows could not be read (%s)", element.element_id,
-                                type(error).__name__)
-                    leading = None
-                found = None if leading is None else preview(
-                    [TableCell(int(row), int(col), max(1, int(row_span or 1)), max(1, int(col_span or 1)),
-                               text or "", None if raw is None or raw == (text or "") else str(raw), bool(header))
-                     for row, col, row_span, col_span, text, raw, header in leading.cells],
-                    total=dataset.row_count, through=leading.through, last_row=last_row)
-                if found is None:
-                    unread.append(element.element_id)
-                else:
-                    previews[element.element_id] = found
-                continue
-        found = preview(element_cells(extension), last_row=last_row)
-        if found is not None:
+        if extension.representation != "dataset":
+            found = preview(element_cells(extension), last_row=last_row)
+            if found is not None:
+                previews[element.element_id] = found
+            continue
+        # a dataset table, whatever its size: the source cells of its cells layer (module doc)
+        access = access or shared_access(stores)
+        dataset = access.dataset(element) if access is not None else None
+        leading = None
+        if dataset is not None:
+            try:
+                leading = access.leading_cells(dataset, DOCUMENT_TABLE_ROWS)
+            except Exception as error:  # noqa: BLE001 - the table is then unread, never summarized instead
+                LOG.warning("table %s: its first rows could not be read (%s)", element.element_id,
+                            type(error).__name__)
+        found = None if leading is None else preview(_source_cells(leading), total=leading.data_rows,
+                                                     through=leading.through, last_row=last_row)
+        if found is None:
+            unread.append(element.element_id)
+        else:
             previews[element.element_id] = found
     return TablePreviews(previews, tuple(unread))

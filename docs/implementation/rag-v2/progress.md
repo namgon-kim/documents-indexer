@@ -887,3 +887,11 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 - 재판별 등록: 워커 분기마다 넣었던 등록을 없애고, 작업이 끝나는 공통 지점(`JobContext.ending`: `finish`, 게시 확정, 작업 실행기의 최종 실패)에서 등록한다. 재판별 작업 자신이 실패로 끝나면 다시 등록하지 않는다(문서는 `skipped`로 남고 재처리로 판별한다). 재처리 가능 단계·미완료 작업 상태는 `scheduler.pipeline`에 하나로 모았다.
 - 정리: 쓰이지 않게 된 `security.service.NOT_ASSESSED`, 테스트의 `set_mode` 감싸기를 지웠다.
 - 테스트 `tests/test_document_assessment_review.py`(4개 추가, 이전 형식을 보던 2개 수정). PostgreSQL 변형은 미실행.
+
+### #51 3차 리뷰 반영 (2026-12-10)
+
+세 건을 재현한 뒤(교차표 300행이 "850행 생략", 작은 데이터셋 표의 저장값 누락, 재판별 실행 중 방식 재전환 시 등록 누락) 계약(2.10 표 내용, 3.13 표·방식 전환)을 먼저 고치고 구현했다.
+- 표: 데이터셋 표는 크기와 관계없이 원본 셀 층(`cells`)에서 읽고, 앞 50행과 생략한 행 수도 원본 격자의 데이터 행으로 센다(`DatasetAccess.leading_cells`의 `data_rows`). SQL용 `records` 층의 행 수(`TableDataset.row_count`)와 `keeps_all_cells` 판단을 미리보기에서 쓰지 않는다. 데이터셋이 없는 표는 요소의 셀을 쓴다.
+- 재판별 등록: 새 상태 필드 없이 판별 기록과 끝난 작업의 종료 결과로 정한다. 판별 기록이 있으면 등록하지 않고, 판별 단계가 `disabled`로 실행돼 생략 기록이 남았으면 그 처리의 어느 작업(추출·후속 게시)이 어떻게 끝나든 등록하며, 일반 처리가 판별 전에 실패해도 등록한다. 자동 재판별의 추출 작업(판별 단계를 담은 작업)이 실패로 끝난 경우만 반복을 막기 위해 등록하지 않는다(`JobContext.ending(failed=)`).
+- 테스트 `tests/test_document_assessment_review.py` 5개 추가. PostgreSQL 변형은 미실행.
+- 후속 확인 필요(이 브랜치 이전부터 있음): `datasets.access.keeps_all_cells`가 `TableDataset.row_count == 0`이면 요소가 모든 셀을 가진 것으로 보므로, 구조를 해석하지 못한 큰 표의 정확 일치 후보(`candidates`) 등에서 원본 셀을 놓칠 수 있다.

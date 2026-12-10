@@ -58,9 +58,11 @@ def _literal(value: str) -> str:
 
 @dataclass(frozen=True)
 class LeadingCells:
-    """The cells layer rows read (`r, c, row_span, col_span, text, raw, header`) and the last data row read whole."""
+    """The cells layer rows read (`r, c, row_span, col_span, text, raw, header`), the last data row read whole and
+    the number of data rows of the source table (its grid rows holding a value, never its SQL records)."""
     cells: tuple[tuple, ...]
     through: int | None
+    data_rows: int
 
 
 class DatasetAccess:
@@ -121,16 +123,18 @@ class DatasetAccess:
     def leading_cells(self, dataset: TableDataset, rows: int) -> LeadingCells | None:
         """The header cells and the cells of the first `rows` data rows of a dataset's cells layer, each with its
         position, spans, shown text, stored value and header mark (a large table's element keeps none of its rows):
-        what a model reads of the table (contract 2.10, 3.13 #51). At most `MAX_CELLS` cells are read: a row the cap
-        cut is not counted as read (`through`: the last data row read whole). None when even the header cells pass
-        the cap."""
+        what a model reads of the table (contract 2.10, 3.13 #51), and how many data rows the source table has. The
+        source cells only: the `records` layer (a cross tab's records outnumber its rows; a table whose structure was
+        not resolved has none) is not read. At most `MAX_CELLS` cells are read: a row the cap cut is not counted as
+        read (`through`: the last data row read whole). None when even the header cells pass the cap."""
         cap = int(MAX_CELLS)
         columns = "_row, col, row_span, col_span, text, raw, header"
         # one row past the cap comes back, so a cut is told from a table that ends there
         reader = QueryService(self.objects, self.pool, QueryLimits(max_rows=cap + 1, max_bytes=16 * 1024 * 1024))
-        headers, leading = reader.read_cells(dataset, [
+        headers, leading, [(data_rows,)] = reader.read_cells(dataset, [
             f"SELECT {columns} FROM {CELL_LAYOUT} WHERE header ORDER BY _row, col LIMIT {cap + 1}",
-            f"SELECT DISTINCT _row FROM {CELL_LAYOUT} WHERE NOT header ORDER BY _row LIMIT {int(rows)}"])
+            f"SELECT DISTINCT _row FROM {CELL_LAYOUT} WHERE NOT header ORDER BY _row LIMIT {int(rows)}",
+            f"SELECT COUNT(DISTINCT _row) FROM {CELL_LAYOUT} WHERE NOT header"])
         if len(headers) > cap:
             return None
         body: list[tuple] = []
@@ -144,7 +148,7 @@ class DatasetAccess:
             cut = int(body[cap - len(headers)][0])
             body = [row for row in body[:cap - len(headers)] if int(row[0]) < cut]
             read = [row for row in read if row < cut]
-        return LeadingCells(tuple(headers) + tuple(body), read[-1] if read else None)
+        return LeadingCells(tuple(headers) + tuple(body), read[-1] if read else None, int(data_rows))
 
     def candidates(self, ref: ElementRef, element: Element, dataset: TableDataset, values: Sequence[str],
                    limit: int = MAX_CELLS) -> Cells:

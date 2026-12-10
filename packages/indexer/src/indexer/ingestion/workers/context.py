@@ -192,9 +192,9 @@ class JobContext:
         return outcome["value"]
 
     @contextmanager
-    def ending(self) -> Iterator[None]:
-        """The transaction that ends this job — its completion (`finish`, a publication's commit) or its final
-        failure (the runner) — the one place a job's end is handled for the document: once the job is ended inside
+    def ending(self, *, failed: bool = False) -> Iterator[None]:
+        """The transaction that ends this job — its completion (`finish`, a publication's commit) or its failure
+        (`failed`: the runner) — the one place a job's end is handled for the document: once the job is ended inside
         it, a document only the disabled security assessment mode handled is registered for its re-assessment when
         its processing is over (contract 3.13 #51, `scheduler.reassess`). The mode is read first, under the settings
         lock, in the lock order of a settings save."""
@@ -202,7 +202,7 @@ class JobContext:
         with stores.db.transaction():
             mode = self.runtime.security.mode(lock=True)
             yield
-            job = skipped_reassessment(self.runtime, self.document_id, mode, ended=self.record)
+            job = skipped_reassessment(self.runtime, self.document_id, mode, ended=self.record, failed=failed)
             if job is not None:
                 stores.jobs.enqueue(job)
 

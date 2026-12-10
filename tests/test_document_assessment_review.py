@@ -257,3 +257,115 @@ def test_a_failed_reassessment_does_not_register_itself_again(world, monkeypatch
     extracts = [job for job in world.stores.jobs.list_for_document(document_id) if job.job.job_kind == "extract"]
     assert [job.status.value for job in extracts][-1] == "failed" and len(extracts) == 2  # no loop of retries
     assert world.stores.security.get_state(document_id).assessment_state == "skipped"
+
+
+# --- third review: the source table, never its SQL records; re-registration by what was judged ---------------------
+
+def _sheet(header, rows, *, formats=None) -> bytes:
+    book = Workbook()
+    sheet = book.active
+    sheet.append(header)
+    for index, row in enumerate(rows):
+        sheet.append(row)
+        for column, number_format in (formats or {}).items():
+            sheet.cell(row=index + 2, column=column).number_format = number_format
+    data = io.BytesIO()
+    book.save(data)
+    return data.getvalue()
+
+
+def test_a_cross_tab_is_counted_by_its_source_rows_not_its_records(world):
+    """A cross tab's records (one per data cell) outnumber its rows: the rows left out are the source table's."""
+    from indexer.datasets.access import shared_access
+
+    document_id = world.upload(_sheet(["구분", "2021", "2022", "2023"],
+                                      [[f"항목{index}", index, index + 1, index + 2] for index in range(300)]),
+                               name="cross.xlsx").document_id
+    world.run()
+    [table] = world.stores.models.list_elements(document_id, 1, element_type="table").items
+    assert shared_access(world.stores).dataset(table).row_count == 900  # the SQL records
+    preview = _preview_of(world, document_id)
+    assert (preview.shown_rows, preview.omitted_rows) == (50, 250) and "… (250행 생략)" in preview.text
+
+
+def test_a_table_without_records_is_read_from_its_source_cells(world, monkeypatch):
+    """A table whose structure was not resolved has source cells but no records: its rows are still read."""
+    from indexer.datasets.access import DatasetAccess
+
+    document_id = world.upload(staff_sheet(), name="staff.xlsx").document_id
+    world.run()
+    found = DatasetAccess.dataset
+
+    def without_records(self, element):
+        dataset = found(self, element)
+        return dataset and dataset.model_copy(update={"row_count": 0})
+
+    monkeypatch.setattr(DatasetAccess, "dataset", without_records)
+    preview = _preview_of(world, document_id)
+    assert "50,0: E00049" in preview.text and preview.omitted_rows == 250
+
+
+def test_a_small_dataset_table_gives_its_stored_values_too(world):
+    """A small dataset table is read from the same source cells as a large one: the stored value beside the shown."""
+    document_id = world.upload(_sheet(["성명", "금액"], [[f"이름{index}", 1234.5 + index] for index in range(5)],
+                                      formats={2: "#,##0"}), name="small.xlsx").document_id
+    world.run()
+    text = _preview_of(world, document_id).text
+    assert "1,1: 1,235\n1,1 value: 1234.5" in text and "생략" not in text
+
+
+def test_a_reassessment_that_ran_disabled_is_registered_again_at_its_end(world):
+    """The mode went off and on again while the re-assessment ran: it judged nothing (disabled at its judgment
+    step), so its end registers the document again and the next one judges it."""
+    use_mode(world.stores, "disabled")
+    document_id = world.upload(docx_bytes("본문")).document_id
+    world.run()
+    security, control = world.ingestion.security, world.ingestion.control
+    security.save_settings(None, ADMIN, mode="document")
+    assert len(control.reassess_skipped()) == 1
+    security.save_settings(None, ADMIN, mode="disabled")
+    original, switched = security.assess_document, []
+
+    def then_on_again(*args, **kwargs):
+        outcome = original(*args, **kwargs)
+        if not switched:
+            switched.append(outcome.status)
+            security.save_settings(None, ADMIN, mode="document")
+            assert control.reassess_skipped() == []  # still running: registered when it ends
+        return outcome
+
+    security.assess_document = then_on_again
+    world.run()
+    assert switched == ["kept"]
+    assert world.stores.security.get_state(document_id).assessment_state == "succeeded"
+
+
+def test_a_reassessment_whose_publication_fails_after_a_disabled_step_is_registered(world, monkeypatch):
+    """The judgment step ran disabled and the publication after it failed: the step's result holds for the whole
+    pass, so the failed publication registers the document again."""
+    from indexer.contract.jobs import JobKind
+    from indexer.ingestion.failures import DocumentFailed
+    from indexer.ingestion.scheduler import runner
+
+    use_mode(world.stores, "disabled")
+    document_id = world.upload(docx_bytes("본문")).document_id
+    world.run()
+    security, control = world.ingestion.security, world.ingestion.control
+    security.save_settings(None, ADMIN, mode="document")
+    assert len(control.reassess_skipped()) == 1
+    security.save_settings(None, ADMIN, mode="disabled")
+    run, failed = runner.HANDLERS[JobKind.PUBLISH], []
+
+    def failing_once(ctx):
+        if not failed:
+            failed.append(True)
+            security.save_settings(None, ADMIN, mode="document")
+            from indexer.contract.errors import make_error
+            from indexer.contract.ingestion import FailureReason, UserAction
+            raise DocumentFailed(FailureReason.CORRUPTED, make_error("INTERNAL_ERROR", "broken"),
+                                 UserAction.CONTACT_OPERATOR)
+        return run(ctx)
+
+    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, failing_once)
+    world.run()
+    assert failed and world.stores.security.get_state(document_id).assessment_state == "succeeded"
