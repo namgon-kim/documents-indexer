@@ -4,9 +4,8 @@ An evidence is a source range (a document, a place, optionally rows, a column or
 found inside it. `readings` gives what lies inside the range, however the element is stored:
 
 - a table: its source cells, always — read from the element's grid (`representation` "grid"), or from the cells
-  layer of its dataset (`representation` "dataset": a large table keeps only its header cells in the element, so a
-  dataset that cannot be had is `Unreadable`, never read as a grid; a small dataset table keeps every cell in the
-  element and is read from them) — never the table's summary text or its records. A cell
+  layer of its dataset (`representation` "dataset", of any size: the dataset holds the body and the structure that
+  names the cells, so a dataset that cannot be had is `Unreadable`, never read as a grid) — never the table's summary text or its records. A cell
   is read with what names it, so one `contains_line` can name a row, a column and a value (`labels`): the header
   cells above it whose columns they span (the table's header band: the cells the structure analysis marked as
   headers above the first data row — a cross tab's column headers included, which its records layer turns into
@@ -32,7 +31,7 @@ from indexer.contract.datasets import TableDataset
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, TableExtension
 from indexer.contract.values import ElementRef
-from indexer.datasets.access import MAX_CELLS, DatasetAccess, keeps_all_cells
+from indexer.datasets.access import MAX_CELLS, DatasetAccess
 from indexer.datasets.errors import QUERY_LIMIT, DatasetQueryError
 from indexer.datasets.query import HEADER_ROLES
 from indexer.evaluation.cases import Evidence, a1_bounds
@@ -127,10 +126,11 @@ class ElementContent:
         width = min(last_col - first_col + 1, MAX_CELLS - 1)
         height = max(1, (MAX_CELLS - 1) // max(width, 1))
         dataset = self.datasets.dataset(element)
-        if dataset is None and extension.representation == "dataset" and not keeps_all_cells(element):
-            # a large dataset table's element holds its header cells only: its body is in the dataset, and a
-            # dataset that cannot be had now (a failed catalog read, not ready) is a source we cannot read — never
-            # the element's remaining cells (a small one keeps every cell, and is read from them)
+        if dataset is None and extension.representation == "dataset":
+            # a dataset table is read as its dataset, of any size: the cells' body (a large table's element keeps
+            # its headers only) and the structure that names them (its row-header columns) are in the dataset. One
+            # that cannot be had now (a failed catalog read, not ready) is a source we cannot read — never the
+            # element's own cells, which would judge by another rule
             raise Unreadable("the dataset of the source table cannot be read")
         ref = ElementRef.model_validate(hit["element_ref"])
         grid = texts = None

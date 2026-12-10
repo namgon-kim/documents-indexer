@@ -617,10 +617,7 @@ def test_a_dataset_table_whose_dataset_cannot_be_had_is_unreadable_not_read_as_a
     evidence = one(sheet="예산", contains_line=["금액(원)", "300"])
     assert any(matches_terms(evidence.contains_line, reading) for reading in content.readings(hit_, evidence, [location]))
     monkeypatch.setattr(content.datasets, "dataset", lambda element: None)  # the catalog read failed
-    # a small table keeps every cell in its element: still read, from them
-    assert any(matches_terms(["300"], reading) for reading in content.readings(hit_, evidence, [location]))
-    monkeypatch.setattr("indexer.evaluation.content.keeps_all_cells", lambda element: False)  # a large table
-    with pytest.raises(Unreadable, match="dataset"):
+    with pytest.raises(Unreadable, match="dataset"):  # whatever its size: its small element is not another rule
         list(content.readings(hit_, evidence, [location]))
     case = parse_cases([{"id": "x", "query": "q", "evidence": [{"document_id": ref.document_id, "sheet": "예산",
                                                                   "contains_line": ["300"]}]}])[0]
