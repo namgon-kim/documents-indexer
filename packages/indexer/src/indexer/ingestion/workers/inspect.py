@@ -17,7 +17,7 @@ from indexer.contract.common import DocumentId
 from indexer.contract.documents import DocumentFormat
 from indexer.contract.enums import SourceLayer
 from indexer.contract.errors import ErrorCategory, make_error
-from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
+from indexer.contract.ingestion import FailureReason, ProcessingPhase, SecurityAssessmentMode, UserAction
 from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
@@ -25,7 +25,7 @@ from indexer.element_types.identity import source_unit_id
 from indexer.ingestion.errors import ingestion_error
 from indexer.ingestion.failures import DocumentFailed
 from indexer.ingestion.parser_output import UnitSpec, default_source_layer
-from indexer.ingestion.scheduler.pipeline import assess_after
+from indexer.ingestion.scheduler.pipeline import assess_after, extract_after
 from indexer.ingestion.workers.context import JobContext
 from indexer.inspection import inspect as inspect_package
 from indexer.office_inspection import inspect_office
@@ -136,6 +136,12 @@ def run(ctx: JobContext) -> None:
     units = source_units(ctx.document_id, specs)
     stores.documents.put_source_units(ctx.document_id, units, ctx.fence)
     ctx.checkpoint()
-    ctx.finish({"source_unit_count": len(units)}, phase=ProcessingPhase.ASSESSING_SECURITY,
-               expected={ProcessingPhase.INSPECTING}, next_jobs=[assess_after(ctx.document_id, ctx.record.job_id,
-                                                                          ctx.record.job.priority)])
+    result = {"source_unit_count": len(units)}
+    if ctx.runtime.security.mode() == SecurityAssessmentMode.CONTENT:
+        # the content mode assesses the locally read content before anything is extracted (3.13)
+        ctx.finish(result, phase=ProcessingPhase.ASSESSING_SECURITY, expected={ProcessingPhase.INSPECTING},
+                   next_jobs=[assess_after(ctx.document_id, ctx.record.job_id, ctx.record.job.priority)])
+        return
+    # the document and disabled modes extract first and judge the document before its publication (3.13 #51)
+    ctx.finish(result, phase=ProcessingPhase.EXTRACTING, expected={ProcessingPhase.INSPECTING},
+               next_jobs=[extract_after(ctx.document_id, ctx.record.job_id, ctx.record.job.priority)])

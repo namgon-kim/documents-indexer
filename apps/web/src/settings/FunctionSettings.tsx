@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { get, put, remove } from "../api";
 import { Pending } from "../Pending";
-import type { SecurityAssessmentSettings, Session, TaskModelDefault } from "../api";
+import type { SecurityAssessmentMode, SecurityAssessmentSettings, Session, TaskModelDefault } from "../api";
 import { CAPABILITY_LABELS, TASKS, categories, compatible, isUnconfirmed, moveFallback, serviceName, servicesFor, statusLabel } from "./configuration";
 import type { Page, ScreenProps, TaskSpec } from "./configuration";
 
@@ -101,7 +101,7 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
   onError: (reason: unknown) => void; refresh: number;
 }) {
   const [held, setHeld] = useState<{ session: Session; value: SecurityAssessmentSettings }>();
-  const [draft, setDraft] = useState<{ text: string; revision: string | null }>();
+  const [draft, setDraft] = useState<{ text: string; mode: SecurityAssessmentMode; revision: string | null }>();
   const [notice, setNotice] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
@@ -112,6 +112,7 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
   const latestSession = useRef(session);
   latestSession.current = session;
   const text = draft?.text ?? settings?.additional_instructions ?? "";
+  const mode = draft?.mode ?? settings?.mode ?? "document";
   const conflict = !!draft && !!settings && draft.revision !== settings.updated_at;
   useEffect(() => {
     let alive = true;
@@ -130,16 +131,20 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
     if (!draft || !settings || busy || conflict) return;
     const saved = await perform(async () => {
       const value = await put<SecurityAssessmentSettings>("/v1/security-assessment-settings", session, {
-        additional_instructions: draft.text.trim() || null, expected_updated_at: draft.revision,
+        additional_instructions: draft.text.trim() || null, expected_updated_at: draft.revision, mode: draft.mode,
       });
       // Shown at once; a successful full read afterwards reads the instructions again (R03).
       generation.current++;
       if (value && latestSession.current === session) setHeld({ session, value });
     });
-    if (saved) { setDraft(undefined); setNotice("판별 지침을 저장했습니다."); }
+    if (saved) {
+      const resumed = settings.mode === "disabled" && draft.mode === "document";
+      setDraft(undefined);
+      setNotice(resumed ? "판별 설정을 저장했습니다. 판별을 생략했던 문서를 다시 판별합니다." : "판별 설정을 저장했습니다.");
+    }
   }
   return <form className="settings-panel" data-dirty={!!draft} onSubmit={save}>
-    <header className="settings-panel-head"><div><h3>판별 지침</h3>
+    <header className="settings-panel-head"><div><h3>판별 방식과 지침</h3>
       <p>기본 지침에 기관의 추가 기준을 덧붙입니다. 승인 필요 여부를 정하는 시스템 정책은 바뀌지 않습니다.</p></div></header>
     <div className="settings-panel-body">
     {settings ? <>
@@ -148,8 +153,16 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
         <div><dt>추가 지침</dt><dd>{settings.additional_instructions_version ?? "없음"}{settings.updated_at ?
           " · " + (settings.updated_by?.user_id ?? "") + " · " + new Date(settings.updated_at).toLocaleString("ko-KR") : ""}</dd></div>
       </dl>
+      <label className="field">판별 방식<select disabled={busy} value={mode}
+        onChange={event => { setDraft({ text, mode: event.target.value as SecurityAssessmentMode, revision: draft ? draft.revision : settings.updated_at }); setNotice(""); }}>
+        <option value="document">문서 단위 판별 (기본)</option>
+        <option value="disabled">사용 안 함</option>
+        <option value="content" disabled>내용 단위 판별 (예정)</option>
+      </select>
+        <small>{mode === "disabled" ? "새 문서는 판별 없이 처리되며 판별하지 않은 문서로 표시됩니다. 기존 승인·반려와 접근 제한은 유지됩니다."
+          : "문서를 추출한 뒤 게시 전에 문서 전체를 한 번 판별합니다. 질문할 때는 판별하지 않습니다."}</small></label>
       <label className="field">추가 판별 지침<textarea rows={7} maxLength={20000} disabled={busy} value={text}
-        onChange={event => { setDraft({ text: event.target.value, revision: draft ? draft.revision : settings.updated_at }); setNotice(""); }}/>
+        onChange={event => { setDraft({ text: event.target.value, mode, revision: draft ? draft.revision : settings.updated_at }); setNotice(""); }}/>
         <small>저장해도 기존 문서를 다시 판별하지 않습니다.</small></label>
       {notice && <p role="status" className="settings-ok">{notice}</p>}
       {failed && <div className="settings-alert" role="alert">최신 판별 지침을 다시 불러오지 못했습니다. 마지막으로 받은 내용을 표시합니다.

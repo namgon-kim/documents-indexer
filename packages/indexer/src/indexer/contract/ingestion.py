@@ -122,7 +122,17 @@ class ApprovalState(StrEnum):
 
 
 # DocumentSecurityState.assessment_state and DocumentStatusView.assessment_state (inline enum in the contract).
-AssessmentState = Literal["pending", "running", "succeeded", "failed"]
+# `skipped`: the `disabled` mode left the document unassessed (never a completed assessment, #51).
+AssessmentState = Literal["pending", "running", "succeeded", "failed", "skipped"]
+
+
+class SecurityAssessmentMode(StrEnum):
+    """How documents are assessed (contract 3.13, #51): not at all (`disabled`, a skipped record), once per document
+    version before publication (`document`, the default) or per element with checks before provision (`content`,
+    reserved: the contract names it, settings refuse it until it is implemented)."""
+    DISABLED = "disabled"
+    DOCUMENT = "document"
+    CONTENT = "content"
 
 
 class SecurityAssessmentTargetItem(ContractModel):
@@ -137,6 +147,8 @@ class SecurityAssessmentTargetItem(ContractModel):
 class SecurityAssessmentTarget(ContractModel):
     generation: Generation | None
     items: list[SecurityAssessmentTargetItem]
+    # the source file a `document`-mode assessment judged (`Document.file.sha256`, #51): its reuse key
+    source_sha256: str | None = None
 
 
 class SecurityAssessmentCriteria(ContractModel):
@@ -163,7 +175,7 @@ class SecurityAssessment(ContractModel):
     document_id: DocumentId
     trigger: Literal["upload", "reprocess", "query", "direct_read"]
     target: SecurityAssessmentTarget
-    execution_status: Literal["succeeded", "failed"]
+    execution_status: Literal["succeeded", "failed", "skipped"]
     classification: SecurityClassification | None
     provenance: Provenance
     findings: list[SecurityFinding]
@@ -174,12 +186,21 @@ class SecurityAssessment(ContractModel):
     run_id: RunId | None = None
     requested_by: Actor
     assessed_at: datetime
+    # the mode the assessment ran under (#51); records made before the modes are element-level ones
+    mode: SecurityAssessmentMode = SecurityAssessmentMode.CONTENT
 
     @model_validator(mode="after")
     def _status_rules(self):
         if self.execution_status == "failed" and (self.classification is not None or self.error is None):
             raise ValueError("failed assessment requires error and null classification")
-        if self.trigger == "upload" and self.target.generation is not None:
+        if (self.execution_status == "skipped") != (self.mode == SecurityAssessmentMode.DISABLED):
+            raise ValueError("a skipped assessment is the record of the disabled mode, and only that")
+        if self.execution_status == "skipped" and (self.classification is not None or self.findings
+                                                   or self.target.items):
+            raise ValueError("a skipped assessment judges nothing")
+        # the content mode's upload assessment reads the source before any generation; a document-mode one judges
+        # the generation it was built into (#51)
+        if self.trigger == "upload" and self.mode == SecurityAssessmentMode.CONTENT and self.target.generation is not None:
             raise ValueError("upload assessment target generation must be null")
         return self
 
@@ -212,6 +233,7 @@ class SecurityAssessmentSettings(ContractModel):
     additional_instructions_version: str | None
     updated_by: Actor
     updated_at: datetime
+    mode: SecurityAssessmentMode = SecurityAssessmentMode.DOCUMENT
 
 
 # 3.14 ingestion control

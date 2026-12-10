@@ -35,9 +35,11 @@ ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-정의.md"
 # Decided ahead of the contract text: every document has its uploader as owner (the text still says `Y?`), and
 # the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text) and the
-# state of the latest reprocess apart from the searchable active generation (3.12).
+# state of the latest reprocess apart from the searchable active generation (3.12). The security assessment modes
+# (#51) are in the contract text of the working tree (reports/02 3.13), not yet in that branch.
 ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reprocess, warnings",
                         "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra check_error, rerank_error, unchecked_ranges",
+                        "SecurityAssessment: extra mode", "SecurityAssessmentSettings: extra mode",
                         "TableExtension: extra check_items"]
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}

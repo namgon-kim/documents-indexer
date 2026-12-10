@@ -34,7 +34,7 @@ the document, or recorded in this one by a retried job, is reused instead of a c
 """
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from indexer.contract.base import canonical_hash
@@ -297,6 +297,36 @@ def units_of(elements: Sequence[Element], chains: dict[str, list[Element]], sect
     return units
 
 
+@dataclass(frozen=True)
+class ContentUnit:
+    """One unit of the document's content as the overview divides it: its heading path, its text (content lines
+    and the sub-headings inside it, in order), the content elements it holds and its section (none for a part)."""
+    heading: str
+    text: str
+    elements: tuple[Element, ...]
+    section_id: str | None
+
+
+def with_texts(elements: Sequence[Element], texts: Mapping[str, str] | None) -> list[Element]:
+    """The elements with the text a model reads of some of them (`texts`, by element id): a table's header and first
+    rows instead of its search summary (contract 2.10, 3.13 #51; `ingestion.table_preview`)."""
+    if not texts:
+        return list(elements)
+    return [element.model_copy(update={"text": texts[element.element_id]}) if element.element_id in texts else element
+            for element in elements]
+
+
+def content_units(elements: Sequence[Element], texts: Mapping[str, str] | None = None) -> list[ContentUnit]:
+    """The document's content in the overview's units (module text: sections, or parts of consecutive elements;
+    without gaps or overlaps, in reading order), whole, with the tables read as `texts` gives them (`with_texts`).
+    The `document`-mode security assessment judges these units (contract 3.13 #51); a unit's own size never cuts
+    it here."""
+    ordered = document_order(with_texts(elements, texts))
+    chains = _chains(ordered)
+    return [ContentUnit(unit.heading, unit.text, tuple(unit.content), unit.section_id)
+            for unit in units_of(ordered, chains, sections_of(ordered, chains)) if unit.content]
+
+
 def _split(text: str, budget: int) -> list[str]:
     """A line longer than `budget`, cut into pieces of at most `budget` characters, at a line or word end when one
     is near."""
@@ -332,6 +362,8 @@ class OverviewWriter:
     # Records one representation as soon as it is made, so a job stopped or failed during the calls keeps what was
     # made and its retry reuses it (`previous`) instead of calling the model again.
     record: Callable[[Representation], None] | None = None
+    # the text a model reads of some elements (a table's header and first rows, `with_texts`), by element id
+    texts: Mapping[str, str] | None = None
     failures: int = 0
     calls: int = 0
     _context: dict = field(default_factory=dict)
@@ -355,7 +387,7 @@ class OverviewWriter:
         self._context = {"decision": decision, "call": call, "document_id": document.document_id,
                          "model": [decision.model.model_id, decision.model.model_version],
                          "known": {item.representation_version: item for item in self.previous()}}
-        elements = document_order(elements)  # the structure is read once, then shared
+        elements = document_order(with_texts(elements, self.texts))  # the structure is read once, then shared
         chains = _chains(elements)
         sections = sections_of(elements, chains)
         made: list[Representation] = []

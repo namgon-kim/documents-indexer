@@ -131,6 +131,13 @@ class MemorySecurityStore:
                         if decision.decision == "approved" for assessment_id in decision.assessment_ids}
             return item_states(keys, results, approved)
 
+    def skipped_documents(self) -> list[DocumentId]:
+        with self._db.transaction():
+            return sorted(document_id for document_id, state in self._db.table(STATES).items()
+                          if state.assessment_state == "skipped"
+                          and self._db.table(DOCUMENTS).get(document_id) is not None
+                          and self._db.table(DOCUMENTS)[document_id].deleted_at is None)
+
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:
         from indexer.store.documents.memory import MemoryDocumentStore
@@ -140,8 +147,8 @@ class MemorySecurityStore:
                                         and access(document), cursor, limit, conditions=conditions,
                                         operation=LIST_PENDING)
 
-    def get_settings(self) -> SecurityAssessmentSettings | None:
-        with self._db.transaction():
+    def get_settings(self, *, lock: bool = False) -> SecurityAssessmentSettings | None:
+        with self._db.transaction():  # one transaction at a time: `lock` holds by itself
             revisions = self._db.table(SETTINGS)
             return revisions[max(revisions)] if revisions else None
 

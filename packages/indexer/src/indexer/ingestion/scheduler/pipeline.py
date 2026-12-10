@@ -1,6 +1,8 @@
 """The first-pass job chain and its idempotency keys (contract 3.12; group 1 I-05 스케줄러 구체화).
 
-`inspect → assess_security → extract → publish` per document, each job the child of the one before it
+`inspect → assess_security → extract → publish` per document in the `content` assessment mode, and
+`inspect → extract → publish` in the `document` and `disabled` modes, whose extraction judges the document (3.13
+#51); each job is the child of the one before it
 (`parent_job_id`). A successor is enqueued in the same transaction that completes its parent, keyed by the
 parent's job id, so a crash between the two is repaired by re-running the parent and the successor is never
 enqueued twice. `extract` follows the assessment only when approval is `not_required`/`approved` (3.13: no
@@ -27,6 +29,9 @@ PRIORITY_REBUILD = 0
 FAILABLE_PHASES = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING,
                              ProcessingPhase.ASSESSING_SECURITY, ProcessingPhase.EXTRACTING})
 REJECTED = "approval_rejected"  # `cancel_reason` of jobs a security rejection ended
+# Phases a reprocess (3.12) starts from: the first pass is over; and the statuses of a job not finished yet.
+REPROCESSABLE = frozenset({ProcessingPhase.BASIC_PUBLISHED, ProcessingPhase.COMPLETED, ProcessingPhase.HELD_FOR_REVIEW})
+UNFINISHED = frozenset({JobStatus.QUEUED, JobStatus.RETRY_WAIT, JobStatus.PAUSED, JobStatus.LEASED})
 ACTIVE_PHASES = frozenset(ProcessingPhase) - {ProcessingPhase.DELETING, ProcessingPhase.DELETED}
 
 
@@ -50,8 +55,9 @@ def assess_after(document_id: DocumentId, inspect_job: JobId, priority: int = PR
                 priority=priority)
 
 
-def extract_after(document_id: DocumentId, assess_job: JobId, priority: int = PRIORITY_UPLOAD) -> NewJob:
-    return _job(JobKind.EXTRACT, document_id, f"extract:{assess_job}", parent=assess_job, priority=priority)
+def extract_after(document_id: DocumentId, parent_job: JobId, priority: int = PRIORITY_UPLOAD) -> NewJob:
+    """The extraction after the upload assessment (`content` mode) or right after the inspection (3.13 #51)."""
+    return _job(JobKind.EXTRACT, document_id, f"extract:{parent_job}", parent=parent_job, priority=priority)
 
 
 def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[str, Any],

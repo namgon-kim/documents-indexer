@@ -38,6 +38,7 @@ from indexer.contract.ingestion import (
     DocumentSecurityState,
     ProcessingPause,
     ProcessingPhase,
+    SecurityAssessmentMode,
 )
 from indexer.contract.jobs import (
     DocumentChangeEvent,
@@ -51,12 +52,15 @@ from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import (
     ACTIVE_PHASES,
     REJECTED,
+    REPROCESSABLE,
+    UNFINISHED,
     delete_document,
     extract_after,
     reprocess_extract,
     reprocess_status,
     retry_inspect,
 )
+from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.workers.layout_run import extraction_progress
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
@@ -65,8 +69,7 @@ from indexer.store.errors import StoreError, store_error
 PAUSABLE = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY,
                       ProcessingPhase.EXTRACTING, ProcessingPhase.REFINING})
 # Reprocessing starts after the first pass (3.12): from a published or held document.
-REPROCESSABLE = frozenset({ProcessingPhase.BASIC_PUBLISHED, ProcessingPhase.COMPLETED, ProcessingPhase.HELD_FOR_REVIEW})
-_WAITING = frozenset({JobStatus.QUEUED, JobStatus.RETRY_WAIT, JobStatus.PAUSED, JobStatus.LEASED})
+_WAITING = UNFINISHED
 
 
 def _not_allowed() -> Error:
@@ -228,8 +231,12 @@ class IngestionControl:
                                    reason=reason, requested_by=ReprocessRequester(actor=context.actor),
                                    data_policy=context.data_policy, requested_route=requested_route,
                                    from_step=from_step, model_selection=model_selection or None)
+        # `assess_security` (3.12): the document and disabled modes judge the document version again in the
+        # extraction (3.13 #51); the content mode's step-wise rerun does not exist yet
+        steps = (None, "extract") if self.runtime.security.mode() == SecurityAssessmentMode.CONTENT \
+            else (None, "extract", "assess_security")
         if request.region_ids or request.requested_route or request.model_selection or (
-                request.from_step not in (None, "extract")):
+                request.from_step not in steps):
             unsupported = make_error("CAPABILITY_UNAVAILABLE",
                                      "영역 단위·경로 지정·단계 지정·모델 지정 재처리는 아직 지원하지 않습니다.")
         else:
@@ -276,6 +283,21 @@ class IngestionControl:
 
         return self._control(context, document_id, "reprocess", apply, rule)
 
+    def reassess_skipped(self) -> list[str]:
+        """3.13 방식 전환 (#51), `disabled` → `document`, run in the settings save's transaction: every document only
+        the disabled mode handled (its latest record a skipped one) and reprocessable now gets a system reprocess
+        from `assess_security` (`scheduler.reassess`); a document still processing is registered when that
+        processing ends. Returns the enqueued job ids."""
+        stores = self.runtime.stores
+        enqueued = []
+        with stores.db.transaction():
+            mode = self.runtime.security.mode(lock=True)
+            for document_id in self.runtime.security.skipped_documents():
+                job = skipped_reassessment(self.runtime, document_id, mode)
+                if job is not None:
+                    enqueued.append(stores.jobs.enqueue(job).job_id)
+        return enqueued
+
     # --- document attributes (10.2 tags, access tags; 4.9 변경 요청) ---
 
     def set_tags(self, context: RequestContext, document_id: DocumentId, tags: list[str]) -> list[str]:
@@ -311,15 +333,24 @@ class IngestionControl:
             stores.documents.append_event(document_id, "document.reprocess", {"state": "rejected", "job_id": held[-1]})
 
     def on_approved(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
-        """Runs inside the decision's transaction (`SecurityService.decide`)."""
+        """Runs inside the decision's transaction (`SecurityService.decide`): a first pass waiting in
+        `assessing_security` moves on — the content mode's extraction is enqueued, the document mode's publication
+        (already queued, 3.13 #51) is leased again."""
         stores = self.runtime.stores
         with stores.db.transaction():
             processing = stores.documents.get_processing_state(document_id, lock=True)
             if processing is None or processing.phase != ProcessingPhase.ASSESSING_SECURITY:
                 return
-            assessments = [job for job in stores.jobs.list_for_document(document_id)
-                           if job.job.job_kind == JobKind.ASSESS_SECURITY
+            jobs = stores.jobs.list_for_document(document_id)
+            assessments = [job for job in jobs if job.job.job_kind == JobKind.ASSESS_SECURITY
                            and job.status not in (JobStatus.FAILED, JobStatus.CANCELLED)]
+            publishing = [job for job in jobs if job.job.job_kind == JobKind.PUBLISH and job.status in _WAITING]
+            if publishing:
+                # 3.13 #51 (document mode): the extraction is done and its publication waits for this decision;
+                # it is leased again from now on, so the document leaves the approval wait
+                stores.documents.transition(document_id, ProcessingPhase.EXTRACTING,
+                                            expected={ProcessingPhase.ASSESSING_SECURITY}, exact=True)
+                return
             if not assessments:
                 return
             stores.documents.transition(document_id, ProcessingPhase.EXTRACTING,

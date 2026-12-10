@@ -13,7 +13,7 @@ from indexer.access import DocumentFacts, can_review_approval
 from indexer.contract.common import Permission, access_fingerprint
 from indexer.contract.documents import Document
 from indexer.contract.errors import make_error
-from indexer.contract.ingestion import ApprovalState
+from indexer.contract.ingestion import ApprovalState, SecurityAssessmentMode
 from indexer.security import SecurityServiceError
 from pydantic import Field
 
@@ -43,6 +43,8 @@ class DecisionBody(Body):
 class SettingsBody(Body):
     additional_instructions: Annotated[str, Field(max_length=20000)] | None
     expected_updated_at: datetime | None = None
+    # the assessment mode (3.13 #51); omitted: the mode in force is kept. `content` is refused until implemented
+    mode: SecurityAssessmentMode | None = None
 
 
 @router.get("/v1/security-reviews", dependencies=[Depends(signed_in)])
@@ -102,7 +104,7 @@ def _settings_view(s) -> dict:
     # Nothing saved yet: the base version only (no updater, no time — there was no save).
     return {"base_instructions_version": s.ingestion.security.criteria()[0].base_version,
             "additional_instructions": None, "additional_instructions_version": None, "updated_by": None,
-            "updated_at": None}
+            "updated_at": None, "mode": s.ingestion.security.mode().value}
 
 
 @router.get("/v1/security-assessment-settings", dependencies=[Depends(settings_access)])
@@ -117,6 +119,12 @@ def put_settings(context: RequestContextDep, s: ServicesDep, body: SettingsBody)
         raise SecurityServiceError(make_error(
             "DEPENDENCY_UNAVAILABLE", "기본 판별 지침이 설정되지 않아 판별 설정을 저장할 수 없습니다."))
     text = body.additional_instructions.strip() if body.additional_instructions else None
-    return s.ingestion.security.save_settings(
-        text or None, context.actor, check_revision="expected_updated_at" in body.model_fields_set,
-        expected_updated_at=body.expected_updated_at).to_contract()
+    # 3.13 방식 전환 (#51): the save and the registration of the documents only the disabled mode handled are one
+    # transaction, so a save never stands without them (documents still processing register when they end)
+    with s.ingestion.runtime.stores.db.transaction():
+        saved = s.ingestion.security.save_settings(
+            text or None, context.actor, check_revision="expected_updated_at" in body.model_fields_set,
+            expected_updated_at=body.expected_updated_at, mode=body.mode)
+        if saved.mode == SecurityAssessmentMode.DOCUMENT:
+            s.ingestion.control.reassess_skipped()
+    return saved.to_contract()

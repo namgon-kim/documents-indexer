@@ -6,7 +6,8 @@ export type Session = { csrf: string } | { token: string };
 export type Phase = "uploaded" | "inspecting" | "assessing_security" | "extracting" | "held_for_review"
   | "basic_published" | "refining" | "completed" | "failed" | "deleting" | "deleted";
 export type ApprovalState = "not_evaluated" | "not_required" | "pending" | "approved" | "rejected";
-export type AssessmentState = "pending" | "running" | "succeeded" | "failed";
+// `skipped`: the disabled assessment mode left the document unassessed (contract 3.13 #51).
+export type AssessmentState = "pending" | "running" | "succeeded" | "failed" | "skipped";
 
 export interface RequesterView {
   actor: { user_id: string; role: string };
@@ -76,7 +77,8 @@ export interface SecurityFinding {
 export interface SecurityAssessment {
   assessment_id: string;
   trigger: string;
-  execution_status: "succeeded" | "failed";
+  execution_status: "succeeded" | "failed" | "skipped";
+  mode?: SecurityAssessmentMode;
   classification: "general" | "sensitive" | "undetermined" | null;
   findings: SecurityFinding[];
   criteria: { base_version: string; additional_instructions_version: string | null };
@@ -111,12 +113,16 @@ export interface SecurityReviewItem {
   latest_assessment: SecurityAssessment | null;
 }
 
+// How documents are assessed (contract 3.13 #51); `content` is reserved and refused by the API.
+export type SecurityAssessmentMode = "disabled" | "document" | "content";
+
 export interface SecurityAssessmentSettings {
   base_instructions_version: string;
   additional_instructions: string | null;
   additional_instructions_version: string | null;
   updated_by: Actor | null;
   updated_at: string | null;
+  mode: SecurityAssessmentMode;
 }
 
 export interface ModelProvider {

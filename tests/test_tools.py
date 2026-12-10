@@ -15,7 +15,7 @@ from pydantic import ValidationError
 from tests.support.agent import agent_world
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
-from tests.support.ingestion import OTHER, context, docx_bytes
+from tests.support.ingestion import OTHER, context, docx_bytes, use_mode
 from tests.support.security import forget_assessments
 
 world = implementations(memory=lambda request: agent_world(request, "memory"),
@@ -256,6 +256,7 @@ def test_calculate_takes_values_only_from_their_sources_and_keeps_every_source_d
 
 def test_content_that_fails_the_pre_provision_check_leaves_no_trace(world):
     document_id = publish(world, BUDGET)
+    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     forget_assessments(world, document_id)  # so the candidate content is checked by a query-time assessment
     runner = Runner(world)
     world.assessor.marker = "교육혁신"  # which finds it sensitive

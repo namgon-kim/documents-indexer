@@ -1,7 +1,9 @@
-"""Group 1 I-03·I-05·I-06·I-09·I-10(basic)·I-11 end to end: upload → inspect → assess → extract → publish on
-memory and PostgreSQL stores, with a fake assessor and a fake layout parser (no real providers).
+"""Group 1 I-03·I-05·I-06·I-09·I-10(basic)·I-11 end to end: upload → inspect → extract (with the document's
+security assessment, 3.13 #51 `document` mode) → publish on memory and PostgreSQL stores, with a fake assessor and
+a fake layout parser (no real providers). The element-level `content` mode (inspect → assess → extract → publish)
+keeps one case here.
 
-Appendix A cases: 1 (User `sensitive` → held, no extract; Admin → published), 7 (held documents accept only
+Appendix A cases: 1 (User `sensitive` → held before publication; Admin → published), 7 (held documents accept only
 `cancel`), 37 (pause/resume reuses finished work), 38 (late results after cancel are rejected).
 """
 import io
@@ -24,6 +26,7 @@ from tests.support.ingestion import (
     ADMIN,
     OTHER,
     USER,
+    content_world,
     context,
     docx_bytes,
     memory_world,
@@ -32,8 +35,10 @@ from tests.support.ingestion import (
 )
 
 world = implementations(memory=memory_world, postgres=postgres_world)
-PIPELINE = [("inspect", "succeeded"), ("assess_security", "succeeded"), ("extract", "succeeded"),
-            ("publish", "succeeded")]
+content = implementations(memory=content_world(memory_world), postgres=content_world(postgres_world))
+PIPELINE = [("inspect", "succeeded"), ("extract", "succeeded"), ("publish", "succeeded")]
+CONTENT_PIPELINE = [("inspect", "succeeded"), ("assess_security", "succeeded"), ("extract", "succeeded"),
+                    ("publish", "succeeded")]
 
 
 def approve(w, document_id, decision="approved"):
@@ -45,7 +50,7 @@ def approve(w, document_id, decision="approved"):
 def test_general_upload_is_published_and_searchable_state_is_set(world):
     result = world.upload(docx_bytes("일반 본문입니다.", table=[["항목", "값"], ["a", "1"]]))
     assert world.phase(result.document_id) == "uploaded" and world.jobs(result.document_id) == [("inspect", "queued")]
-    assert world.run() == 4
+    assert world.run() == 3
     document_id = result.document_id
     assert world.phase(document_id) == "basic_published" and world.jobs(document_id) == PIPELINE
     security = world.stores.security.get_state(document_id)
@@ -63,26 +68,41 @@ def test_general_upload_is_published_and_searchable_state_is_set(world):
     assert {element.element_type for element in elements} >= {"section", "text", "table"}
     units = world.stores.documents.list_source_units(document_id)
     assert [unit.unit_kind for unit in units] == ["whole_file"]
-    # the extract job reused the content the assessment read: one assessment call, no parser call
+    # the document was judged once, as one document version, and an original format needs no parser
     assert len(world.assessor.calls) == 1 and world.parser.calls == []
+    [record] = world.stores.security.list_assessments(document_id)
+    assert record.mode == "document" and record.target.generation == 1
     view = world.ingestion.control.status(context(USER), document_id)
     assert view.phase == "basic_published" and view.searchable and view.approval_state == "not_required"
 
 
-def test_case_1_sensitive_user_upload_waits_for_approval_without_extract(world):
+def test_case_1_sensitive_user_upload_waits_for_approval_before_publication(world):
+    """3.13 #51: the document is extracted and judged; a result that needs approval holds its publication."""
     document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
     world.run()
     assert world.phase(document_id) == "assessing_security"
-    assert world.jobs(document_id) == PIPELINE[:2]  # no extract job before the approval decision (3.13)
+    assert world.jobs(document_id) == [*PIPELINE[:2], ("publish", "queued")]  # not leased before the decision
     assert world.stores.security.get_state(document_id).approval_state == ApprovalState.PENDING
     assert world.stores.publication.generation_state(document_id).active_generation is None
     view = world.ingestion.control.status(context(USER), document_id)
     assert view.approval_state == "pending" and not view.searchable
-    approve(world, document_id)  # Admin approval resumes at the stopped step
-    assert world.phase(document_id) == "extracting" and world.jobs(document_id)[-1] == ("extract", "queued")
+    approve(world, document_id)  # Admin approval lets the waiting publication run
     world.run()
     assert world.phase(document_id) == "basic_published" and world.jobs(document_id) == PIPELINE
     assert len(world.assessor.calls) == 1  # the assessment was not repeated
+
+
+def test_case_1_content_mode_waits_for_approval_without_extract(content):
+    """The element-level mode assesses the locally read content first: no extract before the decision (3.13)."""
+    document_id = content.upload(docx_bytes("기밀 계약 조건")).document_id
+    content.run()
+    assert content.phase(document_id) == "assessing_security"
+    assert content.jobs(document_id) == CONTENT_PIPELINE[:2]
+    approve(content, document_id)  # Admin approval resumes at the stopped step
+    assert content.phase(document_id) == "extracting" and content.jobs(document_id)[-1] == ("extract", "queued")
+    content.run()
+    assert content.phase(document_id) == "basic_published" and content.jobs(document_id) == CONTENT_PIPELINE
+    assert len(content.assessor.calls) == 1  # the assessment was not repeated
 
 
 def test_case_1_admin_upload_of_sensitive_content_needs_no_approval(world):
@@ -97,7 +117,7 @@ def test_rejected_document_is_not_processed_and_only_cancel_is_accepted(world):
     document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
     world.run()
     approve(world, document_id, "rejected")
-    assert world.run() == 0 and world.jobs(document_id) == PIPELINE[:2]
+    assert world.run() == 0 and world.jobs(document_id) == [*PIPELINE[:2], ("publish", "queued")]
     control = world.ingestion.control
     for action in (control.pause, control.resume, control.retry):  # case 7
         with pytest.raises(IngestionError) as error:
@@ -124,13 +144,15 @@ def test_pdf_goes_through_the_layout_route_and_unreadable_pages_stay_unassessed(
 
 
 def test_nothing_readable_is_a_failed_assessment_that_needs_approval(world):
-    world.parser.pages = {1: "image only"}
+    """Neither the text layer nor the parser reads anything: the judgment fails without a model call and the
+    document waits for approval whoever uploaded it (3.13); the quality gate holds it too."""
     document_id = world.upload(pdf_bytes(""), name="scan.pdf", actor=ADMIN).document_id
     world.run()
     security = world.stores.security.get_state(document_id)
     assert security.assessment_state == "failed" and security.approval_state == ApprovalState.PENDING
     assert world.assessor.calls == []  # nothing was sent to the model
-    assert world.parser.calls == [] and world.phase(document_id) == "assessing_security"
+    [record] = world.stores.security.list_assessments(document_id)
+    assert record.error.code == "SECURITY_CONTENT_UNAVAILABLE"
 
 
 def test_quality_gate_holds_a_document_with_missing_pages(world):
@@ -140,7 +162,7 @@ def test_quality_gate_holds_a_document_with_missing_pages(world):
     assert world.phase(document_id) == "held_for_review"
     state = world.stores.documents.get_processing_state(document_id)
     assert state.quality_warnings and "3개 중 2개" in state.quality_warnings[0]
-    assert [kind for kind, _ in world.jobs(document_id)] == ["inspect", "assess_security", "extract"]
+    assert [kind for kind, _ in world.jobs(document_id)] == ["inspect", "extract"]
     assert world.stores.publication.generation_state(document_id).active_generation is None
 
 
@@ -149,7 +171,7 @@ def test_case_37_pause_stops_new_leases_and_resume_reuses_finished_jobs(world):
     worker = world.ingestion.worker(owner="w")
     worker.run_once()  # inspect
     world.ingestion.control.pause(context(USER), document_id)
-    assert world.jobs(document_id) == [("inspect", "succeeded"), ("assess_security", "paused")]
+    assert world.jobs(document_id) == [("inspect", "succeeded"), ("extract", "paused")]
     assert world.run() == 0
     view = world.ingestion.control.resume(context(USER), document_id)
     assert not view.paused
@@ -178,7 +200,7 @@ def test_case_38_cancel_deletes_and_late_results_are_rejected(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.ingestion.worker(owner="w").run_once()  # inspect
     record, fence = world.stores.jobs.claim("late-worker", world.ingestion.runtime.settings.lease_ttl)
-    assert record.job.job_kind == JobKind.ASSESS_SECURITY
+    assert record.job.job_kind == JobKind.EXTRACT
     world.ingestion.control.cancel(context(USER), document_id)
     assert world.phase(document_id) == "deleting"
     with pytest.raises(StoreError) as error:  # the cancelled worker finishes late
@@ -189,7 +211,7 @@ def test_case_38_cancel_deletes_and_late_results_are_rejected(world):
     assert world.stores.objects.list_keys(f"documents/{document_id}") == []
     assert world.stores.publication.generation_state(document_id).deleted_at is not None
     statuses = dict(world.jobs(document_id))
-    assert statuses["assess_security"] == "cancelled" and statuses["delete_document"] == "succeeded"
+    assert statuses["extract"] == "cancelled" and statuses["delete_document"] == "succeeded"
     with pytest.raises(IngestionError) as error:  # deleted: not visible any more
         world.ingestion.control.status(context(USER), document_id)
     assert error.value.code == "DOCUMENT_NOT_FOUND"

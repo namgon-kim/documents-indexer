@@ -5,9 +5,19 @@ from indexer.contract.values import SourceLocation
 from indexer.security.elements import TABLE_BLOCK_ROWS, element_check_items, table_block_items
 
 from tests.support.contract_suite import implementations
-from tests.support.ingestion import ADMIN, USER, context, docx_bytes, memory_world, pdf_bytes, postgres_world
+from tests.support.ingestion import (
+    ADMIN,
+    USER,
+    content_world,
+    context,
+    docx_bytes,
+    memory_world,
+    pdf_bytes,
+    postgres_world,
+)
 
-world = implementations(memory=memory_world, postgres=postgres_world)
+# #61 tests the element-level (`content`) assessment mode (3.13 #51)
+world = implementations(memory=content_world(memory_world), postgres=content_world(postgres_world))
 
 
 def _published_items(w, document_id):

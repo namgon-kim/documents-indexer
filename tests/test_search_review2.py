@@ -13,7 +13,7 @@ from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from qdrant_client import QdrantClient
 
 from tests.support.contract_suite import implementations
-from tests.support.ingestion import USER, context, docx_bytes
+from tests.support.ingestion import USER, context, docx_bytes, use_mode
 from tests.support.search import exact, ranked, search_world
 
 world = implementations(memory=lambda request: search_world(request, "memory"),
@@ -486,6 +486,7 @@ def test_candidates_are_reselected_when_documents_leave_during_a_search(world):
 
 def test_dataset_table_rerank_check_covers_its_whole_content(world):
     """#61: a dataset table's check items are its recorded row parts and caption, assessed when it was built."""
+    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     from indexer.contract.model import TableExtension
     from indexer.security.elements import element_check_items
 

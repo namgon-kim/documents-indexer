@@ -859,3 +859,52 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 ### #61 7차 리뷰 반영 (2026-12-10)
 
 작업서 §14. 입력 크기 추정치는 대상을 묶는 데만 쓰고, 대상은 공급자가 거부했을 때만 나눈다. 제공 전 판별은 판별 뒤 문서의 최종 상태를 검사의 모든 항목에 적용한다. 판별 권한은 공급자 요청 시도마다(슬롯 대기·재시도 뒤) 갱신·확인한다. 테스트 `tests/test_assessment_review7.py`.
+
+### #51 보안 판별 방식과 문서 단위 판별 (2026-12-10)
+
+계약 `reports/02` 3.13·3.1·3.12·4.9·2.10을 먼저 고쳤다(판별 목적, 외부 전송 정책과 분리, 미판별 범위는 승인 대기 사유가 아님, 수동 승인은 같은 원본 파일 전체, 판별 방식 `disabled`·`document`·`content`).
+- `SecurityAssessmentSettings.mode`(기본 `document`), `SecurityAssessment.mode`·`target.source_sha256`, `execution_status`·`assessment_state`의 `skipped`, `AssessmentSubject.kind = content_unit`. `content`는 예정이며 설정 저장을 `INVALID_REQUEST`로 거부한다.
+- `document` 방식: 1차 처리는 `inspect → extract → publish`. 추출이 세대를 봉인한 뒤 문서 개요와 같은 단위(`search.overview.content_units`)와 그 밖의 요소 텍스트, 원본 단위 이름을 한 번에 판별한다(`SecurityService.assess_document`, 문서 단위 임대 하나). 단위 결과는 가장 제한적인 값으로 합치고, `sensitive` 없이 결과 없는 단위가 있으면 실패다. 같은 원본 파일의 확정 판별은 재처리에서도 재사용하며 `from_step = assess_security`만 다시 판별한다. 승인이 필요하면 `assessing_security`에서 기다리고 게시 작업은 승인 뒤 임대된다. 제공 전 확인은 승인 상태만 본다.
+- `disabled` 방식: 판별 기록이 없는 문서는 생략 기록(`skipped`, `not_required`, 범위 `unknown`)을 남기고 처리한다. 판별된 문서는 유지한다. 설정을 `document`로 되돌리면 생략 문서를 시스템 재처리(`from_step = assess_security`)로 재판별한다(처리 중인 문서는 빠진다).
+- #61의 요소 단위 판별 코드는 `content` 방식으로 남기고, 그 테스트는 저장소에 `content`를 직접 넣어 계속 실행한다(`tests.support.ingestion.use_mode`, `content_world`).
+- 설정 화면에 판별 방식 선택을 추가했다(`content`는 "예정"으로 비활성).
+- 테스트 `tests/test_document_assessment.py`. PostgreSQL 변형은 미실행.
+
+### #51 리뷰 반영 (2026-12-10)
+
+계약 `reports/02` 3.13·2.10을 먼저 고쳤다(3750ac1). 리뷰 5건을 재현한 뒤 구현했다.
+- 판별 범위: `assess_document`가 판별 결과를 받은 뒤 범위를 계산한다(`coverage(judged)`). 기록의 대상은 결과가 있는 단위만이다. 판별을 재사용하면 같은 내용 해시의 단위만 판별한 범위이고, 같은 원본을 다시 읽어 새로 나온 내용은 판별하지 않은 범위로 남는다(재판별·재승인 없음). 생략 기록만 있는 문서는 다시 처리해도 `unknown`이다.
+- 표: 개요와 판별이 표를 머리줄과 앞 50행 실제 셀 값, 그 뒤 `… (N행 생략)`으로 읽는다(`ingestion.table_preview`; 큰 데이터셋 표는 셀 저장 층에서 `DatasetAccess.leading_cells`로 읽는다. 표현은 아래 2차 리뷰에서 바꿨다). 검색용 표 요약은 쓰지 않는다. 생략한 행은 표의 행 범위(`ElementRef` + `row_range`)로 판별하지 않은 범위에 기록한다. 앞 행을 읽지 못한 데이터셋 표는 표 전체를 판별하지 않은 범위로 둔다.
+- 재판별 등록: 설정 저장과 재판별 작업 등록을 한 트랜잭션으로 묶었다. 처리 중이던 문서는 게시 확정·품질 보류 시점에 등록한다(`scheduler.reassess`). 둘 다 설정을 잠금과 함께 먼저 읽어(PostgreSQL `SHARE`, 저장은 `SHARE ROW EXCLUSIVE`) 서로 엇갈리지 않는다.
+- 같은 문서 버전의 판별은 임대를 얻은 뒤 재사용할 판별을 다시 확인한다.
+- 테스트 `tests/test_document_assessment_review.py`. PostgreSQL 변형은 미실행.
+
+### #51 2차 리뷰 반영 (2026-12-10)
+
+세 건을 재현한 뒤 고쳤다. 계약 변경은 없다(계약 문구대로 구현을 맞춤).
+- 표의 앞 행 읽기: 셀 상한(`MAX_CELLS`)에 걸려 잘린 행은 읽은 행으로 세지 않는다. 다 읽은 마지막 행까지만 보여 주고, 판별하지 않은 행 범위는 잘린 행부터 기록한다. 상한 확인을 위해 상한보다 한 행 더 읽는다(내부 조회 전용 결과 상한).
+- 표 표현: `|`로 이어 붙인 별도 표현을 없애고(`tables/preview.py` 삭제), 보안 판별의 표 구조 표현(`security.elements.judgment_units`: 셀 위치, 열 머리글·병합 셀 문맥, 표시값과 다르면 저장값)을 개요와 판별에 같이 쓴다. 큰 데이터셋 표의 병합 범위와 저장값은 시스템 조회 전용 뷰 `t__cell_layout`(`QueryService.read_cells`)으로 읽는다. 모델 SQL에 쓰는 뷰(`t__cells`, 계약)는 바꾸지 않았다.
+- 재판별 등록: 워커 분기마다 넣었던 등록을 없애고, 작업이 끝나는 공통 지점(`JobContext.ending`: `finish`, 게시 확정, 작업 실행기의 최종 실패)에서 등록한다. 재판별 작업 자신이 실패로 끝나면 다시 등록하지 않는다(문서는 `skipped`로 남고 재처리로 판별한다). 재처리 가능 단계·미완료 작업 상태는 `scheduler.pipeline`에 하나로 모았다.
+- 정리: 쓰이지 않게 된 `security.service.NOT_ASSESSED`, 테스트의 `set_mode` 감싸기를 지웠다.
+- 테스트 `tests/test_document_assessment_review.py`(4개 추가, 이전 형식을 보던 2개 수정). PostgreSQL 변형은 미실행.
+
+### #51 3차 리뷰 반영 (2026-12-10)
+
+세 건을 재현한 뒤(교차표 300행이 "850행 생략", 작은 데이터셋 표의 저장값 누락, 재판별 실행 중 방식 재전환 시 등록 누락) 계약(2.10 표 내용, 3.13 표·방식 전환)을 먼저 고치고 구현했다.
+- 표: 데이터셋 표는 크기와 관계없이 원본 셀 층(`cells`)에서 읽고, 앞 50행과 생략한 행 수도 원본 격자의 데이터 행으로 센다(`DatasetAccess.leading_cells`의 `data_rows`). SQL용 `records` 층의 행 수(`TableDataset.row_count`)와 `keeps_all_cells` 판단을 미리보기에서 쓰지 않는다. 데이터셋이 없는 표는 요소의 셀을 쓴다.
+- 재판별 등록: 새 상태 필드 없이 판별 기록과 끝난 작업의 종료 결과로 정한다. 판별 기록이 있으면 등록하지 않고, 판별 단계가 `disabled`로 실행돼 생략 기록이 남았으면 그 처리의 어느 작업(추출·후속 게시)이 어떻게 끝나든 등록하며, 일반 처리가 판별 전에 실패해도 등록한다. 자동 재판별의 추출 작업(판별 단계를 담은 작업)이 실패로 끝난 경우만 반복을 막기 위해 등록하지 않는다(`JobContext.ending(failed=)`).
+- 테스트 `tests/test_document_assessment_review.py` 5개 추가. PostgreSQL 변형은 미실행.
+- 후속 확인 필요(이 브랜치 이전부터 있음): `datasets.access.keeps_all_cells`가 `TableDataset.row_count == 0`이면 요소가 모든 셀을 가진 것으로 보므로, 구조를 해석하지 못한 큰 표의 정확 일치 후보(`candidates`) 등에서 원본 셀을 놓칠 수 있다.
+
+### #51 4차 리뷰 반영 (2026-12-10)
+
+두 건을 코드에서 확인한 뒤 고쳤다. 계약 변경은 없다(2.10의 "원본 셀 층에서 읽고 센다"를 구현이 지키지 않던 것).
+- 원본 셀 읽기(`QueryService.read_cells`)는 `_needed`로 셀 층 파일과 뷰만 올린다. SQL용 `records` 층 파일을 받지 않으므로 그 파일의 장애가 원본 셀 읽기를 실패시키지 않는다.
+- 생략 범위: 셀 위치(마지막 머리글 행 등)로 추정하지 않고 원본 셀 조회 결과로 정한다. `DatasetAccess.leading_cells`가 원본의 데이터 행 수, 읽지 않은 첫 데이터 행(요청한 행 다음 행 또는 상한에 잘린 행), 마지막 행을 함께 돌려주고, `TablePreview`는 행을 생략했는데 시작 행이 없으면 만들어지지 않는다. 판별 범위 기록(`_table_ranges`)에서 범위를 말없이 빠뜨리던 조건도 없앴다.
+- 테스트 `tests/test_document_assessment_review.py` 3개 추가.
+
+### #51 5차 리뷰 반영 (2026-12-10)
+
+- `disabled` 방식에서 같은 원본의 `document` 판별 기록이 없는 문서(요소 단위 `content` 기록(#61)만 있거나 생략 기록만 있는 문서)는 재처리해도 상태의 판별 범위를 그대로 둔다. 전에는 `unknown`(`not_classified`)으로 덮어썼다. 계약 3.13 `disabled` 방식에 기준을 적었다.
+- 원본 셀 층이 없는 데이터셋 읽기는 모델 질의 오류(6.9 코드)가 아니라 계약 위반(`ValueError`)으로 실패하고, 표는 판별하지 않은 표로 남는다. 전에는 오류 코드 없이 `DatasetQueryError`를 만들어 `TypeError`가 났다.
+- 테스트 2개 추가.

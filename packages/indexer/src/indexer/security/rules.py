@@ -23,6 +23,7 @@ from indexer.contract.ingestion import (
     ApprovalState,
     DocumentSecurityState,
     SecurityAssessment,
+    SecurityAssessmentMode,
     SecurityClassification,
     SecurityDecision,
 )
@@ -128,12 +129,16 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
     `assessment_coverage` when the caller knows it (otherwise it is kept). `state_version` and `updated_at`
     are set again by the store.
 
+    A `document`- or `disabled`-mode record (#51) follows `_document_state`; the rules below are the `content` mode's.
+
     `keep_approval` (a query-time or direct-read result, #61 review R04): the approval state and its basis stay
     as they are — a question never decides approval. Only a succeeded `general` result is recorded that way (it
     never raises the combined classification); any other result of a question is not recorded at all.
     """
     if keep_approval and (new.execution_status != "succeeded" or new.classification != GENERAL):
         raise ValueError("only a general result is recorded without deciding the approval")
+    if new.mode != SecurityAssessmentMode.CONTENT:
+        return _document_state(state, new, history, owner, now=now, coverage=coverage)
     ordered = [*history, new]
     valid = valid_assessments(ordered)
     combined = most_restrictive([state.classification, effective_classification(new)])
@@ -173,6 +178,35 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
             approval, basis = ApprovalState.NOT_REQUIRED, _ids(valid)
     return DocumentSecurityState(
         classification=combined, assessment_coverage=coverage or state.assessment_coverage,
+        assessment_state=new.execution_status, latest_assessment_id=new.assessment_id, approval_state=approval,
+        approval_basis_assessment_ids=basis, state_version=state.state_version, updated_at=now)
+
+
+def _document_state(state: DocumentSecurityState, new: SecurityAssessment, history: Sequence[SecurityAssessment],
+                    owner: Actor, *, now: datetime, coverage: Completeness | None) -> DocumentSecurityState:
+    """The state after a `document`- or `disabled`-mode record (contract 3.13 #51). A document record judges the
+    whole document version: its classification replaces the earlier ones (rule 1's "never lowered by a part" is
+    about parts) and it alone is the approval basis; the approval table and rules 2–4 apply to it. A skipped record
+    leaves a document without any assessment unassessed but processed: `not_required`, no classification."""
+    if new.execution_status == "skipped":
+        if state.approval_state != ApprovalState.NOT_EVALUATED:
+            raise ValueError("an assessment is skipped only for a document without any")
+        classification, approval, basis = None, ApprovalState.NOT_REQUIRED, []
+    else:
+        classification = effective_classification(new)
+        if state.approval_state == ApprovalState.NOT_EVALUATED:
+            approval, basis = approval_needed(classification, owner), [new.assessment_id]
+        elif state.approval_state == ApprovalState.REJECTED:
+            # 3.13: a rejection stands for what it decided; a rejected document is not reprocessed (3.12)
+            approval, basis = ApprovalState.REJECTED, list(state.approval_basis_assessment_ids)
+        elif classification == UNDETERMINED:
+            approval, basis = ApprovalState.PENDING, [new.assessment_id]  # rule 2
+        elif state.assessment_state != "skipped" and _maintains(state, new, classification, history):
+            approval, basis = state.approval_state, [new.assessment_id]  # rule 3: the new record replaces the basis
+        else:
+            approval, basis = approval_needed(classification, owner), [new.assessment_id]  # rule 4
+    return DocumentSecurityState(
+        classification=classification, assessment_coverage=coverage or state.assessment_coverage,
         assessment_state=new.execution_status, latest_assessment_id=new.assessment_id, approval_state=approval,
         approval_basis_assessment_ids=basis, state_version=state.state_version, updated_at=now)
 

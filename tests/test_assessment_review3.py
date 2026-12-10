@@ -196,6 +196,7 @@ def test_r02_2_the_summaries_a_read_provides_are_the_targets_publish_assessed(re
     from indexer.store.security.interface import identity_key
     from indexer.tools.read import read_overview
 
+    from tests.support.ingestion import use_mode
     from tests.test_overview_completeness import _publish, _scope, _world
 
     book = DocxDocument()
@@ -206,6 +207,7 @@ def test_r02_2_the_summaries_a_read_provides_are_the_targets_publish_assessed(re
     data = io.BytesIO()
     book.save(data)
     world = _world(request)
+    use_mode(world.stores, "content")  # the generated texts are targets of the element-level mode (3.13 #51)
     document_id = _publish(world, data.getvalue())
     stores = world.stores
     run = read_overview(stores.models, stores.publication, _scope(world),

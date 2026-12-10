@@ -29,6 +29,7 @@ from indexer.contract.ingestion import (
     ApprovalState,
     DocumentSecurityState,
     SecurityAssessment,
+    SecurityAssessmentMode,
     SecurityAssessmentSettings,
     SecurityAssessmentTarget,
     SecurityClassification,
@@ -77,6 +78,21 @@ def item_lease_key(item: Any) -> str:
     return canonical_hash({"lease": "item", "item": list(item_key(item))})
 
 
+def document_lease_key(source_sha256: str) -> str:
+    """The lease key of a document version's assessment (`document`/`disabled` modes, contract 3.13 #51): one lease
+    per source file of the document, whatever its content units."""
+    return canonical_hash({"lease": "document", "source_sha256": source_sha256})
+
+
+def lease_keys(assessment: SecurityAssessment) -> list[str]:
+    """The lease keys an assessment is written under: each item's (`content` mode), or its document version's."""
+    if assessment.mode == SecurityAssessmentMode.CONTENT:
+        return [item_lease_key(item) for item in assessment.target.items]
+    if assessment.target.source_sha256 is None:
+        raise store_error("INVALID_REQUEST", "a document assessment names the source file it judged")
+    return [document_lease_key(assessment.target.source_sha256)]
+
+
 def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
     """Lease key of one assessment target: the same document, generation and set of items share a lease.
 
@@ -101,16 +117,17 @@ def check_assessment_write(assessment: SecurityAssessment, existing: SecurityAss
                            fencing_tokens: Sequence[int] | None, verify_token: Callable[[str, int], None],
                            leased: Callable[[str], bool]) -> bool:
     """Shared write rules. True when this assessment is already recorded (idempotent retry: no change).
-    `verify_token(lease key, token)` and `leased(lease key)` read the item leases (`item_lease_key`)."""
+    `verify_token(lease key, token)` and `leased(lease key)` read the assessment leases (`lease_keys`: the items'
+    in the `content` mode, the document version's otherwise)."""
     if state is None:
         raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
     if same_or_conflict(existing, assessment, "security assessment"):
         return True
     ensure_not_deleted(deleted_at)
-    keys = [item_lease_key(item) for item in assessment.target.items]
+    keys = lease_keys(assessment)
     if fencing_tokens is not None:
         if len(fencing_tokens) != len(keys):
-            raise store_error("INVALID_REQUEST", "an assessment carries the lease token of each of its items")
+            raise store_error("INVALID_REQUEST", "an assessment carries the token of each lease it is written under")
         for key, token in zip(keys, fencing_tokens, strict=True):
             verify_token(key, token)
     elif assessment.trigger in WORKER_TRIGGERS:
@@ -245,12 +262,20 @@ class SecurityStore(Protocol):
         """The `ItemState` of each target (`item_key`), in one read of the target and result columns (no whole
         records, no history walk)."""
 
+    def skipped_documents(self) -> list[DocumentId]:
+        """Non-deleted documents whose latest assessment is a skipped record (`assessment_state = skipped`, the
+        `disabled` mode, contract 3.13 #51), in document id order."""
+
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:
         """Non-deleted documents waiting for approval that `access` accepts; the cursor is bound to
         `conditions` as in `DocumentStore.list_documents`."""
 
-    def get_settings(self) -> SecurityAssessmentSettings | None: ...
+    def get_settings(self, *, lock: bool = False) -> SecurityAssessmentSettings | None:
+        """The latest settings revision. `lock`: inside the caller's transaction, a read that waits for a settings
+        save in progress and holds the next one off until the caller commits (PostgreSQL `SHARE` on the revisions,
+        which a save's `SHARE ROW EXCLUSIVE` excludes) — so a decision made on the mode is never made on a mode being
+        replaced (contract 3.13 #51 방식 전환)."""
 
     def put_settings(self, settings: SecurityAssessmentSettings, *, check_revision: bool = False,
                      expected_updated_at: datetime | None = None) -> SecurityAssessmentSettings: ...

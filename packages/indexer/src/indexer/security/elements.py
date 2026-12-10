@@ -350,6 +350,21 @@ def generated_text_item(anchor: Element, text: str, representation_kind: str, se
                                                element_id=section_element_id, element_ids=list(element_ids)))
 
 
+def content_unit_item(heading: str, text: str, elements: Sequence[Element], section_id: ElementId | None
+                      ) -> AssessmentItem:
+    """The item of one content unit of the `document`-mode assessment (contract 3.13 #51): the unit's text after its
+    heading path, judged whole; its range is the source units and first locations of its elements; its target is
+    the unit (its section, the elements it holds)."""
+    locations = list({(location.source_unit_id, location.model_dump_json()): location
+                      for element in elements for location in element.source_locations[:1]}.values())
+    units = sorted({location.source_unit_id for location in locations})
+    value = assessment_value(EvidenceKind.BODY_TEXT, text=f"{heading}\n{text}" if heading else text)
+    return make_item(SourceRange(document_id=elements[0].document_id, source_unit_ids=units,
+                                 source_locations=locations), EvidenceKind.BODY_TEXT, value,
+                     subject=AssessmentSubject(kind="content_unit", element_id=section_id,
+                                               element_ids=[element.element_id for element in elements]))
+
+
 def unit_label_item(unit: SourceUnit) -> AssessmentItem | None:
     """The item of a unit's label when it is not just its number (structural identifiers are not content)."""
     if not unit.label or unit.label == str(unit.ordinal):

@@ -44,6 +44,7 @@ from tests.support.ingestion import (
     memory_world,
     pdf_bytes,
     postgres_world,
+    use_mode,
     with_image,
 )
 
@@ -227,6 +228,7 @@ def test_images_of_a_text_page_leave_the_page_unassessed(world):
 def test_content_the_parser_read_differently_is_assessed_before_publication(world):
     """#61: what the layout parser read is assessed during extraction, so the published content is assessed and
     no question has to assess it."""
+    use_mode(world.stores, "content")  # the element-level mode assesses at upload and again in the extraction
     world.parser.pages = {1: "Quarterly report", 2: "Annex with more words"}
     document_id = world.upload(pdf_bytes("Quarterly report", "Annex"), name="r.pdf").document_id
     run_jobs(world, 2)
@@ -270,7 +272,7 @@ def test_resume_between_checkpoint_and_park_leaves_the_job_leasable(world):
 def test_publication_commit_holds_the_security_state(request):
     w = postgres_world(request)
     document_id = w.upload(docx_bytes("일반 본문")).document_id
-    run_jobs(w, 3)  # inspect, assess, extract
+    run_jobs(w, 2)  # inspect, extract (with the document's assessment, 3.13 #51)
     assert w.jobs(document_id)[-1] == ("publish", "queued")
     db = w.stores.db
     with db.transaction():
@@ -288,7 +290,7 @@ def test_publication_commit_holds_the_security_state(request):
 def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
     world.parser.pages = {1: "Cover", 2: "Quarterly report"}
     document_id = world.upload(pdf_bytes("Cover", ""), name="r.pdf").document_id
-    run_jobs(world, 2)
+    run_jobs(world, 1)  # inspect: the extract job is next (3.13 #51)
     stores, settings = world.stores, world.ingestion.runtime.settings
     record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
     parse = world.parser.invoke
@@ -352,7 +354,7 @@ def test_parser_missing_an_image_keeps_the_page_unconfirmed(world):
 def test_coverage_write_needs_the_job_lease(world):
     world.parser.pages = {1: "Quarterly report, parsed differently"}
     document_id = world.upload(pdf_bytes("Quarterly report"), name="r.pdf").document_id
-    run_jobs(world, 2)
+    run_jobs(world, 1)  # inspect: the extract job is next (3.13 #51)
     stores, settings = world.stores, world.ingestion.runtime.settings
     _, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
     world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
@@ -462,7 +464,7 @@ def test_concurrent_retries_enqueue_one_inspect(request):
 def test_parser_result_written_after_deletion_is_removed(world):
     world.parser.pages = {2: "Quarterly report"}
     document_id = world.upload(pdf_bytes("Cover", ""), name="r.pdf").document_id
-    run_jobs(world, 2)
+    run_jobs(world, 1)  # inspect: the extract job is next (3.13 #51)
     stores, settings = world.stores, world.ingestion.runtime.settings
     record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
     parse = world.parser.invoke

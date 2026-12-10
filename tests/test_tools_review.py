@@ -12,12 +12,13 @@ from indexer.element_types.bundle import element_ref
 from tests.support.agent import agent_world
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
-from tests.support.ingestion import context, pdf_bytes
+from tests.support.ingestion import content_world, context, pdf_bytes
 from tests.support.security import checked_by_table, forget_assessments
 from tests.test_tools import Runner, _evidence, publish
 
-world = implementations(memory=lambda request: agent_world(request, "memory"),
-                        postgres=lambda request: agent_world(request, "postgres"))
+# the checks of what a tool provides are the element-level (`content`) assessment mode's (3.13 #51)
+world = implementations(memory=content_world(lambda request: agent_world(request, "memory")),
+                        postgres=content_world(lambda request: agent_world(request, "postgres")))
 KX = {"target": "identifier", "values": ["KX-1"], "normalization": ["unicode_nfc"], "match": "exact"}
 
 
