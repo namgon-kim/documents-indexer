@@ -44,7 +44,8 @@ from indexer.contract.runs import (
     RunStatus,
 )
 from indexer.contract.values import EvidenceRef
-from indexer.search.service import SearchError, assessment_item
+from indexer.search.service import SearchError
+from indexer.security.elements import element_check_items
 from indexer.store.errors import STORE_CODES, StoreError
 from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, RunScope, accessible
@@ -282,26 +283,14 @@ class AgentService:
         return all(status == "provisionable" for status in check.statuses)
 
     def _element_items(self, element, ref) -> list | None:
-        """The check items of an element citation, as its first provision checked them: an ordinary element by
-        its content (`assessment_item`; a citation of part of it is checked as the whole element, a superset); a
-        dataset table by its header cells and, for a cited range, the cells of that range (design table-datasets
-        §12: a citation without a range is checked by the header and summary, never by reading every row). None:
-        the dataset is gone."""
+        """The check items of an element citation: the element's check items (`security.elements`), which also
+        cover any range of it a citation names (a dataset table's items cover all its rows). None: the dataset of
+        a dataset table is gone."""
         extension = element.extension.data if element.extension and element.element_type == ElementType.TABLE \
             else {}
-        if extension.get("representation") != "dataset":
-            return [assessment_item(element)]
-        dataset = self.deps.datasets.dataset(element)
-        if dataset is None:
+        if extension.get("representation") == "dataset" and self.deps.datasets.dataset(element) is None:
             return None
-        cells = query_tool.header_cells(element)
-        cited = getattr(ref, "range", None)
-        if cited is not None and cited.kind in ("cell_range", "row_range"):
-            span = cited.cell_range if cited.kind == "cell_range" else cited.row_range
-            columns = (cited.cell_range.start_col, cited.cell_range.end_col) if cited.kind == "cell_range" else None
-            cells |= self.deps.datasets.cells(ref.model_copy(update={"range": None}), element, dataset,
-                                              rows=(span.start_row, span.end_row), columns=columns)
-        return [assessment_item(element), query_tool.cells_item(element, dataset.source_location, cells)]
+        return element_check_items(element)
 
     def _evidence_lookup(self, run_id: RunId):
         ledger = self.runs.get_ledger(run_id) or {}

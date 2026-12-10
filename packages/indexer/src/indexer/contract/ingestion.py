@@ -17,7 +17,15 @@ from indexer.contract.common import (
 from indexer.contract.errors import Error
 from indexer.contract.model_refs import ModelUsage
 from indexer.contract.placeholders import EvidenceKind, RegionStatus
-from indexer.contract.values import Completeness, Fraction, Origin, Provenance, SourceLocation, SourceRange
+from indexer.contract.values import (
+    AssessmentSubject,
+    Completeness,
+    Fraction,
+    Origin,
+    Provenance,
+    SourceLocation,
+    SourceRange,
+)
 
 # 3.1 document processing state
 
@@ -121,6 +129,9 @@ class SecurityAssessmentTargetItem(ContractModel):
     source_range: SourceRange
     evidence_kind: EvidenceKind
     content_hash: str
+    # Which logical target the item is (`AssessmentSubject`, #61 review R02-1; implementation field ahead of the
+    # contract text): none only for an item that is its range as a whole (nothing readable at upload).
+    subject: AssessmentSubject | None = None
 
 
 class SecurityAssessmentTarget(ContractModel):

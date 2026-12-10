@@ -12,6 +12,9 @@ from indexer.security.items import (
 )
 from indexer.security.rules import approval_needed, derive_next_state, is_searchable
 from indexer.security.service import (
+    NOT_COMPLETED,
+    SECURITY_CHECK_INCOMPLETE,
+    AssessmentDeferred,
     AssessmentOutcome,
     AssessmentOutput,
     AssessmentRequest,
@@ -21,11 +24,29 @@ from indexer.security.service import (
     ProvisionCheck,
     SecurityService,
     SecurityServiceError,
+    check_incomplete_error,
 )
 
 __all__ = [
-    "AssessmentItem", "AssessmentOutcome", "AssessmentOutput", "AssessmentRequest",
-    "Assessor", "AssessorReply", "BaseInstructions", "ProvisionCheck", "SecurityService", "SecurityServiceError",
-    "approval_needed", "assessment_value", "content_hash", "coverage_of", "derive_next_state", "is_searchable",
+    "NOT_COMPLETED",
+    "SECURITY_CHECK_INCOMPLETE",
+    "AssessmentDeferred",
+    "AssessmentItem",
+    "AssessmentOutcome",
+    "AssessmentOutput",
+    "AssessmentRequest",
+    "Assessor",
+    "AssessorReply",
+    "BaseInstructions",
+    "ProvisionCheck",
+    "SecurityService",
+    "SecurityServiceError",
+    "approval_needed",
+    "assessment_value",
+    "check_incomplete_error",
+    "content_hash",
+    "coverage_of",
+    "derive_next_state",
+    "is_searchable",
     "make_item",
 ]

@@ -6,7 +6,7 @@ table keeps its header cells and a summary text (caption, shape, size, columns).
 `uncertain_total_rows` are grid rows. A table whose dataset failed keeps its grid element.
 """
 from indexer.contract.datasets import TableDataset
-from indexer.contract.model import Element, TableExtension, TableFragment
+from indexer.contract.model import Element, TableCheckItem, TableExtension, TableFragment
 from indexer.contract.values import RowRange
 from indexer.datasets.build import BuiltTable
 from indexer.tables.layers import ALL_VALUES
@@ -41,8 +41,10 @@ def summary_text(dataset: TableDataset, title: str | None) -> str:
     return "\n".join(lines)
 
 
-def dataset_element(element: Element, built: BuiltTable, *, title: str | None = None,
-                    fragments: list[TableFragment] | None = None) -> Element:
+def dataset_element(element: Element, built: BuiltTable, *, check_items: list[TableCheckItem],
+                    title: str | None = None, fragments: list[TableFragment] | None = None) -> Element:
+    """`check_items`: the check items of the table's whole content (`TableExtension.check_items`), made by the
+    caller from the cells the dataset was built from (`security.elements`)."""
     dataset = built.dataset
     if dataset.status != "ready" or element.extension is None:
         return element
@@ -57,7 +59,7 @@ def dataset_element(element: Element, built: BuiltTable, *, title: str | None = 
     extension = old.model_copy(update={
         "row_count": rows, "column_count": columns, "cells": cells, "fragments": fragments, "sum_checks": [],
         "representation": "dataset", "dataset_id": dataset.dataset_id,
-        "dataset_structure": dataset.structure_state,
+        "dataset_structure": dataset.structure_state, "check_items": check_items,
         "hidden_rows": dataset.hidden_rows or None, "uncertain_total_rows": dataset.uncertain_total_rows or None})
     TableExtension.model_validate(extension.to_contract())
     text = element.text if built.small else summary_text(dataset, title)

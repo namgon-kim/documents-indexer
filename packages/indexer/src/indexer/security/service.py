@@ -3,25 +3,43 @@
 Other modules call only this service to check, run and record security assessments, to decide approvals and
 to save assessment settings (the dependency test forbids calling the store's record methods elsewhere).
 
-- `assess`: ingestion assessment (upload, reprocess) and the shared runner. Items already assessed
-  (`is_assessed`) or whose exact target is already recorded are not sent again. The rest is grouped by
-  processing unit; each unit runs under the shared assessment lease (plan F-04), so a concurrent caller waits
-  for and reuses the running result instead of calling the model again. Results are recorded with the state
+- `assess`: ingestion assessment (upload, reprocess) and the shared runner. An item is one target (range, part
+  and evidence kind, `identity_key`) with its content hash (`item_key`); the same item given twice is one item.
+  Items with a recorded result (one read of the store: `item_states`) are not sent again. The rest is grouped by
+  processing unit and cut into batches of `ASSESS_BATCH_CHARS` — batches only carry model calls: completion,
+  failure and retry are decided per item (#61 review R01, N10). Each item runs under its own assessment lease
+  (plan F-04, `item_lease_key`), renewed for as long as its work runs (#61 review N11), so a concurrent caller
+  waits for and reuses the running result instead of calling the model again (inside a tool call or a run only
+  for the time left, `deadline.model_remaining`; past it no query-time assessment starts, #61 review R05).
+  Results are recorded with the state
   derived by `rules.derive_next_state` (compare-and-swap on `state_version`, re-derived on conflict) and the
   lease token checked at the store's write boundary (`STALE_WORKER` for a late writer). A reprocess with
   `from_step = assess_security` passes `reassessment_id` to assess stored content again with the current
   instructions (3.12); its records get ids derived from that id, so a resumed call does not call again.
 - `ensure_assessed`: the pre-provision check of contract 4.9 for query and direct-read paths. Callers pass
-  content that already passed `access` and get, per item, `provisionable`, `withheld` or `incomplete`
-  (request-only policy restriction or a shared assessment still running) — never the reason (4.9 비노출).
+  content that already passed `access` and get, per item, `provisionable`, `withheld` or `incomplete` — never
+  the reason (4.9 비노출). Published content is assessed during ingestion (#61), so this is one read of the
+  records (`item_states`) and the runner is not entered for content already assessed (#61 review R07); content
+  still unassessed is assessed here as an exception, and such a result never decides the document's approval
+  (#61 review R04): only a `general` result is recorded, with the approval state kept as it is
+  (`rules.derive_next_state(keep_approval=True)`); any other result is not recorded and its content is
+  `withheld` — a policy refusal, which the run reuses instead of assessing the same item again (`withheld`
+  items of a run are remembered by run id, #61 review R06). What did not complete is told apart from that
+  refusal: `incomplete` (a request-only restriction, another caller's assessment still running in the time
+  left), `timeout` (the deadline passed before or during the call) and `failed` (the call gave no result: a
+  provider error, an output outside the format, no model). `unavailable`: the document itself is not provided now
+  (deleted, not searchable, the write found it gone).
+- `set_coverage`: the `assessment_coverage` of the generation a publication makes.
 - `decide`, `save_settings`, `settings`, `state`, `review_history`: approval and settings (I-02).
 
 The model call goes through an injected `Assessor` (the F-06 gateway wraps `TaskType.security_assessment`;
 it combines the data policies, picks the model and retries transient failures, so a `failed` reply is final).
 """
+import threading
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections import OrderedDict
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -61,26 +79,79 @@ from indexer.contract.ingestion import (
     SecurityFinding,
 )
 from indexer.contract.model_refs import ModelUsage
-from indexer.contract.values import Completeness, Origin, Provenance, SourceRange
-from indexer.security.items import AssessmentItem
+from indexer.contract.values import Completeness, Origin, Provenance
+from indexer.deadline import DeadlineExceeded, model_expired, model_remaining
+from indexer.security.items import AssessmentItem, content_size
 from indexer.security.rules import derive_next_state, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
 from indexer.store.documents.interface import DocumentRecord, DocumentStore
 from indexer.store.errors import StoreError, store_error
 from indexer.store.security.interface import (
     WORKER_TRIGGERS,
+    ItemKey,
     JobFence,
     SecurityStore,
-    assessment_target_key,
-    source_range_key,
+    identity_key,
+    item_key,
+    item_lease_key,
 )
 
 Trigger = Literal["upload", "reprocess", "query", "direct_read"]
-ItemStatus = Literal["provisionable", "withheld", "incomplete"]
+# A pre-provision check's result per item (module doc): provided; refused by policy (not retried); the document is
+# not provided now; and three ways of not completing.
+ItemStatus = Literal["provisionable", "withheld", "unavailable", "incomplete", "timeout", "failed"]
+NOT_COMPLETED = frozenset({"incomplete", "timeout", "failed"})
+# Runs whose policy refusals are remembered (`_Denials`), the most recent ones.
+DENIAL_RUNS = 256
 PROVISION_TRIGGERS = frozenset({"query", "direct_read"})
 
 # Implementation error registry (contract 3.15: codes outside the contract tables get one category each).
 OUTPUT_INVALID = "SECURITY_OUTPUT_INVALID"
+# A result is partial because a pre-provision check of some of its content did not complete (category unavailable;
+# `retryable` is the checks' own: `ProvisionCheck.retryable`).
+SECURITY_CHECK_INCOMPLETE = "SECURITY_CHECK_INCOMPLETE"
+
+
+def check_incomplete_error(retryable: bool) -> Error:
+    return make_error(SECURITY_CHECK_INCOMPLETE, "the pre-provision check of some content did not complete",
+                      category=ErrorCategory.UNAVAILABLE).model_copy(update={"retryable": retryable})
+# Content one assessment call carries at most: the items of a processing unit (page, sheet, slide, section) are
+# assessed in consecutive batches of this size (3.13 처리 단위: 쪽·영역·행 묶음), so a large sheet or a long page
+# is never one oversized call. A single larger item is a batch of its own.
+ASSESS_BATCH_CHARS = 12_000
+
+
+def assessment_batches(items: Sequence[AssessmentItem]) -> list[list[tuple[int, AssessmentItem]]]:
+    """(index, item) batches: by processing unit in first-seen order, each unit's items in their order cut at
+    `ASSESS_BATCH_CHARS`. The same items in the same order always give the same batches (the first assessment's
+    target keys and a resumed call depend on it)."""
+    units: dict[tuple[str, ...], list[tuple[int, AssessmentItem]]] = {}
+    for index, item in enumerate(items):
+        units.setdefault(item.bundle, []).append((index, item))
+    batches: list[list[tuple[int, AssessmentItem]]] = []
+    for unit in units.values():
+        current: list[tuple[int, AssessmentItem]] = []
+        size = 0
+        for index, item in unit:
+            length = content_size(item)
+            if current and size + length > ASSESS_BATCH_CHARS:
+                batches.append(current)
+                current, size = [], 0
+            current.append((index, item))
+            size += length
+        if current:
+            batches.append(current)
+    return batches
+
+
+def _with_previous(assessment: SecurityAssessment, history: Sequence[SecurityAssessment]) -> SecurityAssessment:
+    """`assessment` with its 3.13 `previous_assessment_id` (the latest recorded assessment of one of its targets),
+    found in the history `record` reads anyway, newest first."""
+    if assessment.previous_assessment_id is not None:
+        return assessment
+    keys = {identity_key(item) for item in assessment.target.items}
+    previous = next((earlier.assessment_id for earlier in reversed(history) if item_keys(earlier) & keys), None)
+    return assessment if previous is None else assessment.model_copy(update={"previous_assessment_id": previous})
 
 
 class SecurityServiceError(Exception):
@@ -119,14 +190,24 @@ class AssessmentRequest:
     criteria: SecurityAssessmentCriteria
     run_id: RunId | None = None
     # Upload/reprocess attempt that the job queue can still retry (3.13: transient errors use the job retry,
-    # 3.12): the assessor raises a retryable error instead of replying `failed`, so nothing is recorded.
+    # 3.12): a retryable failure of an item is not recorded but raised to the job (`AssessmentDeferred`) once the
+    # other items are recorded, so the retry assesses only the items without a result (#61 review N10).
     defer_transient: bool = False
+    # The caller's right to assess the items (#61 review N11): renews the lease of every item the caller still holds
+    # and gives their indexes. The assessor asks before each model call and stops calling for an item whose right
+    # is lost, since its result could no longer be recorded. None: no right to check.
+    holds: Callable[[], Collection[int]] | None = None
 
 
 @dataclass(frozen=True)
 class AssessorReply:
-    """`output`: raw model output (checked here against `AssessmentOutput`); `failed`: final failure after the
-    gateway's retries; `no_model`: no model may be selected under the combined policy and settings.
+    """`output`: raw model output (checked here against `AssessmentOutput`); `failed`: final failure of the whole
+    request after the gateway's retries; `no_model`: no model may be selected under the combined policy and
+    settings.
+
+    With `output`, `failures` are the request items without a result, each with its own failure (a call refused or
+    failed, an output outside the format, an item whose right was lost): completion and failure are per item, and
+    `output` covers the other items only (#61 review N10).
 
     With `no_model`, `error` is the gateway's selection error (its `details.causes` name what failed) and
     `request_only` is the gateway's `request_only_restriction`: no candidate passed only because of the
@@ -136,6 +217,27 @@ class AssessorReply:
     model: ModelUsage | None = None
     error: Error | None = None
     request_only: bool = False
+    failures: Mapping[int, Error] = field(default_factory=dict)
+
+
+class AssessmentDeferred(Exception):
+    """Retryable failures of an ingestion attempt the job queue retries (`defer_transient`): raised once the
+    attempt's other items are recorded, so the retry assesses only the items still without a result (3.13, 3.12;
+    #61 review N10). `error` is the contract error the job runner reads."""
+
+    def __init__(self, error: Error):
+        super().__init__(f"{error.code}: {error.message}")
+        self.error = error
+
+
+def output_invalid_error() -> Error:
+    return make_error(OUTPUT_INVALID, "보안 판별 결과가 정해진 형식을 벗어났습니다.", category=ErrorCategory.INTERNAL)
+
+
+def right_lost_error() -> Error:
+    """The failure of an item whose right to assess (its lease) the caller lost while the calls ran (#61 review
+    N11): the store's code for a write without its lease, since the item's result could not be recorded."""
+    return store_error("STALE_WORKER", "판별 권한을 잃어 이 내용의 판별을 멈췄습니다.").error
 
 
 Assessor = Callable[[AssessmentRequest], AssessorReply]
@@ -144,39 +246,151 @@ Confidence = Annotated[float, Field(ge=0, le=1)]
 
 
 class OutputFinding(BaseModel):
+    """A ground the model gives for one item (`item_indexes` names exactly one). An item is one assessment target,
+    judged whole — what its parts reveal together is judged within it — and apart from the other items: a
+    combination across targets is outside the assessment's scope (#61 review N05-1, the user's decision of
+    2026-12-10). `classification`: what the ground makes the item; the item's classification is never less
+    restrictive (`parse_output`, #61 review N08)."""
     model_config = ConfigDict(extra="forbid", frozen=True)
     category: Annotated[str, Field(min_length=1)]
     reason: str
     item_indexes: Annotated[list[Annotated[int, Field(ge=0)]], Field(min_length=1)]
     confidence: Confidence | None = None
+    classification: SecurityClassification | None = None
+
+
+class OutputItem(BaseModel):
+    """The model's result for one request item: each item is judged on its own (#61 review N02)."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    index: Annotated[int, Field(ge=0)]
+    classification: SecurityClassification
+    confidence: Confidence | None = None
 
 
 class AssessmentOutput(BaseModel):
-    """The fixed result format (contract 3.13: output outside it is a failed assessment). Findings point at
-    request items by index; excerpts are not part of the format."""
+    """The fixed result format (contract 3.13: output outside it is a failed assessment). `items` gives each
+    request item its own classification — required when a request holds more than one item, so a batch's result
+    is never taken for each item's (#61 review N02); `classification` is the whole request's. Each finding points at
+    the one request item it is about (`OutputFinding`); excerpts are not part of the format."""
     model_config = ConfigDict(extra="forbid", frozen=True)
     classification: SecurityClassification
     confidence: Confidence | None = None
     findings: list[OutputFinding]
+    items: list[OutputItem] | None = None
+
+
+class OutputInvalid(ValueError):
+    """A model output outside the fixed format (`parse_output`)."""
+
+
+def parse_output(raw: Any, item_count: int, absent: Collection[int] = ()) -> AssessmentOutput:
+    """The one check of a model output (contract 3.13: output outside the fixed format is a failed assessment), for
+    a reply and for each call of a request the assessor packed (#61 review N01). Its rules tie the result, its
+    grounds and the items together (#61 review N05, N08): every item of a request of several has its own result;
+    a finding names one item, and that item is at least as restrictive as the finding; the whole classification
+    is the most restrictive of the items' results. `absent`: the request items without a result (the reply's
+    `failures`, #61 review N10) — the output is about the other items only, each named in `items`."""
+    present = _present(item_count, absent)
+    if not present:
+        raise OutputInvalid("an output is about at least one item")
+    try:
+        output = AssessmentOutput.model_validate(raw)
+    except (ValidationError, ValueError, TypeError) as error:
+        raise OutputInvalid("the output is outside the fixed format") from error
+    if output.items is None and len(present) < item_count:
+        raise OutputInvalid("an output about some items of a request names them")
+    if output.items is None and item_count > 1:
+        raise OutputInvalid("a request of several items needs each item's result")
+    if output.items is not None and sorted(item.index for item in output.items) != present:
+        raise OutputInvalid("the item results must name every request item with a result once")
+    results = item_results(output, item_count, absent)
+    for finding in output.findings:
+        if len(set(finding.item_indexes)) != 1 or finding.item_indexes[0] not in results:
+            raise OutputInvalid("a finding names one item of the request with a result")
+        if finding.classification is not None and \
+                _RESTRICTIVENESS[finding.classification] > _RESTRICTIVENESS[results[finding.item_indexes[0]][0]]:
+            raise OutputInvalid("an item is less restrictive than a finding on it")
+    if output.classification != _restrictive(classification for classification, _ in results.values()):
+        raise OutputInvalid("the classification is not the most restrictive of the items' results")
+    return output
+
+
+def _present(item_count: int, absent: Collection[int]) -> list[int]:
+    return [index for index in range(item_count) if index not in absent]
+
+
+def item_results(output: AssessmentOutput, item_count: int, absent: Collection[int] = ()
+                 ) -> dict[int, tuple[SecurityClassification, float | None]]:
+    """Each request item's classification and confidence by index, for the items with a result (all but `absent`);
+    a request of one item without `items` is that item's result."""
+    present = _present(item_count, absent)
+    if output.items is None:
+        return {index: (output.classification, output.confidence) for index in present}
+    found = {item.index: (item.classification, item.confidence) for item in output.items}
+    return {index: found[index] for index in present}
+
+
+_RESTRICTIVENESS = {SecurityClassification.GENERAL: 0, SecurityClassification.UNDETERMINED: 1,
+                    SecurityClassification.SENSITIVE: 2}
+
+
+def _restrictive(values: Iterable[SecurityClassification]) -> SecurityClassification:
+    return max(values, key=_RESTRICTIVENESS.__getitem__)
+
+
+def result_groups(output: AssessmentOutput, item_count: int, absent: Collection[int] = ()
+                  ) -> list[tuple[SecurityClassification, list[int]]]:
+    """The items of one request with a result (all but `absent`) by their own result (items are judged apart): one
+    group per classification, items in request order. A finding names one item, so it belongs to that item's
+    group."""
+    groups: dict[SecurityClassification, list[int]] = {}
+    for index, (classification, _) in item_results(output, item_count, absent).items():
+        groups.setdefault(classification, []).append(index)
+    return sorted(groups.items(), key=lambda group: _RESTRICTIVENESS[group[0]])
+
+
+def _failure_groups(failures: Mapping[int, Error], held: Collection[int]) -> list[tuple[Error, list[int]]]:
+    """The failed items still held, by their failure (the same error: one record), in request order."""
+    groups: list[tuple[Error, list[int]]] = []
+    for index in sorted(failures):
+        if index not in held:
+            continue
+        error = failures[index]
+        found = next((indexes for known, indexes in groups if known == error), None)
+        if found is None:
+            groups.append((error, [index]))
+        else:
+            found.append(index)
+    return groups
 
 
 @dataclass(frozen=True)
 class AssessmentOutcome:
-    """Per-item result of `assess` by item index: `assessed` (recorded or reused), `incomplete` (request-only
-    policy restriction or a shared assessment still running), `withheld` (no stored content, the write was
-    rejected as stale or the document is gone)."""
-    statuses: tuple[Literal["assessed", "incomplete", "withheld"], ...]
+    """Per-item result of `assess` by item index: `assessed` (recorded or reused), `withheld` (no stored content;
+    a query-time result other than `general`, not recorded), `unavailable` (the write was rejected as stale or
+    the document is gone), `incomplete` (request-only policy restriction or a shared assessment still running),
+    `timeout`, `failed` (a query-time call without a result; ingestion records its failures)."""
+    statuses: tuple[Literal["assessed", "withheld", "unavailable", "incomplete", "timeout", "failed"], ...]
     recorded: tuple[SecurityAssessmentId, ...]
     state: DocumentSecurityState | None
+    # by item index: whether a check that did not complete may complete when tried again (`retryable_of`)
+    retryable: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True)
 class ProvisionCheck:
     statuses: tuple[ItemStatus, ...]
     state: DocumentSecurityState | None
+    # by item index, for the statuses in `NOT_COMPLETED`: whether trying again may complete the check — the
+    # `retryable` of the error the call gave (a provider failure, the deadline), true while another caller's
+    # assessment still runs, false for a request-only restriction (#61 review R06-2)
+    retryable: tuple[bool, ...] = ()
 
     def indexes(self, status: ItemStatus) -> list[int]:
         return [index for index, value in enumerate(self.statuses) if value == status]
+
+    def retryable_at(self, index: int) -> bool:
+        return index < len(self.retryable) and self.retryable[index]
 
 
 _REASSESSMENT_NAMESPACE = uuid.UUID("0f4d3a52-6f0e-5c1a-9a59-3d0c8a6b2e71")
@@ -196,12 +410,68 @@ class _Run:
     request_policy: DataPolicy | None
     generation: Generation | None
     run_id: RunId | None
-    initial_target_keys: list[str] | None
+    initial_item_keys: list[ItemKey] | None
     coverage: Completeness | None
-    statuses: dict[int, str] = field(default_factory=dict)
+    statuses: dict[ItemKey, str] = field(default_factory=dict)  # by item key: the same item given twice is one
+    retryable: dict[ItemKey, bool] = field(default_factory=dict)  # of the keys whose check did not complete
     recorded: list[SecurityAssessmentId] = field(default_factory=list)
     reassessment_id: str | None = None
     defer_transient: bool = False
+    deferred: Error | None = None  # the first retryable failure left to the job retry (`AssessmentDeferred`)
+
+
+class _Denials:
+    """Policy refusals of query-time results by run (#61 review R06): such a result is not recorded, so without
+    this the same item would be assessed again by every call of the run. Kept for the most recent runs only."""
+
+    def __init__(self, runs: int = DENIAL_RUNS):
+        self._runs: OrderedDict[str, set[ItemKey]] = OrderedDict()
+        self._limit, self._lock = runs, threading.Lock()
+
+    def of(self, run_id: RunId | None) -> frozenset[ItemKey]:
+        if run_id is None:
+            return frozenset()
+        with self._lock:
+            return frozenset(self._runs.get(run_id, ()))
+
+    def add(self, run_id: RunId | None, keys: Iterable[ItemKey]) -> None:
+        keys = set(keys)
+        if run_id is None or not keys:
+            return
+        with self._lock:
+            self._runs.setdefault(run_id, set()).update(keys)
+            self._runs.move_to_end(run_id)
+            while len(self._runs) > self._limit:
+                self._runs.popitem(last=False)
+
+
+class AssessmentStream:
+    """Items assessed as they come (`SecurityService.assessing`; #61 review R09): they are held until about one
+    batch of content (`ASSESS_BATCH_CHARS`) is pending, then assessed like `assess` does (one read of their
+    states, model calls for the unsettled ones), so a table streamed from its source is never held whole.
+    `close` assesses the rest and gives the set of statuses met (`AssessmentOutcome.statuses`)."""
+
+    def __init__(self, service: "SecurityService", document_id: DocumentId, options: dict[str, Any]):
+        self._service, self._document_id, self._options = service, document_id, options
+        self._pending: list[AssessmentItem] = []
+        self._size = 0
+        self.statuses: set[str] = set()
+
+    def add(self, item: AssessmentItem) -> None:
+        self._pending.append(item)
+        self._size += content_size(item)
+        if self._size >= ASSESS_BATCH_CHARS:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._pending:
+            outcome = self._service.assess(self._document_id, self._pending, **self._options)
+            self.statuses.update(outcome.statuses)
+        self._pending, self._size = [], 0
+
+    def close(self) -> frozenset[str]:
+        self.flush()
+        return frozenset(self.statuses)
 
 
 class SecurityService:
@@ -218,6 +488,7 @@ class SecurityService:
         self._clock, self._ttl, self._wait, self._poll, self._max_polls = clock, lease_ttl, wait, poll_seconds, max_polls
         self._cas_attempts, self._on_approved, self._transaction = cas_attempts, on_approved, transaction
         self._on_rejected = on_rejected
+        self._denials = _Denials()
 
     # --- state and settings ------------------------------------------------------------------------------
 
@@ -252,33 +523,16 @@ class SecurityService:
                 raise SecurityServiceError(error.error) from None
             raise
 
-    def changed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[AssessmentItem]:
-        """3.13 재처리: the items whose range and evidence kind were assessed before but not with this content
-        hash — content a reprocess changed in what was already assessed. Decided per item on the assessment
-        records (range, kind, hash), never by the completeness of a whole page or sheet; content in a range
-        never assessed (an image not read yet) is not among them and stays for the pre-provision check."""
-        targets = {(source_range_key(target.source_range), str(target.evidence_kind))
-                   for assessment in self._security.list_assessments(document_id)
-                   for target in assessment.target.items}
-        return [item for item in items
-                if (source_range_key(item.source_range), str(item.evidence_kind)) in targets
-                and not self._security.is_assessed(document_id, item.source_range, item.evidence_kind,
-                                                   item.content_hash)]
+    def assessed(self, document_id: DocumentId, items: Sequence[AssessmentItem]) -> list[bool]:
+        """3.13 판별 여부 of each item, in one read of the store."""
+        return [state == "assessed" for state in self._security.item_states(document_id,
+                                                                            [item_key(item) for item in items])]
 
-    def refresh_coverage(self, document_id: DocumentId, unit_ids: Sequence[str], items: Sequence[AssessmentItem],
-                         unreadable_unit_ids: Iterable[str], fence: JobFence) -> DocumentSecurityState:
-        """Add the units of the document's current content that are not assessed to `assessment_coverage`
-        (3.13: content read after the upload assessment is not assessed). A unit is unconfirmed when it holds
-        unreadable content or an item not assessed with the same range, evidence kind and content hash. Ranges
-        that were unconfirmed stay so: a reader that found nothing there is no proof there is nothing. The write
-        is fenced by the job (`STALE_WORKER`)."""
-        missing = set(unreadable_unit_ids)
-        for item in items:
-            if not self._security.is_assessed(document_id, item.source_range, item.evidence_kind, item.content_hash):
-                missing.update(item.source_range.source_unit_ids)
-        ranges = [SourceRange(document_id=document_id, source_unit_ids=[unit_id])
-                  for unit_id in unit_ids if unit_id in missing]
-        return self._security.widen_coverage(document_id, ranges, fence)
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
+                     ) -> DocumentSecurityState:
+        """Record the `assessment_coverage` of the generation the job publishes (3.13; computed from that
+        generation's content, `ingestion.workers.assess.coverage_of_model`), under the job's fence."""
+        return self._security.set_coverage(document_id, coverage, fence)
 
     # --- recording ---------------------------------------------------------------------------------------
 
@@ -288,25 +542,37 @@ class SecurityService:
             raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
         return record.document.owner
 
-    def record(self, assessment: SecurityAssessment, *, fencing_token: int | None = None,
-               initial_target_keys: Iterable[str] | None = None,
-               coverage: Completeness | None = None) -> DocumentSecurityState:
-        """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict)."""
-        keys = list(initial_target_keys) if initial_target_keys is not None else None
+    def record(self, assessment: SecurityAssessment, *,
+               initial_item_keys: Iterable[ItemKey] | None = None, coverage: Completeness | None = None,
+               keep_approval: bool = False, fencing_tokens: Sequence[int] | None = None
+               ) -> DocumentSecurityState:
+        """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict).
+
+        `keep_approval` (query-time and direct-read results, #61 review R04): a `general` result recorded with the
+        document's approval state and basis kept as they are (the approval decision belongs to ingestion)."""
+        keys = list(initial_item_keys) if initial_item_keys is not None else None
         owner = self._owner(assessment.document_id)
         for _ in range(self._cas_attempts):
             state = self._security.get_state(assessment.document_id)
             if state is None:
                 raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
-            if self._security.get_assessment(assessment.assessment_id) is not None:
-                # Idempotent retry: the store compares the record and leaves the state as it is.
-                return self._security.record_assessment(assessment, state.state_version, state, fencing_token)
+            existing = self._security.get_assessment(assessment.assessment_id)
+            if existing is not None:
+                # Idempotent retry: the store compares the record and leaves the state as it is. Its
+                # `previous_assessment_id` was found when it was first recorded (`_with_previous`).
+                if assessment.previous_assessment_id is None:
+                    assessment = assessment.model_copy(
+                        update={"previous_assessment_id": existing.previous_assessment_id})
+                return self._security.record_assessment(assessment, state.state_version, state, fencing_tokens)
             history = self._security.list_assessments(assessment.document_id)
+            assessment = _with_previous(assessment, history)
             next_state = derive_next_state(state, assessment, history,
                                            self._security.list_decisions(assessment.document_id), owner,
-                                           now=self._clock(), initial_target_keys=keys, coverage=coverage)
+                                           now=self._clock(), initial_item_keys=keys, coverage=coverage,
+                                           keep_approval=keep_approval)
             try:
-                return self._security.record_assessment(assessment, state.state_version, next_state, fencing_token)
+                return self._security.record_assessment(assessment, state.state_version, next_state,
+                                                        fencing_tokens)
             except StoreError as error:
                 if error.code != "STATE_VERSION_MISMATCH":
                     raise
@@ -318,21 +584,24 @@ class SecurityService:
                requested_by: Actor, request_policy: DataPolicy | None = None, generation: Generation | None = None,
                run_id: RunId | None = None, coverage: Completeness | None = None,
                reassessment_id: str | None = None, defer_transient: bool = False) -> AssessmentOutcome:
-        """Assess the items not yet assessed and record one `SecurityAssessment` per processing unit.
+        """Assess the items without a recorded result and record their `SecurityAssessment`s (per result and per
+        failure, each covering only its own items: `_run_assessor`).
 
-        For a `not_evaluated` document this is the first assessment (only `upload` or `reprocess`): all its
-        processing units must be passed in this call, and approval is settled once every unit has a final
-        result (3.13 최초 판별); a crashed call is resumed by calling again with the same items.
+        For a `not_evaluated` document this is the first assessment (only `upload` or `reprocess`): all its items
+        must be passed in this call, and approval is settled once every item has a final result (3.13 최초 판별,
+        decided per item: `rules.initial_settled`); a crashed call is resumed by calling again with the same
+        items, which sends only the items still without a result.
 
         `reassessment_id` is the explicit re-assessment of a reprocess with `from_step = assess_security`
         (3.12, the exception to 3.13 판별 여부와 재사용): every stored item is assessed again with the current
         instructions even when its content was assessed before. The id names that re-assessment (its job), so
-        a resumed call with the same id reuses the units it already recorded instead of calling the model
+        a resumed call with the same id reuses the batches it already recorded instead of calling the model
         again; a new id assesses again.
 
         `defer_transient` (an upload/reprocess job attempt that is not the last one): a transient provider error
-        is raised to the job, which retries it; units already recorded are reused by the retry. The last attempt
-        records the final failure (3.13 "최종 실패" is the failure after the retries)."""
+        of an item is not recorded; once every other item is assessed and recorded it is raised to the job
+        (`AssessmentDeferred`), which retries it, and the retry reuses what was recorded. The last attempt records
+        the final failure (3.13 "최종 실패" is the failure after the retries)."""
         if any(item.document_id != document_id for item in items):
             raise ValueError("items must belong to the assessed document")
         if defer_transient and trigger not in WORKER_TRIGGERS:
@@ -344,109 +613,195 @@ class SecurityService:
         record = self._documents.get_document(document_id)
         state = self._security.get_state(document_id)
         if record is None or record.deleted_at is not None or state is None:
-            return AssessmentOutcome(tuple("withheld" for _ in items), (), state)
-        bundles: dict[tuple[str, ...], list[tuple[int, AssessmentItem]]] = {}
-        for index, item in enumerate(items):
-            bundles.setdefault(item.bundle, []).append((index, item))
+            return AssessmentOutcome(tuple("unavailable" for _ in items), (), state, tuple(False for _ in items))
+        keys = [item_key(item) for item in items]
+        distinct: dict[ItemKey, AssessmentItem] = {}
+        for key, item in zip(keys, items, strict=True):
+            distinct.setdefault(key, item)
         initial = None
         if state.approval_state == ApprovalState.NOT_EVALUATED:
             if trigger not in WORKER_TRIGGERS:
                 raise ValueError("the first assessment of a document runs in ingestion (upload or reprocess)")
-            initial = [assessment_target_key(document_id, self._target(generation, [item for _, item in bundle]))
-                       for bundle in bundles.values()]
+            initial = list(distinct)
         run = _Run(record, trigger, requested_by, request_policy, generation, run_id, initial, coverage,
                    reassessment_id=reassessment_id, defer_transient=defer_transient)
-        for bundle in bundles.values():
-            self._assess_bundle(run, bundle)
-        return AssessmentOutcome(tuple(run.statuses.get(index, "assessed") for index in range(len(items))),
-                                 tuple(run.recorded), self._security.get_state(document_id))
+        pending = list(distinct.items())
+        if reassessment_id is None:
+            pending = self._unsettled(run, pending)
+        for key, item in pending:
+            if item.content is None:
+                run.statuses[key] = "withheld"  # nothing stored to assess: provide nothing
+        pending = [(key, item) for key, item in pending if item.content is not None]
+        for batch in assessment_batches([item for _, item in pending]):
+            self._assess_batch(run, [pending[index] for index, _ in batch])
+        if run.deferred is not None:  # every other item is recorded: the job retries the rest (#61 review N10)
+            raise AssessmentDeferred(run.deferred)
+        return AssessmentOutcome(tuple(run.statuses.get(key, "assessed") for key in keys),
+                                 tuple(run.recorded), self._security.get_state(document_id),
+                                 tuple(run.retryable.get(key, False) for key in keys))
+
+    def assessing(self, document_id: DocumentId, *, trigger: Trigger, requested_by: Actor,
+                  request_policy: DataPolicy | None = None, generation: Generation | None = None,
+                  defer_transient: bool = False) -> AssessmentStream:
+        """An ingestion assessment of items that come one at a time (`AssessmentStream`): the content of a
+        generation read from the source as a stream. Not for a document's first assessment, which settles only
+        with all its items given at once."""
+        if trigger not in WORKER_TRIGGERS:
+            raise ValueError("a streamed assessment belongs to ingestion (upload or reprocess)")
+        state = self._security.get_state(document_id)
+        if state is not None and state.approval_state == ApprovalState.NOT_EVALUATED:
+            raise ValueError("the first assessment of a document takes all its items at once")
+        return AssessmentStream(self, document_id, {"trigger": trigger, "requested_by": requested_by,
+                                                    "request_policy": request_policy, "generation": generation,
+                                                    "defer_transient": defer_transient})
 
     @staticmethod
     def _target(generation: Generation | None, items: Iterable[AssessmentItem]) -> SecurityAssessmentTarget:
         return SecurityAssessmentTarget(generation=generation, items=[
             SecurityAssessmentTargetItem(source_range=item.source_range, evidence_kind=item.evidence_kind,
-                                         content_hash=item.content_hash) for item in items])
+                                         content_hash=item.content_hash, subject=item.subject)
+            for item in items])
 
-    def _unassessed(self, document_id: DocumentId, bundle: Sequence[tuple[int, AssessmentItem]]
-                    ) -> list[tuple[int, AssessmentItem]]:
-        return [(index, item) for index, item in bundle if not self._security.is_assessed(
-            document_id, item.source_range, item.evidence_kind, item.content_hash)]
+    def _unsettled(self, run: _Run, pairs: Sequence[tuple[ItemKey, AssessmentItem]]
+                   ) -> list[tuple[ItemKey, AssessmentItem]]:
+        """The items without any recorded result (one read). An item with a result that does not make it
+        assessed (a final failure, an undetermined result not approved) is settled for the ingestion assessment
+        and not provided by a provision check (`withheld`): ingestion, not a question, assesses it again."""
+        states = self._security.item_states(run.document.document.document_id, [key for key, _ in pairs])
+        for (key, _), found in zip(pairs, states, strict=True):
+            if found == "recorded" and run.trigger in PROVISION_TRIGGERS:
+                run.statuses[key] = "withheld"
+        return [pair for pair, found in zip(pairs, states, strict=True) if found == "none"]
 
-    def _recorded_target(self, document_id: DocumentId, target_key: str) -> bool:
-        return any(assessment_target_key(document_id, assessment.target) == target_key
-                   for assessment in self._security.list_assessments(document_id))
-
-    def _assess_bundle(self, run: _Run, bundle: list[tuple[int, AssessmentItem]]) -> None:
+    def _assess_batch(self, run: _Run, batch: list[tuple[ItemKey, AssessmentItem]]) -> None:
+        """Assess `batch` item by item's right (#61 review N06): each item has its own lease (`item_lease_key`).
+        This caller takes the leases it can, without waiting while it holds any, assesses the items it holds in one
+        model call and records them under their own tokens; the items another caller holds are waited for (that
+        caller settles them, or leaves them to be taken here). The batch only carries a model call."""
         document_id = run.document.document.document_id
-        reassess = run.reassessment_id is not None
-        if not reassess and run.initial_target_keys is not None and self._recorded_target(
-                document_id, assessment_target_key(document_id, self._target(run.generation,
-                                                                            [item for _, item in bundle]))):
-            return  # this first-assessment unit is already settled (resumed after a crash)
-        remaining = list(bundle) if reassess else self._unassessed(document_id, bundle)
-        for index, item in remaining:
-            if item.content is None:
-                run.statuses[index] = "withheld"  # nothing stored to assess: provide nothing
-        remaining = [(index, item) for index, item in remaining if item.content is not None]
-        if not remaining:
-            return
-        target = self._target(run.generation, [item for _, item in remaining])
-        target_key = assessment_target_key(document_id, target)
-        assessment_id = None
-        if reassess:
-            # The same re-assessment and target always get the same record id: a resumed call finds it.
-            assessment_id = reassessment_record_id(run.reassessment_id, document_id, target_key)
-
-            def settled() -> bool:
-                return self._security.get_assessment(assessment_id) is not None
-        else:
-            def settled() -> bool:
-                return not self._unassessed(document_id, remaining) or self._recorded_target(document_id,
-                                                                                             target_key)
-        if settled():
-            return  # the same content was already assessed with this exact target (or by this re-assessment)
-        key = (document_id, target_key)
         owner = f"security:{new_uuid7()}"
-        lease = None
+        pending, fresh = batch, run.reassessment_id is None  # `assess` has just read these items as unsettled
         for poll in range(self._max_polls + 1):
-            lease = self._security.assessment_leases.acquire(key, owner, self._ttl)
-            if lease is not None:
-                break
-            if poll == self._max_polls:
-                break
-            self._wait(self._poll)  # another caller runs the same target: share its result
-            if settled():
+            if not fresh:
+                pending = self._open(run, pending)
+            fresh = False
+            if not pending:
                 return
-        if lease is None:
-            for index, _ in remaining:
-                run.statuses[index] = "incomplete"
-            return
-        try:
-            if settled():
-                return
-            assessment = self._run_assessor(run, target, [item for _, item in remaining], assessment_id)
-            if assessment is None:  # request-only restriction: no record, the check stays incomplete
-                for index, _ in remaining:
-                    run.statuses[index] = "incomplete"
-                return
+            held: dict[ItemKey, int] = {}
             try:
-                self.record(assessment, fencing_token=lease.fencing_token,
-                            initial_target_keys=run.initial_target_keys, coverage=run.coverage)
+                for key, item in pending:
+                    lease = self._security.assessment_leases.acquire((document_id, item_lease_key(item)), owner,
+                                                                      self._ttl)
+                    if lease is not None:
+                        held[key] = lease.fencing_token
+                mine = self._open(run, [pair for pair in pending if pair[0] in held]) if held else []
+                if mine:  # the held items still unsettled (another caller may have just recorded some)
+                    self._run_batch(run, mine, held)
+            finally:  # released before any wait, also when taking a lease or the call fails
+                for key, item in pending:
+                    if key in held:
+                        self._release((document_id, item_lease_key(item)), held[key])
+            if held:
+                pending = [pair for pair in pending if pair[0] not in held]
+                continue
+            left = model_remaining()
+            if poll == self._max_polls or (left is not None and left <= self._poll):
+                break  # inside a tool call or a run: no wait beyond the time left (#61 review R05)
+            self._wait(self._poll)  # another caller assesses these items: share its results
+        for key, _ in self._open(run, pending) if pending else ():
+            run.statuses[key], run.retryable[key] = "incomplete", True  # another caller's assessment still runs
+
+    def _open(self, run: _Run, pairs: Sequence[tuple[ItemKey, AssessmentItem]]
+              ) -> list[tuple[ItemKey, AssessmentItem]]:
+        """The items still to assess: without a recorded result, or — an explicit re-assessment — without a record
+        of this re-assessment (whose record ids derive from it and each record's first item, `_record_id`)."""
+        if run.reassessment_id is None:
+            return self._unsettled(run, pairs)
+        document_id = run.document.document.document_id
+        covered: set[ItemKey] = set()
+        for key, _ in pairs:
+            if key in covered:
+                continue
+            found = self._security.get_assessment(reassessment_record_id(run.reassessment_id, document_id,
+                                                                         "\n".join(key)))
+            if found is not None:
+                covered |= {item_key(item) for item in found.target.items}
+        return [pair for pair in pairs if pair[0] not in covered]
+
+    def _release(self, key: tuple[DocumentId, str], token: int) -> None:
+        try:
+            self._security.assessment_leases.release(key, token)
+        except StoreError:
+            pass  # the lease was already reclaimed; the late write was rejected
+
+    @staticmethod
+    def _mark(run: _Run, keys: Iterable[ItemKey], status: str, error: Error | None = None) -> None:
+        for key in keys:
+            run.statuses[key] = status
+            if status in NOT_COMPLETED:  # kept from the error itself (#61 review R06-2)
+                run.retryable[key] = bool(error is not None and error.retryable)
+
+    def _run_batch(self, run: _Run, batch: list[tuple[ItemKey, AssessmentItem]], tokens: dict[ItemKey, int]) -> None:
+        """One assessor request over `batch` (items whose leases this caller holds: `tokens`), its results recorded
+        per item (#61 review N02, N10): each item has its own result or its own failure, recorded in one record per
+        classification (`result_groups`) and one per failure, each under its items' own tokens. The leases live as
+        long as the work (#61 review N11): `holds` renews them before every model call and once more before the
+        recording, and an item whose lease is lost is neither called for again nor recorded (`unavailable`)."""
+        keys = [key for key, _ in batch]
+        provision = run.trigger in PROVISION_TRIGGERS
+        if provision and model_expired():
+            # past the deadline no further assessment starts (#61 review R05)
+            return self._mark(run, keys, "timeout", DeadlineExceeded("the deadline passed before the assessment").error)
+        document_id = run.document.document.document_id
+        lost: set[ItemKey] = set()
+
+        def holds() -> list[int]:
+            for key, item in batch:
+                if key in lost:
+                    continue
+                try:
+                    self._security.assessment_leases.renew((document_id, item_lease_key(item)), tokens[key],
+                                                           self._ttl)
+                except StoreError as error:
+                    if error.code != "STALE_WORKER":
+                        raise
+                    lost.add(key)  # expired and maybe taken by another caller: this caller's work on it ends
+            return [index for index, key in enumerate(keys) if key not in lost]
+
+        target = self._target(run.generation, [item for _, item in batch])
+        records = self._run_assessor(run, target, [item for _, item in batch], holds)
+        if records is None:  # a request-only restriction: no record, the check stays incomplete (3.13)
+            return self._mark(run, keys, "incomplete")
+        for assessment in records:
+            covered = list(dict.fromkeys(item_key(item) for item in assessment.target.items))
+            if provision and assessment.execution_status == "failed":
+                # a query-time call that did not give a result: nothing is recorded (#61)
+                timeout = assessment.error is not None and assessment.error.code == "DEADLINE_EXCEEDED"
+                self._mark(run, covered, "timeout" if timeout else "failed", assessment.error)
+                continue
+            if provision and assessment.classification != SecurityClassification.GENERAL:
+                # Only general data is recorded and provided at query time (#61 review R04): a policy refusal of
+                # these items' content, judged item by item, not recorded and remembered for the run (R06, N02).
+                self._mark(run, covered, "withheld")
+                continue
+            try:
+                self.record(assessment, initial_item_keys=run.initial_item_keys, coverage=run.coverage,
+                            keep_approval=provision,
+                            fencing_tokens=[tokens[item_key(item)] for item in assessment.target.items])
             except StoreError as error:
                 if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
                     raise
-                for index, _ in remaining:
-                    run.statuses[index] = "withheld"
-                return
+                self._mark(run, covered, "unavailable")  # an item's lease was lost, or the document is gone
+                continue
             run.recorded.append(assessment.assessment_id)
-        finally:
-            try:
-                self._security.assessment_leases.release(key, lease.fencing_token)
-            except StoreError:
-                pass  # the lease was already reclaimed; the late write was rejected above
 
     def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem],
-                      assessment_id: SecurityAssessmentId | None = None) -> SecurityAssessment | None:
+                      holds: Callable[[], Collection[int]] | None = None) -> list[SecurityAssessment] | None:
+        """The records of one assessor request over `items` (`target`), each covering only its own items (#61 review
+        N10): one per classification group of the results, one per failure. Items whose right `holds` no longer
+        gives (asked once more after the reply, renewing the rest for the recording) are not recorded
+        (`unavailable`); nor is a retryable failure of an attempt the job retries (`run.deferred`). None: a
+        request-only restriction."""
         if self._assessor is None:
             raise ValueError("no assessor configured (F-06 gateway)")
         document = run.document.document
@@ -455,7 +810,11 @@ class SecurityService:
             document_id=document.document_id, trigger=run.trigger, items=tuple(items),
             document_policy=document.data_policy, request_policy=run.request_policy,
             base_instructions=self._base, additional_instructions=additional, criteria=criteria, run_id=run.run_id,
-            defer_transient=run.defer_transient))
+            defer_transient=run.defer_transient, holds=holds))
+        count = len(items)
+        everything = range(count)
+        failures: dict[int, Error] = {}
+        output: AssessmentOutput | None = None
         if reply.status == "no_model":
             if (reply.request_only and run.request_policy is not None
                     and run.request_policy.external_transfer == "denied"):
@@ -467,49 +826,75 @@ class SecurityService:
             elif error is None:
                 error = make_error("MODEL_UNAVAILABLE", "사용할 수 있는 보안 판별 모델이 없습니다.",
                                    category=ErrorCategory.UNSUPPORTED)
-            return self._assessment(run, target, criteria, None, error=error, assessment_id=assessment_id)
-        if reply.status == "failed":
-            error = reply.error or make_error("INTERNAL_ERROR", "보안 판별에 실패했습니다.")
-            return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)
-        try:
-            output = AssessmentOutput.model_validate(reply.output)
-            if any(index >= len(items) for finding in output.findings for index in finding.item_indexes):
-                raise ValueError("finding points outside the request items")
-        except (ValidationError, ValueError, TypeError):
-            error = make_error(OUTPUT_INVALID, "보안 판별 결과가 정해진 형식을 벗어났습니다.",
-                               category=ErrorCategory.INTERNAL)
-            return self._assessment(run, target, criteria, reply.model, error=error, assessment_id=assessment_id)
-        return self._assessment(run, target, criteria, reply.model, output=output, items=items,
-                                assessment_id=assessment_id)
+            failures = dict.fromkeys(everything, error)
+        elif reply.status == "failed":
+            failures = dict.fromkeys(everything, reply.error or make_error("INTERNAL_ERROR", "보안 판별에 실패했습니다."))
+        elif not set(reply.failures) <= set(everything):
+            failures = dict.fromkeys(everything, output_invalid_error())  # failures of items it was not given
+        else:
+            failures = dict(reply.failures)
+            if len(failures) < count:
+                try:
+                    output = parse_output(reply.output, count, failures)
+                except OutputInvalid:
+                    failures |= {index: output_invalid_error() for index in everything if index not in failures}
+        held = set(everything) if holds is None else set(holds())
+        self._mark(run, [item_key(items[index]) for index in everything if index not in held], "unavailable")
+        records = []
+        if output is not None:
+            results = item_results(output, count, failures)
+            for classification, indexes in result_groups(output, count, failures):
+                indexes = [index for index in indexes if index in held]
+                if not indexes:
+                    continue
+                group = set(indexes)
+                confidences = [results[index][1] for index in indexes]
+                findings = [finding for finding in output.findings if set(finding.item_indexes) <= group]
+                records.append(self._assessment(
+                    run, self._target(target.generation, [items[index] for index in indexes]), criteria,
+                    reply.model, items, classification=classification, findings=findings,
+                    confidence=None if None in confidences else min(confidences)))
+        for error, indexes in _failure_groups(failures, held):
+            if run.defer_transient and error.retryable:
+                # left to the job retry (3.13, 3.12): not recorded, raised once the rest is recorded (`assess`)
+                self._mark(run, [item_key(items[index]) for index in indexes], "failed", error)
+                run.deferred = run.deferred or error
+                continue
+            records.append(self._assessment(run, self._target(target.generation, [items[index] for index in indexes]),
+                                            criteria, None if reply.status == "no_model" else reply.model, items,
+                                            error=error))
+        return records
+
+    def _record_id(self, run: _Run, target: SecurityAssessmentTarget) -> SecurityAssessmentId:
+        """A record of an explicit re-assessment gets the id of the re-assessment and its first item, so a resumed
+        call finds what it recorded (`_open`); any other record a new id."""
+        if run.reassessment_id is None:
+            return SecurityAssessmentId(new_uuid7())
+        return reassessment_record_id(run.reassessment_id, run.document.document.document_id,
+                                      "\n".join(item_key(target.items[0])))
 
     def _assessment(self, run: _Run, target: SecurityAssessmentTarget, criteria: SecurityAssessmentCriteria,
-                    model: ModelUsage | None, *, output: AssessmentOutput | None = None,
-                    items: Sequence[AssessmentItem] = (), error: Error | None = None,
-                    assessment_id: SecurityAssessmentId | None = None) -> SecurityAssessment:
+                    model: ModelUsage | None, items: Sequence[AssessmentItem], *,
+                    classification: SecurityClassification | None = None, findings: Sequence[OutputFinding] = (),
+                    confidence: float | None = None, error: Error | None = None) -> SecurityAssessment:
+        """One record: `items` are the request's items the findings' indexes point at."""
         document_id = run.document.document.document_id
-        findings = [SecurityFinding(
+        recorded_findings = [SecurityFinding(
             category=finding.category, reason=finding.reason,
             source_locations=[location for index in dict.fromkeys(finding.item_indexes)
                               for location in items[index].source_range.source_locations or ()],
             confidence=finding.confidence, provenance=Provenance(origin=Origin.MODEL_GENERATED,
                                                                  confidence=finding.confidence))
-            for finding in (output.findings if output else ())]
-        new_keys = {(source_range_key(item.source_range), str(item.evidence_kind)) for item in target.items}
-        previous = None  # the latest record of the same range (3.13 previous_assessment_id)
-        for assessment in self._security.list_assessments(document_id):
-            if item_keys(assessment) & new_keys:
-                previous = assessment.assessment_id
+            for finding in findings]
         values: dict[str, Any] = {
-            "assessment_id": assessment_id or SecurityAssessmentId(new_uuid7()), "document_id": document_id, "trigger": run.trigger,
+            "assessment_id": self._record_id(run, target), "document_id": document_id, "trigger": run.trigger,
             "target": target, "execution_status": "failed" if error else "succeeded",
-            "classification": output.classification if output else None,
-            "provenance": Provenance(origin=Origin.MODEL_GENERATED, confidence=output.confidence if output else None),
-            "findings": findings, "criteria": criteria, "model": model, "requested_by": run.requested_by,
+            "classification": None if error else classification,
+            "provenance": Provenance(origin=Origin.MODEL_GENERATED, confidence=None if error else confidence),
+            "findings": recorded_findings, "criteria": criteria, "model": model, "requested_by": run.requested_by,
             "assessed_at": self._clock()}
         if error:
             values["error"] = error
-        if previous:
-            values["previous_assessment_id"] = previous
         if run.run_id is not None:
             values["run_id"] = run.run_id
         return SecurityAssessment(**values)
@@ -521,30 +906,42 @@ class SecurityService:
                         run_id: RunId | None = None) -> ProvisionCheck:
         """Contract 4.9 공통 제공 전 판별 for content the caller already passed through `access.can_access`.
 
-        Assessed items pass; unassessed items with stored content are assessed now (`trigger` `query` or
-        `direct_read`) and reused afterwards. An item is `provisionable` only when it is assessed and the
-        document is still searchable (judgment 3) after the assessment; a result that made the document
-        `pending` withholds everything of it. `incomplete` marks a request-only policy restriction (nothing
-        recorded, the document state unchanged) or a shared assessment that did not finish in time."""
+        An item is `provisionable` when it is assessed and the document is searchable (judgment 3): one read of
+        the records for all items. Only items without any result and with stored content are assessed now
+        (`trigger` `query` or `direct_read`), as the module doc says; the statuses are `ItemStatus`."""
         if trigger not in PROVISION_TRIGGERS:
             raise ValueError("pre-provision checks use the query or direct_read trigger")
         state = self._security.get_state(document_id)
         record = self._documents.get_document(document_id)
         if record is None or record.deleted_at is not None or not is_searchable(state):
-            return ProvisionCheck(tuple("withheld" for _ in items), state)
-        outcome = self.assess(document_id, items, trigger=trigger, requested_by=context.actor,
-                              request_policy=context.data_policy, generation=generation, run_id=run_id)
-        state = self._security.get_state(document_id)
-        statuses: list[ItemStatus] = []
-        for status, item in zip(outcome.statuses, items, strict=True):
-            if status == "incomplete":
-                statuses.append("incomplete")
-            elif is_searchable(state) and self._security.is_assessed(document_id, item.source_range,
-                                                                     item.evidence_kind, item.content_hash):
-                statuses.append("provisionable")
-            else:
-                statuses.append("withheld")
-        return ProvisionCheck(tuple(statuses), state)
+            return ProvisionCheck(tuple("unavailable" for _ in items), state, tuple(False for _ in items))
+        keys = [item_key(item) for item in items]
+        denied = self._denials.of(run_id)
+        found = self._security.item_states(document_id, keys)
+        # The run's own refusal comes first (#61 review N06): a record another run made of the same content since
+        # does not overturn what this run judged.
+        statuses: list[ItemStatus | None] = [
+            "withheld" if key in denied or value == "recorded" else
+            "provisionable" if value == "assessed" else None
+            for key, value in zip(keys, found, strict=True)]
+        unassessed = [index for index, status in enumerate(statuses) if status is None]
+        retryable = [False for _ in items]
+        if unassessed:  # the exception path: content published without a matching assessment record
+            outcome = self.assess(document_id, [items[index] for index in unassessed], trigger=trigger,
+                                  requested_by=context.actor, request_policy=context.data_policy,
+                                  generation=generation, run_id=run_id)
+            for index, status, again in zip(unassessed, outcome.statuses, outcome.retryable, strict=True):
+                statuses[index] = "provisionable" if status == "assessed" else status
+                retryable[index] = again
+            self._denials.add(run_id, [keys[index] for index in unassessed if statuses[index] == "withheld"])
+            # The document's provision is decided once, after the check (#61 review N12): another job may have
+            # changed its approval (or deleted it) while the items were assessed, and that holds for every item of
+            # the check — those found assessed at first as much as those assessed now.
+            state = outcome.state
+            record = self._documents.get_document(document_id)
+            if record is None or record.deleted_at is not None or not is_searchable(state):
+                statuses = ["unavailable" if status == "provisionable" else status for status in statuses]
+        return ProvisionCheck(tuple(statuses), state, tuple(retryable))
 
     # --- approval (I-02) ---------------------------------------------------------------------------------
 

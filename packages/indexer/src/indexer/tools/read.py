@@ -16,11 +16,11 @@ scanned for the elements inside but stays unprocessed. `PerformedScope`: `target
 `completed_ranges` = the given ranges scanned exactly, `unprocessed_ranges` = the others; `exhaustive` only on the
 last page with nothing unprocessed.
 
-Pre-provision check (4.9, 6.9): a view provides the element (and its neighbours) whole, checked by
-`query.element_check_items` — for a dataset table also its header cells; a ranged view of a large dataset table
-also the cells it shows. A scan match provides an excerpt of checked content (the element's `assessment_item`; a
-grid table's cell values) and, for a dataset table, the header cells and the matched cells (design table-datasets
-§11: the cells provided, not every row read).
+Pre-provision check (4.9, 6.9): whatever a view or a scan match provides of an element (the element whole, a range
+of a dataset table's cells, an excerpt, the matched cells) is checked by the element's check items
+(`security.elements.element_check_items`; a dataset table's cover all its rows). An overview entry generated from
+the document is checked by the item of its text, assessed when its publication was made
+(`security.elements.generated_text_item`).
 """
 import re
 from dataclasses import dataclass, field
@@ -29,7 +29,6 @@ from indexer.contract.base import canonical_hash
 from indexer.contract.enums import CheckType, ElementType
 from indexer.contract.model import Element
 from indexer.contract.search import ExactMatchCondition
-from indexer.contract.source_units import EvidenceKind
 from indexer.contract.tools import ReadInput, ReadView, ScanMatch, ToolOutcome, ValueCondition
 from indexer.contract.values import (
     CheckedRange,
@@ -46,8 +45,9 @@ from indexer.datasets.query import QueryTarget
 from indexer.datasets.views import quote
 from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
-from indexer.search.service import assessment_item, matched_spans, occurrences_in, rerank_text
-from indexer.security import AssessmentItem, assessment_value, make_item
+from indexer.search.service import matched_spans, occurrences_in, rerank_text
+from indexer.security import AssessmentItem
+from indexer.security.elements import element_check_items, generated_text_item
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import ModelStore
@@ -81,7 +81,7 @@ def covers(element_range: ElementRange | None, row: int, col: int) -> bool:
     if element_range.kind == "row_range":
         return element_range.row_range.start_row <= row <= element_range.row_range.end_row
     return False
-from indexer.tools.query import cells_item, element_check_items, header_cells, keeps_every_cell
+from indexer.tools.query import header_cells
 
 READ_SCAN = "tool.read.scan"
 SCAN_PAGE = 50
@@ -218,34 +218,15 @@ def view_items(datasets: DatasetAccess, scope: RunScope, view: ReadView, element
     structure = _structure(element, datasets)
     if structure:
         content["structure"] = structure
-    assess = element_check_items(element, datasets)
-    assess += shown_cells_items(element, shown)  # a range of a large dataset table: the cells shown
+    assess = element_check_items(element)
     items = [Item(evidence=element_evidence(element, scope.snapshot_id, shown.text), content=content,
                   assess=assess, confidence=element.provenance.confidence)]
     for neighbour in view.context_elements or ():
         items.append(Item(evidence=element_evidence(neighbour, scope.snapshot_id), context_only=True,
                           content={"text": neighbour.text[:EXCERPT_CHARS], "context_of": element.element_id},
-                          assess=element_check_items(neighbour, datasets),
+                          assess=element_check_items(neighbour),
                           confidence=neighbour.provenance.confidence))
     return items
-
-
-def shown_cells_items(element: Element, shown: Element) -> list[AssessmentItem]:
-    """The check item of the cells a ranged view of a large dataset table shows, read from its cells layer; none
-    when the view shows only cells the stored element holds (they are checked with the element)."""
-    cells = _dataset_cells_shown(shown)
-    stored = {(cell["row"], cell["col"]) for cell in (element.extension.data.get("cells") or ()
-                                                      if element.extension is not None else ())}
-    if not cells or set(cells) <= stored:
-        return []
-    return [cells_item(element, element.source_locations[0], cells)]
-
-
-def _dataset_cells_shown(shown: Element) -> dict:
-    data = shown.extension.data if shown.extension is not None else {}
-    if data.get("representation") != "dataset":
-        return {}
-    return {(cell["row"], cell["col"]): (cell.get("value") or {}).get("raw") or "" for cell in data.get("cells") or ()}
 
 
 # --- scan ---------------------------------------------------------------------------------------------------
@@ -369,10 +350,11 @@ def _exact(datasets: DatasetAccess, scope: RunScope, target: _Target, condition:
     otherwise the (spanned) text."""
     element, within = target.element, target.within
     dataset = _dataset(datasets, element)
-    if dataset is not None and keeps_every_cell(element):  # a small table: its cells, checked with the element
+    assess = element_check_items(element)
+    if dataset is not None and keeps_all_cells(element, dataset):  # a small table: its cells are in the element
         found = [item for item in occurrences_in(element, [condition])
                  if covers(within, item.element_range.cell_range.start_row, item.element_range.cell_range.start_col)]
-        return (rerank_text(element)[:EXCERPT_CHARS] if found else None), [assessment_item(element)]
+        return (rerank_text(element)[:EXCERPT_CHARS] if found else None), assess
     if dataset is not None:
         try:
             candidates = datasets.candidates(element_ref(element), element, dataset, list(condition.values))
@@ -382,21 +364,19 @@ def _exact(datasets: DatasetAccess, scope: RunScope, target: _Target, condition:
             raise ToolFailure(tool_error(error.code, error.message)) from error
         matched = {key: text for key, text in (header_cells(element) | candidates).items()
                    if covers(within, *key) and matched_spans(text, [condition])}
-        assess = [assessment_item(element), cells_item(element, dataset.source_location,
-                                                       header_cells(element) | matched)]
         return (element.text[:EXCERPT_CHARS] if matched else None), assess
     if _cell_based(element):  # a grid table: its cells
         found = [item for item in occurrences_in(element, [condition])
                  if covers(within, item.element_range.cell_range.start_row, item.element_range.cell_range.start_col)]
-        return (rerank_text(element)[:EXCERPT_CHARS] if found else None), [assessment_item(element)]
+        return (rerank_text(element)[:EXCERPT_CHARS] if found else None), assess
     text = element.text
     if within is not None:  # a char span: only its text is scanned
         text = text[within.char_span.start:within.char_span.end]
     found = occurrences_in(element.model_copy(update={"text": text}), [condition])
     if not found:
-        return None, [assessment_item(element)]
+        return None, assess
     span = found[0].char_span
-    return text[max(0, span.start - 80):span.end + 80], [assessment_item(element)]
+    return text[max(0, span.start - 80):span.end + 80], assess
 
 
 _OPERATORS = {"eq": "=", "ne": "<>", "lt": "<", "lte": "<=", "gt": ">", "gte": ">="}
@@ -453,7 +433,7 @@ def _value(datasets: DatasetAccess, scope: RunScope, target: _Target, condition:
         raise ToolFailure(tool_error(error.code, error.message)) from error
     col = column.src_cols[0] if column.src_cols else 0
     matched = {(int(row[0].value), col): row[1].raw or "" for row in result.rows if row[0].value is not None}
-    assess = [assessment_item(element), cells_item(element, dataset.source_location, header_cells(element) | matched)]
+    assess = element_check_items(element)
     if not matched:
         return None, assess
     lines = [f"row {row}: {condition.field} = {value}" for (row, _), value in sorted(matched.items())]
@@ -587,12 +567,20 @@ def direct_refs(request: ReadInput) -> tuple[list[ElementRef], list[str]]:
 # --- overview (beyond 6.4) -------------------------------------------------------------------------------------
 
 
-def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, generation: int, entry: dict) -> Item | None:
+def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, generation: int, entry: dict,
+                    elements: dict[str, Element] | None = None) -> Item | None:
     """One entry of an overview read: a generated summary (context, never evidence: its sources lead to the
     content), a section title of the outline, or the content no summary covers. The text is checked before
-    provision like any content of the document (4.9, 6.9). `Item.key` names the entry itself (its representation),
-    so provision is decided per entry even when two entries point at the same element."""
-    anchor = models.get_element(document_id, generation, entry["anchor"])
+    provision like any content of the document (4.9, 6.9); a generated text is a target of its own and depends on
+    the elements it was made from (`made_from`), which are checked with it (#61 review R02-1). `Item.key` names
+    the entry itself (its representation), so provision is decided per entry even when two entries point at the
+    same element. `elements`: the document's elements by id, when the caller has them."""
+    def element(element_id: str) -> Element | None:
+        if elements is not None:
+            return elements.get(element_id)
+        return models.get_element(document_id, generation, element_id)
+
+    anchor = element(entry["anchor"])
     if anchor is None:
         return None
     text = entry["text"]
@@ -603,11 +591,12 @@ def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, gener
                                  excerpt=text[:EXCERPT_CHARS], values=[],
                                  provenance=Provenance(origin=Origin.MODEL_GENERATED, confidence=None),
                                  quality_status=anchor.quality_status)
-        units = sorted({location.source_unit_id for location in anchor.source_locations})
-        assess = [make_item(SourceRange(document_id=document_id, source_unit_ids=units or None), EvidenceKind.BODY_TEXT,
-                            assessment_value(EvidenceKind.BODY_TEXT, text=text))] if units else []
+        made_from = entry.get("made_from") or [entry["anchor"]]  # an output saved before `made_from`: its anchor
+        sources = [found for element_id in made_from if (found := element(element_id)) is not None]
+        assess = [generated_text_item(anchor, text, entry["kind"], entry.get("section"), made_from),
+                  *(item for source in sources for item in element_check_items(source))]
     else:
-        evidence, assess = element_evidence(anchor, scope.snapshot_id), element_check_items(anchor, None)
+        evidence, assess = element_evidence(anchor, scope.snapshot_id), element_check_items(anchor)
     content = {"kind": entry["kind"], "document_id": document_id, "text": text[:EXCERPT_CHARS],
                "section": entry.get("section") or (anchor.element_id if anchor.element_type == ElementType.SECTION
                                                    else None),
@@ -687,11 +676,12 @@ def overview_entries(models: ModelStore, publication: PublicationStore, scope: R
     for item in overviews:
         own = [element_id for element_id in item.element_ids if element_id not in summarized]
         entries.append({"kind": "document_overview", "representation_id": item.representation_id,
-                        "anchor": item.element_ids[0], "text": item.text,
+                        "anchor": item.element_ids[0], "text": item.text, "made_from": list(item.element_ids),
                         "sources": _sources(own, "", under, taken, every=True)})
     for item in summaries:
         entries.append({"kind": "section_summary", "representation_id": item.representation_id,
                         "anchor": item.element_ids[0], "section": item.section_element_id, "text": item.text,
+                        "made_from": list(item.element_ids),
                         "sources": _sources(item.element_ids, item.text, under, taken)})
     covered = summarized | {element_id for item in overviews for element_id in item.element_ids}
     uncovered = [element.element_id for element in content if element.element_id not in covered]
@@ -767,8 +757,13 @@ def overview_items(models: ModelStore, scope: RunScope, output: dict) -> list[It
     """The items of an overview read, rebuilt from its saved output and the stored elements (also on resume)."""
     items = []
     for document in output.get("documents", []):
-        for entry in document.get("entries", []):
-            item = _overview_entry(models, scope, document["document_id"], document["generation"], entry)
+        entries = document.get("entries", [])
+        elements = None
+        if any(entry.get("made_from") for entry in entries):  # the sources of the generated texts: one read
+            elements = {element.element_id: element for element in models.list_elements(
+                document["document_id"], document["generation"], limit=100_000).items}
+        for entry in entries:
+            item = _overview_entry(models, scope, document["document_id"], document["generation"], entry, elements)
             if item is not None:
                 items.append(item)
     return items
@@ -794,7 +789,7 @@ def element_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, 
         if ref.range is not None:
             evidence = make_evidence(**{**evidence.model_dump(exclude={"content_hash"}),
                                         "element_ref": element_ref(element).model_copy(update={"range": ref.range})})
-        items.append(Item(evidence=evidence, content=content, assess=element_check_items(element, datasets),
+        items.append(Item(evidence=evidence, content=content, assess=element_check_items(element),
                           confidence=element.provenance.confidence, key=_ref_key(ref)))
     return items
 

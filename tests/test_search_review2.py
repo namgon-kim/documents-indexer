@@ -55,7 +55,7 @@ def _dataset_table():
             "table_kind": "data", "traits": [], "table_complexity": 0, "row_count": 5, "column_count": 2,
             "fragments": [{"source_unit_id": "u1", "row_range": {"start_row": 0, "end_row": 4}}],
             "cells": [_header(1, 0, "계약정보", 2), _header(2, 0, "계약번호"), _header(2, 1, "계약금액")],
-            "axes": [], "sum_checks": [], "representation": "dataset", "dataset_id": "ds1"}}})
+            "axes": [], "sum_checks": [], "representation": "dataset", "dataset_id": "ds1", "check_items": []}}})
     # the cells layer's cells of the data rows (table coordinates), as `DatasetAccess.candidates` gives them
     cells = {(3, 0): "CN-001", (3, 1): "100", (4, 0): "CN-002", (4, 1): "200"}
     return element, cells
@@ -481,12 +481,13 @@ def test_candidates_are_reselected_when_documents_leave_during_a_search(world):
     assert {hit.element_ref.document_id for hit in response.hits.items} == {quiet}
 
 
-# --- reranker input of a dataset table depends on its header cells --------------------------------------------
+# --- reranker input of a dataset table depends on its whole content ---------------------------------------------
 
 
-def test_dataset_table_rerank_check_covers_its_header_cells(world):
-    from indexer.search.service import header_check_item, rerank_check_items
-    from indexer.tools.query import cells_item, header_cells
+def test_dataset_table_rerank_check_covers_its_whole_content(world):
+    """#61: a dataset table's check items are its recorded row parts and caption, assessed when it was built."""
+    from indexer.contract.model import TableExtension
+    from indexer.security.elements import element_check_items
 
     from tests.support.dataset_files import budget_xlsx
     document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
@@ -495,7 +496,7 @@ def test_dataset_table_rerank_check_covers_its_header_cells(world):
     [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"
                and not any(not cell["is_header"] for cell in item.extension.data["cells"])][:1] or [
         item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"][:1]
-    items = rerank_check_items(table)
-    assert len(items) == 2 and items[1] == header_check_item(table)
-    location = table.source_locations[0]
-    assert items[1].content_hash == cells_item(table, location, header_cells(table)).content_hash  # same as tools
+    items = element_check_items(table)
+    recorded = TableExtension.model_validate(table.extension.data).check_items
+    assert items and [item.content_hash for item in items] == [item.content_hash for item in recorded]
+    assert world.ingestion.security.assessed(document_id, items) == [True] * len(items)

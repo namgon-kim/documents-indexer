@@ -5,7 +5,7 @@ import pytest
 from indexer.contract.ingestion import SecurityAssessmentSettings
 from indexer.store.errors import StoreError
 from indexer.store.registration import register_document
-from indexer.store.security.interface import assessment_target_key
+from indexer.store.security.interface import item_lease_key
 
 from tests.support.contract_suite import implementations
 from tests.support.store_data import ADMIN, USER, assessment, decision, derived, meta
@@ -22,7 +22,8 @@ def registered(stores):
 
 
 def lease_for(stores, recorded, owner="w1"):
-    key = ("d1", assessment_target_key("d1", recorded.target))
+    """The lease of the record's one item (#61 review N06: a lease per item)."""
+    key = ("d1", item_lease_key(recorded.target.items[0]))
     return key, stores.security.assessment_leases.acquire(key, owner, TTL)
 
 
@@ -31,7 +32,7 @@ def record(stores, recorded, approval="not_required", *, token=None, expected=No
     if token is None and recorded.trigger in {"upload", "reprocess"}:
         token = lease_for(stores, recorded)[1].fencing_token
     return stores.security.record_assessment(recorded, state.state_version if expected is None else expected,
-                                             derived(state, recorded, approval), token)
+                                             derived(state, recorded, approval), None if token is None else [token])
 
 
 def make_pending(stores):
@@ -51,7 +52,7 @@ def test_3_13_duplicate_assessment_is_idempotent(registered):
     recorded = assessment("a1")
     _, lease = lease_for(registered, recorded)
     first = record(registered, recorded, token=lease.fencing_token)
-    again = registered.security.record_assessment(recorded, 1, first, lease.fencing_token)
+    again = registered.security.record_assessment(recorded, 1, first, [lease.fencing_token])
     assert again == first and len(registered.security.list_assessments("d1")) == 1
     with pytest.raises(StoreError):  # same id, different content
         record(registered, assessment("a1", classification="sensitive"), token=lease.fencing_token)
@@ -158,21 +159,50 @@ def test_3_13_decision_with_outdated_state_after_new_assessment_is_rejected(regi
     assert caught.value.code == "SECURITY_DECISION_STALE"
 
 
-def test_3_13_is_assessed_needs_same_range_kind_and_hash(registered):
+def test_3_13_item_states_need_same_range_kind_and_hash(registered):
+    from indexer.store.security.interface import item_key
+
     record(registered, assessment("a1"))
-    recorded = assessment("a1")
-    item = recorded.target.items[0]
-    assert registered.security.is_assessed("d1", item.source_range, item.evidence_kind, item.content_hash)
-    assert not registered.security.is_assessed("d1", item.source_range, item.evidence_kind, "sha256:" + "2" * 64)
-    assert not registered.security.is_assessed("d1", item.source_range, "ocr", item.content_hash)
+    key = item_key(assessment("a1").target.items[0])
+    assert registered.security.item_states("d1", [
+        key, (key[0], key[1], "sha256:" + "2" * 64), (key[0], "ocr", key[2])]) == ["assessed", "none", "none"]
+    assert registered.security.item_states("d1", []) == []
+
+
+def test_3_13_parts_of_one_element_are_separate_targets(registered):
+    """#61 review R02: the same range with another part (a table's row block) is another target."""
+    from indexer.contract.values import AssessmentSubject, ElementRange, RowRange
+    from indexer.store.security.interface import identity_key, item_key
+
+    record(registered, assessment("a1"))
+    item = assessment("a1").target.items[0]
+    part = item.model_copy(update={"subject": AssessmentSubject(kind="element", element_id="e1", element_range=(
+        ElementRange(kind="row_range", row_range=RowRange(start_row=0, end_row=9))))})
+    assert identity_key(part) != identity_key(item)
+    assert registered.security.item_states("d1", [item_key(part)]) == ["none"]
+
+
+def test_3_13_range_key_ignores_fields_without_a_value(registered):
+    """#61 C1: a location built with explicit `None` values and one that omits them are the same range."""
+    from indexer.contract.source_units import SourceUnitKind
+    from indexer.contract.values import SourceLocation, SourceRange
+    from indexer.store.security.interface import source_range_key
+
+    explicit = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.PAGE, page_number=1,
+                              sheet_name=None, a1_range=None, slide_number=None, paragraph_path=None)
+    omitted = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.PAGE, page_number=1)
+    assert source_range_key(SourceRange(document_id="d1", source_unit_ids=["u1"], source_locations=[explicit])) \
+        == source_range_key(SourceRange(document_id="d1", source_unit_ids=["u1"], source_locations=[omitted]))
 
 
 def test_3_13_failed_or_undetermined_counts_as_assessed_only_after_approval(registered):
+    from indexer.store.security.interface import item_key
+
     pending = make_pending(registered)
-    item = assessment("a1").target.items[0]
-    assert not registered.security.is_assessed("d1", item.source_range, item.evidence_kind, item.content_hash)
+    key = [item_key(assessment("a1").target.items[0])]
+    assert registered.security.item_states("d1", key) == ["recorded"]
     registered.security.record_decision(decision(expected=pending.state_version))
-    assert registered.security.is_assessed("d1", item.source_range, item.evidence_kind, item.content_hash)
+    assert registered.security.item_states("d1", key) == ["assessed"]
 
 
 def test_3_13_list_pending_applies_access_predicate(registered):

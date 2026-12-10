@@ -109,13 +109,14 @@ def test_deletion_and_approval_change_block_immediately_without_index_changes(wo
 
     world.ingestion.control.cancel(context(), deleted)  # deleted_at only; the worker has not run
     assert lexical.count(keys) == len(keys)
-    # Approval becomes pending after a new assessment (a sensitive finding for a User-owned document).
+    # Approval becomes pending after a new ingestion assessment (a sensitive finding for a User-owned document;
+    # a query-time result never changes the approval, #61).
     record = world.stores.documents.get_document(restricted)
     unit = world.stores.documents.list_source_units(restricted)[0]
     item = make_item(SourceRange(document_id=restricted, source_unit_ids=[unit.source_unit_id]),
                      EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text="기밀 추가 내용"))
-    world.ingestion.security.assess(restricted, [item], trigger="query", requested_by=record.document.owner,
-                                    request_policy=context().data_policy, run_id="run-1")
+    world.ingestion.security.assess(restricted, [item], trigger="reprocess", requested_by=record.document.owner,
+                                    request_policy=context().data_policy, generation=1)
     assert world.stores.documents.get_document(restricted).document.security.approval_state.value == "pending"
 
     response = world.ingestion.search.search(ranked(snapshot, "교육혁신 전략"))
@@ -236,7 +237,8 @@ def test_reranking_checks_candidates_first_and_skips_without_a_model(reranking):
     calls = len(reranking.assessor.calls)
     response = search.search(ranked(snapshot, "교육혁신 산학협력", rerank=True, limit=5), run_id="run-1")
     assert reranking.rerank.calls and response.counts.reranked_count == len(response.hits.items)
-    assert any(request.trigger == "query" for request in reranking.assessor.calls[calls:])
+    # the candidates were assessed during ingestion (#61): their check reads the records, no model call
+    assert not any(request.trigger == "query" for request in reranking.assessor.calls[calls:])
     unchecked = search.search(ranked(snapshot, "교육혁신", rerank=True))
     assert unchecked.counts.reranked_count is None  # no run to assess under: nothing goes to the model
     reranking.models.service.put_model(model("rerank-1", "rr", "reranker", enabled=False))

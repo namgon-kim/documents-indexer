@@ -49,7 +49,8 @@ def build(element_type: ElementType, data: dict, *, quality="degraded", related=
 def test_2_7_default_registry_holds_first_pass_bundles():
     assert set(REGISTRY.element_types()) == {ElementType.TEXT, ElementType.SECTION, ElementType.TABLE,
                                              ElementType.FIGURE, ElementType.FORM}
-    assert REGISTRY.extension_versions()[ElementType.TABLE] == "1.0.0" and ElementType.TEXT not in \
+    # 1.2.0: a dataset table records its check items, each with its subject (#61)
+    assert REGISTRY.extension_versions()[ElementType.TABLE] == "1.2.0" and ElementType.TEXT not in \
         REGISTRY.extension_versions()
     assert EvidenceKind.TABLE_STRUCTURE in REGISTRY.evidence_kinds()
 

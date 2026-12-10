@@ -8,7 +8,7 @@ from indexer.security.rules import (
     effective_classification,
     most_restrictive,
 )
-from indexer.store.security.interface import assessment_target_key, initial_state
+from indexer.store.security.interface import initial_state, item_key
 
 from tests.support.store_data import TS, assessment, decision
 
@@ -45,8 +45,8 @@ def settled(owner, *results, previous=None):
     for index, result in enumerate(results):
         new = (assessment(f"a{index + 1}", status="failed", unit=f"u{index + 1}") if result == "failed" else
                assessment(f"a{index + 1}", classification=result, unit=f"u{index + 1}"))
-        keys = [assessment_target_key("d1", assessment(f"k{i}", unit=f"u{i + 1}").target) for i in range(len(results))]
-        state = derive_next_state(state, new, history, [], owner, now=TS, initial_target_keys=keys)
+        keys = [item_key(item) for i in range(len(results)) for item in assessment(f"k{i}", unit=f"u{i + 1}").target.items]
+        state = derive_next_state(state, new, history, [], owner, now=TS, initial_item_keys=keys)
         state = state.model_copy(update={"state_version": state.state_version + 1})
         history = [*history, new]
     return state, history
@@ -54,14 +54,14 @@ def settled(owner, *results, previous=None):
 
 def test_3_13_first_assessment_settles_only_after_every_unit():
     state, history = initial_state(TS), []
-    keys = [assessment_target_key("d1", assessment("k", unit=unit).target) for unit in ("u1", "u2", "u3")]
+    keys = [item_key(item) for unit in ("u1", "u2", "u3") for item in assessment("k", unit=unit).target.items]
     for index, unit in enumerate(("u1", "u2")):
         new = assessment(f"a{index}", unit=unit)
-        state = derive_next_state(state, new, history, [], USER, now=TS, initial_target_keys=keys)
+        state = derive_next_state(state, new, history, [], USER, now=TS, initial_item_keys=keys)
         history.append(new)
         assert state.approval_state == "not_evaluated" and state.approval_basis_assessment_ids == []
     final = assessment("a3", status="failed", unit="u3")
-    state = derive_next_state(state, final, history, [], USER, now=TS, initial_target_keys=keys)
+    state = derive_next_state(state, final, history, [], USER, now=TS, initial_item_keys=keys)
     assert state.approval_state == "pending" and state.classification == "undetermined"
     assert state.approval_basis_assessment_ids == ["a3"]
     with pytest.raises(ValueError):

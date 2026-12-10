@@ -19,7 +19,7 @@ from indexer.security import (
 )
 from indexer.store.errors import StoreError
 from indexer.store.registration import register_document
-from indexer.store.security.interface import assessment_target_key
+from indexer.store.security.interface import item_lease_key
 
 from tests.support.contract_suite import implementations
 from tests.support.store_data import ADMIN, USER, meta
@@ -58,7 +58,9 @@ class FakeGateway:
             raise reply
         if isinstance(reply, AssessorReply):
             return reply
-        return AssessorReply(status="output", output={"classification": reply, "confidence": 0.8, "findings": []})
+        return AssessorReply(status="output", output={
+            "classification": reply, "confidence": 0.8, "findings": [],
+            "items": [{"index": index, "classification": reply} for index in range(len(request.items))]})
 
 
 def service(stores, gateway=None, **options):
@@ -178,13 +180,15 @@ def test_f10_changed_content_at_the_same_range_is_assessed_again(stores):
     assert latest.previous_assessment_id == stores.security.list_assessments("d1")[0].assessment_id
 
 
-def test_f10_sensitive_query_result_withholds_the_user_document(stores):
+def test_f10_sensitive_query_result_withholds_only_that_content_and_keeps_the_approval(stores):
+    """#61: a query-time result never changes the document's approval; content it does not pass is withheld."""
     published(stores)
+    before = stores.security.get_state("d1")
     check = service(stores, FakeGateway("sensitive")).ensure_assessed(
         "d1", [item("u2", "새 내용"), item("u1")], "query", context(USER), generation=1, run_id="r1")
-    assert check.statuses == ("withheld", "withheld")  # no reason is returned (4.9 비노출)
-    assert check.state.approval_state == "pending"
-    assert not can_access(context(USER), None, DocumentFacts(stores.documents.get_document("d1").document))
+    assert check.statuses == ("withheld", "provisionable")  # no reason is returned (4.9 비노출)
+    assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
+    assert can_access(context(USER), None, DocumentFacts(stores.documents.get_document("d1").document))
 
 
 def test_f10_request_only_restriction_is_incomplete_and_not_recorded(stores):
@@ -205,34 +209,55 @@ def test_f10_request_only_restriction_is_incomplete_and_not_recorded(stores):
     ("MODEL_UNAVAILABLE", "MODEL_TYPE_MISMATCH"),  # missing capability
     ("EXTERNAL_PROCESSING_DISABLED", "EXTERNAL_PROCESSING_DISABLED,MODEL_UNAVAILABLE"),  # not request-only
 ])
-def test_f10_no_model_for_other_causes_is_a_recorded_failure_even_under_a_request_restriction(
-        stores, code, causes):
-    """R13: only a gateway-confirmed request-only restriction stays incomplete; real causes are failures."""
+def test_f10_query_time_call_without_a_result_is_failed_and_not_recorded(stores, code, causes):
+    """#61 C9: no model (any cause) at query time is not a result of the document: nothing is recorded, the
+    approval stays and the check is incomplete. At upload the same reply is a recorded failure (R13)."""
     published(stores)
+    before = stores.security.get_state("d1")
     error = make_error(code, "no model", category="policy_denied" if code.startswith("EXTERNAL") else "unsupported",
                        details={"rule": 4, "causes": causes})
     check = service(stores, FakeGateway(AssessorReply(status="no_model", error=error))).ensure_assessed(
         "d1", [item("u2", "새 내용")], "query", context(USER, DENIED), generation=1, run_id="r1")
-    assert check.statuses == ("withheld",)
-    recorded = stores.security.list_assessments("d1")[-1]
-    assert recorded.execution_status == "failed" and recorded.error == error
-    assert stores.security.get_state("d1").approval_state == "pending"
+    assert check.statuses == ("failed",)  # no model: the call gave no result (#61 review R06)
+    assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
 
 
-def test_f10_request_only_flag_without_a_request_restriction_is_a_failure(stores):
+def test_f10_query_time_call_past_the_deadline_is_a_timeout_and_not_recorded(stores):
     published(stores)
-    reply = AssessorReply(status="no_model", request_only=True)
+    before = stores.security.get_state("d1")
+    reply = AssessorReply(status="failed", error=make_error("DEADLINE_EXCEEDED", "timeout"))
     check = service(stores, FakeGateway(reply)).ensure_assessed(
         "d1", [item("u2", "새 내용")], "query", context(USER), generation=1, run_id="r1")
-    assert check.statuses == ("withheld",)
-    assert stores.security.list_assessments("d1")[-1].execution_status == "failed"
+    assert check.statuses == ("timeout",)
+    assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
+
+
+def test_f10_upload_without_a_model_is_a_recorded_failure(user_doc):
+    upload(service(user_doc, FakeGateway(AssessorReply(status="no_model", request_only=True))), item("u1"))
+    assert user_doc.security.list_assessments("d1")[-1].execution_status == "failed"
+    assert user_doc.security.get_state("d1").approval_state == "pending"
+
+
+def test_f10_items_of_a_unit_are_assessed_in_batches_of_bounded_size(user_doc):
+    """#61: a unit's items are cut into batches of `ASSESS_BATCH_CHARS`, the same batches for the same items."""
+    from indexer.security.service import ASSESS_BATCH_CHARS, assessment_batches
+
+    long_text = "가" * (ASSESS_BATCH_CHARS // 2 + 1)
+    items = [item("u1", long_text + str(index)) for index in range(3)] + [item("u2", "짧은 본문")]
+    batches = assessment_batches(items)
+    assert [[index for index, _ in batch] for batch in batches] == [[0], [1], [2], [3]]
+    assert assessment_batches(items) == batches
+    gateway = FakeGateway()
+    outcome = upload(service(user_doc, gateway), *items)
+    assert len(gateway.calls) == 4 and outcome.statuses == ("assessed",) * 4
+    assert user_doc.security.get_state("d1").approval_state == "not_required"
 
 
 def test_f10_pending_or_unstored_content_is_withheld_without_assessment(stores):
     published(stores, "undetermined")
     gateway = FakeGateway()
     check = service(stores, gateway).ensure_assessed("d1", [item("u2")], "direct_read", context(USER))
-    assert check.statuses == ("withheld",) and gateway.calls == []
+    assert check.statuses == ("unavailable",) and gateway.calls == []  # the document is not provided
     register(stores, "d2")
     upload_service = service(stores, FakeGateway("general"))
     upload_service.assess("d2", [item("u1", document_id="d2")], trigger="upload", requested_by=USER)
@@ -244,15 +269,14 @@ def test_f10_pending_or_unstored_content_is_withheld_without_assessment(stores):
 def test_f10_concurrent_assessment_of_the_same_item_calls_the_model_once(stores):
     published(stores)
     changed = item("u2", "동시 판별")
-    svc = service(stores, FakeGateway())
-    target = svc._target(1, [changed])
-    key = ("d1", assessment_target_key("d1", target))
+    key = ("d1", item_lease_key(changed))  # #61 review N06: a lease per item
     other = stores.security.assessment_leases.acquire(key, "other-worker", timedelta(minutes=5))
     other_service = service(stores, FakeGateway("general"))
 
-    def finish_other(seconds):  # the other caller finishes while this one waits for the lease
-        assessment = other_service._run_assessor(_run(other_service, stores), target, [changed])
-        other_service.record(assessment, fencing_token=other.fencing_token)
+    def finish_other(seconds):  # the other caller finishes while this one waits for the item
+        [assessment] = other_service._run_assessor(_run(other_service, stores), other_service._target(1, [changed]),
+                                                   [changed])
+        other_service.record(assessment, fencing_tokens=[other.fencing_token])
         stores.security.assessment_leases.release(key, other.fencing_token)
 
     gateway = FakeGateway()
@@ -262,24 +286,25 @@ def test_f10_concurrent_assessment_of_the_same_item_calls_the_model_once(stores)
     assert len(stores.security.list_assessments("d1")) == 2
 
 
-def test_f04_permuted_items_share_one_lease_and_one_model_call(stores):
-    """R15: the lease key does not depend on item order; the model still gets the caller's order."""
+def test_f04_overlapping_batches_share_each_items_lease_and_one_model_call(stores):
+    """R15, #61 review N06: leases are per item, so callers whose batches overlap (another order, other items
+    beside) never assess the same item at once; the model still gets the caller's order."""
     published(stores)
     first, second = item("u2", "가"), make_item(item("u2", "나").source_range, "table_value",
                                                  assessment_value("table_value", text="나"))
-    svc = service(stores)
-    forward, backward = svc._target(1, [first, second]), svc._target(1, [second, first])
-    assert forward != backward
-    assert assessment_target_key("d1", forward) == assessment_target_key("d1", backward)
-    key = ("d1", assessment_target_key("d1", backward))
-    other = stores.security.assessment_leases.acquire(key, "other-worker", timedelta(minutes=5))
+    keys = {name: ("d1", item_lease_key(target)) for name, target in (("first", first), ("second", second))}
+    leases = {name: stores.security.assessment_leases.acquire(key, "other-worker", timedelta(minutes=5))
+              for name, key in keys.items()}
     other_gateway = FakeGateway("general")
     other_service = service(stores, other_gateway)
 
-    def finish_other(seconds):  # the other caller assessed [second, first] under the shared lease
-        assessment = other_service._run_assessor(_run(other_service, stores), backward, [second, first])
-        other_service.record(assessment, fencing_token=other.fencing_token)
-        stores.security.assessment_leases.release(key, other.fencing_token)
+    def finish_other(seconds):  # the other caller assessed [second, first] under the items' leases
+        [assessment] = other_service._run_assessor(_run(other_service, stores),
+                                                   other_service._target(1, [second, first]), [second, first])
+        other_service.record(assessment, fencing_tokens=[leases["second"].fencing_token,
+                                                         leases["first"].fencing_token])
+        for name, lease in leases.items():
+            stores.security.assessment_leases.release(keys[name], lease.fencing_token)
 
     gateway = FakeGateway()
     check = service(stores, gateway, wait=finish_other).ensure_assessed(
@@ -298,7 +323,7 @@ def _run(svc, stores):
 def test_f04_late_assessment_after_lease_expiry_is_rejected(stores):
     published(stores)
     changed = item("u2", "늦은 판별")
-    key = ("d1", assessment_target_key("d1", service(stores)._target(1, [changed])))
+    key = ("d1", item_lease_key(changed))
 
     def expire(request):
         stores.clock.advance(minutes=6)
@@ -307,7 +332,7 @@ def test_f04_late_assessment_after_lease_expiry_is_rejected(stores):
     before = stores.security.get_state("d1")
     check = service(stores, FakeGateway("general", before=expire)).ensure_assessed(
         "d1", [changed], "direct_read", context(USER), generation=1)
-    assert check.statuses == ("withheld",)
+    assert check.statuses == ("unavailable",)
     assert stores.security.get_state("d1") == before and len(stores.security.list_assessments("d1")) == 1
 
 
@@ -315,7 +340,7 @@ def test_i03_result_arriving_after_deletion_is_not_recorded(user_doc):
     """Appendix A case 38 (1-A part)."""
     gateway = FakeGateway("general", before=lambda request: user_doc.documents.mark_deleted("d1", USER))
     outcome = upload(service(user_doc, gateway), item("u1"))
-    assert outcome.statuses == ("withheld",) and user_doc.security.list_assessments("d1") == []
+    assert outcome.statuses == ("unavailable",) and user_doc.security.list_assessments("d1") == []
 
 
 def test_i01_explicit_reassessment_uses_current_criteria_and_resumes_without_new_calls(stores):
@@ -375,7 +400,7 @@ def test_i02_admin_approves_failed_document_and_classification_stays(stores):
     # Approved failure is not sent back to pending by assessing other content (3.13 재사용).
     service(stores, FakeGateway("general")).ensure_assessed("d1", [item("u2")], "direct_read", context(USER))
     assert stores.security.get_state("d1").approval_state == "approved"
-    assert stores.security.is_assessed("d1", item("u1").source_range, "body_text", item("u1").content_hash)
+    assert service(stores).assessed("d1", [item("u1")]) == [True]
 
 
 def test_i02_reject_and_permission(stores):

@@ -104,17 +104,16 @@ def _capture(world, monkeypatch):
     return seen
 
 
-def test_element_view_of_a_dataset_table_checks_its_header_cells(api, world, monkeypatch):
-    from indexer.contract.source_units import EvidenceKind
+def test_element_view_of_a_dataset_table_is_checked_by_the_table_items(api, world, monkeypatch):
+    from indexer.security.elements import element_check_items
     document_id = api.upload(budget_xlsx(), name="budget.xlsx").json()["document_id"]
     world.run()
     table = _dataset_table(world, document_id)
     seen = _capture(world, monkeypatch)
     view = api.get(f"/v1/documents/{document_id}/elements/{table.element_id}")
     assert view.status_code == 200, view.text
-    # a small dataset table keeps every cell: its content (header included) is what is checked
-    assert any(item.evidence_kind in (EvidenceKind.TABLE_VALUE, EvidenceKind.BODY_TEXT) and "부서" in
-               str(item.content) for item in seen)  # not the summary alone
+    # #61: the table's check items (its whole content, assessed when it was built), not the summary alone
+    assert seen == element_check_items(table) and all(world.ingestion.security.assessed(document_id, seen))
 
 
 def test_element_view_refuses_a_range_it_cannot_apply(api, world):
@@ -190,20 +189,17 @@ def test_a_merge_target_that_started_meanwhile_refuses_the_request(api, world, m
     assert extracts == first["job_ids"]  # no second reprocess beside the running one
 
 
-def test_changed_items_are_judged_by_the_assessment_records(api, world):  # R02-1
+def test_items_are_judged_by_the_assessment_records(api, world):  # R02-1
     from indexer.contract.source_units import EvidenceKind
-    from indexer.contract.values import SourceRange
-    from indexer.security import assessment_value, make_item
+    from indexer.security import AssessmentItem, assessment_value, make_item
     document_id = published(api, world)
     [assessment] = world.stores.security.list_assessments(document_id)
     target = assessment.target.items[0]
-
-    def item(source_range, text):
-        return make_item(source_range, target.evidence_kind, assessment_value(EvidenceKind.BODY_TEXT, text=text))
-    same_range = item(target.source_range, "바뀐 본문입니다.")
-    other_range = item(SourceRange(document_id=document_id, source_unit_ids=["elsewhere"]), "다른 범위")
-    changed = world.ingestion.security.changed(document_id, [same_range, other_range])
-    assert changed == [same_range]  # per record (range, kind, hash), whatever the page or sheet coverage
+    recorded = AssessmentItem(target.source_range, target.evidence_kind, target.content_hash, subject=target.subject)
+    changed = make_item(target.source_range, target.evidence_kind,
+                        assessment_value(EvidenceKind.BODY_TEXT, text="바뀐 본문입니다."), subject=target.subject)
+    # per record (target: range and subject, kind; hash), whatever the page or sheet coverage
+    assert world.ingestion.security.assessed(document_id, [recorded, changed]) == [True, False]
 
 
 def test_a_rejected_reprocess_ends(api, world, tmp_path, monkeypatch):  # R10-1

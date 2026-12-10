@@ -25,15 +25,13 @@ from indexer.access import (
 from indexer.contract.common import Permission, RequestContext, access_fingerprint
 from indexer.contract.documents import Document
 from indexer.contract.errors import make_error
-from indexer.contract.source_units import EvidenceKind
-from indexer.contract.values import Continuation, ElementRange, Page, SourceRange
+from indexer.contract.values import Continuation, ElementRange, Page
 from indexer.ingestion.assembly import dataset_access
 from indexer.ingestion.errors import IngestionError
-from indexer.security import assessment_value, make_item
+from indexer.security.elements import element_check_items, unit_label_item
 from indexer.store.base import cursor_binding, decode_cursor, encode_cursor
 from indexer.tools.common import ToolFailure
-from indexer.tools.query import element_check_items
-from indexer.tools.read import element_view, shown_cells_items
+from indexer.tools.read import element_view
 from pydantic import Field, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
@@ -213,13 +211,12 @@ def _checked_labels(s: Services, context: RequestContext, target, units: list) -
     number (an XLSX sheet name, an HWP/HWPX section label). Structural identifiers (kind, ordinal, page or slide
     numbers) are not content and are not sent for assessment. A label that does not pass is left out
     (`label = null`); the unit itself stays listed. The approval review path keeps its exception."""
-    named = [unit for unit in units if unit.label and unit.label != str(unit.ordinal)]
+    named = [(unit, item) for unit in units if (item := unit_label_item(unit)) is not None]
     if not named:
         return units
-    items = [make_item(SourceRange(document_id=target, source_unit_ids=[unit.source_unit_id]), EvidenceKind.BODY_TEXT,
-                       assessment_value(EvidenceKind.BODY_TEXT, text=unit.label)) for unit in named]
+    items = [item for _, item in named]
     check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context)
-    withheld = {unit.source_unit_id for unit, status in zip(named, check.statuses, strict=True)
+    withheld = {unit.source_unit_id for (unit, _), status in zip(named, check.statuses, strict=True)
                 if status != "provisionable"}
     return [unit.model_copy(update={"label": None}) if unit.source_unit_id in withheld else unit for unit in units]
 
@@ -266,14 +263,12 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
     try:
         datasets = dataset_access(stores)
         view = element_view(stores.models, stored, element_range, datasets=datasets)
-        items = element_check_items(stored, datasets)
-        if element_range is not None and view.element is not stored:
-            items += shown_cells_items(stored, view.element)
+        items = element_check_items(stored)
     except ToolFailure as failure:  # a range the view cannot apply, a dataset that is gone
         raise IngestionError(failure.error) from failure
     if path == "general":
-        # The same check items as the `read` tool (`element_check_items`): a dataset table by the header cells
-        # its summary is made of, never by the generated summary alone.
+        # The same check items as the `read` tool (`element_check_items`): they cover any range of the element
+        # the view shows (a dataset table's items cover all its rows).
         check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context, generation=chosen)
         if any(status != "provisionable" for status in check.statuses):
             raise IngestionError(not_found_error("evidence"))

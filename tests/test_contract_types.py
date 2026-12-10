@@ -37,7 +37,8 @@ CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-
 # the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text) and the
 # state of the latest reprocess apart from the searchable active generation (3.12).
 ACCEPTED_DIFFERENCES = ["Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reprocess, warnings",
-                        "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra rerank_error"]
+                        "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra check_error, rerank_error, unchecked_ranges",
+                        "TableExtension: extra check_items"]
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": 0.9}

@@ -26,10 +26,11 @@ import pytest
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState
 from indexer.contract.jobs import JobKind, JobStatus
+from indexer.contract.values import Completeness
 from indexer.ingestion.errors import IngestionError
 from indexer.ingestion.failures import JobStopped
 from indexer.ingestion.upload import UploadRequest
-from indexer.ingestion.workers import assess, extract
+from indexer.ingestion.workers import extract
 from indexer.ingestion.workers.context import JobContext
 from indexer.security.gateway_assessor import GatewayAssessor, require_content
 from indexer.store.errors import StoreError
@@ -107,8 +108,14 @@ class _FlakyGateway:
         self.calls += 1
         if self.calls <= self.failures:
             raise _Transient()
-        answer = {"classification": "general", "confidence": 0.9, "findings": []}
-        return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(answer)}}]}, usage=None)
+        return SimpleNamespace(value=operation(self), usage=None)
+
+    @staticmethod
+    def complete(payload, timeout):
+        count = len(json.loads(payload["messages"][1]["content"])["items"])
+        answer = {"classification": "general", "confidence": 0.9, "findings": [],
+                  "items": [{"index": index, "classification": "general"} for index in range(count)]}
+        return {"choices": [{"message": {"content": json.dumps(answer)}}]}
 
 
 def _use_gateway_assessor(w, gateway) -> None:
@@ -149,7 +156,7 @@ def test_query_time_assessment_failure_stays_final():
     gateway = _FlakyGateway(failures=1)
     request = SimpleNamespace(items=[SimpleNamespace(content={"text": "x"}, evidence_kind="body_text")],
                               request_policy=None,
-                              document_policy=None, document_id="d", trigger="query", defer_transient=False,
+                              document_policy=None, document_id="d", trigger="query", defer_transient=False, holds=None,
                               base_instructions=SimpleNamespace(text="b"), additional_instructions=None)
     reply = GatewayAssessor(gateway)(request)
     assert reply.status == "failed" and reply.error.code == "DEPENDENCY_UNAVAILABLE"
@@ -217,15 +224,20 @@ def test_images_of_a_text_page_leave_the_page_unassessed(world):
     assert coverage.state == "partial" and _unconfirmed_pages(world, document_id) == {1}
 
 
-def test_content_the_parser_read_differently_is_not_counted_as_assessed(world):
+def test_content_the_parser_read_differently_is_assessed_before_publication(world):
+    """#61: what the layout parser read is assessed during extraction, so the published content is assessed and
+    no question has to assess it."""
     world.parser.pages = {1: "Quarterly report", 2: "Annex with more words"}
     document_id = world.upload(pdf_bytes("Quarterly report", "Annex"), name="r.pdf").document_id
     run_jobs(world, 2)
     assert world.stores.security.get_state(document_id).assessment_coverage.state == "complete"
     world.run()
-    assert world.phase(document_id) == "basic_published"  # partial does not hold the basic publication
-    coverage = world.stores.security.get_state(document_id).assessment_coverage
-    assert coverage.state == "partial" and _unconfirmed_pages(world, document_id) == {2}
+    assert world.phase(document_id) == "basic_published"
+    assert world.stores.security.get_state(document_id).assessment_coverage.state == "complete"
+    from indexer.security.elements import element_check_items
+    elements = world.stores.models.list_elements(document_id, 1).items
+    items = [item for element in elements for item in element_check_items(element)]
+    assert items and all(world.ingestion.security.assessed(document_id, items))
 
 
 # --- R04 --------------------------------------------------------------------------------------------------
@@ -342,14 +354,12 @@ def test_coverage_write_needs_the_job_lease(world):
     document_id = world.upload(pdf_bytes("Quarterly report"), name="r.pdf").document_id
     run_jobs(world, 2)
     stores, settings = world.stores, world.ingestion.runtime.settings
-    record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
-    ctx = JobContext(world.ingestion.runtime, record, fence, "old")
-    output, _ = extract.parser_output(ctx, ctx.checkpoint())
+    _, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
     world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
     stores.jobs.reclaim_expired()
     before = stores.security.get_state(document_id)
     with pytest.raises(StoreError) as stale:
-        assess.refresh_coverage(ctx, output)
+        world.ingestion.security.set_coverage(document_id, Completeness(state="complete", reasons=[]), fence)
     assert stale.value.code == "STALE_WORKER"
     assert stores.security.get_state(document_id) == before
 

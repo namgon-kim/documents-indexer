@@ -12,6 +12,7 @@ from indexer.ingestion.errors import IngestionError
 from indexer.ingestion.formats import detect_format
 from indexer.security import AssessmentRequest, assessment_value, make_item
 from indexer.security.gateway_assessor import GatewayAssessor, require_content
+from indexer.security.service import parse_output
 from openpyxl import Workbook
 from pptx import Presentation
 
@@ -121,7 +122,11 @@ def test_gateway_assessor_calls_the_security_model_and_returns_its_output(model_
     model_world.http.responses["/chat/completions"] = [
         (200, {"choices": [{"message": {"content": json.dumps(answer)}}]})]
     reply = GatewayAssessor(model_world.gateway(POLICIES))(_request(_item("주민번호 있음")))
-    assert reply.status == "output" and reply.output == answer and reply.model.model.model_id == "sec-1"
+    assert reply.status == "output" and reply.model.model.model_id == "sec-1"
+    # the reply is gathered per item from its units' results (#61 review N05): the same result and ground
+    output = parse_output(reply.output, 1)
+    assert (output.classification, output.confidence) == ("sensitive", 0.7)
+    assert [(finding.category, finding.item_indexes) for finding in output.findings] == [("personal", [0])]
     sent = json.loads(model_world.http.requests[-1].content)
     assert "(base instructions)" in sent["messages"][0]["content"] and "추가" in sent["messages"][0]["content"]
     assert json.loads(sent["messages"][1]["content"])["items"][0]["content"] == "주민번호 있음"

@@ -4,18 +4,17 @@ Every table the input names is resolved under the run's snapshot (the document's
 snapshot's access decision) and must be a dataset table; the SQL then runs in a query process (`datasets`).
 Errors keep their reason for a rewrite (`SQL_INVALID`, `SQL_NOT_ALLOWED`) and never quote cell values.
 
-Pre-provision check (4.9, 6.9): what the result provides — each table element, the header cells of each table
-read, and the result view the answer receives (values, rows, similar values of an unmatched condition), as
-table-value items of each table's source unit. The rows behind an aggregate are not read for the check (user
-decision 2026-12-03): only the result reaches the answer. The evidence names the rows the result depends on
-(`source_ranges`, from the lineage) or the whole tables.
+Pre-provision check (4.9, 6.9): a result is derived from the tables it read, so it is checked by what it depends on
+(3.13 파생 결과의 원본 의존 내용; #61): the check items of each table element (`security.elements`: a dataset
+table's items cover all its rows and its caption, assessed when it was built) and of the elements whose text the
+result shows as table context. The result view itself is never an item of its own. The evidence names the rows the
+result depends on (`source_ranges`, from the lineage) or the whole tables.
 
 When a number of the result has no confirmed unit, or the values of the rows read carry footnote marks, the result
 keeps what each table read states around its cells (`table_context`: caption, linked elements such as footnotes,
 nearby text, the marks) so the answer can name a unit or a note from the source rather than from the model's
 interpretation. That text is part of the result view, so it is checked with it.
 """
-import json
 from collections.abc import Sequence
 
 from pydantic import ValidationError
@@ -30,15 +29,14 @@ from indexer.contract.query import (
     TableQuery,
     TableQueryResult,
 )
-from indexer.contract.source_units import EvidenceKind
 from indexer.contract.tools import ToolOutcome
-from indexer.contract.values import ElementRef, SourceRange
+from indexer.contract.values import ElementRef
 from indexer.datasets.access import MAX_NOTE_ROWS, Cells, DatasetAccess
 from indexer.datasets.errors import DatasetQueryError
 from indexer.datasets.query import QueryTarget
 from indexer.datasets.sql_check import condition_literals
-from indexer.search.service import assessment_item
-from indexer.security import AssessmentItem, assessment_value, make_item
+from indexer.security import AssessmentItem
+from indexer.security.elements import element_check_items
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
@@ -93,32 +91,6 @@ def header_cells(element: Element) -> Cells:
             for cell in data.get("cells") or () if cell.get("is_header")}
 
 
-def cells_item(element: Element, location, cells: Cells) -> AssessmentItem:
-    """The pre-provision check item of table cells (one table-value item of the table's source unit)."""
-    source_range = SourceRange(document_id=element.document_id, source_unit_ids=[location.source_unit_id],
-                               source_locations=[location])
-    values = [(f"{row},{col}", value) for (row, col), value in sorted(cells.items())]
-    return make_item(source_range, EvidenceKind.TABLE_VALUE, assessment_value(EvidenceKind.TABLE_VALUE, cells=values))
-
-
-def keeps_every_cell(element: Element) -> bool:
-    """A small dataset table keeps all its cells, so its own content (`assessment_item`) holds every value."""
-    data = element.extension.data if element.extension and element.element_type == ElementType.TABLE else {}
-    return any(not cell.get("is_header") for cell in data.get("cells") or ())
-
-
-def element_check_items(element: Element, datasets: DatasetAccess | None = None) -> list[AssessmentItem]:
-    """The check items of a whole element as provided by a ranked hit or a read view: its `assessment_item` and,
-    for a large dataset table, its header cells (its content is a generated summary, never checked alone). A
-    small table's content already holds its header, so no second item is made (one check, not two)."""
-    items = [assessment_item(element)]
-    headers = header_cells(element)
-    if headers and element.extension and element.extension.data.get("representation") == "dataset" \
-            and not keeps_every_cell(element):
-        items.append(cells_item(element, element.source_locations[0], headers))
-    return items
-
-
 def _targets(models: ModelStore, datasets: DatasetAccess, publication: PublicationStore, scope: RunScope,
              query: TableQuery) -> list[QueryTarget]:
     targets = []
@@ -150,7 +122,7 @@ def run_query(models: ModelStore, datasets: DatasetAccess, publication: Publicat
         result = result.model_copy(update={"table_context": found})
     done = performed(CheckType.STRUCTURED_QUERY, conditions=[query.sql], target=[t.ref for t in targets],
                      completed=list(result.checked_ranges), exhaustive=result.exhaustive)
-    item = query_item(targets, scope, tool_call_id, result)
+    item = query_item(models, targets, scope, tool_call_id, result)
     outcome = ToolOutcome.EMPTY if result.row_count == 0 else ToolOutcome.OK
     return ToolRun(outcome, done, result.to_contract(), [item])
 
@@ -345,7 +317,7 @@ def view(result: TableQueryResult) -> dict:
     return content
 
 
-def query_item(targets: Sequence[QueryTarget], scope: RunScope, tool_call_id: str,
+def query_item(models: ModelStore, targets: Sequence[QueryTarget], scope: RunScope, tool_call_id: str,
                result: TableQueryResult) -> Item:
     by_alias = {target.alias: target for target in targets}
     inputs = []
@@ -366,7 +338,7 @@ def query_item(targets: Sequence[QueryTarget], scope: RunScope, tool_call_id: st
         quality_status=first.quality_status,
         source_locations=[target.dataset.source_location for target in by_alias.values()],
         query_plan_hash=result.query_hash, document_ids=sorted({t.element.document_id for t in targets}))
-    return Item(evidence=evidence, content=view(result), assess=provided_items(targets, result),
+    return Item(evidence=evidence, content=view(result), assess=provided_items(models, targets, result),
                 confidence=first.provenance.confidence)
 
 
@@ -377,26 +349,18 @@ def _headers_text(element: Element) -> str:
     return "\n".join(" | ".join(values) for values in rows.values())
 
 
-def provided_items(targets: Sequence[QueryTarget], result: TableQueryResult) -> list[AssessmentItem]:
-    """Each table as its search hit was checked (a small table's content, a large table's header cells: the
-    column names the result shows) and the result view (module doc); never a large table's rows. Built from the result alone, so a stored result gives
-    the same items (`query_check_items`)."""
-    shown = json.dumps(view(result), ensure_ascii=False, sort_keys=True, default=str)
-    read = {use.alias for use in result.tables} or {target.alias for target in targets}
-    items = []
-    for target in targets:
-        location = target.dataset.source_location
-        if keeps_every_cell(target.element):
-            # the table as its search hit was checked: the same item, so the check is not made again
-            items.append(assessment_item(target.element))
-        elif headers := header_cells(target.element):
-            items.append(cells_item(target.element, location, headers))
-        if target.alias not in read:
-            continue
-        source_range = SourceRange(document_id=target.element.document_id,
-                                   source_unit_ids=[location.source_unit_id], source_locations=[location])
-        items.append(make_item(source_range, EvidenceKind.TABLE_VALUE,
-                               assessment_value(EvidenceKind.TABLE_VALUE, text=shown)))
+def provided_items(models: ModelStore, targets: Sequence[QueryTarget], result: TableQueryResult
+                   ) -> list[AssessmentItem]:
+    """What a result depends on (module doc): the items of every table it names and of the elements its table
+    context shows. Built from the stored elements and the result alone, so a stored result gives the same items
+    (`query_check_items`)."""
+    items = [item for target in targets for item in element_check_items(target.element)]
+    by_alias = {target.alias: target for target in targets}
+    for context in result.table_context or ():
+        target = by_alias.get(context.alias)
+        if target is not None:
+            items += [item for _, _, element in context_elements(models, target.element, target.dataset.caption)
+                      for item in element_check_items(element)]
     return items
 
 
@@ -419,7 +383,7 @@ def query_check_items(models: ModelStore, datasets: DatasetAccess, query: TableQ
     targets = _stored_targets(models, datasets, query)
     if targets is None:
         return None
-    return provided_items(targets, TableQueryResult.model_validate(output))
+    return provided_items(models, targets, TableQueryResult.model_validate(output))
 
 
 def stored_item(models: ModelStore, datasets: DatasetAccess, scope: RunScope, tool_call_id: str,
@@ -428,4 +392,4 @@ def stored_item(models: ModelStore, datasets: DatasetAccess, scope: RunScope, to
     targets = _stored_targets(models, datasets, query)
     if targets is None:
         return None
-    return query_item(targets, scope, tool_call_id, TableQueryResult.model_validate(output))
+    return query_item(models, targets, scope, tool_call_id, TableQueryResult.model_validate(output))
