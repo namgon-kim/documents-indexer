@@ -5,36 +5,30 @@ found inside it. `readings` gives what lies inside the range, however the elemen
 
 - a table: its source cells, always — read from the element's grid, or from the cells layer of its dataset (a
   large table keeps only its header cells in the element) — never the table's summary text. A cell is read with
-  the column headers above it and the row headers left of it, so one `contains_line` can name a row, a column and a
-  value. The range is cut to the rows of the table's fragments on the evidence's pages or slides, then to the
-  evidence's row, column and A1 range (a sheet cell's position is the table's origin plus its table position);
-- any other element: the lines of its text (`search.service.rerank_text`).
+  the labels of the table's axis nodes whose span covers it (`TableExtension.axes`, the structure analysis the
+  table already carries: column and row headers, merged and multi-level ones included), so one `contains_line`
+  can name a row, a column and a value. The range is cut to the rows of the table's fragments on the evidence's
+  pages or slides, then to the evidence's row, column and A1 range (a sheet cell's position is the table's origin
+  plus its table position). A range is read in tiles that stay under the read limit of the cells layer
+  (`datasets.access.MAX_CELLS`), so a large table is judged whole like a small one;
+- any other element: the lines of its text (`search.service.rerank_text`) — but never for an evidence that names
+  a row or a column: a cell is only in an element that has cells.
 
-A hit's excerpt is a view cut to where the search matched and is never the basis. A range too large to read whole
-(`datasets.access.MAX_CELLS` cells) stops the evaluation rather than being judged on part of it.
+A hit's excerpt is a view cut to where the search matched and is never the basis.
 """
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
 from indexer.contract.enums import ElementType
-from indexer.contract.model import Cell, Element, TableExtension
+from indexer.contract.model import AxisNode, Element, TableExtension
 from indexer.contract.values import ElementRef
 from indexer.datasets.access import MAX_CELLS, DatasetAccess
 from indexer.evaluation.cases import Evidence, a1_bounds
-from indexer.evaluation.session import EvaluationError
 from indexer.search.service import rerank_text
 from indexer.store.model.coordinates import table_origin
 from indexer.store.model.interface import ModelStore
 
 Window = tuple[int, int, int | None, int | None]  # rows (first, last), columns (first, last) | None: all
-
-
-def _above(header: Cell, row: int, col: int) -> bool:
-    return header.row + header.row_span - 1 < row and header.col <= col < header.col + header.col_span
-
-
-def _left(header: Cell, row: int, col: int) -> bool:
-    return header.col + header.col_span - 1 < col and header.row <= row < header.row + header.row_span
 
 
 class ElementContent:
@@ -49,19 +43,19 @@ class ElementContent:
         return self._elements[key]
 
     def readings(self, hit: Mapping[str, Any], expected: Evidence, locations: Sequence[Mapping[str, Any]]
-                 ) -> list[str]:
+                 ) -> Iterator[str]:
         """What lies in the evidence's source range; `locations`: the hit's locations that are the evidence's."""
         element = self._element(hit["element_ref"])
         if element is None:
-            return []
+            return
         if element.element_type != ElementType.TABLE or element.extension is None:
-            return rerank_text(element).splitlines()
+            if expected.row is None and expected.column is None:
+                yield from rerank_text(element).splitlines()
+            return
         extension = TableExtension.model_validate(element.extension.data)
         units = {location["source_unit_id"] for location in locations}
-        readings = []
         for window in self._windows(extension, expected, locations, units):
-            readings += self._read(hit, element, extension, window)
-        return readings
+            yield from self._read(hit, element, extension, window)
 
     @staticmethod
     def _windows(extension: TableExtension, expected: Evidence, locations: Sequence[Mapping[str, Any]],
@@ -89,24 +83,28 @@ class ElementContent:
         return windows
 
     def _read(self, hit: Mapping[str, Any], element: Element, extension: TableExtension, window: Window
-              ) -> list[str]:
+              ) -> Iterator[str]:
+        """The cells of a window in tiles of fewer than MAX_CELLS cells, each with its axis labels."""
         first, last, first_col, last_col = window
+        first_col = 0 if first_col is None else first_col
+        last_col = extension.column_count - 1 if last_col is None else last_col
+        width = min(last_col - first_col + 1, MAX_CELLS - 1)
+        height = max(1, (MAX_CELLS - 1) // max(width, 1))
         dataset = self.datasets.dataset(element)
-        if dataset is not None:
-            texts = dict(self.datasets.cells(
-                ElementRef.model_validate(hit["element_ref"]), element, dataset, rows=(first, last),
-                columns=None if first_col is None else (first_col, last_col)))
-            if len(texts) >= MAX_CELLS:
-                raise EvaluationError("an evidence's source range is too large to read whole: name its rows, "
-                                      "column or A1 range")
-        else:
-            texts = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
-                     if first <= cell.row <= last and (first_col is None or first_col <= cell.col <= last_col)}
-        headers = [cell for cell in extension.cells if cell.is_header]
-        readings = []
-        for (row, col), text in sorted(texts.items()):
-            context = [header.value.raw or "" for header in headers
-                       if (header.row, header.col) != (row, col) and (_above(header, row, col) or _left(header, row, col))]
-            readings.append(" ".join([*context, text]))
-        return readings
+        ref = ElementRef.model_validate(hit["element_ref"])
+        for top in range(first, last + 1, height):
+            bottom = min(top + height - 1, last)
+            for left in range(first_col, last_col + 1, width):
+                right = min(left + width - 1, last_col)
+                if dataset is not None:
+                    texts = self.datasets.cells(ref, element, dataset, rows=(top, bottom), columns=(left, right))
+                else:
+                    texts = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
+                             if top <= cell.row <= bottom and left <= cell.col <= right}
+                for (row, col), text in sorted(texts.items()):
+                    yield " ".join([*(node.label for node in extension.axes if _covers(node, row, col)), text])
 
+
+def _covers(node: AxisNode, row: int, col: int) -> bool:
+    span = node.span
+    return span.start_row <= row <= span.end_row and span.start_col <= col <= span.end_col

@@ -376,3 +376,28 @@ def test_a_change_of_the_requesters_access_during_the_evaluation_stops_it(world,
     monkeypatch.setattr(session, "_readable", lambda: frozenset())  # the document is deleted or its scope changed
     with pytest.raises(EvaluationError, match="access"):
         evaluate(session, budget_cases(document_id), 5, variants("lexical", "off"), content, models)
+
+
+def test_a_cell_is_only_in_an_element_that_has_cells(world):
+    from tests.support.ingestion import docx_bytes
+    document_id = world.upload(docx_bytes("2024년 교육혁신 사업 예산은 1,200원이다."), name="a.docx").document_id
+    world.run()
+    _session, content, _ = evaluation(world)
+    element = world.stores.models.list_elements(document_id, 1, element_type="text").items[0]
+    ref = {"document_id": document_id, "generation": 1, "element_id": element.element_id}
+    assert list(content.readings({"element_ref": ref}, one(page=1), [])) == ["2024년 교육혁신 사업 예산은 1,200원이다."]
+    assert list(content.readings({"element_ref": ref}, one(page=1, row=1), [])) == []  # text holds no cell
+    assert list(content.readings({"element_ref": ref}, one(page=1, column=1), [])) == []
+
+
+def test_a_large_table_is_read_whole_in_tiles_and_judged_like_a_small_one(world, monkeypatch):
+    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
+    world.run()
+    session, content, models = evaluation(world)
+    whole = evaluate(session, budget_cases(document_id), 5, variants("lexical", "off"), content, models)
+    monkeypatch.setattr("indexer.evaluation.content.MAX_CELLS", 4)  # tiles of a few cells
+    tiled = evaluate(session, budget_cases(document_id), 5, variants("lexical", "off"), content, models)
+
+    def hits(report):
+        return {row["id"]: (row["hit"], row["located_hit"]) for row in report["variants"][0]["cases"]}
+    assert hits(tiled) == hits(whole) and hits(whole)["headers"] == (True, True)

@@ -15,7 +15,7 @@ element). Where and what are never judged apart: a cell of another page, or outs
 An evidence that names no more than the place is met by the element being there.
 """
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any, Protocol
 
 from indexer.embedding_input import embedding_text
@@ -26,7 +26,7 @@ class Content(Protocol):
     """The source content in an evidence's range (`evaluation.content.ElementContent`)."""
 
     def readings(self, hit: Mapping[str, Any], expected: Evidence, locations: Sequence[Mapping[str, Any]]
-                 ) -> Sequence[str]: ...
+                 ) -> Iterable[str]: ...
 
 
 _NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)*")
@@ -89,5 +89,5 @@ def evidence_matches(expected: Evidence, hit: Mapping[str, Any], content: Conten
         return True
     readings = content.readings(hit, expected, locations)
     if not expected.contains_line:
-        return bool(readings)
+        return any(True for _ in readings)
     return any(matches_terms(expected.contains_line, reading) for reading in readings)
