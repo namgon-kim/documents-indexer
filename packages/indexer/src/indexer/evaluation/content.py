@@ -4,24 +4,29 @@ An evidence is a source range (a document, a place, optionally rows, a column or
 found inside it. `readings` gives what lies inside the range, however the element is stored:
 
 - a table: its source cells, always — read from the element's grid, or from the cells layer of its dataset (a
-  large table keeps only its header cells in the element) — never the table's summary text. A cell is read with
-  the labels of the table's own structure analysis (`_Structure`: a dataset's columns and row-header columns, a
-  grid's axis nodes), so one `contains_line` can name a row, a column and a value. The range is cut to the rows of the table's fragments on the evidence's
-  pages or slides, then to the evidence's row, column and A1 range (a sheet cell's position is the table's origin
-  plus its table position). A range is read in tiles that stay under the read limit of the cells layer
-  (`datasets.access.MAX_CELLS`), and a read the store reports as cut (`DatasetAccess.read_cells`: count or size
-  limits) is split until every part was read whole, so a large table is judged whole like a small one;
+  large table keeps only its header cells in the element) — never the table's summary text or its records. A cell
+  is read with what names it, so one `contains_line` can name a row, a column and a value (`labels`): the header
+  cells above it whose columns they span (the table's header band: the cells the structure analysis marked as
+  headers above the first data row — a cross tab's column headers included, which its records layer turns into
+  rows), and the cells left of it whose rows they span that name the row: the cells marked as headers and the
+  cells of the columns the analysis found to hold row headers (`role` of the dataset's columns). Spans are the
+  source's: a row header merged over several rows names each of them. What names a cell comes from the table's own
+  storage (the cells layer, whole), never from the element's `axes`, which are not extended when the dataset's
+  rows are. The range is cut to the rows of the table's fragments on the evidence's pages or slides, then to the
+  evidence's row, column and A1 range (a sheet cell's position is the table's origin plus its table position). A
+  range is read in tiles that stay under the read limit of the cells layer (`datasets.access.MAX_CELLS`), and a
+  read the store reports as cut is split until every part was read whole;
 - any other element: the lines of its text (`search.service.rerank_text`) — but never for an evidence that names
   a row or a column: a cell is only in an element that has cells.
 
 A hit's excerpt is a view cut to where the search matched and is never the basis.
 """
 from collections.abc import Iterator, Mapping, Sequence
-from typing import Any
+from typing import Any, NamedTuple
 
 from indexer.contract.datasets import TableDataset
 from indexer.contract.enums import ElementType
-from indexer.contract.model import AxisNode, Element, TableExtension
+from indexer.contract.model import Element, TableExtension
 from indexer.contract.values import ElementRef
 from indexer.datasets.access import MAX_CELLS, DatasetAccess
 from indexer.datasets.query import HEADER_ROLES
@@ -34,10 +39,33 @@ from indexer.store.model.interface import ModelStore
 Window = tuple[int, int, int | None, int | None]  # rows (first, last), columns (first, last) | None: all
 
 
+class Named(NamedTuple):
+    """A cell that may name others, with the rows and columns it spans."""
+    row: int
+    col: int
+    row_span: int
+    col_span: int
+    text: str
+
+
+def labels(row: int, col: int, band: Sequence[Named], named: Sequence[Named]) -> list[str]:
+    """What names the cell at (`row`, `col`): the cells of `band` that end above it and span its column, then the
+    cells of `named` that end left of it and span its row (column headers first, row headers in column order). A
+    header cell is read alone: the cells of the band name the data below them, not each other."""
+    if any(cell.row <= row < cell.row + cell.row_span for cell in band):
+        return []
+    above = [cell.text for cell in band
+             if cell.row + cell.row_span - 1 < row and cell.col <= col < cell.col + cell.col_span]
+    left = sorted((cell for cell in named if cell.row <= row < cell.row + cell.row_span
+                   and cell.col + cell.col_span - 1 < col), key=lambda cell: (cell.col, cell.row))
+    return [text for text in (*above, *(cell.text for cell in left)) if text]
+
+
 class ElementContent:
     def __init__(self, models: ModelStore, datasets: DatasetAccess):
         self.models, self.datasets = models, datasets
         self._elements: dict[tuple[str, int, str], Element | None] = {}
+        self._bands: dict[str, list[Named]] = {}
 
     def _element(self, ref: Mapping[str, Any]) -> Element | None:
         key = (ref["document_id"], ref["generation"], ref["element_id"])
@@ -87,7 +115,7 @@ class ElementContent:
 
     def _read(self, hit: Mapping[str, Any], element: Element, extension: TableExtension, window: Window
               ) -> Iterator[str]:
-        """The cells of a window in tiles of fewer than MAX_CELLS cells, each with its structure labels."""
+        """The cells of a window in tiles of fewer than MAX_CELLS cells, each with its labels."""
         first, last, first_col, last_col = window
         first_col = 0 if first_col is None else first_col
         last_col = extension.column_count - 1 if last_col is None else last_col
@@ -95,28 +123,46 @@ class ElementContent:
         height = max(1, (MAX_CELLS - 1) // max(width, 1))
         dataset = self.datasets.dataset(element)
         ref = ElementRef.model_validate(hit["element_ref"])
-        structure = _Structure(dataset, extension)
+        grid = texts = None
+        row_headers: list[int] = []
+        if dataset is None:  # a grid table holds all of its cells
+            grid = [Named(cell.row, cell.col, cell.row_span, cell.col_span, cell.value.raw or "")
+                    for cell in extension.cells if cell.is_header]
+            data_start = min((cell.row for cell in extension.cells if not cell.is_header), default=0)
+            band = [cell for cell in grid if cell.row < data_start]
+            texts = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells}
+        else:
+            band = self._band(dataset)
+            row_headers = sorted({col for column in dataset.columns if column.role in HEADER_ROLES
+                                  for col in column.src_cols})
         for top in range(first, last + 1, height):
             bottom = min(top + height - 1, last)
+            named = grid if dataset is None else [
+                Named(*cell) for cell in self._context(dataset, (top, bottom), row_headers)]
             for left in range(first_col, last_col + 1, width):
                 right = min(left + width - 1, last_col)
                 if dataset is None:
-                    texts = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
-                             if top <= cell.row <= bottom and left <= cell.col <= right}
+                    tile = {key: text for key, text in texts.items()
+                            if top <= key[0] <= bottom and left <= key[1] <= right}
                 else:
-                    texts = self._cells(ref, element, dataset, (top, bottom), (left, right))
-                rows = {}
-                if dataset is not None and structure.row_header_columns:
-                    for column in structure.row_header_columns:
-                        for (row, _), text in self._cells(ref, element, dataset, (top, bottom), (column, column)).items():
-                            rows.setdefault(row, []).append(text)
-                for (row, col), text in sorted(texts.items()):
-                    yield " ".join([*structure.labels(row, col), *rows.get(row, ()), text])
+                    tile = self._cells(ref, element, dataset, (top, bottom), (left, right))
+                for (row, col), text in sorted(tile.items()):
+                    yield " ".join([*labels(row, col, band, named), text])
+
+    def _band(self, dataset: TableDataset) -> list[Named]:
+        if dataset.dataset_id not in self._bands:
+            found, cut = self.datasets.header_band(dataset)
+            if cut:
+                raise EvaluationError("the header cells of the source table are too many to read from the cells "
+                                      "layer")
+            self._bands[dataset.dataset_id] = [Named(int(row), int(col), int(row_span), int(col_span), text or "")
+                                               for row, col, row_span, col_span, text in found]
+        return self._bands[dataset.dataset_id]
 
     def _cells(self, ref: ElementRef, element: Element, dataset: TableDataset, rows: tuple[int, int],
                columns: tuple[int, int]) -> dict[tuple[int, int], str]:
-        """The cells of a range from the dataset; a read the store cut (its count or size limits) is split until
-        every part was read whole — a cut read is never taken for the range."""
+        """The cells of a range from the dataset; a read the store cut (its count limit) is split until every part
+        was read whole — a cut read is never taken for the range."""
         found, cut = self.datasets.read_cells(ref, element, dataset, rows=rows, columns=columns)
         if not cut:
             return dict(found)
@@ -131,26 +177,14 @@ class ElementContent:
         return {key: text for part_rows, part_columns in parts
                 for key, text in self._cells(ref, element, dataset, part_rows, part_columns).items()}
 
-
-class _Structure:
-    """What labels a cell, from the structure the table's own storage keeps complete:
-    - a dataset table: the dataset's columns (`header_path` of each, over the source columns `src_cols` it comes
-      from) and its row-header columns (`role` in `HEADER_ROLES`, read from the cells layer in the cell's row) —
-      the structure analysis of the whole table, whatever the element's rows were when its axes were made;
-    - a grid table: the axis nodes of its extension, which are made from the whole grid."""
-
-    def __init__(self, dataset: TableDataset | None, extension: TableExtension):
-        self.dataset, self.extension = dataset, extension
-        self.row_header_columns = sorted({col for column in dataset.columns if column.role in HEADER_ROLES
-                                          for col in column.src_cols}) if dataset is not None else []
-
-    def labels(self, row: int, col: int) -> list[str]:
-        if self.dataset is None:
-            return [node.label for node in self.extension.axes if _covers(node, row, col)]
-        return [label for column in self.dataset.columns if col in column.src_cols and column.role not in HEADER_ROLES
-                for label in (column.header_path or [column.name])]
-
-
-def _covers(node: AxisNode, row: int, col: int) -> bool:
-    span = node.span
-    return span.start_row <= row <= span.end_row and span.start_col <= col <= span.end_col
+    def _context(self, dataset: TableDataset, rows: tuple[int, int], row_headers: Sequence[int]) -> list[tuple]:
+        """The cells naming the rows (`DatasetAccess.row_context`), split by rows when the store cut the read."""
+        found, cut = self.datasets.row_context(dataset, rows, row_headers)
+        if not cut:
+            return found
+        if rows[0] == rows[1]:
+            raise EvaluationError("the cells naming a row of the source table are too many to read")
+        middle = (rows[0] + rows[1]) // 2
+        merged = {(cell[0], cell[1]): cell for part in ((rows[0], middle), (middle + 1, rows[1]))
+                  for cell in self._context(dataset, part, row_headers)}
+        return sorted(merged.values())

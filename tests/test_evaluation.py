@@ -445,12 +445,63 @@ def test_a_cut_read_is_split_until_every_part_is_whole_and_never_taken_for_the_r
         content._cells(ref, table, dataset, (0, 0), (0, 0))
 
 
-def test_a_dataset_tables_cells_are_labelled_by_its_dataset_not_by_the_elements_axes(world, monkeypatch):
-    content, table, ref = budget_table(world)
+def cross_tab_xlsx(merged: bool) -> bytes:
+    """A cross tab: years over the columns, row names left (merged over two rows when `merged`)."""
+    import io
 
-    def no_axes(*_):
-        raise AssertionError("the element's axes are not the dataset table's structure")
-    monkeypatch.setattr("indexer.evaluation.content._covers", no_axes)
-    location = {"document_id": ref.document_id, "source_unit_id": table.source_locations[0].source_unit_id}
-    readings = list(content.readings({"element_ref": ref.to_contract()}, one(sheet="예산"), [location]))
-    assert any(matches_terms(["금액(원)", "300"], reading) for reading in readings)
+    from openpyxl import Workbook
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "예산"
+    if merged:
+        sheet.append(["구분", "세목", "2025년", "2026년"])
+        sheet.append(["설비", "국내", 10, 15.25])
+        sheet.append([None, "해외", 20, 30.5])
+        sheet.append(["운영", "인건", 40, 50.75])
+        sheet.append([None, "경비", 60, 70.5])
+        sheet.merge_cells("A2:A3")
+        sheet.merge_cells("A4:A5")
+    else:
+        sheet.append(["구분", "2025년", "2026년"])
+        sheet.append(["설비비", 10, 15.25])
+        sheet.append(["운영비", 20, 30.5])
+        sheet.append(["교육비", 40, 50.75])
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def table_readings(world, data, evidence):
+    from indexer.element_types.bundle import element_ref
+    document_id = world.upload(data, name="cross.xlsx").document_id
+    world.run()
+    _session, content, _ = evaluation(world)
+    [table] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items]
+    units = {location.source_unit_id for location in table.source_locations}
+    locations = [{"source_unit_id": unit} for unit in units]
+    return list(content.readings({"element_ref": element_ref(table).to_contract()}, evidence, locations)), table
+
+
+def test_a_cross_tab_cell_is_read_with_its_row_name_and_its_source_column_header(world):
+    readings, _table = table_readings(world, cross_tab_xlsx(False), one(sheet="예산"))
+    assert any(matches_terms(["설비비", "2026년", "15.25"], reading) for reading in readings), readings
+    assert not any(matches_terms(["설비비", "2026년", "30.5"], reading) for reading in readings)
+    assert not any(matches_terms(["운영비", "2025년", "15.25"], reading) for reading in readings)
+
+
+def test_a_row_header_merged_over_rows_names_each_of_them(world):
+    readings, _ = table_readings(world, cross_tab_xlsx(True), one(sheet="예산"))
+    for terms in (["설비", "국내", "2026년", "15.25"], ["설비", "해외", "2026년", "30.5"],
+                  ["운영", "경비", "2025년", "60"]):
+        assert any(matches_terms(terms, reading) for reading in readings), (terms, readings)
+    assert not any(matches_terms(["운영", "해외", "30.5"], reading) for reading in readings)
+
+
+def test_a_grid_tables_cells_are_labelled_like_a_dataset_tables_by_header_cells_and_spans():
+    from indexer.evaluation.content import Named, labels
+    band = [Named(0, 0, 1, 1, "구분"), Named(0, 1, 1, 2, "2025년"), Named(0, 3, 1, 1, "2026년")]
+    named = [Named(1, 0, 2, 1, "설비"), Named(1, 1, 1, 1, "국내")]
+    assert labels(1, 2, band, named) == ["2025년", "설비", "국내"]
+    assert labels(2, 3, band, named) == ["2026년", "설비"]  # the merged name reaches its second row
+    assert labels(3, 3, band, named) == ["2026년"]  # and stops there
+    assert labels(0, 2, band, named) == []  # a header cell is read alone
