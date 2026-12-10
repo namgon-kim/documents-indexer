@@ -57,20 +57,18 @@ def _groups(raw, count):
 
 
 def test_n02_1_a_result_means_the_same_whatever_the_calls():
-    """Each item's own result, gathered from its calls, is what a single call gives (#61 review N05)."""
-    from indexer.security.gateway_assessor import _gathered
+    """Each target's own result is what a single call gives, however the targets went to the model (#61 review N05,
+    N10)."""
+    from indexer.security.gateway_assessor import GatewayAssessor
 
-    one = {"classification": "sensitive", "confidence": 0.9,
-           "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "sensitive"},
-                     {"index": 2, "classification": "general"}],
-           "findings": [{"category": "c", "reason": "r", "item_indexes": [1], "classification": "sensitive"}]}
-    first = {"classification": "sensitive", "confidence": 0.9,
-             "items": [{"index": 0, "classification": "general"}, {"index": 1, "classification": "sensitive"}],
-             "findings": [{"category": "c", "reason": "r", "item_indexes": [1], "classification": "sensitive"}]}
-    general = {"classification": "general", "confidence": 0.9, "findings": []}
-    expected = [("general", [0, 2]), ("sensitive", [1])]
-    assert _groups(one, 3) == _groups(_gathered([(one, [0, 1, 2])], 3), 3) == expected
-    assert _groups(_gathered([(first, [0, 1]), (general, [2])], 3), 3) == expected
+    from tests.test_assessment_review import para
+    from tests.test_assessment_review5 import UnitModel, _request
+
+    items = (para("u1", 1, "일반"), para("u1", 2, "주민번호"), para("u1", 3, "일반 둘"))
+    together, apart = UnitModel(), UnitModel(context_tokens=1)  # one call; one call per target
+    one, many = GatewayAssessor(together)(_request(*items)), GatewayAssessor(apart)(_request(*items))
+    assert len(together.calls) == 1 and len(apart.calls) == 3
+    assert _groups(one.output, 3) == _groups(many.output, 3) == [("general", [0, 2]), ("sensitive", [1])]
 
 
 def test_n02_1_an_output_that_does_not_explain_its_classification_is_no_result():
@@ -111,23 +109,34 @@ def test_n03_a_header_is_judged_with_the_value_stored_with_it():
 
 
 def test_r09_4_a_row_beyond_the_input_is_not_assessed():
-    """A row with its headers larger than the model input is never cut (#61 review N05): nothing of it is sent,
-    and the request is a failure (recorded: approval), never a complete assessment."""
+    """A row with its headers larger than the model input is never cut (#61 review N05): it is sent alone, and when
+    the provider refuses it even alone the target is a failure (recorded: approval), never a complete assessment
+    (#61 review N09: only that refusal, never the planned call size, makes a unit too large)."""
     import json
     from types import SimpleNamespace
 
+    import httpx
     from indexer.contract.ingestion import SecurityAssessmentCriteria
     from indexer.security import AssessmentRequest, BaseInstructions
+    from indexer.security.elements import judgment_units
     from indexer.security.gateway_assessor import GatewayAssessor
 
-    calls = []
+    sent = []
 
     class Gateway:
         def decide(self, call):
             return SimpleNamespace(model=SimpleNamespace(settings={"context_tokens": 2000, "max_output_tokens": 500}))
 
         def run(self, decision, call, operation):
-            calls.append(call)
+            return operation(self)
+
+        def complete(self, payload, timeout):
+            items = json.loads(payload["messages"][1]["content"])["items"]
+            sent.append([item["content"] for item in items])
+            if sum(len(item["content"].encode()) for item in items) > 1500:
+                request = httpx.Request("POST", "http://model/chat/completions")
+                raise httpx.HTTPStatusError("too long", request=request, response=httpx.Response(
+                    400, request=request, text="maximum context length exceeded"))
             return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(
                 {"classification": "general", "findings": []})}}]}, usage=None)
 
@@ -140,5 +149,6 @@ def test_r09_4_a_row_beyond_the_input_is_not_assessed():
                                                                     additional_instructions_version=None))
     reply = GatewayAssessor(Gateway())(request)
     assert reply.status == "failed" and reply.error.code == "SECURITY_INPUT_TOO_LARGE" and not reply.error.retryable
-    assert calls == []
+    header, row = judgment_units(block.content)
+    assert sent == [[header], [row]]  # each whole; the row only alone, never cut
 

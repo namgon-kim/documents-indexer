@@ -156,7 +156,7 @@ def test_query_time_assessment_failure_stays_final():
     gateway = _FlakyGateway(failures=1)
     request = SimpleNamespace(items=[SimpleNamespace(content={"text": "x"}, evidence_kind="body_text")],
                               request_policy=None,
-                              document_policy=None, document_id="d", trigger="query", defer_transient=False,
+                              document_policy=None, document_id="d", trigger="query", defer_transient=False, holds=None,
                               base_instructions=SimpleNamespace(text="b"), additional_instructions=None)
     reply = GatewayAssessor(gateway)(request)
     assert reply.status == "failed" and reply.error.code == "DEPENDENCY_UNAVAILABLE"

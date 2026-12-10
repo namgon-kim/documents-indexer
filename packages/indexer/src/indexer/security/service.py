@@ -6,11 +6,12 @@ to save assessment settings (the dependency test forbids calling the store's rec
 - `assess`: ingestion assessment (upload, reprocess) and the shared runner. An item is one target (range, part
   and evidence kind, `identity_key`) with its content hash (`item_key`); the same item given twice is one item.
   Items with a recorded result (one read of the store: `item_states`) are not sent again. The rest is grouped by
-  processing unit and cut into batches of `ASSESS_BATCH_CHARS` — batches only carry model calls: completion is
-  decided per item (#61 review R01). Each batch runs under the shared assessment lease (plan F-04), so a
-  concurrent caller waits for and reuses the running result instead of calling the model again (inside a tool
-  call or a run only for the time left, `deadline.model_remaining`; past it no query-time assessment starts,
-  #61 review R05). Results are recorded with the state
+  processing unit and cut into batches of `ASSESS_BATCH_CHARS` — batches only carry model calls: completion,
+  failure and retry are decided per item (#61 review R01, N10). Each item runs under its own assessment lease
+  (plan F-04, `item_lease_key`), renewed for as long as its work runs (#61 review N11), so a concurrent caller
+  waits for and reuses the running result instead of calling the model again (inside a tool call or a run only
+  for the time left, `deadline.model_remaining`; past it no query-time assessment starts, #61 review R05).
+  Results are recorded with the state
   derived by `rules.derive_next_state` (compare-and-swap on `state_version`, re-derived on conflict) and the
   lease token checked at the store's write boundary (`STALE_WORKER` for a late writer). A reprocess with
   `from_step = assess_security` passes `reassessment_id` to assess stored content again with the current
@@ -38,7 +39,7 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -189,14 +190,24 @@ class AssessmentRequest:
     criteria: SecurityAssessmentCriteria
     run_id: RunId | None = None
     # Upload/reprocess attempt that the job queue can still retry (3.13: transient errors use the job retry,
-    # 3.12): the assessor raises a retryable error instead of replying `failed`, so nothing is recorded.
+    # 3.12): a retryable failure of an item is not recorded but raised to the job (`AssessmentDeferred`) once the
+    # other items are recorded, so the retry assesses only the items without a result (#61 review N10).
     defer_transient: bool = False
+    # The caller's right to assess the items (#61 review N11): renews the lease of every item the caller still holds
+    # and gives their indexes. The assessor asks before each model call and stops calling for an item whose right
+    # is lost, since its result could no longer be recorded. None: no right to check.
+    holds: Callable[[], Collection[int]] | None = None
 
 
 @dataclass(frozen=True)
 class AssessorReply:
-    """`output`: raw model output (checked here against `AssessmentOutput`); `failed`: final failure after the
-    gateway's retries; `no_model`: no model may be selected under the combined policy and settings.
+    """`output`: raw model output (checked here against `AssessmentOutput`); `failed`: final failure of the whole
+    request after the gateway's retries; `no_model`: no model may be selected under the combined policy and
+    settings.
+
+    With `output`, `failures` are the request items without a result, each with its own failure (a call refused or
+    failed, an output outside the format, an item whose right was lost): completion and failure are per item, and
+    `output` covers the other items only (#61 review N10).
 
     With `no_model`, `error` is the gateway's selection error (its `details.causes` name what failed) and
     `request_only` is the gateway's `request_only_restriction`: no candidate passed only because of the
@@ -206,6 +217,27 @@ class AssessorReply:
     model: ModelUsage | None = None
     error: Error | None = None
     request_only: bool = False
+    failures: Mapping[int, Error] = field(default_factory=dict)
+
+
+class AssessmentDeferred(Exception):
+    """Retryable failures of an ingestion attempt the job queue retries (`defer_transient`): raised once the
+    attempt's other items are recorded, so the retry assesses only the items still without a result (3.13, 3.12;
+    #61 review N10). `error` is the contract error the job runner reads."""
+
+    def __init__(self, error: Error):
+        super().__init__(f"{error.code}: {error.message}")
+        self.error = error
+
+
+def output_invalid_error() -> Error:
+    return make_error(OUTPUT_INVALID, "보안 판별 결과가 정해진 형식을 벗어났습니다.", category=ErrorCategory.INTERNAL)
+
+
+def right_lost_error() -> Error:
+    """The failure of an item whose right to assess (its lease) the caller lost while the calls ran (#61 review
+    N11): the store's code for a write without its lease, since the item's result could not be recorded."""
+    return store_error("STALE_WORKER", "판별 권한을 잃어 이 내용의 판별을 멈췄습니다.").error
 
 
 Assessor = Callable[[AssessmentRequest], AssessorReply]
@@ -214,9 +246,11 @@ Confidence = Annotated[float, Field(ge=0, le=1)]
 
 
 class OutputFinding(BaseModel):
-    """A ground the model gives for one item (`item_indexes` names exactly one: items are judged on their own, #61
-    review N05). `classification`: what the ground alone would make the item; the item's classification is never
-    less restrictive (`parse_output`, #61 review N08)."""
+    """A ground the model gives for one item (`item_indexes` names exactly one). An item is one assessment target,
+    judged whole — what its parts reveal together is judged within it — and apart from the other items: a
+    combination across targets is outside the assessment's scope (#61 review N05-1, the user's decision of
+    2026-12-10). `classification`: what the ground makes the item; the item's classification is never less
+    restrictive (`parse_output`, #61 review N08)."""
     model_config = ConfigDict(extra="forbid", frozen=True)
     category: Annotated[str, Field(min_length=1)]
     reason: str
@@ -236,9 +270,8 @@ class OutputItem(BaseModel):
 class AssessmentOutput(BaseModel):
     """The fixed result format (contract 3.13: output outside it is a failed assessment). `items` gives each
     request item its own classification — required when a request holds more than one item, so a batch's result
-    is never taken for each item's (#61 review N02); `classification` is the whole request's. Findings point at
-    request items by index (a finding naming several items: a sensitivity that arises from them together);
-    excerpts are not part of the format."""
+    is never taken for each item's (#61 review N02); `classification` is the whole request's. Each finding points at
+    the one request item it is about (`OutputFinding`); excerpts are not part of the format."""
     model_config = ConfigDict(extra="forbid", frozen=True)
     classification: SecurityClassification
     confidence: Confidence | None = None
@@ -250,41 +283,51 @@ class OutputInvalid(ValueError):
     """A model output outside the fixed format (`parse_output`)."""
 
 
-def parse_output(raw: Any, item_count: int) -> AssessmentOutput:
+def parse_output(raw: Any, item_count: int, absent: Collection[int] = ()) -> AssessmentOutput:
     """The one check of a model output (contract 3.13: output outside the fixed format is a failed assessment), for
     a reply and for each call of a request the assessor packed (#61 review N01). Its rules tie the result, its
     grounds and the items together (#61 review N05, N08): every item of a request of several has its own result;
     a finding names one item, and that item is at least as restrictive as the finding; the whole classification
-    is the most restrictive of the items' results."""
-    if item_count < 1:
-        raise OutputInvalid("a request holds at least one item")
+    is the most restrictive of the items' results. `absent`: the request items without a result (the reply's
+    `failures`, #61 review N10) — the output is about the other items only, each named in `items`."""
+    present = _present(item_count, absent)
+    if not present:
+        raise OutputInvalid("an output is about at least one item")
     try:
         output = AssessmentOutput.model_validate(raw)
     except (ValidationError, ValueError, TypeError) as error:
         raise OutputInvalid("the output is outside the fixed format") from error
+    if output.items is None and len(present) < item_count:
+        raise OutputInvalid("an output about some items of a request names them")
     if output.items is None and item_count > 1:
         raise OutputInvalid("a request of several items needs each item's result")
-    if output.items is not None and sorted(item.index for item in output.items) != list(range(item_count)):
-        raise OutputInvalid("the item results must name every request item once")
-    results = [classification for classification, _ in item_results(output, item_count)]
+    if output.items is not None and sorted(item.index for item in output.items) != present:
+        raise OutputInvalid("the item results must name every request item with a result once")
+    results = item_results(output, item_count, absent)
     for finding in output.findings:
-        if len(set(finding.item_indexes)) != 1 or finding.item_indexes[0] >= item_count:
-            raise OutputInvalid("a finding names one item of the request")
+        if len(set(finding.item_indexes)) != 1 or finding.item_indexes[0] not in results:
+            raise OutputInvalid("a finding names one item of the request with a result")
         if finding.classification is not None and \
-                _RESTRICTIVENESS[finding.classification] > _RESTRICTIVENESS[results[finding.item_indexes[0]]]:
+                _RESTRICTIVENESS[finding.classification] > _RESTRICTIVENESS[results[finding.item_indexes[0]][0]]:
             raise OutputInvalid("an item is less restrictive than a finding on it")
-    if output.classification != _restrictive(results):
+    if output.classification != _restrictive(classification for classification, _ in results.values()):
         raise OutputInvalid("the classification is not the most restrictive of the items' results")
     return output
 
 
-def item_results(output: AssessmentOutput, item_count: int) -> list[tuple[SecurityClassification, float | None]]:
-    """Each request item's classification and confidence; a request of one item without `items` is that item's
-    result."""
+def _present(item_count: int, absent: Collection[int]) -> list[int]:
+    return [index for index in range(item_count) if index not in absent]
+
+
+def item_results(output: AssessmentOutput, item_count: int, absent: Collection[int] = ()
+                 ) -> dict[int, tuple[SecurityClassification, float | None]]:
+    """Each request item's classification and confidence by index, for the items with a result (all but `absent`);
+    a request of one item without `items` is that item's result."""
+    present = _present(item_count, absent)
     if output.items is None:
-        return [(output.classification, output.confidence)] * item_count
+        return {index: (output.classification, output.confidence) for index in present}
     found = {item.index: (item.classification, item.confidence) for item in output.items}
-    return [found[index] for index in range(item_count)]
+    return {index: found[index] for index in present}
 
 
 _RESTRICTIVENESS = {SecurityClassification.GENERAL: 0, SecurityClassification.UNDETERMINED: 1,
@@ -295,13 +338,30 @@ def _restrictive(values: Iterable[SecurityClassification]) -> SecurityClassifica
     return max(values, key=_RESTRICTIVENESS.__getitem__)
 
 
-def result_groups(output: AssessmentOutput, item_count: int) -> list[tuple[SecurityClassification, list[int]]]:
-    """The items of one request by their own result (items are judged on their own): one group per
-    classification, items in request order. A finding names one item, so it belongs to that item's group."""
+def result_groups(output: AssessmentOutput, item_count: int, absent: Collection[int] = ()
+                  ) -> list[tuple[SecurityClassification, list[int]]]:
+    """The items of one request with a result (all but `absent`) by their own result (items are judged apart): one
+    group per classification, items in request order. A finding names one item, so it belongs to that item's
+    group."""
     groups: dict[SecurityClassification, list[int]] = {}
-    for index, (classification, _) in enumerate(item_results(output, item_count)):
+    for index, (classification, _) in item_results(output, item_count, absent).items():
         groups.setdefault(classification, []).append(index)
     return sorted(groups.items(), key=lambda group: _RESTRICTIVENESS[group[0]])
+
+
+def _failure_groups(failures: Mapping[int, Error], held: Collection[int]) -> list[tuple[Error, list[int]]]:
+    """The failed items still held, by their failure (the same error: one record), in request order."""
+    groups: list[tuple[Error, list[int]]] = []
+    for index in sorted(failures):
+        if index not in held:
+            continue
+        error = failures[index]
+        found = next((indexes for known, indexes in groups if known == error), None)
+        if found is None:
+            groups.append((error, [index]))
+        else:
+            found.append(index)
+    return groups
 
 
 @dataclass(frozen=True)
@@ -357,6 +417,7 @@ class _Run:
     recorded: list[SecurityAssessmentId] = field(default_factory=list)
     reassessment_id: str | None = None
     defer_transient: bool = False
+    deferred: Error | None = None  # the first retryable failure left to the job retry (`AssessmentDeferred`)
 
 
 class _Denials:
@@ -523,7 +584,8 @@ class SecurityService:
                requested_by: Actor, request_policy: DataPolicy | None = None, generation: Generation | None = None,
                run_id: RunId | None = None, coverage: Completeness | None = None,
                reassessment_id: str | None = None, defer_transient: bool = False) -> AssessmentOutcome:
-        """Assess the items without a recorded result and record one `SecurityAssessment` per batch.
+        """Assess the items without a recorded result and record their `SecurityAssessment`s (per result and per
+        failure, each covering only its own items: `_run_assessor`).
 
         For a `not_evaluated` document this is the first assessment (only `upload` or `reprocess`): all its items
         must be passed in this call, and approval is settled once every item has a final result (3.13 최초 판별,
@@ -537,8 +599,9 @@ class SecurityService:
         again; a new id assesses again.
 
         `defer_transient` (an upload/reprocess job attempt that is not the last one): a transient provider error
-        is raised to the job, which retries it; items already recorded are reused by the retry. The last attempt
-        records the final failure (3.13 "최종 실패" is the failure after the retries)."""
+        of an item is not recorded; once every other item is assessed and recorded it is raised to the job
+        (`AssessmentDeferred`), which retries it, and the retry reuses what was recorded. The last attempt records
+        the final failure (3.13 "최종 실패" is the failure after the retries)."""
         if any(item.document_id != document_id for item in items):
             raise ValueError("items must belong to the assessed document")
         if defer_transient and trigger not in WORKER_TRIGGERS:
@@ -571,6 +634,8 @@ class SecurityService:
         pending = [(key, item) for key, item in pending if item.content is not None]
         for batch in assessment_batches([item for _, item in pending]):
             self._assess_batch(run, [pending[index] for index, _ in batch])
+        if run.deferred is not None:  # every other item is recorded: the job retries the rest (#61 review N10)
+            raise AssessmentDeferred(run.deferred)
         return AssessmentOutcome(tuple(run.statuses.get(key, "assessed") for key in keys),
                                  tuple(run.recorded), self._security.get_state(document_id),
                                  tuple(run.retryable.get(key, False) for key in keys))
@@ -669,38 +734,55 @@ class SecurityService:
         except StoreError:
             pass  # the lease was already reclaimed; the late write was rejected
 
-    def _run_batch(self, run: _Run, batch: list[tuple[ItemKey, AssessmentItem]], tokens: dict[ItemKey, int]) -> None:
-        """One model call over `batch` (items whose leases this caller holds: `tokens`), its results recorded per
-        item (#61 review N02): the call gives each item its own result and the items are recorded in one record per
-        classification (`result_groups`), each under its items' own tokens. A call without a result is one failure
-        of the whole batch."""
-        def mark(pairs, status: str, error: Error | None = None) -> None:
-            for key, _ in pairs:
-                run.statuses[key] = status
-                if status in NOT_COMPLETED:  # kept from the error itself (#61 review R06-2)
-                    run.retryable[key] = bool(error is not None and error.retryable)
+    @staticmethod
+    def _mark(run: _Run, keys: Iterable[ItemKey], status: str, error: Error | None = None) -> None:
+        for key in keys:
+            run.statuses[key] = status
+            if status in NOT_COMPLETED:  # kept from the error itself (#61 review R06-2)
+                run.retryable[key] = bool(error is not None and error.retryable)
 
+    def _run_batch(self, run: _Run, batch: list[tuple[ItemKey, AssessmentItem]], tokens: dict[ItemKey, int]) -> None:
+        """One assessor request over `batch` (items whose leases this caller holds: `tokens`), its results recorded
+        per item (#61 review N02, N10): each item has its own result or its own failure, recorded in one record per
+        classification (`result_groups`) and one per failure, each under its items' own tokens. The leases live as
+        long as the work (#61 review N11): `holds` renews them before every model call and once more before the
+        recording, and an item whose lease is lost is neither called for again nor recorded (`unavailable`)."""
+        keys = [key for key, _ in batch]
         provision = run.trigger in PROVISION_TRIGGERS
         if provision and model_expired():
             # past the deadline no further assessment starts (#61 review R05)
-            return mark(batch, "timeout", DeadlineExceeded("the deadline passed before the assessment").error)
+            return self._mark(run, keys, "timeout", DeadlineExceeded("the deadline passed before the assessment").error)
+        document_id = run.document.document.document_id
+        lost: set[ItemKey] = set()
+
+        def holds() -> list[int]:
+            for key, item in batch:
+                if key in lost:
+                    continue
+                try:
+                    self._security.assessment_leases.renew((document_id, item_lease_key(item)), tokens[key],
+                                                           self._ttl)
+                except StoreError as error:
+                    if error.code != "STALE_WORKER":
+                        raise
+                    lost.add(key)  # expired and maybe taken by another caller: this caller's work on it ends
+            return [index for index, key in enumerate(keys) if key not in lost]
+
         target = self._target(run.generation, [item for _, item in batch])
-        records = self._run_assessor(run, target, [item for _, item in batch])
+        records = self._run_assessor(run, target, [item for _, item in batch], holds)
         if records is None:  # a request-only restriction: no record, the check stays incomplete (3.13)
-            return mark(batch, "incomplete")
-        by_key = dict(batch)
+            return self._mark(run, keys, "incomplete")
         for assessment in records:
-            keys = list(dict.fromkeys(item_key(item) for item in assessment.target.items))
-            pairs = [(key, by_key[key]) for key in keys]
+            covered = list(dict.fromkeys(item_key(item) for item in assessment.target.items))
             if provision and assessment.execution_status == "failed":
                 # a query-time call that did not give a result: nothing is recorded (#61)
                 timeout = assessment.error is not None and assessment.error.code == "DEADLINE_EXCEEDED"
-                mark(pairs, "timeout" if timeout else "failed", assessment.error)
+                self._mark(run, covered, "timeout" if timeout else "failed", assessment.error)
                 continue
             if provision and assessment.classification != SecurityClassification.GENERAL:
                 # Only general data is recorded and provided at query time (#61 review R04): a policy refusal of
                 # these items' content, judged item by item, not recorded and remembered for the run (R06, N02).
-                mark(pairs, "withheld")
+                self._mark(run, covered, "withheld")
                 continue
             try:
                 self.record(assessment, initial_item_keys=run.initial_item_keys, coverage=run.coverage,
@@ -709,14 +791,17 @@ class SecurityService:
             except StoreError as error:
                 if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
                     raise
-                mark(pairs, "unavailable")  # an item's lease was lost, or the document is gone
+                self._mark(run, covered, "unavailable")  # an item's lease was lost, or the document is gone
                 continue
             run.recorded.append(assessment.assessment_id)
 
-    def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem]
-                      ) -> list[SecurityAssessment] | None:
-        """The records of one model call over `items`: one per classification group of a result, or one failure
-        of the whole target. None: a request-only restriction."""
+    def _run_assessor(self, run: _Run, target: SecurityAssessmentTarget, items: list[AssessmentItem],
+                      holds: Callable[[], Collection[int]] | None = None) -> list[SecurityAssessment] | None:
+        """The records of one assessor request over `items` (`target`), each covering only its own items (#61 review
+        N10): one per classification group of the results, one per failure. Items whose right `holds` no longer
+        gives (asked once more after the reply, renewing the rest for the recording) are not recorded
+        (`unavailable`); nor is a retryable failure of an attempt the job retries (`run.deferred`). None: a
+        request-only restriction."""
         if self._assessor is None:
             raise ValueError("no assessor configured (F-06 gateway)")
         document = run.document.document
@@ -725,7 +810,11 @@ class SecurityService:
             document_id=document.document_id, trigger=run.trigger, items=tuple(items),
             document_policy=document.data_policy, request_policy=run.request_policy,
             base_instructions=self._base, additional_instructions=additional, criteria=criteria, run_id=run.run_id,
-            defer_transient=run.defer_transient))
+            defer_transient=run.defer_transient, holds=holds))
+        count = len(items)
+        everything = range(count)
+        failures: dict[int, Error] = {}
+        output: AssessmentOutput | None = None
         if reply.status == "no_model":
             if (reply.request_only and run.request_policy is not None
                     and run.request_policy.external_transfer == "denied"):
@@ -737,26 +826,43 @@ class SecurityService:
             elif error is None:
                 error = make_error("MODEL_UNAVAILABLE", "사용할 수 있는 보안 판별 모델이 없습니다.",
                                    category=ErrorCategory.UNSUPPORTED)
-            return [self._assessment(run, target, criteria, None, items, error=error)]
-        if reply.status == "failed":
-            error = reply.error or make_error("INTERNAL_ERROR", "보안 판별에 실패했습니다.")
-            return [self._assessment(run, target, criteria, reply.model, items, error=error)]
-        try:
-            output = parse_output(reply.output, len(items))
-        except OutputInvalid:
-            error = make_error(OUTPUT_INVALID, "보안 판별 결과가 정해진 형식을 벗어났습니다.",
-                               category=ErrorCategory.INTERNAL)
-            return [self._assessment(run, target, criteria, reply.model, items, error=error)]
-        results = item_results(output, len(items))
+            failures = dict.fromkeys(everything, error)
+        elif reply.status == "failed":
+            failures = dict.fromkeys(everything, reply.error or make_error("INTERNAL_ERROR", "보안 판별에 실패했습니다."))
+        elif not set(reply.failures) <= set(everything):
+            failures = dict.fromkeys(everything, output_invalid_error())  # failures of items it was not given
+        else:
+            failures = dict(reply.failures)
+            if len(failures) < count:
+                try:
+                    output = parse_output(reply.output, count, failures)
+                except OutputInvalid:
+                    failures |= {index: output_invalid_error() for index in everything if index not in failures}
+        held = set(everything) if holds is None else set(holds())
+        self._mark(run, [item_key(items[index]) for index in everything if index not in held], "unavailable")
         records = []
-        for classification, indexes in result_groups(output, len(items)):
-            group = set(indexes)
-            confidences = [results[index][1] for index in indexes]
-            findings = [finding for finding in output.findings if set(finding.item_indexes) <= group]
-            records.append(self._assessment(
-                run, self._target(run.generation, [items[index] for index in indexes]), criteria, reply.model,
-                items, classification=classification, findings=findings,
-                confidence=None if None in confidences else min(confidences)))
+        if output is not None:
+            results = item_results(output, count, failures)
+            for classification, indexes in result_groups(output, count, failures):
+                indexes = [index for index in indexes if index in held]
+                if not indexes:
+                    continue
+                group = set(indexes)
+                confidences = [results[index][1] for index in indexes]
+                findings = [finding for finding in output.findings if set(finding.item_indexes) <= group]
+                records.append(self._assessment(
+                    run, self._target(target.generation, [items[index] for index in indexes]), criteria,
+                    reply.model, items, classification=classification, findings=findings,
+                    confidence=None if None in confidences else min(confidences)))
+        for error, indexes in _failure_groups(failures, held):
+            if run.defer_transient and error.retryable:
+                # left to the job retry (3.13, 3.12): not recorded, raised once the rest is recorded (`assess`)
+                self._mark(run, [item_key(items[index]) for index in indexes], "failed", error)
+                run.deferred = run.deferred or error
+                continue
+            records.append(self._assessment(run, self._target(target.generation, [items[index] for index in indexes]),
+                                            criteria, None if reply.status == "no_model" else reply.model, items,
+                                            error=error))
         return records
 
     def _record_id(self, run: _Run, target: SecurityAssessmentTarget) -> SecurityAssessmentId:

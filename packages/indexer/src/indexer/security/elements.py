@@ -1,19 +1,21 @@
 """The check items of the document model: what an assessment covers and what a provision check asks (contract
 3.13 판별 여부와 재사용, 4.9 공통 제공 전 판별; #61).
 
-Three things are kept apart (#61 review N05–N08):
+Three things are kept apart (#61 review N05–N08, N05-1):
 
 - the target (`AssessmentItem`, its `AssessmentSubject`): what an assessment record is about — an element, a table
-  block, a generated text, a unit label — and its content hash, which only tells a change of that target;
-- the judgment unit (`judgment_units`): what must be judged together, whole, in one model call — a target other
-  than a table block is one unit; a table block is one unit per row, each row with what it is read with (below).
-  Units are judged on their own: what spans several units is not one judgment (a finding names one unit);
-- the model call (`security.gateway_assessor`): whole units packed within the model's input. It never cuts a
-  unit, so how calls are composed never changes a result; a unit larger than one call cannot be judged and its
-  target's assessment fails.
+  block, a generated text, a unit label — and its content hash, which only tells a change of that target. It is
+  also the scope of a judgment (the user's decision of 2026-12-10): a combination within a target is judged (the
+  rows of one table block together), one across targets is not;
+- the judgment unit (`judgment_units`): what is never cut — a target other than a table block is one unit; a table
+  block is one unit per row, each row with what it is read with (below). A target goes to the model whole; only a
+  target larger than one model call is carried in parts, which are whole units;
+- the model call (`security.gateway_assessor`): whole targets, or the parts of a larger one, packed within the
+  model's input; its size never decides a target's size or whether it can be judged.
 
-A target is assessed when every unit of it was judged; its result is the most restrictive of its units' results,
-which are independent by definition — never a stand-in for a unit that was split.
+A target sent whole has the result of that judgment. A target judged in parts is `sensitive` when a part is (a
+combination can only be more restrictive); otherwise the combination across its parts was not judged, and its
+assessment fails rather than being settled from the parts.
 
 Every path builds its items here, so the same content at the same place is the same item: the upload assessment
 (over a model built from the locally read content), the extraction assessment (over the generation it publishes)

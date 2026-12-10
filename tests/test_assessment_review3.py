@@ -12,21 +12,46 @@ stores = implementations(memory=memory_stores, postgres=postgres_stores)
 # --- N01 ---------------------------------------------------------------------------------------------------------
 
 def test_n01_every_call_is_checked_like_a_single_reply():
-    from indexer.security.gateway_assessor import _gathered
+    """Every call's output is checked by the one rule (`parse_output`); an output outside the format fails the
+    targets of its own call only (#61 review N10), and each target's result comes from its own call."""
+    import json
+    from types import SimpleNamespace
+
+    from indexer.security.gateway_assessor import GatewayAssessor
+
+    from tests.test_assessment_review5 import _request
+
+    def assessed(*outputs):
+        replies = list(outputs)
+
+        class Gateway:  # a model of a tiny input: one call per item
+            def decide(self, call):
+                return SimpleNamespace(model=SimpleNamespace(settings={"context_tokens": 1}))
+
+            def run(self, decision, call, operation):
+                return operation(self)
+
+            def complete(self, payload, timeout):
+                return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(replies.pop(0))}}]},
+                                       usage=None)
+
+        return GatewayAssessor(Gateway())(_request(para("u1", 1, "가"), para("u1", 2, "나")))
 
     valid = {"classification": "general", "confidence": 0.8, "findings": []}
-    assert _gathered([({"classification": "general", "confidence": "invalid", "findings": []}, [0]),
-                      (valid, [1])], 2) is None
-    assert _gathered([({"classification": "general", "confidence": 0.9, "findings": [
-        {"category": "c", "reason": "r", "item_indexes": [1]}]}, [0]), (valid, [1])], 2) is None  # outside its call
-    assert _gathered([(valid, [0])], 2) is None  # an item without any result
-    combined = _gathered([({"classification": "sensitive", "confidence": 0.9, "findings": [
-        {"category": "c", "reason": "r", "item_indexes": [0], "confidence": None}]}, [0]), (valid, [1])], 2)
-    assert combined == {"classification": "sensitive", "confidence": 0.8,
-                        "items": [{"index": 0, "classification": "sensitive", "confidence": 0.9},
-                                  {"index": 1, "classification": "general", "confidence": 0.8}],
-                        "findings": [{"category": "c", "reason": "r", "item_indexes": [0], "confidence": None,
-                                      "classification": None}]}
+    invalid = assessed({"classification": "general", "confidence": "invalid", "findings": []}, valid)
+    assert list(invalid.failures) == [0] and invalid.failures[0].code == "SECURITY_OUTPUT_INVALID"
+    assert invalid.output["items"] == [{"index": 1, "classification": "general", "confidence": 0.8}]
+    outside = assessed({"classification": "general", "confidence": 0.9, "findings": [
+        {"category": "c", "reason": "r", "item_indexes": [1]}]}, valid)  # a finding outside its call
+    assert list(outside.failures) == [0] and outside.failures[0].code == "SECURITY_OUTPUT_INVALID"
+    combined = assessed({"classification": "sensitive", "confidence": 0.9, "findings": [
+        {"category": "c", "reason": "r", "item_indexes": [0], "confidence": None}]}, valid)
+    assert not combined.failures
+    assert combined.output == {"classification": "sensitive", "confidence": 0.8,
+                               "items": [{"index": 0, "classification": "sensitive", "confidence": 0.9},
+                                         {"index": 1, "classification": "general", "confidence": 0.8}],
+                               "findings": [{"category": "c", "reason": "r", "item_indexes": [0], "confidence": None,
+                                             "classification": None}]}
 
 
 def test_n01_an_invalid_split_output_is_a_failed_assessment(stores):
@@ -310,14 +335,17 @@ def test_r09_3_a_call_refused_as_too_long_is_sent_again_smaller_and_ends():
                                  criteria=SecurityAssessmentCriteria(base_version="b",
                                                                      additional_instructions_version=None))
 
-    request = request_of(*(para("u1", index, "낱말 " * 100) for index in range(1, 21)))  # 20 units of ~700 bytes
+    request = request_of(*(para("u1", index, "낱말 " * 100) for index in range(1, 21)))  # 20 units of 700 bytes
     fitting = Gateway(limit=3000)
-    assert GatewayAssessor(fitting)(request).status == "output"
-    refused = [size for size in fitting.sizes if size > 3000]
-    assert refused and fitting.sizes[len(refused):] and all(size <= 3000 for size in fitting.sizes[len(refused):])
+    reply = GatewayAssessor(fitting)(request)
+    assert reply.status == "output" and not reply.failures
+    answered = [size for size in fitting.sizes if size <= 3000]
+    assert sum(answered) == 20 * 700  # each paragraph judged once, whole, in calls the model takes
     never = Gateway(limit=10)  # no call can ever fit: it ends as a failure, not a loop
     reply = GatewayAssessor(never)(request)
-    assert reply.status == "failed" and reply.error.code == "SECURITY_INPUT_TOO_LARGE" and len(never.sizes) < 20
+    assert reply.status == "failed" and reply.error.code == "SECURITY_INPUT_TOO_LARGE"
+    # #61 review N09: only the refused calls are made smaller, down to each paragraph tried alone once
+    assert never.sizes.count(700) == 20 and len(never.sizes) == 2 * 20 - 1
 
 
 def test_r09_3_a_header_row_is_judged_whole_and_heads_only_the_columns_of_a_row():

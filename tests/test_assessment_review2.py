@@ -264,10 +264,15 @@ def test_r09_1_every_row_unit_sent_to_the_model_keeps_its_context():
                                 criteria=SecurityAssessmentCriteria(base_version="b",
                                                                     additional_instructions_version=None))
     reply = GatewayAssessor(Gateway())(request)
-    assert reply.status == "output" and len(sent) > 1
+    assert len(sent) > 1
+    # the block is larger than a call: sent in parts of whole rows, each row with its context, nothing lost
+    rows = [row for item in sent for row in item["content"].split("\n[column header] 0,0: 계좌번호\n")]
     assert all(item["content"].startswith("[column header] 0,0: 계좌번호\n") for item in sent)
-    cells = [line for item in sent for line in item["content"].splitlines()[1:]]
+    cells = [line for row in rows for line in row.splitlines() if not line.startswith("[column header]")]
     assert cells == [f"{cell[0]},{cell[1]}: {cell[4]}" for cell in second.content["cells"]]  # nothing lost
+    # #61 review N05-1 (the user's decision of 2026-12-10): the combination across the parts of one target was not
+    # judged, and no part is sensitive — the block fails instead of being settled from its parts
+    assert reply.status == "failed" and reply.error.code == "SECURITY_COMBINATION_UNCONFIRMED"
 
 
 def test_r09_1_a_long_table_is_assessed_once_with_its_context(agent):

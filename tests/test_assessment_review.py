@@ -347,8 +347,10 @@ def test_r09_a_request_larger_than_the_model_input_is_packed_into_calls_of_whole
     sent.clear()
     big = para("u1", 99, " ".join(f"단어{index}" for index in range(2000)))
     reply = GatewayAssessor(Gateway())(request_of([para("u1", 1, "짧은 본문"), big]))
-    assert sent == [] and reply.status == "failed"
-    assert reply.error.code == "SECURITY_INPUT_TOO_LARGE" and not reply.error.retryable
+    # #61 review N09, N10: the planned call size never fails a target — a unit larger than it goes in a call of its
+    # own (only the provider's refusal of it alone fails it), and it never keeps another target from being judged
+    assert [[item["content"] for item in items] for items in sent] == [["짧은 본문"], [big.content["text"]]]
+    assert reply.status == "output" and not reply.failures
 
 
 # --- worlds (ingestion, tools) ------------------------------------------------------------------------------------

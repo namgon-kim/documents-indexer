@@ -89,13 +89,16 @@ def test_n05_a_table_is_judged_the_same_in_one_call_or_many():
     many = GatewayAssessor(split)(_request(caption, block))
     assert len(whole.calls) == 1 and len(split.calls) > 2
     assert _per_item(one, 2) == _per_item(many, 2) == [("general", [0]), ("sensitive", [1])]
-    assert [unit["content"] for call in split.calls for unit in call] == \
-        [unit["content"] for call in whole.calls for unit in call]  # the same units, each whole
+    # the same units, each whole: the block larger than a call goes in parts of whole rows, and a part judged
+    # sensitive settles it (#61 review N05-1: the combination across its parts can only be more restrictive)
+    assert "\n".join(unit["content"] for call in split.calls for unit in call) == \
+        "\n".join(unit["content"] for call in whole.calls for unit in call)
 
 
 def test_n05_a_finding_on_several_items_is_never_a_result(stores):
-    """A combination of items is not a ground (items are judged on their own): such an output is invalid however
-    the items were called, recorded as a failed assessment that needs approval."""
+    """A combination across items is not a ground (an item is one target, the scope of a judgment: #61 review
+    N05-1): such an output is invalid however the items were called, recorded as a failed assessment that needs
+    approval."""
     from indexer.security import AssessorReply
 
     register(stores)

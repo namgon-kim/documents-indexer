@@ -14,6 +14,7 @@ from indexer.security.rules import approval_needed, derive_next_state, is_search
 from indexer.security.service import (
     NOT_COMPLETED,
     SECURITY_CHECK_INCOMPLETE,
+    AssessmentDeferred,
     AssessmentOutcome,
     AssessmentOutput,
     AssessmentRequest,
@@ -29,6 +30,7 @@ from indexer.security.service import (
 __all__ = [
     "NOT_COMPLETED",
     "SECURITY_CHECK_INCOMPLETE",
+    "AssessmentDeferred",
     "AssessmentItem",
     "AssessmentOutcome",
     "AssessmentOutput",
