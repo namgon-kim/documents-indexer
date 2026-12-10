@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import httpx
 
-from indexer.deadline import request_timeout
+from indexer.deadline import model_timeout
 from indexer.embedding_input import byte_size, embedding_text
 
 
@@ -42,7 +42,7 @@ class EmbeddingClient:
         model = self.profile.query_model if query else self.profile.document_model
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         response = self.client.post(self.base_url + "/embeddings", headers=headers,
-                                    json={"model": model, "input": texts}, timeout=request_timeout(90))
+                                    json={"model": model, "input": texts}, timeout=model_timeout(90))
         response.raise_for_status()
         payload = response.json()
         if (not isinstance(payload, dict) or payload.get("model") != model or not isinstance(payload.get("data"), list)
@@ -73,7 +73,7 @@ class CohereReranker:
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         response = self.client.post(self.base_url + "/rerank", headers=headers,
                                     json={"model": self.model, "query": query, "documents": documents,
-                                          "top_n": min(limit, len(documents))}, timeout=request_timeout(90))
+                                          "top_n": min(limit, len(documents))}, timeout=model_timeout(90))
         response.raise_for_status()
         payload = response.json()
         results = payload.get("results") if isinstance(payload, dict) else None

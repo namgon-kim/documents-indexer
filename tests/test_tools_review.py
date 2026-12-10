@@ -13,6 +13,7 @@ from tests.support.agent import agent_world
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import context, pdf_bytes
+from tests.support.security import checked_by_table, forget_assessments
 from tests.test_tools import Runner, _evidence, publish
 
 world = implementations(memory=lambda request: agent_world(request, "memory"),
@@ -26,7 +27,7 @@ def _assessed(item) -> str:
     for assess in item.assess:
         content = assess.content or {}
         parts.append(content.get("text") or "")
-        parts += [value for _, value in content.get("cells") or ()]
+        parts += [str(cell[4]) for cell in content.get("cells") or ()]  # `security.elements.TableCell` rows
     return "\n".join(parts)
 
 
@@ -60,15 +61,16 @@ def test_ranked_search_excerpt_is_the_checked_content(world):
         assert hit["excerpt"] in [item.content["excerpt"] for item in executed.items]
 
 
-def test_dataset_exact_match_checks_the_cells_it_read(world):
-    _budget(world)
+def test_dataset_exact_match_is_checked_by_the_table_items(world):
+    document_id = _budget(world)
     runner = Runner(world)
     executed = runner.call("search", {"mode": "exact_match", "limit": 5, "result_unit": "occurrence",
                                       "exact_conditions": [{"target": "name", "values": ["소모품"],
                                                             "normalization": ["unicode_nfc"], "match": "exact"}]})
     [item] = executed.items
     assert item.content["occurrence_count"] == 1
-    assert "소모품" in _assessed(item)  # the row value behind the occurrence was checked
+    # #61: the occurrence is derived from the table's content, which its check items cover
+    assert checked_by_table(world, document_id, item, _dataset_table(world, document_id))
 
 
 # --- R08: a partial channel keeps its results --------------------------------------------------------------
@@ -118,11 +120,11 @@ def test_query_checks_what_it_provides_and_records_the_cells_it_read(world):
     output = result.output
     assert [ref.to_contract() for ref in result.performed.completed_ranges] == output["checked_ranges"]
     [item] = executed.items
-    # a small table is checked as its search hit was (its own content, header included: the same check, cached)
-    # and the result view the answer receives
-    from indexer.search.service import assessment_item
-    assert item.assess[0] == assessment_item(_dataset_table(world, document_id)) and len(item.assess) == 2
-    assert "부서" in _assessed(item) and "150" in (item.assess[1].content or {}).get("text", "")
+    # #61: the result is checked by what it depends on, the table's check items (the same items as its search
+    # hit), never by an item of the result view
+    from indexer.security.elements import element_check_items
+    assert item.assess == element_check_items(_dataset_table(world, document_id))
+    assert all(entry.content is None for entry in item.assess)  # recorded hashes: no query-time content to judge
     inputs = [ref.element_ref.to_contract() for ref in item.evidence.inputs]
     assert inputs == output["source_ranges"]  # the evidence names the rows the result depends on
     assert output["lineage"]["level"] == "group" and output["source_ranges"][0]["range"]["kind"] == "row_range"
@@ -184,7 +186,7 @@ def test_value_scan_rejects_a_value_of_another_unit(world):
                                    "scan_conditions": [{"field": "금액(원)", "operator": "gt", "value": won}]})
     assert matched.result.outcome == ToolOutcome.OK
     [item] = matched.items
-    assert "100" in _assessed(item) and "300" in _assessed(item)  # the matched cells were checked
+    assert checked_by_table(world, document_id, item, table)  # the matched cells are the table's content
 
 
 # --- R11: question constants are whole tokens with their unit ------------------------------------------------
@@ -274,8 +276,9 @@ ZZ = {"target": "identifier", "values": ["ZZ-404"], "normalization": ["unicode_n
 
 def test_an_empty_scan_checks_the_content_it_concluded_about(world):  # R20
     document_id = publish(world, BUDGET)
+    forget_assessments(world, document_id)  # so the scanned content is checked by a query-time assessment
     runner = Runner(world)
-    world.assessor.marker = "교육혁신"  # the scanned content is found sensitive when it is checked now
+    world.assessor.marker = "교육혁신"  # which finds it sensitive
     result = runner.call("read", {"mode": "scan", "scan_scope": [{"document_id": document_id}],
                                   "scan_conditions": [ZZ]}).result
     assert not (result.outcome == ToolOutcome.EMPTY or result.performed.exhaustive)
@@ -485,27 +488,22 @@ def test_qdrant_and_model_requests_get_at_most_the_remaining_time():
 # --- Round 4: a dataset table is checked by the cells a result depends on --------------------------------------
 
 
-def _header_cells(item) -> set[str]:
-    return {value for assess in item.assess for _, value in (assess.content or {}).get("cells") or ()}
-
-
-def test_a_ranked_hit_on_a_dataset_table_checks_its_header_cells(world):
+def test_a_ranked_hit_on_a_dataset_table_is_checked_by_the_table_items(world):
     document_id = _budget(world)
     runner = Runner(world)
     executed = runner.call("search", {"mode": "ranked", "query": "부서 품목 금액 수량 일자", "limit": 10})
     [item] = [item for item in executed.items if item.evidence.document_ids == [document_id]
               and item.evidence.element_ref.element_type == "table"]
-    # a small table keeps every cell: its own content (header included) is its one check item
-    assert len(item.assess) == 1 and all(name in _assessed(item) for name in ("부서", "품목", "금액(원)"))  # rows are not what a ranked hit provides
+    assert checked_by_table(world, document_id, item, _dataset_table(world, document_id))
 
 
-def test_a_read_view_of_a_dataset_table_checks_the_cells_it_returns(world):
+def test_a_read_view_of_a_dataset_table_is_checked_by_the_table_items(world):
     document_id = _budget(world)
     table = _dataset_table(world, document_id)
     runner = Runner(world)
     data = {"mode": "view", "element_ref": element_ref(table).to_contract()}
     executed = runner.call("read", data)
-    assert all(name in _assessed(executed.items[0]) for name in ("부서", "품목", "금액(원)"))
+    assert checked_by_table(world, document_id, executed.items[0], table)
     stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
     again = world.agent.deps.executor.rehydrate("read", data, stored, runner.scope())
     assert [item.assess for item in again.items] == [item.assess for item in executed.items]

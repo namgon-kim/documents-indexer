@@ -33,7 +33,9 @@ from indexer.contract.enums import (
     TextRole,
     table_complexity,
 )
+from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import (
+    AssessmentSubject,
     BoundingBox,
     CellRange,
     ElementRef,
@@ -144,6 +146,20 @@ class TableFragment(ContractModel):
     link_provenance: Provenance | None = None
 
 
+class TableCheckItem(ContractModel):
+    """One pre-provision check item of a dataset table's content (contract 3.13 판별 여부, implementation field
+    ahead of the contract text): a `table_value` item of a row part of the table's cells or the `body_text` item of
+    its caption, by the location of the element part it came from, its evidence kind and its content hash. A
+    dataset table keeps only some of its cells, so its check items are recorded when its dataset is built
+    (`security.elements`)."""
+    source_location: SourceLocation
+    evidence_kind: EvidenceKind
+    content_hash: str
+    # the table's element and the rows of the block, or the element (its caption). None: recorded before the
+    # subjects (table extension < 1.2.0): such a table is reprocessed (`security.elements.needs_reprocess`)
+    subject: AssessmentSubject | None = None
+
+
 class SourceCell(ContractModel):
     row: Positive
     col: Positive
@@ -203,6 +219,11 @@ class TableExtension(ContractModel):
     dataset_id: DatasetId | None = None
     # how the dataset's structure was read (design table-datasets §4): `source`, `inferred` or `unresolved`
     dataset_structure: Literal["source", "inferred", "unresolved"] | None = None
+    # the check items of a dataset table's whole content (all its rows, every part of a table merged across
+    # pages), since the element keeps only some of its cells: written with every dataset table (table extension
+    # 1.1.0). A dataset table without them was published before (#61 review R10): it reads as before, is not
+    # provided (`security.elements.needs_reprocess`) and is replaced when its document is reprocessed.
+    check_items: list[TableCheckItem] | None = None
 
     @model_validator(mode="after")
     def _check(self):
@@ -210,6 +231,8 @@ class TableExtension(ContractModel):
             raise ValueError("table_complexity is the highest grade among the traits")
         if self.representation == "dataset" and self.dataset_id is None:
             raise ValueError("dataset representation requires dataset_id")
+        if self.check_items is not None and self.representation != "dataset":
+            raise ValueError("check_items belong to a dataset table")
         if any(cell.row + cell.row_span > self.row_count or cell.col + cell.col_span > self.column_count
                for cell in self.cells):
             raise ValueError("cells must lie inside the grid")

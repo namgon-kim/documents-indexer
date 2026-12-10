@@ -32,6 +32,7 @@ from indexer.contract.values import (
     Provenance,
     QualityStatus,
     SourceLocation,
+    SourceRange,
 )
 
 # 5.1
@@ -215,6 +216,11 @@ class SearchResponse(ContractModel):
     # Implementation field (not in contract 5.5): the reranking model's failure; the search results are kept
     # in their search order with `reranked_count = null`.
     rerank_error: Error | None = None
+    # Implementation fields (#61 review R06-1): the documents whose candidates were left out because their
+    # pre-provision check before reranking did not complete, and that check's error (`SECURITY_CHECK_INCOMPLETE`,
+    # retryable as the checks were). Such a result is not a verified absence: the tool reports it as `partial`.
+    unchecked_ranges: list[SourceRange] | None = None
+    check_error: Error | None = None
 
     @model_validator(mode="after")
     def _check(self):

@@ -9,7 +9,7 @@ from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobFence, NewJob
 from indexer.store.lease import RetryPolicy
 from indexer.store.registration import register_document
-from indexer.store.security.interface import assessment_target_key
+from indexer.store.security.interface import item_lease_key
 
 from tests.support.contract_suite import implementations
 from tests.support.store_data import ADMIN, USER, assessment, derived, meta
@@ -130,11 +130,11 @@ def test_3_12_lease_restrictions_pause_approval_and_deletion_except_delete_jobs(
     s.documents.set_pause("d1", None)
     state = s.security.get_state("d1")
     recorded = assessment("a1", "d1", classification="sensitive")
-    key = ("d1", assessment_target_key("d1", recorded.target))
+    key = ("d1", item_lease_key(recorded.target.items[0]))
     s.security.assessment_leases.ensure(key)
     lease = s.security.assessment_leases.acquire(key, "x", TTL)
     s.security.record_assessment(recorded, state.state_version, derived(state, recorded, "pending"),
-                                 lease.fencing_token)
+                                 [lease.fencing_token])
     assert s.jobs.claim("w1", TTL) is None  # approval pending: only deletion runs
     delete = s.jobs.enqueue(job("d1", "delete", kind=JobKind.DELETE_DOCUMENT))
     s.documents.mark_deleted("d1", ADMIN)

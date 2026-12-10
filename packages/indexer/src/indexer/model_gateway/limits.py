@@ -11,7 +11,7 @@ from typing import Literal, TypeVar
 
 import httpx
 
-from indexer.deadline import remaining
+from indexer.deadline import DeadlineExceeded, model_remaining
 
 T = TypeVar("T")
 
@@ -113,19 +113,27 @@ class ProviderLimiter:
             return self._semaphores[provider_id]
 
     def run(self, provider_id: str, operation: Callable[[], T]) -> T:
+        """`operation` in one of the provider's slots, retried with backoff when throttled. Inside a tool call or a
+        run (`deadline.model_remaining`) the wait for a slot and every retry fit in the time left: a slot not
+        free in time is `DeadlineExceeded` (#61 review R05)."""
         semaphore = self._semaphore(provider_id)
         for attempt in range(1, self.attempts + 1):
-            with semaphore:
-                try:
-                    return operation()
-                except Exception as error:
-                    if attempt == self.attempts or not is_throttled(error):
-                        raise
-                    delay = retry_after_seconds(error)
-                    wait = min(self.max_delay, delay if delay is not None else self.base_delay * 2 ** (attempt - 1))
-                    left = remaining()
-                    if left is not None and wait >= left:  # no retry fits in the tool call's remaining time
-                        raise
+            left = model_remaining()
+            acquired = semaphore.acquire(timeout=left) if left is not None else semaphore.acquire()
+            if not acquired:
+                raise DeadlineExceeded("no provider slot was free before the deadline")
+            try:
+                return operation()
+            except Exception as error:
+                if attempt == self.attempts or not is_throttled(error):
+                    raise
+                delay = retry_after_seconds(error)
+                wait = min(self.max_delay, delay if delay is not None else self.base_delay * 2 ** (attempt - 1))
+                left = model_remaining()
+                if left is not None and wait >= left:  # no retry fits in the time left
+                    raise
+            finally:
+                semaphore.release()
             # Sleep outside the semaphore so waiting calls do not hold the provider's slots.
             self.sleep(wait)
         raise AssertionError("unreachable")

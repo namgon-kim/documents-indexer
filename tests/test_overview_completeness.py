@@ -324,21 +324,21 @@ def _summary_run_with_provision(w, monkeypatch, status: str):
 
     _publish(w, _docx(PARTS))
     flag = {"overview": False}
-    original_read, original_assessed = read_module.read_overview, ToolExecutor._assessed
+    original_read, original_checks = read_module.read_overview, ToolExecutor._checks
 
     def read(*args, **kwargs):
         flag["overview"] = True
         return original_read(*args, **kwargs)
 
-    def assessed(self, scope, entries):
-        found = original_assessed(self, scope, entries)
+    def checks(self, scope, entries):
+        found, again = original_checks(self, scope, entries)
         if flag["overview"]:  # the overview read's first entry gets `status`
             flag["overview"] = False
-            return {**found, 0: status}
-        return found
+            return {**found, 0: status}, again
+        return found, again
 
     monkeypatch.setattr(read_module, "read_overview", read)
-    monkeypatch.setattr(ToolExecutor, "_assessed", assessed)
+    monkeypatch.setattr(ToolExecutor, "_checks", checks)
     w.llm.analysis = {"goals": [goal("문서의 주요 내용", goal_type="summary", terms="문서 주요 내용")]}
     w.llm.stance = lambda requirement, text: "supports"
     run = ask(w, "이 문서는 무슨 내용이야?")

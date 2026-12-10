@@ -101,9 +101,15 @@ def test_large_data_sheet_is_published_as_a_dataset(loaded):
     assert "학과 값:" in table.text and all(name in table.text for name in DEPARTMENTS)
     summary = world.stores.table_datasets.generation(document_id, 1)
     assert summary.complete and summary.table_count == summary.ready_count >= 2
-    # Only the header and a sample were assessed at upload: the sheet stays an unconfirmed range.
+    # Only the header and a sample were assessed at upload; the extraction assessed every row the dataset stores
+    # while writing it (blocks of the cells layer), so the sheet is no longer unconfirmed (#61 review R08, R09).
+    from indexer.security.elements import TABLE_BLOCK_ROWS, element_check_items
+
+    blocks = [item for item in data["check_items"] if item["evidence_kind"] == "table_value"]
+    assert len(blocks) == -(-data["row_count"] // TABLE_BLOCK_ROWS)
+    assert all(world.ingestion.security.assessed(document_id, element_check_items(table)))
     state = world.ingestion.security.state(document_id)
-    assert state.assessment_coverage.state == "partial"
+    assert state.assessment_coverage.state == "complete"
     tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
     assert any("평점" in item.text for item in tables if item.element_id != table.element_id)  # the other sheet
 

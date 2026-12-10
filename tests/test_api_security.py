@@ -41,7 +41,9 @@ def test_review_list_and_detail_are_for_approvers(api, world):
     assert item["latest_assessment"]["classification"] == "sensitive"
     detail = api.get(f"/v1/documents/{document_id}/security", ADMIN).json()
     assert detail["state"]["approval_state"] == "pending" and detail["assessments"] and detail["decisions"] == []
-    assert detail["assessments"][0]["findings"][0]["category"] == "confidential"
+    # one record per classification of the call's items (#61 review N02): the sensitive one carries the finding
+    assert [finding["category"] for assessment in detail["assessments"] for finding in assessment["findings"]] == [
+        "confidential"]
     # Users (the uploader included) have no document_approval: a feature permission, so 403.
     for actor in (USER, OTHER):
         error_of(api.get("/v1/security-reviews", actor), 403, "PERMISSION_DENIED")

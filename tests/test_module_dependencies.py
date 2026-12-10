@@ -35,7 +35,9 @@ def test_module_dependency_directions():
 
 # Allow-lists for packages whose contract 11.2 edges are known in full. Own-package imports are always allowed.
 # `indexer.deadline` is a leaf (it imports only the contract): the tool call's deadline, read by store.db, search
-# and model_gateway under a tool call (6.1 `deadline_ms`).
+# and model_gateway under a tool call (6.1 `deadline_ms`), and the run's absolute deadline the agent sets around
+# its steps for the model work they reach (#61 review R05). `indexer.embedding_input` is a leaf too (text budget
+# rules: the security assessor splits content larger than the model's input with them, #61 review R09).
 ALLOWED = {
     "access": ("indexer.contract", "indexer.store.documents", "indexer.store.security"),
     "model_registry": ("indexer.contract", "indexer.store.registry", "indexer.store.errors", "indexer.store.base"),
@@ -47,7 +49,7 @@ ALLOWED = {
     # owner and data policy of the document (store.documents).
     "security": ("indexer.contract", "indexer.access", "indexer.model_gateway",
                  "indexer.store.security", "indexer.store.documents", "indexer.store.base", "indexer.store.errors",
-                 "indexer.store.lease"),
+                 "indexer.store.lease", "indexer.deadline", "indexer.embedding_input"),
     "element_types": ("indexer.contract", "indexer.embedding_input"),
     # Table datasets (design table-datasets §2): `tables` holds pure functions over the contract; `datasets`
     # builds, catalogs and queries them.
@@ -76,7 +78,7 @@ ALLOWED = {
     # run (4.4). The `run-worker` entrypoint (`agent.cli`) wires the same stores and services as `ingest-worker`.
     "agent": ("indexer.contract", "indexer.tools", "indexer.store", "indexer.model_gateway", "indexer.security",
               "indexer.access", "indexer.search", "indexer.ingestion.assembly", "indexer.ingestion.runtime",
-              "indexer.datasets"),
+              "indexer.datasets", "indexer.deadline"),
 }
 
 
@@ -116,7 +118,7 @@ def test_provider_adapters_and_credentials_stay_in_registry_and_gateway():
 # Plan 2.2 / F-10: only `security` checks whether content was assessed and records assessments and decisions.
 # A name-based import check is not enough (any module holding a store object could call it), so every call site
 # of these store methods is located in the syntax tree.
-SECURITY_RECORD_METHODS = {"record_assessment", "record_decision", "is_assessed"}
+SECURITY_RECORD_METHODS = {"record_assessment", "record_decision", "item_states"}
 APPS = ROOT.parents[3] / "apps"
 
 
@@ -141,5 +143,5 @@ def test_only_security_records_and_checks_assessments():
 
 def test_security_call_check_sees_calls(tmp_path):
     sample = tmp_path / "sample.py"
-    sample.write_text("store.security.record_assessment(a, 1, s)\nstore.is_assessed(d, r, k, h)\n", encoding="utf-8")
-    assert [name for _, name in security_store_calls(sample)] == ["record_assessment", "is_assessed"]
+    sample.write_text("store.security.record_assessment(a, 1, s)\nstore.item_states(d, items)\n", encoding="utf-8")
+    assert [name for _, name in security_store_calls(sample)] == ["record_assessment", "item_states"]

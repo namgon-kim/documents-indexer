@@ -100,6 +100,8 @@ from indexer.contract.model_refs import TaskType
 from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopReason
 from indexer.contract.tools import ELEMENT_READ_MAX, OVERVIEW_DOCUMENTS, ToolCall, ToolName, ToolOutcome
 from indexer.contract.values import CharSpan, ElementRange, ElementRef, Provenance, SourceRange
+from indexer.deadline import run_deadline
+from indexer.security import SECURITY_CHECK_INCOMPLETE
 from indexer.store.errors import StoreError
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools.common import Facts, accessible, make_evidence
@@ -234,7 +236,13 @@ class RunExecution:
             if name not in ("finalize", "cancel", "fail") and self._cancel_requested():
                 return {"next": "cancel"}
             try:
-                return {"next": method()}
+                if name in ("finalize", "cancel", "fail"):  # recording how the run ended is never cut short
+                    return {"next": method()}
+                # Every other step shares the run's absolute deadline, the end of its wall time: the model work it
+                # reaches outside a tool call (table cards, re-checks of saved results, the check right before the
+                # answer) waits and calls only within it (#61 review R05). Tool calls get their own deadlines too.
+                with run_deadline((self.run.limits.max_wall_time_ms - self._elapsed_ms()) / 1000):
+                    return {"next": method()}
             except LostRun:
                 raise
             except StoreError as error:
@@ -1169,7 +1177,7 @@ class RunExecution:
         batch, self.pending.batch = self.pending.batch, []
         batch_id = f"B{len({action.batch_id for action in self.ledger.actions.values()}) + 1}"
         before = self._progress_signature()
-        for selected in batch:
+        for position, selected in enumerate(batch):
             if self._over_time():
                 self.limit_hit = True
                 return self._stop(StopReason.LIMIT_EXHAUSTED)
@@ -1209,10 +1217,12 @@ class RunExecution:
             self._checkpoint()
             if self._cancel_requested():
                 return "cancel"
+            # The calls of a batch run one after another: each gets an equal share of the exploration time left, the
+            # last one all of what is left, so one slow call cannot leave the others no time (#61).
+            left = max(0, self._exploration_ms() - self._elapsed_ms())
             call = ToolCall(tool_call_id=call_id, run_id=self.run.run_id, tool=ToolName(selected.tool),
                             snapshot_id=self.run.snapshot_id, request_context=self.context, action_id=action_id,
-                            input=selected.input,
-                            deadline_ms=max(0, self._exploration_ms() - self._elapsed_ms()))
+                            input=selected.input, deadline_ms=left // (len(batch) - position))
             executed = self.deps.executor.execute(call, self._scope(), self.token)
             self.budget.settle(max_tool_calls=1, **({"max_actions": 1} if new else {}))
             if self._cancel_requested():
@@ -1378,6 +1388,12 @@ class RunExecution:
             outcome = ToolOutcome.OK
         if outcome == ToolOutcome.UNSUPPORTED:
             state = CheckState.UNSUPPORTED
+        elif outcome == ToolOutcome.PARTIAL and result.error is not None \
+                and result.error.code == SECURITY_CHECK_INCOMPLETE and not result.error.retryable:
+            # A pre-provision check that did not complete for a reason this run would meet again (a request-only
+            # restriction, another caller's running assessment, the deadline): what passed is kept and the check
+            # is not run again. A transient call failure is retryable and goes the `failed` way (#61 review R06).
+            state = CheckState.EXHAUSTED
         elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):
             state = CheckState.FAILED
         elif performed.continuation.has_more:

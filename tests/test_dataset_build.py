@@ -115,7 +115,7 @@ def test_continuation_chains_merge_into_their_first_table():
     from types import SimpleNamespace
 
     from indexer.contract.enums import RelationType
-    from indexer.ingestion.workers.extract import _continuation_chains, _merge_continuations
+    from indexer.ingestion.table_sources import _merge_continuations, continuation_chains
 
     def link(source, target):
         return SimpleNamespace(relation_type=RelationType.CONTINUES,
@@ -123,7 +123,7 @@ def test_continuation_chains_merge_into_their_first_table():
                                target=SimpleNamespace(element_ref=SimpleNamespace(element_id=target)))
 
     build = SimpleNamespace(relations=[link("b", "a"), link("c", "b")])
-    assert _continuation_chains(build) == [["a", "b", "c"]]
+    assert continuation_chains(build) == [["a", "b", "c"]]
     part = partial(grid_from_html, "<table><tr><th>학과</th></tr><tr><td>토목</td></tr></table>", origin="parser")
     sources = _merge_continuations(build, {"a": part, "b": part, "c": part, "d": part})
     merged = sources["a"]()
