@@ -180,7 +180,7 @@ def test_footnote_marks_are_read_from_the_cells_layer_of_a_large_table(tmp_path,
     ref = ElementRef.model_validate({"document_id": "d", "generation": 1, "element_id": "e1",
                                      "element_type": "table"})
     element = SimpleNamespace(quality_status=QualityStatus.ACCEPTED)
-    monkeypatch.setattr(access_module, "keeps_all_cells", lambda element, dataset: False)  # read the cells layer
+    monkeypatch.setattr(access_module, "keeps_all_cells", lambda element: False)  # read the cells layer
     access = DatasetAccess(catalog, objects, QueryPool(1))
     try:
         assert access.notes(ref, element, built.dataset) == (["*", "주1)"], True)

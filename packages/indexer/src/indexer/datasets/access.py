@@ -45,10 +45,16 @@ def dataset_id_of(element: Element | None) -> str | None:
     return data.get("dataset_id") if data.get("representation") == "dataset" else None
 
 
-def keeps_all_cells(element: Element, dataset: TableDataset) -> bool:
-    """The element holds every source cell (a small table, design §6.5)."""
+def keeps_all_cells(element: Element) -> bool:
+    """The element holds every source cell (a small table, design §6.5; contract 2.5.2).
+
+    Read from the element's own cells: a large table's element keeps header cells only, a small table's keeps all, so
+    a body cell in the element means it holds the source. Never from the dataset's records (`row_count`): they are
+    not the source table (a cross tab has more records than rows, a table of unresolved structure has none). An
+    element without body cells is read from the cells layer, which has every source cell of any table; its header
+    cells come from the element in both cases."""
     extension = TableExtension.model_validate(element.extension.data)
-    return any(not cell.is_header for cell in extension.cells) or dataset.row_count == 0
+    return any(not cell.is_header for cell in extension.cells)
 
 
 def _literal(value: str) -> str:
@@ -79,50 +85,52 @@ class DatasetAccess:
     def query(self, targets: Sequence[QueryTarget], sql: str, interpretation: str) -> TableQueryResult:
         return self.service.run(targets, sql, interpretation)
 
-    def _internal_rows(self, ref: ElementRef, element: Element, dataset: TableDataset, sql: str) -> list[tuple]:
+    def _internal_read(self, ref: ElementRef, element: Element, dataset: TableDataset, sql: str
+                       ) -> tuple[list[tuple], bool]:
+        """(the rows, whether the internal limits cut them)."""
         service = QueryService(self.objects, self.pool, self._internal)
         result = service.run([QueryTarget("t", ref, element, dataset)], sql, "internal read")
-        return [tuple(value.raw if value.raw is not None else "" for value in row) for row in result.rows]
+        rows = [tuple(value.raw if value.raw is not None else "" for value in row) for row in result.rows]
+        return rows, result.truncated
+
+    def _internal_rows(self, ref: ElementRef, element: Element, dataset: TableDataset, sql: str) -> list[tuple]:
+        return self._internal_read(ref, element, dataset, sql)[0]
 
     def cells(self, ref: ElementRef, element: Element, dataset: TableDataset, *,
               rows: tuple[int, int] | None = None, columns: tuple[int, int] | None = None,
               limit: int = MAX_CELLS) -> Cells:
-        """Source cells in table coordinates; header cells always come from the element."""
-        found: Cells = {}
+        """Source cells of the range in table coordinates, headers included: all from the element when it keeps every
+        cell, else all from the cells layer, at most `limit`."""
         extension = TableExtension.model_validate(element.extension.data)
-
-        def inside(row: int, col: int) -> bool:
-            return (rows is None or rows[0] <= row <= rows[1]) and (columns is None or columns[0] <= col <= columns[1])
-
-        for cell in extension.cells:
-            if inside(cell.row, cell.col):
-                found[(cell.row, cell.col)] = cell.value.raw or ""
-        if keeps_all_cells(element, dataset):
+        if keeps_all_cells(element):
+            found = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
+                     if (rows is None or rows[0] <= cell.row <= rows[1])
+                     and (columns is None or columns[0] <= cell.col <= columns[1])}
             return dict(sorted(found.items())[:limit])
-        conditions = ["NOT header"]
+        # every source cell of the range from the cells layer, headers included: its `header` mark is the
+        # analysis' (it may be wider than the element's `is_header`), so the element's header cells are not mixed in
+        conditions = ["TRUE"]
         if rows is not None:
             conditions.append(f"_row BETWEEN {int(rows[0])} AND {int(rows[1])}")
         if columns is not None:
             conditions.append(f"col BETWEEN {int(columns[0])} AND {int(columns[1])}")
         sql = (f"SELECT _row, col, text FROM t__cells WHERE {' AND '.join(conditions)} "
                f"ORDER BY _row, col LIMIT {int(limit)}")
-        for row, col, text in self._internal_rows(ref, element, dataset, sql):
-            found[(int(row), int(col))] = text
-        return dict(sorted(found.items())[:limit])
+        return {(int(row), int(col)): text for row, col, text in self._internal_rows(ref, element, dataset, sql)}
 
     def candidates(self, ref: ElementRef, element: Element, dataset: TableDataset, values: Sequence[str],
                    limit: int = MAX_CELLS) -> Cells:
         keys = [key for key in {search_key(value) for value in values} if key]
         if not keys:
             return {}
-        if keeps_all_cells(element, dataset):
+        if keeps_all_cells(element):
             extension = TableExtension.model_validate(element.extension.data)
             return {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
                     if any(key in search_key(cell.value.raw or "") for key in keys)}
         predicate = " OR ".join(f"contains(norm, {_literal(key)})" for key in keys)
         sql = f"SELECT _row, col, text FROM t__cells WHERE {predicate} ORDER BY _row, col LIMIT {int(limit) + 1}"
-        rows = self._internal_rows(ref, element, dataset, sql)
-        if len(rows) > limit:
+        rows, truncated = self._internal_read(ref, element, dataset, sql)
+        if truncated or len(rows) > limit:
             raise CandidatesCut(f"more than {limit} candidate cells")
         return {(int(row), int(col)): text for row, col, text in rows}
 
@@ -140,7 +148,7 @@ class DatasetAccess:
             rows = set(sorted(rows)[:MAX_NOTE_ROWS])
         if (rows is not None and not rows) or (cols is not None and not cols):
             return [], complete
-        if keeps_all_cells(element, dataset):
+        if keeps_all_cells(element):
             extension = TableExtension.model_validate(element.extension.data)
             found = sorted({note for cell in extension.cells if not cell.is_header
                             and (rows is None or cell.row in rows) and (cols is None or cell.col in cols)
