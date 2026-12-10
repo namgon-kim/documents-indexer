@@ -272,7 +272,7 @@ def test_resume_between_checkpoint_and_park_leaves_the_job_leasable(world):
 def test_publication_commit_holds_the_security_state(request):
     w = postgres_world(request)
     document_id = w.upload(docx_bytes("일반 본문")).document_id
-    run_jobs(w, 3)  # inspect, assess, extract
+    run_jobs(w, 2)  # inspect, extract (with the document's assessment, 3.13 #51)
     assert w.jobs(document_id)[-1] == ("publish", "queued")
     db = w.stores.db
     with db.transaction():
