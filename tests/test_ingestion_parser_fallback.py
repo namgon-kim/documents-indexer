@@ -20,7 +20,6 @@ from tests.support.ingestion import (
     with_image,
 )
 from tests.support.models import model, provider
-from tests.test_ingestion_flow import approve
 from tests.test_ingestion_publication import _Unavailable
 
 
@@ -117,26 +116,24 @@ def test_transient_parser_failure_still_retries_and_adds_no_warning(world):
 
 
 def test_scan_only_document_waits_for_approval_and_shows_the_parser_warning(no_parser):
+    """Nothing can be read without a parser (3.13 #51: the extraction comes first): the judgment fails, the document
+    waits for approval, the quality gate holds it, and the status tells why nothing was extracted."""
     w = no_parser
     document_id = w.upload(pdf_bytes(""), name="scan.pdf").document_id
     w.run()
     security = w.stores.security.get_state(document_id)
     assert security.assessment_state == "failed" and security.approval_state == "pending"
-    assert w.phase(document_id) == "assessing_security"
+    assert w.phase(document_id) == "held_for_review" and _deferred_units(w, document_id) == {1}
     assert PARSER_UNAVAILABLE_WARNING in w.stores.documents.get_processing_state(document_id).quality_warnings
     view = w.ingestion.control.status(context(USER), document_id)
     assert view.approval_state == "pending" and PARSER_UNAVAILABLE_WARNING in view.warnings
-    approve(w, document_id)
-    w.run()  # nothing can be extracted without a parser: the quality gate holds it, the warning stays
-    assert w.phase(document_id) == "held_for_review" and _deferred_units(w, document_id) == {1}
-    assert PARSER_UNAVAILABLE_WARNING in w.stores.documents.get_processing_state(document_id).quality_warnings
 
 
 def test_scan_only_document_with_a_usable_parser_has_no_parser_warning(world):
     document_id = world.upload(pdf_bytes(""), name="scan.pdf").document_id
     world.run()
-    assert world.stores.documents.get_processing_state(document_id).quality_warnings == []
-    assert world.ingestion.control.status(context(USER), document_id).warnings == []
+    assert PARSER_UNAVAILABLE_WARNING not in world.stores.documents.get_processing_state(document_id).quality_warnings
+    assert PARSER_UNAVAILABLE_WARNING not in world.ingestion.control.status(context(USER), document_id).warnings
 
 
 def test_images_on_text_pages_are_deferred_without_a_parser(no_parser):

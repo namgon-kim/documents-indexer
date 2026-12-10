@@ -79,9 +79,11 @@ class AssessmentSubject(ContractModel):
       its source range: the summary of one part of a long section and the summary combining the parts are two
       targets; the same range summarized again is the same target with new content). It is provided on its own
       and depends on those elements, which are checked with it, never one of its targets (#61 review R02-2);
-    - `unit_label`: the label of a source unit (the unit is the item's range).
+    - `unit_label`: the label of a source unit (the unit is the item's range);
+    - `content_unit`: content judged together in the `document` mode (#51): a section (`element_id`) or a run of
+      consecutive elements, with the elements it holds (`element_ids`).
     """
-    kind: Literal["element", "generated", "unit_label"]
+    kind: Literal["element", "generated", "unit_label", "content_unit"]
     element_id: ElementId | None = None
     element_range: ElementRange | None = None
     representation_kind: str | None = None
@@ -99,6 +101,8 @@ class AssessmentSubject(ContractModel):
         if self.kind == "unit_label" and (self.element_id or self.element_range or self.representation_kind
                                           or self.element_ids):
             raise ValueError("a unit label subject is its range")
+        if self.kind == "content_unit" and (not self.element_ids or self.element_range or self.representation_kind):
+            raise ValueError("a content unit names the elements it holds")
         return self
 
 

@@ -197,6 +197,13 @@ class PostgresSecurityStore:
                        for row in rows]
             return item_states(keys, results, {row["assessment_id"] for row in rows if row["approved"]})
 
+    def skipped_documents(self) -> list[DocumentId]:
+        with self._db.transaction() as conn:
+            rows = self._db.all(conn, """SELECT s.document_id FROM {security}.states s
+                JOIN {documents}.documents d ON d.document_id = s.document_id
+                WHERE s.assessment_state = 'skipped' AND d.deleted_at IS NULL ORDER BY s.document_id""")
+            return [row["document_id"] for row in rows]
+
     def list_pending(self, access: AccessPredicate, cursor: str | None = None, limit: int = 100, *,
                      conditions: Any) -> Page[Document]:
         from indexer.store.documents.postgres import PostgresDocumentStore

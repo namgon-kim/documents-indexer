@@ -9,7 +9,7 @@ from indexer.ingestion.workers.context import JobContext
 
 from tests import test_api_documents as documents
 from tests.support.dataset_files import budget_xlsx
-from tests.support.ingestion import ADMIN, context, docx_bytes
+from tests.support.ingestion import ADMIN, context, docx_bytes, use_mode
 
 world, api = documents.world, documents.api  # the document endpoint fixtures (memory and PostgreSQL)
 first_element, published = documents.first_element, documents.published
@@ -50,6 +50,7 @@ def test_reprocess_runs_under_the_combined_policy_of_its_requests(api, world):
 
 
 def test_reprocess_assesses_changed_content_before_publishing(api, world, tmp_path, monkeypatch):
+    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     from indexer.ingestion.routes import local
     from indexer.ingestion.workers import assess
     document_id = published(api, world)
@@ -105,6 +106,7 @@ def _capture(world, monkeypatch):
 
 
 def test_element_view_of_a_dataset_table_is_checked_by_the_table_items(api, world, monkeypatch):
+    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     from indexer.security.elements import element_check_items
     document_id = api.upload(budget_xlsx(), name="budget.xlsx").json()["document_id"]
     world.run()
@@ -203,6 +205,7 @@ def test_items_are_judged_by_the_assessment_records(api, world):  # R02-1
 
 
 def test_a_rejected_reprocess_ends(api, world, tmp_path, monkeypatch):  # R10-1
+    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     from indexer.access import is_processing
     from indexer.ingestion.routes import local
     from indexer.ingestion.workers import assess
@@ -241,6 +244,7 @@ def test_source_units_check_access_again_after_the_label_check(api, world, monke
 
 
 def test_a_reprocess_cancelled_for_another_reason_is_not_rejected(api, world, tmp_path, monkeypatch):  # R24
+    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     from indexer.ingestion.routes import local
     from indexer.ingestion.workers import assess
     document_id = published(api, world)

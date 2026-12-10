@@ -88,7 +88,8 @@ def test_xlsx_and_pptx_units_come_from_pre_inspection_including_empty_ones(tmp_p
     assert coverage.unconfirmed_ranges[0].source_unit_ids == [sheets[1].source_unit_id]
     # every slide carries at least its native label, so each slide is one assessed processing unit
     assert w.stores.security.get_state(pptx).assessment_coverage.state == "complete"
-    assert len([call for call in w.assessor.calls if call.document_id == pptx]) == 2
+    # the deck is judged once, as one document version (3.13 #51)
+    assert len([call for call in w.assessor.calls if call.document_id == pptx]) == 1
 
 
 def _item(text):

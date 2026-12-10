@@ -297,6 +297,26 @@ def units_of(elements: Sequence[Element], chains: dict[str, list[Element]], sect
     return units
 
 
+@dataclass(frozen=True)
+class ContentUnit:
+    """One unit of the document's content as the overview divides it: its heading path, its text (content lines
+    and the sub-headings inside it, in order), the content elements it holds and its section (none for a part)."""
+    heading: str
+    text: str
+    elements: tuple[Element, ...]
+    section_id: str | None
+
+
+def content_units(elements: Sequence[Element]) -> list[ContentUnit]:
+    """The document's content in the overview's units (module text: sections, or parts of consecutive elements;
+    without gaps or overlaps, in reading order), whole. The `document`-mode security assessment judges these units
+    (contract 3.13 #51); a unit's own size never cuts it here."""
+    ordered = document_order(elements)
+    chains = _chains(ordered)
+    return [ContentUnit(unit.heading, unit.text, tuple(unit.content), unit.section_id)
+            for unit in units_of(ordered, chains, sections_of(ordered, chains)) if unit.content]
+
+
 def _split(text: str, budget: int) -> list[str]:
     """A line longer than `budget`, cut into pieces of at most `budget` characters, at a line or word end when one
     is near."""

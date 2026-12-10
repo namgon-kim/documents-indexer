@@ -357,8 +357,10 @@ def test_r09_a_request_larger_than_the_model_input_is_packed_into_calls_of_whole
 
 def _agent_world(backend):
     from tests.support.agent import agent_world
+    from tests.support.ingestion import content_world
 
-    return lambda request: agent_world(request, backend)
+    # #61 tests the element-level (`content`) assessment mode (3.13 #51)
+    return content_world(lambda request: agent_world(request, backend))
 
 
 agent = implementations(memory=_agent_world("memory"), postgres=_agent_world("postgres"))

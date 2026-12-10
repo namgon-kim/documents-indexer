@@ -60,8 +60,10 @@ def test_r07_1_an_idempotent_retry_of_a_record_is_accepted(stores):
 
 def _agent_world(backend):
     from tests.support.agent import agent_world
+    from tests.support.ingestion import content_world
 
-    return lambda request: agent_world(request, backend)
+    # #61 tests the element-level (`content`) assessment mode (3.13 #51)
+    return content_world(lambda request: agent_world(request, backend))
 
 
 agent = implementations(memory=_agent_world("memory"), postgres=_agent_world("postgres"))

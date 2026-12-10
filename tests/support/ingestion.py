@@ -184,6 +184,30 @@ def registry_worlds(setup: Callable[[ModelWorld], None]):
 # --- synthetic fixtures -------------------------------------------------------------------------------------
 
 
+def use_mode(stores, mode: str) -> None:
+    """The security assessment mode in force (contract 3.13 #51). `content` (element-level, #61) is reserved: the
+    settings API refuses it, so the tests of its code put it in the store directly, before any upload."""
+    from datetime import UTC, datetime
+
+    from indexer.contract.ingestion import SecurityAssessmentSettings
+
+    saved = stores.security.get_settings()
+    if saved is None or saved.mode != mode:
+        stores.security.put_settings(SecurityAssessmentSettings(
+            base_instructions_version=BASE.version, additional_instructions=None,
+            additional_instructions_version=None, updated_by=ADMIN.to_contract(),
+            updated_at=datetime(2026, 1, 1, tzinfo=UTC), mode=mode))
+
+
+def content_world(factory):
+    """A world factory whose worlds run the element-level (`content`, #61) assessment mode."""
+    def build(request):
+        world = factory(request)
+        use_mode(world.stores, "content")
+        return world
+    return build
+
+
 def docx_bytes(*paragraphs: str, table: list[list[str]] | None = None) -> bytes:
     document = DocxDocument()
     document.add_heading("제목", level=1)

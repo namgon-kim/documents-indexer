@@ -15,7 +15,7 @@ A retried job finds its representations, records and points and does not embed a
 """
 from indexer.contract.common import Actor
 from indexer.contract.errors import make_error
-from indexer.contract.ingestion import ProcessingPhase
+from indexer.contract.ingestion import ProcessingPhase, SecurityAssessmentMode
 from indexer.contract.jobs import JobStatus
 from indexer.contract.publication import PublicationComponents, PublicationStatus
 from indexer.contract.values import Completeness
@@ -27,8 +27,9 @@ from indexer.security import NOT_COMPLETED
 from indexer.security.elements import generated_text_item
 from indexer.store.errors import StoreError
 
-PUBLISHING_FROM = frozenset({ProcessingPhase.EXTRACTING, ProcessingPhase.HELD_FOR_REVIEW,
-                             ProcessingPhase.BASIC_PUBLISHED})
+# `assessing_security`: a first pass of the document mode approved after its extraction (3.13 #51)
+PUBLISHING_FROM = frozenset({ProcessingPhase.EXTRACTING, ProcessingPhase.ASSESSING_SECURITY,
+                             ProcessingPhase.HELD_FOR_REVIEW, ProcessingPhase.BASIC_PUBLISHED})
 _STOPS = {"SECURITY_APPROVAL_REQUIRED": JobStatus.QUEUED, "DOCUMENT_PAUSED": JobStatus.PAUSED}
 
 
@@ -46,7 +47,10 @@ def run(ctx: JobContext) -> None:
         manifest = writer.index(manifest, ctx.processing_document(ctx.document()), ctx.fence)
         ctx.checkpoint()
     if manifest.status != PublicationStatus.ACTIVE:
-        assess_generated(ctx, manifest.publication_id, generation)
+        if ctx.runtime.security.mode() == SecurityAssessmentMode.CONTENT:
+            # the content mode checks the generated texts as targets of their own; the other modes judged the
+            # document's content itself, never its summaries (3.13 #51)
+            assess_generated(ctx, manifest.publication_id, generation)
         manifest = stores.publication.mark_ready(manifest.publication_id, ctx.fence)
         ctx.checkpoint()
     warnings = list(ctx.payload.get("quality_warnings", []))

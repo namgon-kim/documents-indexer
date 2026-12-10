@@ -859,3 +859,13 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 ### #61 7차 리뷰 반영 (2026-12-10)
 
 작업서 §14. 입력 크기 추정치는 대상을 묶는 데만 쓰고, 대상은 공급자가 거부했을 때만 나눈다. 제공 전 판별은 판별 뒤 문서의 최종 상태를 검사의 모든 항목에 적용한다. 판별 권한은 공급자 요청 시도마다(슬롯 대기·재시도 뒤) 갱신·확인한다. 테스트 `tests/test_assessment_review7.py`.
+
+### #51 보안 판별 방식과 문서 단위 판별 (2026-12-10)
+
+계약 `reports/02` 3.13·3.1·3.12·4.9·2.10을 먼저 고쳤다(판별 목적, 외부 전송 정책과 분리, 미판별 범위는 승인 대기 사유가 아님, 수동 승인은 같은 원본 파일 전체, 판별 방식 `disabled`·`document`·`content`).
+- `SecurityAssessmentSettings.mode`(기본 `document`), `SecurityAssessment.mode`·`target.source_sha256`, `execution_status`·`assessment_state`의 `skipped`, `AssessmentSubject.kind = content_unit`. `content`는 예정이며 설정 저장을 `INVALID_REQUEST`로 거부한다.
+- `document` 방식: 1차 처리는 `inspect → extract → publish`. 추출이 세대를 봉인한 뒤 문서 개요와 같은 단위(`search.overview.content_units`)와 그 밖의 요소 텍스트, 원본 단위 이름을 한 번에 판별한다(`SecurityService.assess_document`, 문서 단위 임대 하나). 단위 결과는 가장 제한적인 값으로 합치고, `sensitive` 없이 결과 없는 단위가 있으면 실패다. 같은 원본 파일의 확정 판별은 재처리에서도 재사용하며 `from_step = assess_security`만 다시 판별한다. 승인이 필요하면 `assessing_security`에서 기다리고 게시 작업은 승인 뒤 임대된다. 제공 전 확인은 승인 상태만 본다.
+- `disabled` 방식: 판별 기록이 없는 문서는 생략 기록(`skipped`, `not_required`, 범위 `unknown`)을 남기고 처리한다. 판별된 문서는 유지한다. 설정을 `document`로 되돌리면 생략 문서를 시스템 재처리(`from_step = assess_security`)로 재판별한다(처리 중인 문서는 빠진다).
+- #61의 요소 단위 판별 코드는 `content` 방식으로 남기고, 그 테스트는 저장소에 `content`를 직접 넣어 계속 실행한다(`tests.support.ingestion.use_mode`, `content_world`).
+- 설정 화면에 판별 방식 선택을 추가했다(`content`는 "예정"으로 비활성).
+- 테스트 `tests/test_document_assessment.py`. PostgreSQL 변형은 미실행.

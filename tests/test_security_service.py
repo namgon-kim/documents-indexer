@@ -68,7 +68,16 @@ def service(stores, gateway=None, **options):
                            wait=options.pop("wait", lambda seconds: None), **options)
 
 
-def register(stores, document_id="d1", *, owner=USER, policy=None):
+def set_mode(stores, mode):
+    """The assessment mode in force (#51); `content` goes to the store directly (`use_mode`)."""
+    from tests.support.ingestion import use_mode
+
+    use_mode(stores, mode)
+
+
+def register(stores, document_id="d1", *, owner=USER, policy=None, mode="content"):
+    """A document registered under an assessment mode: the element-level (`content`, #61) one unless told."""
+    set_mode(stores, mode)
     document = meta(document_id, owner=owner)
     if policy:
         document = type(document).model_validate(document.model_dump() | {"data_policy": policy})
@@ -356,7 +365,8 @@ def test_i01_explicit_reassessment_uses_current_criteria_and_resumes_without_new
     with pytest.raises(RuntimeError):
         service(stores, crashing).assess("d1", [item("u1"), item("u2")], trigger="reprocess", requested_by=USER,
                                          generation=2, reassessment_id="job-7")
-    assert crashing.calls[0].criteria.additional_instructions_version == "1"
+    # revision 1 is the assessment mode the test runs under (`register`, #51), this save revision 2
+    assert crashing.calls[0].criteria.additional_instructions_version == "2"
     resumed = FakeGateway("general")
     outcome = service(stores, resumed).assess("d1", [item("u1"), item("u2")], trigger="reprocess",
                                               requested_by=USER, generation=2, reassessment_id="job-7")
@@ -367,7 +377,7 @@ def test_i01_explicit_reassessment_uses_current_criteria_and_resumes_without_new
                                   generation=2, reassessment_id="job-7")
     assert again.calls == []
     history = stores.security.list_assessments("d1")
-    assert len(history) == 3 and history[1].criteria.additional_instructions_version == "1"
+    assert len(history) == 3 and history[1].criteria.additional_instructions_version == "2"
     assert history[1].previous_assessment_id == history[0].assessment_id
     later = FakeGateway("general", "general")
     service(stores, later).assess("d1", [item("u1"), item("u2")], trigger="reprocess", requested_by=USER,
@@ -474,13 +484,14 @@ def test_i02_settings_versions_are_recorded_and_old_records_kept(user_doc):
     """Appendix A case 5."""
     svc = service(user_doc, FakeGateway("general", "general"))
     first = svc.save_settings("금융 계좌 정보는 보안으로 본다", ADMIN)
-    assert (first.base_instructions_version, first.additional_instructions_version) == ("base-1", "1")
+    # revision 1 is the assessment mode the test runs under (`register`, #51)
+    assert (first.base_instructions_version, first.additional_instructions_version) == ("base-1", "2")
     upload(svc, item("u1"))
     recorded = user_doc.security.list_assessments("d1")[0]
-    assert recorded.criteria.additional_instructions_version == "1"
+    assert recorded.criteria.additional_instructions_version == "2"
     assert recorded.criteria.base_version == "base-1"
     second = svc.save_settings("인사 정보도 보안으로 본다", ADMIN)
-    assert second.additional_instructions_version == "2" and svc.settings() == second
+    assert second.additional_instructions_version == "3" and svc.settings() == second
     assert user_doc.security.list_assessments("d1")[0] == recorded  # no re-assessment, record unchanged
     assert svc.save_settings(None, ADMIN).additional_instructions_version is None
     assert svc.criteria()[0].additional_instructions_version is None

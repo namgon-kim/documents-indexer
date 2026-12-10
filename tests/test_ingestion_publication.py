@@ -13,7 +13,16 @@ from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobFence, NewJob
 
 from tests.support.contract_suite import implementations
-from tests.support.ingestion import ADMIN, USER, context, docx_bytes, memory_world, pdf_bytes, postgres_world
+from tests.support.ingestion import (
+    ADMIN,
+    USER,
+    context,
+    docx_bytes,
+    memory_world,
+    pdf_bytes,
+    postgres_world,
+    use_mode,
+)
 
 world = implementations(memory=memory_world, postgres=postgres_world)
 COMPONENTS = PublicationComponents(elements=True, datasets=False, entities=False, relations=False,
@@ -178,6 +187,7 @@ def test_lease_expiry_hands_the_job_to_another_worker(world):
 
 
 def test_approval_racing_the_end_of_the_assessment_enqueues_one_extract(world):
+    use_mode(world.stores, "content")  # the element-level mode's upload assessment gates the extraction (3.13)
     document_id = world.upload(docx_bytes("기밀 본문")).document_id
     world.ingestion.worker(owner="w").run_once()  # inspect
     record, fence = world.stores.jobs.claim("w", world.ingestion.runtime.settings.lease_ttl)
