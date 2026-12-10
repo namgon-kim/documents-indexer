@@ -1,35 +1,41 @@
-"""Whether a provided hit is the evidence a case names.
+"""Whether a provided hit is the evidence a case names — two questions, kept apart.
 
 A hit is an item of the saved output of the `search` tool (`tools.search.checked_output`): the element it points at
-(`element_ref`), where that element lies (`source_locations`, contract 2.x) and its checked excerpt. Only what the
-executor provided is compared, so a document the requester cannot read, or content whose check did not pass, is
-never a hit — and so never counted.
+(`element_ref`), where that element lies (`source_locations`) and its excerpt. Only what the executor provided is
+compared, so a document the requester cannot read, or content whose check did not pass, is never a hit.
 
-Where (all numbers of the case are from 1; the document model counts from 0):
+`locates` — the element is where the case says (a document and a place; "the table was found"):
 - `page`, `slide`: a location of the element carries that page or slide;
-- `sheet` (+ `a1_range`): a location is on that sheet and its range holds the evidence's cell or range — a hit of
-  a larger table or block holds the cells inside it; a location without a range holds none;
+- `sheet` (+ `a1_range`): a location is on that sheet and its range holds the evidence's cell or range; a location
+  without a range holds none;
 - `section` (+ `paragraph`): the element's HWP paragraph path (`[section, paragraph]`, from 0) is that section
-  (and paragraph).
+  (and paragraph);
+- with a `row`, only the locations of the table's fragment that holds that row count (`Content.units`): a cell
+  of the second page's rows is not on the first page.
 
-What (an element that lies there is not enough once the case says more):
-- `row` / `column`: the element is a table that has a cell starting at that position (table coordinates, the
-  cells layer's `_row`, `col`), and `contains_line` is found in that cell's text;
-- `contains_line` alone: one line of the checked excerpt holds every listed text.
-
-A table spanning pages is one element with a location per page: a cell is attributed to any page of its table,
-the document model does not say which page a cell lies on.
+`evidence_matches` — the element holds the evidence ("the evidence was found"), judged on the element's checked
+content and nothing else (`content`: the hit's excerpt is a view of it, not the basis):
+- `row` / `column`: the table has a cell starting there (table coordinates; the case counts from 1) whose reading
+  — the cell with its column and row headers — holds every `contains_line` text;
+- `contains_line` alone: one line of the checked text holds every listed text;
+- nothing more: the element being there is the evidence.
 """
 import re
-from collections.abc import Callable, Mapping, Sequence
-from typing import Any
+from collections.abc import Mapping, Sequence
+from typing import Any, Protocol
 
 from indexer.embedding_input import embedding_text
 from indexer.evaluation.cases import Evidence, a1_bounds, has_cell
 
-# the cells of a table element starting at a position: {(row, col): text}, table coordinates from 0; `None`
-# stands for "any" (all rows of a column, all columns of a row)
-CellReader = Callable[[Mapping[str, Any], int | None, int | None], Mapping[tuple[int, int], str]]
+
+class Content(Protocol):
+    """The checked content of a hit's element (`evaluation.content.ElementContent`)."""
+
+    def lines(self, hit: Mapping[str, Any]) -> Sequence[str]: ...
+
+    def cell_readings(self, hit: Mapping[str, Any], row: int | None, column: int | None) -> Sequence[str]: ...
+
+    def units(self, hit: Mapping[str, Any], row: int | None) -> set[str] | None: ...
 
 _NUMBER = re.compile(r"[+-]?\d+(?:[.,]\d+)*")
 
@@ -72,15 +78,21 @@ def _located(expected: Evidence, location: Mapping[str, Any]) -> bool:
     return expected.paragraph is None or path[1] + 1 == expected.paragraph
 
 
-def evidence_matches(expected: Evidence, hit: Mapping[str, Any], cells: CellReader) -> bool:
+def locates(expected: Evidence, hit: Mapping[str, Any], content: Content) -> bool:
     if expected.document_id != hit["element_ref"]["document_id"]:
         return False
-    if not any(_located(expected, location) for location in hit.get("source_locations", ())):
+    units = content.units(hit, None if expected.row is None else expected.row - 1)
+    return any(_located(expected, location) for location in hit.get("source_locations", ())
+               if units is None or location.get("source_unit_id") in units)
+
+
+def evidence_matches(expected: Evidence, hit: Mapping[str, Any], content: Content) -> bool:
+    if not locates(expected, hit, content):
         return False
     if has_cell(expected):
         row = None if expected.row is None else expected.row - 1
         column = None if expected.column is None else expected.column - 1
-        return any(matches_terms(expected.contains_line, text) for text in cells(hit, row, column).values())
+        return any(matches_terms(expected.contains_line, reading) for reading in content.cell_readings(hit, row, column))
     if not expected.contains_line:
         return True
-    return any(matches_terms(expected.contains_line, line) for line in (hit.get("excerpt") or "").splitlines())
+    return any(matches_terms(expected.contains_line, line) for line in content.lines(hit))

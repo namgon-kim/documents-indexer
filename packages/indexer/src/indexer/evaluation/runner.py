@@ -4,10 +4,12 @@ A variant is a choice the search tool offers (`SearchInput.channels`, `rerank`):
 (`hybrid`), each with reranking off or on. Every variant runs every case on the session's one read snapshot, so
 variants and repeated runs differ only in the choice, never in the documents.
 
-The numbers must mean what the variant says, so a variant that did not run what it names stops the evaluation:
-a dense variant in which no case searched a dense space (no embedding model, no vector index, nothing indexed),
-a reranking variant in which no case with candidates was reranked (no model fits the policy, or it failed).
-A case a search could not complete (`partial`: a document's check pending, a channel failed) is scored as the
+The numbers must mean what the variant says, so each case is judged by what its search really ran (`execution`):
+a case in which the dense channel or the reranking did not run although there was something to apply it to
+(a failed or skipped step: the result is the lexical or the unranked one) is listed under `fallback_cases` with its
+reason and left out of the variant's numbers; a case with nothing to apply the step to (no candidate to rerank, no
+document indexed in a dense space) counts, and is counted as `not_applicable`. A variant in which no case ran as it
+names stops the evaluation. A case a search could not complete (`partial`: a document's check pending, a channel failed) is scored as the
 requester was given it and is counted in the variant's `outcomes`.
 
 The report keeps what two runs need to be compared — the snapshot's documents and their generations, the
@@ -22,9 +24,9 @@ from dataclasses import dataclass
 from typing import Any
 
 from indexer.evaluation.cases import Case
-from indexer.evaluation.location import CellReader, evidence_matches
+from indexer.evaluation.location import Content, evidence_matches, locates
 from indexer.evaluation.metrics import score_hits, summarize
-from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog
+from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall
 
 LEXICAL, DENSE = "lexical", "dense"
 DENSE_RAN = ("ok", "empty", "partial")  # a dense channel that searched (not `error`, not `not_applicable`)
@@ -53,50 +55,70 @@ def case_key(cases: Sequence[Case]) -> str:
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
+def execution(variant: Variant, call: SearchCall) -> tuple[str, str | None]:
+    """What this case's search really ran against what the variant names: `as_requested`; `not_applicable` (there
+    was nothing the step could be applied to: no document indexed in a dense space, no candidate to rerank); or
+    `fallback` with the reason (a step that failed or was skipped: the result is the lexical or the unranked one)."""
+    status, reason = "as_requested", None
+    if DENSE in variant.channels:
+        dense = [item["outcome"] for item in call.channels_used if item["channel"] == DENSE]
+        if any(outcome in DENSE_RAN for outcome in dense):
+            pass
+        elif dense and all(outcome == "not_applicable" for outcome in dense):
+            status, reason = "not_applicable", "no document of the snapshot is indexed in a dense space"
+        else:
+            return "fallback", "the dense channel failed" if "error" in dense else "no dense space was searched"
+    if variant.rerank and call.counts.get("reranked_count") is None:
+        if not call.counts.get("retrieved_count"):
+            status, reason = "not_applicable", "no candidate to rerank"
+        else:
+            return "fallback", "the reranking model failed" if call.rerank_failed else "reranking was skipped"
+    return status, reason
+
+
 def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, variant: Variant,
-                cells: CellReader) -> dict[str, Any]:
+                content: Content) -> dict[str, Any]:
     rows, channels, outcomes = [], Counter(), Counter()
-    searched_dense = reranked_cases = with_candidates = 0
     for case in cases:
         call = session.search(case.query, top_k, channels=variant.channels, rerank=variant.rerank)
-        scored = score_hits(case.evidence, call.hits, lambda evidence, hit: evidence_matches(evidence, hit, cells))
-        reranked = call.counts.get("reranked_count") is not None
-        reranked_cases += reranked
-        with_candidates += bool(call.counts.get("retrieved_count"))
-        used = {(item["channel"], item.get("embedding_contract")) for item in call.channels_used
-                if item["outcome"] != "not_applicable"}
+        scored = score_hits(case.evidence, call.hits, lambda evidence, hit: evidence_matches(evidence, hit, content),
+                            lambda evidence, hit: locates(evidence, hit, content))
+        status, reason = execution(variant, call)
         for item in call.channels_used:
             channels[(item["channel"], item.get("embedding_contract"), item["outcome"])] += 1
-        searched_dense += any(item["channel"] == DENSE and item["outcome"] in DENSE_RAN for item in call.channels_used)
         outcomes[call.outcome] += 1
         rows.append({"id": case.case_id, "group": case.group, "expected": len(case.evidence), **scored,
-                     "latency_ms": round(call.elapsed_ms, 2), "outcome": call.outcome, "reranked": reranked,
-                     "searched": sorted(f"{channel}:{contract}" if contract else channel
-                                        for channel, contract in used),
+                     "latency_ms": round(call.elapsed_ms, 2), "outcome": call.outcome, "execution": status,
+                     "execution_reason": reason,
                      "returned": [{"rank": hit.get("rank"), "document_id": hit["element_ref"]["document_id"],
                                    "element_id": hit["element_ref"]["element_id"]} for hit in call.hits]})
-    if DENSE in variant.channels and not searched_dense:
-        raise EvaluationError(f"{variant.name}: no case searched a dense space (embedding model, vector index)")
-    if variant.rerank and with_candidates and not reranked_cases:
-        raise EvaluationError(f"{variant.name}: no case was reranked (reranking model, policy)")
+    # A case in which the variant's step did not run is the lexical or unranked result, not the variant's: it is
+    # listed, and left out of the variant's numbers.
+    comparable = [row for row in rows if row["execution"] != "fallback"]
+    if not comparable:
+        raise EvaluationError(f"{variant.name}: no case ran as the variant names (embedding model, vector index, "
+                              "reranking model, policy)")
     session.check_snapshot()
     return {"name": variant.name, "channels": list(variant.channels), "rerank": variant.rerank,
-            "outcomes": dict(sorted(outcomes.items())), "reranked_cases": reranked_cases,
+            "outcomes": dict(sorted(outcomes.items())), "scored_cases": len(comparable),
+            "not_applicable_cases": sum(row["execution"] == "not_applicable" for row in comparable),
+            "fallback_cases": [{"id": row["id"], "reason": row["execution_reason"]}
+                               for row in rows if row["execution"] == "fallback"],
             "channel_outcomes": [{"channel": channel, "embedding_contract": contract, "outcome": outcome,
                                   "cases": count} for (channel, contract, outcome), count in sorted(
                                       channels.items(), key=lambda item: tuple(map(str, item[0])))],
-            **summarize(rows), "cases": rows}
+            **summarize(comparable), "cases": rows}
 
 
 def evaluate(session: EvaluationSession, cases: Sequence[Case], top_k: int, choices: Sequence[Variant],
-             cells: CellReader, models: ModelUseLog | None = None) -> dict[str, Any]:
+             content: Content, models: ModelUseLog | None = None) -> dict[str, Any]:
     if not cases:
         raise ValueError("provide at least one evaluation case")
     results = []
     for variant in choices:
         if models is not None:
             models.take()  # the models of this variant only
-        result = run_variant(session, cases, top_k, variant, cells)
+        result = run_variant(session, cases, top_k, variant, content)
         if models is not None:
             result["models_used"] = models.take()
         results.append(result)

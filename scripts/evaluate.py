@@ -21,7 +21,7 @@ from indexer.contract.search import MAX_RANKED_LIMIT
 from indexer.datasets.access import close_shared
 from indexer.evaluation.assembly import evaluation_agent
 from indexer.evaluation.cases import CaseError, load_cases
-from indexer.evaluation.cells import ElementCells
+from indexer.evaluation.content import ElementContent
 from indexer.evaluation.runner import evaluate, variants
 from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog
 from indexer.ingestion.assembly import assemble, postgres_stores, vector_index
@@ -59,7 +59,9 @@ def summary(report: dict) -> str:
              + f"{report['case_count']} cases, top-{report['top_k']}"]
     for variant in report["variants"]:
         lines.append(f"{variant['name']:<16} hit {variant['hit_rate']:.3f}  recall {variant['recall']:.3f}  "
-                     f"mrr {variant['mrr']:.3f}  p50 {variant['p50_ms']:.0f}ms  p95 {variant['p95_ms']:.0f}ms"
+                     f"mrr {variant['mrr']:.3f}  located {variant['located_hit_rate']:.3f}  "
+                     f"p50 {variant['p50_ms']:.0f}ms  p95 {variant['p95_ms']:.0f}ms  "
+                     f"scored {variant['scored_cases']}/{report['case_count']}"
                      + (f"  outcomes {variant['outcomes']}" if set(variant["outcomes"]) - {"ok", "empty"} else ""))
     return "\n".join(lines)
 
@@ -86,7 +88,7 @@ def main(argv: list[str] | None = None) -> int:
         agent = evaluation_agent(stores, ingestion.search, ingestion.security, gateway)
         session = EvaluationSession(agent, context, embedding_model_ids=args.embedding_models)
         report = evaluate(session, cases, args.top_k, variants(args.channels, args.rerank),
-                          ElementCells(agent.deps.models, agent.deps.datasets), models)
+                          ElementContent(agent.deps.models, agent.deps.datasets), models)
     except EvaluationError as error:
         print(f"evaluate: {error}", file=sys.stderr)
         return 1

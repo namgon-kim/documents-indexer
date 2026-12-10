@@ -20,6 +20,7 @@ from indexer.contract.common import RequestContext
 from indexer.contract.model_refs import TaskType
 from indexer.contract.tools import ToolCall, ToolOutcome
 from indexer.tools import RunScope
+from indexer.tools.common import Facts, accessible
 
 SNAPSHOT_TTL = timedelta(hours=24)
 LEASE_TTL = timedelta(hours=12)  # the run is this session's alone: a call is never refused for a lapsed lease
@@ -62,6 +63,7 @@ class SearchCall:
     counts: Mapping[str, Any]
     channels_used: list[dict[str, Any]]
     elapsed_ms: float
+    rerank_failed: bool = False
 
 
 class EvaluationSession:
@@ -80,6 +82,7 @@ class EvaluationSession:
         self.token = agent.runs.acquire_lease(self.run.run_id, "evaluation", LEASE_TTL).fencing_token
         self.snapshot = agent.deps.publication.get_snapshot(self.run.snapshot_id)
         self.generations = self._pinned()
+        self.readable = self._readable()
         self.calls = 0
 
     def _pinned(self) -> dict[str, int | None]:
@@ -87,11 +90,21 @@ class EvaluationSession:
         return {item.visibility.document_id: item.visibility.visible_generation
                 for item in self.agent.deps.publication.snapshot_documents(self.run.snapshot_id)}
 
+    def _readable(self) -> frozenset[str]:
+        """The documents of the snapshot the requester can read now: every search judges access again with
+        current values (4.9), so these — not only the snapshot's documents — are what a search ranges over."""
+        facts = Facts(self.agent.deps.documents)
+        return frozenset(document_id for document_id in self.generations
+                         if accessible(self.context, facts, [document_id]))
+
     def check_snapshot(self) -> None:
-        """The snapshot is what it was when the session began; otherwise the numbers of one run would not be of
-        one state of the documents."""
+        """What is evaluated is what it was when the session began: the snapshot's documents and generations, and
+        the documents of it the requester can read (a deletion, an approval or a scope change during the run would
+        make the numbers of one run those of two states). The access is not pinned, only watched."""
         if self._pinned() != self.generations:
             raise EvaluationError("the read snapshot changed during the evaluation")
+        if self._readable() != self.readable:
+            raise EvaluationError("the requester's access to the snapshot's documents changed during the evaluation")
 
     def search(self, query: str, limit: int, *, channels: Sequence[str], rerank: bool) -> SearchCall:
         self.calls += 1
@@ -117,4 +130,5 @@ class EvaluationSession:
             ref = hit["element_ref"]
             if self.generations.get(ref["document_id"]) != ref["generation"]:
                 raise EvaluationError("a hit lies outside the read snapshot's generations")
-        return SearchCall(result.outcome.value, hits, output["counts"], output["channels_used"], elapsed)
+        return SearchCall(result.outcome.value, hits, output["counts"], output["channels_used"], elapsed,
+                          "rerank_error" in output)
