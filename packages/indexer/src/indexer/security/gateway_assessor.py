@@ -12,8 +12,9 @@
   target's own failure (`AssessorReply.failures`). The service records them per target; for an upload/reprocess
   job attempt that is not the last (`defer_transient`) it leaves a retryable failure to the job retry. Inside a
   tool call or a run a call takes at most the time left (`deadline.model_timeout`).
-- The right to assess is the caller's (`AssessmentRequest.holds`, #61 review N11): asked before every call, it
-  renews the caller's leases; a target whose right is lost gets no further call and fails (`right_lost_error`).
+- The right to assess is the caller's (`AssessmentRequest.holds`, #61 review N11, N11-1): asked at every provider
+  request itself (after the wait for a provider slot, before every retry), it renews the caller's leases; a target
+  whose right is lost is not sent and fails (`right_lost_error`).
 - `require_content`: items without any content (nothing readable at upload) are a failed assessment without a
   model call, since there is nothing to send.
 """
@@ -89,13 +90,13 @@ def _contract_error(error: Exception, fallback: str) -> Error:
 # - The size of a call is the model's input, never the size of a target. A registered model's `context_tokens`
 #   (its context window) shapes the calls: content is counted as at most one token per UTF-8 byte (never fewer than
 #   the model counts), and the instructions and the output (`max_output_tokens`, else `OUTPUT_RESERVE_TOKENS`) are
-#   kept out of it. Calls carry whole targets, as many as fit. A target larger than that is carried in parts of
-#   whole judgment units (`security.elements.judgment_units`: a table block's rows, each with its headers); a unit is
-#   never cut. Without a known context, everything goes in one call. The estimate only shapes the calls: whether
-#   something fits is the provider's answer.
+#   kept out of it. Calls carry whole targets, as many as fit; a target larger than that goes whole in a call of
+#   its own. Without a known context, everything goes in one call. The estimate only shapes how targets are packed,
+#   never a target: whether something fits is the provider's answer (#61 review N09-1).
 # - A call the provider refuses as too long is sent again as smaller calls of its own content only, never changing
-#   the other calls: its targets in two calls, or its one target (or part) in two parts. A unit is too large
-#   (`INPUT_TOO_LARGE`, not retried) only when a call holding that unit alone is refused.
+#   the other calls: its targets in two calls, or its one target (or part) in two parts of whole judgment units
+#   (`security.elements.judgment_units`: a table block's rows, each with its headers); a unit is never cut. A unit
+#   is too large (`INPUT_TOO_LARGE`, not retried) only when a call holding that unit alone is refused.
 # - A target judged in parts: the combination across its parts was not judged. A part judged `sensitive` settles
 #   the target as `sensitive` (a combination can only be more restrictive); otherwise the target fails —
 #   `COMBINATION_UNCONFIRMED` (not retried) when every part was judged, else the failure of a part — so a target is
@@ -140,31 +141,10 @@ def _cut(sizes: list[int]) -> int:
     return len(sizes) - 1
 
 
-def _parts(item: int, kind: str, units: tuple[str, ...], budget: int) -> list[_Piece]:
-    """A target larger than a call as parts of whole units, in order, each within `budget` bytes (a unit larger
-    than that: a part of its own)."""
-    groups: list[list[str]] = []
-    size = 0
-    for unit in units:
-        length = _byte_size(unit) + 1
-        if groups and size + length <= budget:
-            groups[-1].append(unit)
-            size += length
-        else:
-            groups.append([unit])
-            size = length + ENVELOPE_BYTES
-    return [_Piece(item, kind, tuple(group), False) for group in groups]
-
-
-def _pieces(request: AssessmentRequest, budget: int | None) -> list[_Piece]:
-    pieces: list[_Piece] = []
-    for index, item in enumerate(request.items):
-        whole = _Piece(index, str(item.evidence_kind), tuple(judgment_units(item.content)), True)
-        if budget is None or whole.size <= budget or len(whole.units) == 1:
-            pieces.append(whole)
-        else:
-            pieces += _parts(index, whole.kind, whole.units, budget)
-    return pieces
+def _pieces(request: AssessmentRequest) -> list[_Piece]:
+    """Every target whole (module comment): only a provider's refusal makes it parts (`_smaller`)."""
+    return [_Piece(index, str(item.evidence_kind), tuple(judgment_units(item.content)), True)
+            for index, item in enumerate(request.items)]
 
 
 def _calls(pieces: list[_Piece], budget: int | None) -> list[list[_Piece]]:
@@ -221,6 +201,27 @@ class _Target:
             return self.errors[0]
         return make_error(COMBINATION_UNCONFIRMED, "판별 대상이 판별 모델의 한 번 입력보다 커서 나눠 판별했고, 나눈 조각 "
                           "사이의 결합은 확인하지 못했습니다.", category=ErrorCategory.LIMIT_EXCEEDED)
+
+
+class _RightLost(Exception):
+    """Every target of a call lost its right before the provider request (the request is not made)."""
+
+
+class _RightUnchecked(Exception):
+    """Renewing the caller's right failed (`cause`): raised to the caller, never taken for a provider failure."""
+
+    def __init__(self, cause: Exception):
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def _renew(request: AssessmentRequest, targets: list[_Target]) -> None:
+    """Renew the caller's right (`AssessmentRequest.holds`) and mark the targets whose right is lost."""
+    if request.holds is None:
+        return
+    held = set(request.holds())
+    for index, target in enumerate(targets):
+        target.lost = target.lost or index not in held
 
 
 def _too_large(request: AssessmentRequest) -> Error:
@@ -309,23 +310,39 @@ class GatewayAssessor:
         system = self._system(request)
         budget = self._budget(decision, system)
         targets = [_Target() for _ in request.items]
-        queue = deque(_calls(_pieces(request, budget), budget))
+        queue = deque(_calls(_pieces(request), budget))
         usage = None
         while queue:
-            pieces = queue.popleft()
-            if request.holds is not None:  # the caller's right, renewed before every call (#61 review N11)
-                held = set(request.holds())
-                for index, target in enumerate(targets):
-                    target.lost = target.lost or index not in held
-            pieces = [piece for piece in pieces if not targets[piece.item].lost]
+            pieces = [piece for piece in queue.popleft() if not targets[piece.item].lost]
             if not pieces:
                 continue
-            payload = self._payload(system, pieces)
+            sent: list[_Piece] = []
+
+            def operation(adapter, pieces=pieces, sent=sent):
+                # The caller's right is renewed and checked at each provider request itself — after the wait for a
+                # provider slot and before every retry (#61 review N11, N11-1) — so a request never outlives it and
+                # a target whose right is lost is not sent. Inside a tool call or a run the time left bounds the
+                # request (a query-time assessment, #61 R05).
+                try:
+                    _renew(request, targets)
+                except Exception as error:  # the caller's own failure (its store), never the provider's
+                    raise _RightUnchecked(error) from error
+                sent[:] = [piece for piece in pieces if not targets[piece.item].lost]
+                if not sent:
+                    raise _RightLost()
+                return adapter.complete(self._payload(system, sent), timeout=model_timeout(self._timeout))
+
             try:
-                # inside a tool call or a run the time left bounds the request (a query-time assessment, #61 R05)
-                result = self._gateway.run(decision, call, lambda adapter, payload=payload: adapter.complete(
-                    payload, timeout=model_timeout(self._timeout)))
+                result = self._gateway.run(decision, call, operation)
+            except _RightLost:
+                continue
+            except _RightUnchecked as unchecked:
+                raise unchecked.cause from None  # e.g. the store is unreachable: the caller's error, as it is
             except Exception as error:  # noqa: BLE001 - provider failures after the gateway's retries
+                # what the last request carried (none made: what was to be sent), less targets lost meanwhile
+                pieces = [piece for piece in sent or pieces if not targets[piece.item].lost]
+                if not pieces:
+                    continue
                 if input_too_long(error):
                     smaller = _smaller(pieces)
                     if smaller is None:
@@ -338,6 +355,7 @@ class GatewayAssessor:
                 for piece in pieces:
                     targets[piece.item].errors.append(failure)
                 continue
+            pieces = sent
             usage = result.usage or usage
             try:
                 content = result.value["choices"][0]["message"]["content"]

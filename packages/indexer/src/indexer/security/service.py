@@ -930,15 +930,17 @@ class SecurityService:
             outcome = self.assess(document_id, [items[index] for index in unassessed], trigger=trigger,
                                   requested_by=context.actor, request_policy=context.data_policy,
                                   generation=generation, run_id=run_id)
-            state = outcome.state
-            searchable = is_searchable(state)
             for index, status, again in zip(unassessed, outcome.statuses, outcome.retryable, strict=True):
-                if status == "assessed":
-                    statuses[index] = "provisionable" if searchable else "unavailable"
-                else:
-                    statuses[index] = status
+                statuses[index] = "provisionable" if status == "assessed" else status
                 retryable[index] = again
             self._denials.add(run_id, [keys[index] for index in unassessed if statuses[index] == "withheld"])
+            # The document's provision is decided once, after the check (#61 review N12): another job may have
+            # changed its approval (or deleted it) while the items were assessed, and that holds for every item of
+            # the check — those found assessed at first as much as those assessed now.
+            state = outcome.state
+            record = self._documents.get_document(document_id)
+            if record is None or record.deleted_at is not None or not is_searchable(state):
+                statuses = ["unavailable" if status == "provisionable" else status for status in statuses]
         return ProvisionCheck(tuple(statuses), state, tuple(retryable))
 
     # --- approval (I-02) ---------------------------------------------------------------------------------

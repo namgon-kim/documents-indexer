@@ -235,7 +235,7 @@ def test_r09_1_every_row_unit_sent_to_the_model_keeps_its_context():
     from indexer.contract.ingestion import SecurityAssessmentCriteria
     from indexer.contract.values import SourceLocation
     from indexer.security import AssessmentRequest, BaseInstructions
-    from indexer.security.elements import table_block_items
+    from indexer.security.elements import judgment_units, table_block_items
     from indexer.security.gateway_assessor import GatewayAssessor
 
     sent = []
@@ -248,7 +248,14 @@ def test_r09_1_every_row_unit_sent_to_the_model_keeps_its_context():
             return operation(self)
 
         def complete(self, payload, timeout):
+            # a model taking one row at most (#61 review N09-1: only a refusal splits a target)
+            import httpx
+
             items = json.loads(payload["messages"][1]["content"])["items"]
+            if sum(len(item["content"].encode()) for item in items) > limit:
+                request = httpx.Request("POST", "http://model/chat/completions")
+                raise httpx.HTTPStatusError("too long", request=request, response=httpx.Response(
+                    400, request=request, text="maximum context length exceeded"))
             sent.extend(items)
             return SimpleNamespace(value={"choices": [{"message": {"content": json.dumps(
                 {"classification": "general", "confidence": 0.9, "findings": [],
@@ -257,6 +264,7 @@ def test_r09_1_every_row_unit_sent_to_the_model_keeps_its_context():
 
     location = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind="sheet")
     second = table_block_items(location, "e1", _rows(3))[1]
+    limit = max(len(unit.encode()) for unit in judgment_units(second.content))
     request = AssessmentRequest(document_id="d1", trigger="upload", items=(second,),
                                 document_policy={"external_transfer": "allowed", "policy_version": "p1"},
                                 request_policy=None, base_instructions=BaseInstructions("b", "base"),
@@ -265,7 +273,7 @@ def test_r09_1_every_row_unit_sent_to_the_model_keeps_its_context():
                                                                     additional_instructions_version=None))
     reply = GatewayAssessor(Gateway())(request)
     assert len(sent) > 1
-    # the block is larger than a call: sent in parts of whole rows, each row with its context, nothing lost
+    # the block refused whole: sent in parts of whole rows, each row with its context, nothing lost
     rows = [row for item in sent for row in item["content"].split("\n[column header] 0,0: 계좌번호\n")]
     assert all(item["content"].startswith("[column header] 0,0: 계좌번호\n") for item in sent)
     cells = [line for row in rows for line in row.splitlines() if not line.startswith("[column header]")]

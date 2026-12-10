@@ -150,5 +150,7 @@ def test_r09_4_a_row_beyond_the_input_is_not_assessed():
     reply = GatewayAssessor(Gateway())(request)
     assert reply.status == "failed" and reply.error.code == "SECURITY_INPUT_TOO_LARGE" and not reply.error.retryable
     header, row = judgment_units(block.content)
-    assert sent == [[header], [row]]  # each whole; the row only alone, never cut
+    # the block whole first (#61 review N09-1: the planned size never splits a target), then refused: its rows each
+    # whole, and the row refused only alone, never cut
+    assert sent == [[f"{header}\n{row}"], [header], [row]]
 

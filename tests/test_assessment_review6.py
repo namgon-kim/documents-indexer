@@ -160,24 +160,34 @@ def test_n05_1_a_combination_across_targets_is_outside_the_scope():
     assert _outcome(reply, 2) == ["general", "general"]
 
 
+def _one_row(block):
+    """A model input limit that takes one row of `block` at most: the block is refused and judged in parts."""
+    from indexer.security.elements import judgment_units
+
+    return max(len(unit.encode()) for unit in judgment_units(block.content))
+
+
 def test_n05_1_a_target_judged_in_parts_is_never_settled_less_restrictive():
-    """A block larger than a call goes in parts of whole rows. Without a sensitive part the combination across its
-    parts is unconfirmed — a failure, not `general`; a sensitive part settles it as sensitive."""
+    """A block the provider refuses whole goes in parts of whole rows. Without a sensitive part the combination
+    across its parts is unconfirmed — a failure, not `general`; a sensitive part settles it as sensitive."""
     block = _two_attribute_block()
-    combined = _assessor(Model(context_tokens=1, sensitive=_combination))(_request(block))
+    combined = _assessor(Model(limit=_one_row(block), sensitive=_combination))(_request(block))
     assert _outcome(combined, 1) == ["SECURITY_COMBINATION_UNCONFIRMED"]
     assert not combined.error.retryable
     marked = _blocks([_cell(0, 0, "항목", True), _cell(1, 0, "기밀"), _cell(2, 0, "일반")])[0]
-    model = Model(context_tokens=1)
-    assert _outcome(_assessor(model)(_request(marked)), 1) == ["sensitive"] and len(model.calls) == 3
+    model = Model(limit=_one_row(marked))
+    assert _outcome(_assessor(model)(_request(marked)), 1) == ["sensitive"]
+    assert [len(call[0].splitlines()) for call in model.calls if len(call[0].encode()) <= _one_row(marked)] == \
+        [1, 2, 2]  # the header row, then each row with its header: whole rows only
 
 
 def test_n05_1_an_unconfirmed_combination_is_recorded_as_a_failure_that_needs_approval(stores):
     from indexer.contract.ingestion import ApprovalState
 
     register(stores)
-    outcome = service(stores, _assessor(Model(context_tokens=1, sensitive=_combination))).assess(
-        "d1", [_two_attribute_block()], trigger="upload", requested_by=USER)
+    block = _two_attribute_block()
+    outcome = service(stores, _assessor(Model(limit=_one_row(block), sensitive=_combination))).assess(
+        "d1", [block], trigger="upload", requested_by=USER)
     [record] = stores.security.list_assessments("d1")
     assert outcome.statuses == ("assessed",) and record.execution_status == "failed"
     assert record.error.code == "SECURITY_COMBINATION_UNCONFIRMED"
