@@ -27,8 +27,9 @@ document API). What is provided is an element of the document model, so an item 
   its shown text and, when it differs, the value stored with it (`TableCell`), for values and headers alike
   (#61 review N03). A row is read with what applies to it, by the rows and columns each cell occupies (its spans;
   #61 review N07), as the table's structure marks headers (the cells layer's header flag, an element cell's
-  `is_header`; never guessed here): a row of header cells only is a column header row and consecutive ones a
-  band that heads the rows below it until the next band; a row's column headers are the band's cells over the
+  `is_header`; never guessed here): a row whose occupying cells — its own and those reaching into it from earlier
+  rows — are all headers is a column header row (#61 review N07-1), and consecutive ones a band that heads the
+  rows below it until the next band; a row's column headers are the band's cells over the
   columns its cells occupy; a cell from an earlier row that reaches into the row (a row header or a merged value
   spanning rows) is read with it. A block keeps the band and the reaching cells in force where it starts
   (`_Structure`), so a row reads the same whichever block holds it. A table has one reading as targets: the cells
@@ -117,17 +118,26 @@ class _Structure:
     def __init__(self, band: Sequence[TableCell] = (), band_open: bool = False, reaching: Sequence[TableCell] = ()):
         self.band, self.band_open, self.reaching = list(band), band_open, list(reaching)
 
+    def reaching_into(self, row: int) -> list[TableCell]:
+        return [cell for cell in self.reaching if cell.row < row <= _last_row(cell)]
+
+    def header_row(self, row: int, cells: Sequence[TableCell]) -> bool:
+        """Whether `row` is a column header row: every cell that occupies it is a header — its own cells and the
+        cells reaching into it from earlier rows (#61 review N07-1). A row whose own cells are headers only while
+        a merged value from above fills the rest of it (a row header beside a value spanning rows) is a row of
+        values."""
+        return bool(cells) and all(cell.header for cell in [*cells, *self.reaching_into(row)])
+
     def context(self, row: int, cells: Sequence[TableCell]) -> tuple[list[TableCell], list[TableCell]]:
         """(column headers, reaching cells) of `row`: the cells reaching into it from above, and the band's cells
         over the columns its own and reaching cells occupy (a header row continuing a band reads the band above)."""
-        reaching = [cell for cell in self.reaching if cell.row < row <= _last_row(cell)]
-        header_row = bool(cells) and all(cell.header for cell in cells)
+        reaching = self.reaching_into(row)
         columns = _columns([*cells, *reaching])
-        band = self.band if not header_row or self.band_open else []
+        band = self.band if not self.header_row(row, cells) or self.band_open else []
         return [cell for cell in band if _columns([cell]) & columns], reaching
 
     def advance(self, row: int, cells: Sequence[TableCell]) -> None:
-        if cells and all(cell.header for cell in cells):  # a column header row
+        if self.header_row(row, cells):  # a column header row
             self.band = [*self.band, *cells] if self.band_open else list(cells)
             self.band_open = True
         elif cells:
@@ -243,7 +253,7 @@ def _table_units(content: Mapping[str, Any]) -> list[str]:
     for row, group in groupby(cells, key=lambda cell: cell.row):
         own = list(group)
         headers, reaching = structure.context(row, own)
-        header_row = all(cell.header for cell in own)
+        header_row = structure.header_row(row, own)
         lines = [line for cell in headers for line in _cell_lines(cell, _COLUMN)]
         lines += [line for cell in reaching for line in _cell_lines(cell, _ROW if cell.header else _ABOVE)]
         for cell in own:
