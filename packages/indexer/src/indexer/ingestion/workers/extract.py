@@ -38,6 +38,7 @@ from contextlib import contextmanager
 
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
+from indexer.contract.documents import DocumentFormat
 from indexer.contract.enums import ElementType
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase, SecurityAssessmentMode
@@ -47,7 +48,7 @@ from indexer.contract.values import Completeness, CoverageGapReason, ElementRang
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import RetryLater
-from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
+from indexer.ingestion.formats import LOCAL_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
@@ -90,7 +91,7 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     specs = specs_of(units)
     content = load_local_content(ctx, record)
-    if document.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS:
+    if document.format in LOCAL_FORMATS:
         return local_output(ctx.document_id, document.format, content, units), None
     assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
@@ -125,9 +126,17 @@ def _stream_source(ctx: JobContext, record: DocumentRecord, region: Mapping) -> 
 
     sheet = region["stream"]["sheet"]
     width = len(region["stream"]["columns"])
+    delimited = region["stream"].get("format") == "csv"  # a CSV/TSV file's table, not a sheet of a workbook
 
     @contextmanager
     def rows():
+        if delimited:
+            from indexer.parsing.delimited import DelimitedFile, iter_data_rows
+
+            nominal = "\t" if record.document.format == DocumentFormat.TSV else ","
+            with ctx.source_file(record) as path:
+                yield iter_data_rows(DelimitedFile(path, nominal), data_sheet_from_json(sheet))
+            return
         with ctx.source_file(record) as path, WorkbookStream(path) as book:
             yield book.iter_data_rows(data_sheet_from_json(sheet))
 
@@ -372,6 +381,8 @@ def run(ctx: JobContext) -> None:
     # From the dataset build on no approval-gated checkpoint: an assessment result that needs approval leaves the
     # decision to the `publish` job, which waits for it.
     content = load_local_content(ctx, record)
+    if "source_encoding" in content.notes:  # how the bytes of a text source were read (the source is unchanged)
+        result["source_encoding"] = content.notes["source_encoding"]
     if by_content:
         coverage = assess_generation(ctx, record, output, build, checks, generation, content)
         state = None

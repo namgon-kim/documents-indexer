@@ -908,3 +908,12 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 - `disabled` 방식에서 같은 원본의 `document` 판별 기록이 없는 문서(요소 단위 `content` 기록(#61)만 있거나 생략 기록만 있는 문서)는 재처리해도 상태의 판별 범위를 그대로 둔다. 전에는 `unknown`(`not_classified`)으로 덮어썼다. 계약 3.13 `disabled` 방식에 기준을 적었다.
 - 원본 셀 층이 없는 데이터셋 읽기는 모델 질의 오류(6.9 코드)가 아니라 계약 위반(`ValueError`)으로 실패하고, 표는 판별하지 않은 표로 남는다. 전에는 오류 코드 없이 `DatasetQueryError`를 만들어 `TypeError`가 났다.
 - 테스트 2개 추가.
+
+## #56 텍스트 인코딩 감지와 CSV·TSV·TIFF 처리
+
+- 처리 형식 10종 → 13종(`PROCESSABLE`: CSV, TSV, TIFF 추가). 계약(`DocumentFormat`, 3.2 `whole_file`)은 이미 이 형식들을 정의해 바꾸지 않았다.
+- `ingestion/text_encoding.py`: TXT·MD·CSV·TSV의 인코딩을 바이트에서 판별한다(BOM → UTF-8 유효 → CP949·BOM 없는 UTF-16 후보). 후보는 전체가 디코딩되고 한국어 텍스트로 읽힐 때만 서며(비ASCII 글자 대부분이 한글, CP949는 KS X 1001 상용 음절 95% 이상, 제어·대체 문자 없음), 후보가 없거나 둘이면 확신할 수 없는 것으로 보아 업로드를 `INVALID_FORMAT`으로 거부하고 조치(UTF-8로 저장)를 알린다. 업로드는 앞 1 MiB로 판별하고, 이후 부분이 디코딩되지 않으면 문서를 `unsupported_format`으로 실패시킨다(대체 문자로 저장하지 않음). 판별한 인코딩은 `extract` 작업 결과의 `source_encoding`에 남고 원본은 바뀌지 않는다.
+- `parsing/delimited.py`(CSV·TSV): 구분자(쉼표·탭·세미콜론·파이프 중 레코드별 열 수가 가장 일관된 것, 동률이면 확장자의 구분자), 따옴표·줄바꿈, 머리글 행(서로 다른 값이 아닌 글자로 된 첫 행)을 파일에서 판정한다. 직접 추출 한도 안이면 표 요소 하나(열 수가 다른 행은 빈 값으로 채우고 `limitations`에 개수를 남김), 넘으면 XLSX 스트림 시트와 같은 경로(`_xlsx_region.stream.format = csv`)로 표본 행만 요소에 담고 행은 `extract`가 원본에서 읽어 데이터셋에 적재한다. 균일한 데이터 표가 아니면 `NATIVE_TABLE_LIMIT`으로 실패한다. 값은 표시 텍스트에서 `parse_text`로 읽는다(`SOURCE_TEXT`). 위치는 `csv_range`(`whole_file` 단위의 A1 범위: 파일의 행·열)다.
+- TIFF: 쪽마다 원본 단위(`page`)를 만들고(`parsing/tiff_pages.py`), 레이아웃 경로가 쪽을 PNG로 하나씩 렌더링해 강제 OCR로 보낸다. 쪽 수 상한은 두지 않는다(PDF와 같음). 압축은 Pillow가 푸는 것(무압축·LZW·PackBits·Deflate·JPEG·CCITT G4)이며, 렌더링할 수 없거나 4천만 화소를 넘는 쪽은 그 쪽만 읽지 못한 상태가 된다.
+- 기존 10종 형식은 처리 결과가 바뀌지 않는다(관련 회귀 테스트 통과, 로컬 내용 버전만 6으로 올림).
+

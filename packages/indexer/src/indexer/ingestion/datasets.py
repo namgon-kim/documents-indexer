@@ -19,6 +19,8 @@ from indexer.contract.values import (
     ValueType,
     as_percent,
 )
+from indexer.tables.sources import SOURCE_TEXT
+from indexer.tables.values import parse_text
 
 BATCH_ROWS = 500
 _UNIT = re.compile(r"[(\[]\s*([^()\[\]]{1,8}?)\s*[)\]]\s*$")
@@ -51,7 +53,27 @@ def header_unit(name: str) -> tuple[str, Decimal] | None:
     return UNITS.get(match.group(1).strip()) if match else None
 
 
+def _from_text(cell: Mapping[str, Any]) -> Mapping[str, Any]:
+    """The typed record of a text source's cell (`SOURCE_TEXT`): what `parse_text` reads from its shown text."""
+    parsed = parse_text(str(cell.get("display_text") or ""))
+    kind = parsed.kind
+    base = {**cell, "value": parsed.value, "value_category": None}
+    if kind == "empty":
+        return {**base, "value": None, "value_type": "null"}
+    if kind == "number":
+        return {**base, "value_type": "integer" if parsed.places == 0 else "number"}
+    if kind == "percent":
+        return {**base, "value_type": "number", "value_category": "percent_fraction"}
+    if kind in ("date", "datetime", "time"):
+        return {**base, "value": parsed.value.isoformat(), "value_type": kind}
+    if kind == "boolean":
+        return {**base, "value_type": "boolean"}
+    return {**base, "value": str(parsed.value), "value_type": "string"}
+
+
 def typed(cell: Mapping[str, Any] | None, unit: tuple[str, Decimal] | None) -> TypedValue:
+    if cell is not None and cell.get("value_type") == SOURCE_TEXT:
+        cell = _from_text(cell)
     if cell is None or cell.get("hidden_merged"):
         return TypedValue(raw=None, value=None, value_type=ValueType.EMPTY)
     raw = cell.get("display_text")

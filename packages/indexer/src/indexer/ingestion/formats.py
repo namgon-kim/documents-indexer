@@ -4,7 +4,8 @@ The file name's extension names the claimed format and the content must match it
 as the PoC upload did (`apps/api/main.py`, `documents.SUPPORTED_FORMATS`). Package formats are checked against
 the PoC archive limits (entries, expanded size, encrypted or unsafe member names) before anything opens them.
 `PROCESSABLE` is what this ingestion path extracts; other detectable formats are refused at upload with
-`INVALID_FORMAT` so nothing is stored for them.
+`INVALID_FORMAT` so nothing is stored for them. Text files (TXT, Markdown, CSV, TSV) must be in an encoding that
+`text_encoding` can tell for certain; TIFF is read page by page as page images.
 """
 import zipfile
 from dataclasses import dataclass
@@ -12,6 +13,7 @@ from pathlib import Path, PurePosixPath
 
 from indexer.contract.documents import DocumentFormat
 from indexer.ingestion.errors import IngestionError, ingestion_error
+from indexer.ingestion.text_encoding import UndetectableEncoding, detect_encoding
 
 MAX_ARCHIVE_ENTRIES = 10_000
 MAX_ARCHIVE_EXPANDED_BYTES = 500 * 1024 * 1024
@@ -48,8 +50,11 @@ PACKAGE_MARKERS = {DocumentFormat.DOCX: "word/document.xml", DocumentFormat.XLSX
 NATIVE_FORMATS = frozenset({DocumentFormat.DOCX, DocumentFormat.PPTX, DocumentFormat.XLSX, DocumentFormat.HWP,
                             DocumentFormat.HWPX})
 PLAIN_TEXT_FORMATS = frozenset({DocumentFormat.TXT, DocumentFormat.MARKDOWN})
-PAGE_IMAGE_FORMATS = frozenset({DocumentFormat.PDF, DocumentFormat.PNG, DocumentFormat.JPEG})
-PROCESSABLE = NATIVE_FORMATS | PLAIN_TEXT_FORMATS | PAGE_IMAGE_FORMATS
+TABULAR_TEXT_FORMATS = frozenset({DocumentFormat.CSV, DocumentFormat.TSV})  # one table, read locally
+TEXT_FORMATS = PLAIN_TEXT_FORMATS | TABULAR_TEXT_FORMATS  # read with a detected encoding (`text_encoding`)
+LOCAL_FORMATS = NATIVE_FORMATS | TEXT_FORMATS  # read from the source file alone, no parser (`routes.local`)
+PAGE_IMAGE_FORMATS = frozenset({DocumentFormat.PDF, DocumentFormat.PNG, DocumentFormat.JPEG, DocumentFormat.TIFF})
+PROCESSABLE = LOCAL_FORMATS | PAGE_IMAGE_FORMATS
 
 
 @dataclass(frozen=True)
@@ -83,15 +88,14 @@ def _check_package(path: Path, document_format: DocumentFormat) -> None:
 
 
 def _check_text(path: Path) -> None:
+    """The file is text in an encoding that can be told for certain (`text_encoding`); otherwise it is refused
+    with what to do, never stored to be read as garbled letters."""
     with path.open("rb") as stream:
-        probe = stream.read(TEXT_PROBE_BYTES)
-    if b"\x00" in probe:
-        raise _invalid("텍스트 파일이 아닙니다.")
+        probe = stream.read(TEXT_PROBE_BYTES + 1)
     try:
-        probe.decode("utf-8")
-    except UnicodeDecodeError as error:
-        if error.start < len(probe) - 3:  # a multi-byte character cut by the probe boundary is fine
-            raise _invalid("UTF-8 텍스트로 읽을 수 없습니다.") from error
+        detect_encoding(probe[:TEXT_PROBE_BYTES], complete=len(probe) <= TEXT_PROBE_BYTES)
+    except UndetectableEncoding as error:
+        raise _invalid(error.reason) from error
 
 
 def detect_format(path: Path, file_name: str) -> DetectedFormat:

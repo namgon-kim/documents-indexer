@@ -9,7 +9,15 @@
   reads, so the sheet stays an unconfirmed range (`notes.partial_sheets`, 3.13 판별 범위). The other sheets go to
   `NativeExtractor` (on a copy of the package without the streamed sheets). A large sheet that is not a uniform
   data sheet fails the document as `extraction_limit_exceeded`, naming why.
-- TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings.
+- TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings. The text is read in the
+  encoding detected from its bytes (`ingestion.text_encoding`: UTF-8, UTF-8 BOM, UTF-16, CP949/EUC-KR), recorded in
+  `notes.source_encoding`; the source file is not changed.
+- CSV/TSV: one table (`parsing.delimited`: encoding, delimiter and header row told from the file). A table within
+  the direct-extraction limits is one table element of all its cells; a larger one is read as a stream like a
+  streamed XLSX sheet: a table element that holds the header and a sample of rows with the scan in
+  `_xlsx_region.stream` (`format = csv`), its rows loaded into a dataset by `extract` from the source, and the
+  rest unconfirmed by the upload assessment (`notes.partial_whole_file`). Its location is a range of the file's
+  rows and columns (`csv_range`, as A1 ranges count).
 - PDF: the text layer and the images each page draws, in drawing order, with the placement notes of each
   page (`routes.pdf_pages`). The security assessment reads the text; the pages holding images
   (`notes.image_pages`) stay unassessed. `extract` sends the pages to a parser and each drawn image alone for OCR
@@ -27,17 +35,20 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
 
+from openpyxl.utils import get_column_letter
+
 from indexer.contract.documents import DocumentFormat
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, UserAction
 from indexer.contracts import IndexerError
 from indexer.ingestion.failures import DocumentFailed
-from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
+from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS, TABULAR_TEXT_FORMATS, TEXT_FORMATS
 from indexer.ingestion.routes.pdf_pages import read_pdf
+from indexer.ingestion.text_encoding import UndetectableEncoding, read_text
 from indexer.parsing.native_documents import NativeExtractor
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "5"  # part of the stored key: content of another version is read again
+LOCAL_CONTENT_VERSION = "6"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
@@ -86,12 +97,12 @@ _DOCX_DRAWINGS = ("<w:drawing", "<w:pict", "<w:object", "<v:")
 def absent_kinds(path: Path, document_format: DocumentFormat) -> list[str]:
     """The evidence kinds the file structurally cannot contain (sorted values of `EvidenceKind`).
 
-    - plain text and Markdown: no images, charts, diagrams, form fields or embedded files;
+    - plain text, Markdown, CSV and TSV: no images, charts, diagrams, form fields or embedded files;
     - OOXML packages: images and their text need a media or embedded part, charts a chart part, embedded files an
       embedding part, diagrams a diagram or drawing part (or drawing markup in the Word body), form values a form
       control (Word content controls or legacy fields, Excel/PowerPoint controls). A kind whose parts exist stays
       undecided (`unknown`), and every other format is not judged here."""
-    if document_format in PLAIN_TEXT_FORMATS:
+    if document_format in TEXT_FORMATS:
         return list(_NON_TEXT_KINDS)
     root = _OOXML.get(document_format)
     if root is None:
@@ -122,8 +133,20 @@ def absent_kinds(path: Path, document_format: DocumentFormat) -> list[str]:
     return sorted(absent)
 
 
+def _encoding_failure(error: UndetectableEncoding) -> DocumentFailed:
+    """A text whose encoding is not certain is not stored as garbled letters: the document fails, with why and
+    what to do (the upload refuses what its first bytes show; this is what only the whole file shows)."""
+    return DocumentFailed(FailureReason.UNSUPPORTED_FORMAT,
+                          make_error("INVALID_FORMAT", error.reason, category=ErrorCategory.INVALID_REQUEST),
+                          UserAction.CONVERT_FORMAT)
+
+
 def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
-    text = path.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
+    try:
+        text, encoding = read_text(path.read_bytes())
+    except UndetectableEncoding as error:
+        raise _encoding_failure(error) from error
+    text = text.replace("\r\n", "\n")
     elements = []
     for block in re.split(r"\n\s*\n", text):
         block = block.strip()
@@ -143,7 +166,7 @@ def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
             elements.append({"category": "paragraph", "content": {"text": block, "html": ""},
                              "_origin": "native_extraction"})
     return LocalContent(f"plain_{document_format.value}", elements, True,
-                        {"absent_kinds": absent_kinds(path, document_format)})
+                        {"absent_kinds": absent_kinds(path, document_format), "source_encoding": encoding.label})
 
 
 def _pdf(path: Path) -> LocalContent:
@@ -183,8 +206,13 @@ def _streamed_sheets(book) -> list:
     return large
 
 
-def _sheet_elements(sheet, profiles) -> list[dict[str, Any]]:
-    """Heading and table element of a streamed sheet: the table holds the header row and the sample rows."""
+_PARTIAL_LIMITATION = ("직접 추출 한도를 넘는 데이터 표는 데이터셋으로 적재했습니다. 업로드 보안 판별은 머리글과 앞부분 "
+                       "표본 행으로 했고, 나머지 행은 판별하지 않은 범위로 남습니다.")
+
+
+def _sheet_elements(sheet, profiles, kind: str = "xlsx_range") -> list[dict[str, Any]]:
+    """Heading and table element of a streamed sheet: the table holds the header row and the sample rows. A
+    delimited file (`kind` `csv_range`) has no sheet: its table element alone."""
     from indexer.ingestion.datasets import stream_region
 
     columns = range(sheet.left, sheet.right + 1)
@@ -195,16 +223,19 @@ def _sheet_elements(sheet, profiles) -> list[dict[str, Any]]:
                    for _, cells in sheet.sample)
     text = "\n".join([cell["display_text"] for cell in sheet.headers]
                       + [cells[col]["display_text"] for _, cells in sheet.sample for col in columns if col in cells])
-    location = {"kind": "xlsx_range", "sheet": sheet.name, "start": sheet.start, "end": sheet.end}
+    location = {"kind": kind, "sheet": sheet.name, "start": sheet.start, "end": sheet.end}
+    table = {"page": None, "category": "table", "content": {"text": text, "html": f"<table><tr>{header}</tr>{body}</table>"},
+             "source_location": location, "_origin": "native_extraction", "_container": None,
+             "_layout": {"space": "xlsx_region", "row_offset": sheet.header_row - 1, "column_offset": sheet.left - 1,
+                         "boundary_origin": "uniform", "boundary_status": "verified"},
+             "_xlsx_region": stream_region(sheet, profiles)}
+    if kind == "csv_range":
+        return [table]
     return [
         {"page": None, "category": "heading", "content": {"text": sheet.name, "html": f"<h1>{escape(sheet.name)}</h1>"},
          "source_location": None, "_origin": "native_extraction", "_layout": None, "_container": None,
          "_xlsx_sheet": sheet.name},
-        {"page": None, "category": "table", "content": {"text": text, "html": f"<table><tr>{header}</tr>{body}</table>"},
-         "source_location": location, "_origin": "native_extraction", "_container": None,
-         "_layout": {"space": "xlsx_region", "row_offset": sheet.header_row - 1, "column_offset": sheet.left - 1,
-                     "boundary_origin": "uniform", "boundary_status": "verified"},
-         "_xlsx_region": stream_region(sheet, profiles)}]
+        table]
 
 
 def _xlsx(path: Path) -> LocalContent:
@@ -260,17 +291,80 @@ def _xlsx(path: Path) -> LocalContent:
         elements += streamed.get(name) or native_groups.get(name, [])
     for index, element in enumerate(elements):
         element["id"] = index
-    limitation = ("직접 추출 한도를 넘는 데이터 시트는 데이터셋으로 적재했습니다. 업로드 보안 판별은 머리글과 앞부분 "
-                  "표본 행으로 했고, 나머지 행은 판별하지 않은 범위로 남습니다.")
-    notes["limitations"] = [*notes.get("limitations", []), limitation]
+    notes["limitations"] = [*notes.get("limitations", []), _PARTIAL_LIMITATION.replace("데이터 표", "데이터 시트")]
     notes["partial_sheets"] = list(streamed)
     notes["absent_kinds"] = absent_kinds(path, DocumentFormat.XLSX)
     return LocalContent("native_xlsx", elements, True, notes)
 
 
+def _csv_html(records: list[list[str]], columns: int, header: bool) -> str:
+    """The table markup of the records of a delimited file: rows of `columns` cells (a short record is padded
+    with empty cells), the first row as column headers when it is the header."""
+    rows = []
+    for index, record in enumerate(records):
+        tag, scope = ("th", ' scope="col"') if header and index == 0 else ("td", "")
+        cells = "".join(f"<{tag}{scope}>{escape(record[column])}</{tag}>" if column < len(record)
+                        else f"<{tag}{scope}></{tag}>" for column in range(columns))
+        rows.append(f"<tr>{cells}</tr>")
+    return f"<table>{''.join(rows)}</table>"
+
+
+def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
+    """CSV/TSV: one table element (module doc)."""
+    from indexer.ingestion.datasets import profiler
+    from indexer.office_inspection import NATIVE_SHEET_LIMITS as limits
+    from indexer.parsing.delimited import DelimitedFile, looks_like_header, scan_data_table
+    from indexer.parsing.xlsx_stream import NotUniform
+
+    nominal = "\t" if document_format == DocumentFormat.TSV else ","
+    notes: dict[str, Any] = {"absent_kinds": absent_kinds(path, document_format)}
+    try:
+        file = DelimitedFile(path, nominal)
+        notes["source_encoding"] = file.encoding.label
+        measure = file.measure(limits.exceeds)
+        if limits.exceeds(measure.rows, measure.columns):
+            profiles: list = []
+            try:
+                sheet = scan_data_table(file, profiler(profiles))
+            except NotUniform as error:
+                raise _limit_failure("NATIVE_TABLE_LIMIT", "표가 직접 추출 한도를 넘고, 데이터셋으로 바로 적재할 수 있는 "
+                                     f"데이터 표가 아닙니다: {error}") from error
+            LOG.info("%s table is beyond the direct-extraction limits; read as a stream: %s data rows x %s columns",
+                     document_format.value, sheet.row_count, len(sheet.headers))
+            element = _sheet_elements(sheet, profiles, kind="csv_range")[-1]
+            element["_xlsx_region"]["stream"]["format"] = "csv"
+            notes["limitations"] = [_PARTIAL_LIMITATION]
+            notes["partial_whole_file"] = True
+            elements = [element]
+        else:
+            records = list(file.records())
+            while records and not any(field.strip() for field in records[-1]):
+                records.pop()
+            if not records:
+                return LocalContent(f"native_{document_format.value}", [], True, notes)
+            columns = max(len(record) for record in records)
+            header = looks_like_header(records[0])
+            uneven = sum(len(record) != columns for record in records if any(field.strip() for field in record))
+            if uneven:
+                notes["limitations"] = [f"열 수가 가장 넓은 행({columns}개)과 다른 행이 {uneven}개 있어 빈 값으로 채웠습니다."]
+            end = f"{get_column_letter(columns)}{len(records)}"
+            text = "\n".join(" | ".join(record) for record in records)
+            elements = [{"page": None, "category": "table",
+                         "content": {"text": text, "html": _csv_html(records, columns, header)},
+                         "source_location": {"kind": "csv_range", "start": "A1", "end": end},
+                         "_origin": "native_extraction", "_container": None}]
+    except UndetectableEncoding as error:
+        raise _encoding_failure(error) from error
+    for index, element in enumerate(elements):
+        element["id"] = index
+    return LocalContent(f"native_{document_format.value}", elements, True, notes)
+
+
 def read_local(path: Path, document_format: DocumentFormat) -> LocalContent:
     if document_format == DocumentFormat.XLSX:
         return _xlsx(path)
+    if document_format in TABULAR_TEXT_FORMATS:
+        return _delimited(path, document_format)
     if document_format in NATIVE_FORMATS:
         return _native(path, document_format)
     if document_format in PLAIN_TEXT_FORMATS:

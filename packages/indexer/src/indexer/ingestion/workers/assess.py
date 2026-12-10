@@ -172,7 +172,8 @@ def source_unconfirmed(units: list[SourceUnit], content: LocalContent) -> tuple[
       read only from their rendering, so what they show besides the text recognized is not assessed: #51 — the
       presence of text never confirms a whole page), and, when the source does not place an attachment in a
       section, every unit;
-    - the XLSX sheets the local reading only sampled (a streamed sheet: its header and a few rows), which the
+    - the XLSX sheets (or the whole CSV/TSV file) the local reading only sampled (a streamed table: its header and a
+      few rows), which the
       extraction confirms once their rows are assessed (returned apart)."""
     if content.notes.get("unlocated_attachments"):
         # The source does not identify a section for the attachment, so no
@@ -183,7 +184,9 @@ def source_unconfirmed(units: list[SourceUnit], content: LocalContent) -> tuple[
     sampled = set(content.notes.get("partial_sheets", ()))
     return ({unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.PAGE
              and (unit.ordinal in image_pages or unit.ordinal not in text_pages)},
-            {unit.source_unit_id for unit in units if unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled})
+            {unit.source_unit_id for unit in units
+             if (unit.unit_kind == SourceUnitKind.SHEET and unit.label in sampled)
+             or (unit.unit_kind == SourceUnitKind.WHOLE_FILE and content.notes.get("partial_whole_file"))})
 
 
 def table_items(output: ParserOutput, build: ModelBuild) -> dict[str, list[AssessmentItem]]:

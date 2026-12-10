@@ -14,7 +14,7 @@ from typing import Any
 
 from indexer.contract.enums import ElementType, RelationType
 from indexer.contract.model import TableExtension
-from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
+from indexer.ingestion.formats import LOCAL_FORMATS
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.tables.grid import TableGrid, merge_grids
 from indexer.tables.sources import grid_from_element, grid_from_xlsx_region
@@ -28,7 +28,7 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
 
     regions = {(region.get("sheet"), f"{region.get('start')}:{region.get('end')}"): region
                for item in output.elements if isinstance(region := item.get("_xlsx_region"), Mapping)}
-    origin = "source" if output.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS else "parser"
+    origin = "source" if output.format in LOCAL_FORMATS else "parser"
     sources: dict[str, GridSource | Mapping[str, Any]] = {}
     for element in build.elements:
         if element.element_type != ElementType.TABLE or element.extension is None:

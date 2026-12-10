@@ -5,7 +5,7 @@ PaddleOCR-VL and the native DOCX/PPTX/XLSX/HWP/HWPX extraction) with the page ou
 becomes one `Block`: its normalized content kind, readable text, source unit and position. Content reading is
 the PoC `chunking.normalize_elements` logic (now in `element_types.html_content`); the unit and position mapping
 follows the location kinds those adapters emit (`page`/`coordinates`, `source_location` of kind `xlsx_cell`,
-`xlsx_range`, `pptx_slide`, `hwpx_section`, `hwp_paragraph`, `docx_block`).
+`xlsx_range`, `csv_range`, `pptx_slide`, `hwpx_section`, `hwp_paragraph`, `docx_block`).
 
 Source units (3.2) must be complete. When the caller (pre-inspection) passes `units`, that list is used and
 blocks are placed on it; otherwise units are derived from the page count, the failed pages and the
@@ -251,6 +251,10 @@ def _place(raw: Mapping[str, Any], units: _Units, output: ParserOutput) -> dict[
         a1 = ":".join(cells) if all(isinstance(cell, str) and _CELL.match(cell) for cell in cells) else None
         return {"unit": units.unit(SourceUnitKind.SHEET, label=sheet), "sheet_name": sheet, "a1_range": a1,
                 "structure": {"sheet": sheet, "a1": a1}}
+    if kind == "csv_range" and all(isinstance(location.get(key), str) and _CELL.match(location[key])
+                                   for key in ("start", "end")):
+        a1 = f"{location['start']}:{location['end']}"  # rows and columns of the file, as A1 ranges count
+        return {"unit": units.unit(SourceUnitKind.WHOLE_FILE, 1), "a1_range": a1, "structure": {"a1": a1}}
     if kind == "pptx_slide" and type(location.get("slide")) is int and location["slide"] > 0:
         return {"unit": units.unit(SourceUnitKind.SLIDE, location["slide"]), "slide_number": location["slide"]}
     if kind == "hwpx_section" and isinstance(location.get("section"), str):

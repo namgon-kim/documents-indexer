@@ -10,7 +10,9 @@ Plan (`plan_units`, from the pre-inspection units and the local reading of `rout
 - Each image a page draws is also sent alone for OCR, one unit per distinct image (`pdf_pages.image_identity`: an
   image drawn on many pages is read once), as images of Office documents are. Not for scans (the page read is the
   image read), rotated pages (the image box is not known), or images under the size limit.
-- PNG/JPEG documents are one unit: the file itself.
+- PNG/JPEG documents are one unit: the file itself. A TIFF is one unit per page, each page rendered to a PNG
+  alone (`parsing.tiff_pages`) and read with forced OCR like a scan; a page that cannot be rendered is that unit's
+  failure (`PARSER_INPUT_UNSUPPORTED`), not the document's.
 Each unit is one gateway call (`read_unit`) whose result is normalized to source pages (`unit_result`): the page
 numbers of a range are mapped back to the source, an image's elements keep boxes relative to the image.
 
@@ -51,6 +53,7 @@ from indexer.ingestion.runtime import ModelInvoker
 from indexer.model_gateway import ModelCall
 from indexer.parsing.contracts import ParseRequest
 from indexer.parsing.native_documents import MAX_IMAGE_BYTES, image_for_analysis
+from indexer.parsing.tiff_pages import TiffError, page_png
 from indexer.parsing.visual import figure_reading
 
 # Stable, machine-readable warning in `DocumentProcessingState.quality_warnings` and `DocumentStatusView.warnings`.
@@ -155,6 +158,9 @@ def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], conte
     distinct image drawn on a page that is neither scanned nor rotated (module doc)."""
     if document_format in IMAGE_FORMATS:
         return [LayoutUnit("file", (1,))]
+    if document_format == DocumentFormat.TIFF:
+        return [_pages_unit([spec.ordinal], "force") for spec in sorted(specs, key=lambda spec: spec.ordinal)
+                if spec.unit_kind == SourceUnitKind.PAGE]
     scanned = scanned_pages(specs, content)
     units: list[LayoutUnit] = []
     run: list[int] = []
@@ -184,6 +190,14 @@ def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit) ->
     """What the unit sends (bytes and format). An image the parsers cannot take is `PARSER_INPUT_UNSUPPORTED`."""
     if document_format in IMAGE_FORMATS:
         return path.read_bytes(), IMAGE_FORMATS[document_format]
+    if document_format == DocumentFormat.TIFF:
+        try:
+            data = page_png(path, unit.pages[0])
+        except TiffError as error:
+            raise IndexerError("PARSER_INPUT_UNSUPPORTED", str(error), 422) from error
+        if len(data) > MAX_IMAGE_BYTES:
+            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석할 수 없을 만큼 큰 쪽 이미지입니다.", 422)
+        return data, "png"
     try:
         if unit.image is None:
             return pages_pdf(path, unit.pages), "pdf"
