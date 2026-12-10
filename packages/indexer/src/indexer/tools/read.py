@@ -148,7 +148,7 @@ def _ranged(element: Element, element_range: ElementRange, datasets: DatasetAcce
         return element.model_copy(update={"text": element.text[span.start:span.end]})
     data = element.extension.data if element.extension is not None else {}
     if element_range.kind in ("cell_range", "row_range") and cell_based:
-        if data.get("representation") == "dataset" and not _keeps_cells(element, datasets):
+        if data.get("representation") == "dataset" and not keeps_all_cells(element):
             cells = _dataset_range_cells(element, element_range, datasets)
         else:
             cells = [cell for cell in data.get("cells") or ()
@@ -162,13 +162,6 @@ def _ranged(element: Element, element_range: ElementRange, datasets: DatasetAcce
         return element.model_copy(update={"text": "\n".join(" | ".join(values) for values in rows.values()),
                                           "extension": extension})
     raise fail("CAPABILITY_UNAVAILABLE", "이 범위는 요소 열람에서 제공할 수 없습니다.")
-
-
-def _keeps_cells(element: Element, datasets: DatasetAccess | None) -> bool:
-    dataset = datasets.dataset(element) if datasets is not None else None
-    if dataset is None:
-        return any(not cell.get("is_header") for cell in element.extension.data.get("cells") or ())
-    return keeps_all_cells(element, dataset)
 
 
 def element_view(models: ModelStore, element: Element, element_range: ElementRange | None = None,
@@ -351,7 +344,7 @@ def _exact(datasets: DatasetAccess, scope: RunScope, target: _Target, condition:
     element, within = target.element, target.within
     dataset = _dataset(datasets, element)
     assess = element_check_items(element)
-    if dataset is not None and keeps_all_cells(element, dataset):  # a small table: its cells are in the element
+    if dataset is not None and keeps_all_cells(element):  # a small table: its cells are in the element
         found = [item for item in occurrences_in(element, [condition])
                  if covers(within, item.element_range.cell_range.start_row, item.element_range.cell_range.start_col)]
         return (rerank_text(element)[:EXCERPT_CHARS] if found else None), assess

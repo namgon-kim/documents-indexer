@@ -45,10 +45,16 @@ def dataset_id_of(element: Element | None) -> str | None:
     return data.get("dataset_id") if data.get("representation") == "dataset" else None
 
 
-def keeps_all_cells(element: Element, dataset: TableDataset) -> bool:
-    """The element holds every source cell (a small table, design §6.5)."""
+def keeps_all_cells(element: Element) -> bool:
+    """The element holds every source cell (a small table, design §6.5; contract 2.5.2).
+
+    Read from the element's own cells: a large table's element keeps header cells only, a small table's keeps all, so
+    a body cell in the element means it holds the source. Never from the dataset's records (`row_count`): they are
+    not the source table (a cross tab has more records than rows, a table of unresolved structure has none). An
+    element without body cells is read from the cells layer, which has every source cell of any table; its header
+    cells come from the element in both cases."""
     extension = TableExtension.model_validate(element.extension.data)
-    return any(not cell.is_header for cell in extension.cells) or dataset.row_count == 0
+    return any(not cell.is_header for cell in extension.cells)
 
 
 def _literal(value: str) -> str:
@@ -97,7 +103,7 @@ class DatasetAccess:
         for cell in extension.cells:
             if inside(cell.row, cell.col):
                 found[(cell.row, cell.col)] = cell.value.raw or ""
-        if keeps_all_cells(element, dataset):
+        if keeps_all_cells(element):
             return dict(sorted(found.items())[:limit])
         conditions = ["NOT header"]
         if rows is not None:
@@ -115,7 +121,7 @@ class DatasetAccess:
         keys = [key for key in {search_key(value) for value in values} if key]
         if not keys:
             return {}
-        if keeps_all_cells(element, dataset):
+        if keeps_all_cells(element):
             extension = TableExtension.model_validate(element.extension.data)
             return {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
                     if any(key in search_key(cell.value.raw or "") for key in keys)}
@@ -140,7 +146,7 @@ class DatasetAccess:
             rows = set(sorted(rows)[:MAX_NOTE_ROWS])
         if (rows is not None and not rows) or (cols is not None and not cols):
             return [], complete
-        if keeps_all_cells(element, dataset):
+        if keeps_all_cells(element):
             extension = TableExtension.model_validate(element.extension.data)
             found = sorted({note for cell in extension.cells if not cell.is_header
                             and (rows is None or cell.row in rows) and (cols is None or cell.col in cols)
