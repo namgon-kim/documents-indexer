@@ -24,6 +24,9 @@ from indexer.tools.common import Facts, accessible
 
 SNAPSHOT_TTL = timedelta(hours=24)
 LEASE_TTL = timedelta(hours=12)  # the run is this session's alone: a call is never refused for a lapsed lease
+# failures of one call that say nothing about the evaluation as a whole (a slow dependency, a deadline): the case is
+# `failed` (`runner.execution`) and the evaluation goes on; any other failure is a mistake of the setup and stops it
+CASE_FAILURES = frozenset({"DEADLINE_EXCEEDED", "DEPENDENCY_UNAVAILABLE"})
 QUESTION = "retrieval quality evaluation"  # the run's question: no content, nothing is answered
 
 
@@ -129,6 +132,8 @@ class EvaluationSession:
         elapsed = (self.clock() - started) * 1000
         result = executed.result
         if result.outcome in (ToolOutcome.ERROR, ToolOutcome.UNSUPPORTED):
+            if result.error.retryable or result.error.code in CASE_FAILURES:  # this case's search failed: a failed case
+                return SearchCall(result.outcome.value, [], {}, [], elapsed)
             raise EvaluationError(f"the search call failed: {result.error.code}")
         output = result.output or {}
         hits = output["hits"]["items"]

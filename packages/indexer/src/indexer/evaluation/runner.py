@@ -18,7 +18,8 @@ every step:
 A variant in which no case `completed` is not what it names, and stops the evaluation.
 
 A case whose evidence could not be read from the store even in its smallest piece (`Unreadable`) is listed under
-`unreadable_cases`: its evidence was not judged, so its score is a lower bound.
+`unreadable_cases` with the number of its evidences that could not be judged: its score in `overall` is a lower
+bound (kept: that is what was measured), and it is not in the `comparison`.
 
 The report keeps what two runs need to be compared — the snapshot's documents and generations, the requester's
 context, the embedding spaces, the models each variant really used and its channels — and no content: no query,
@@ -96,19 +97,17 @@ def execution(variant: Variant, call: SearchCall) -> tuple[str, str | None]:
 
 
 def score_case(case: Case, call: SearchCall, content: Content) -> tuple[dict[str, Any], int]:
-    """The case's scores and how many of its judgments could not be made (`Unreadable`: neither a hit nor a miss
-    of the search)."""
-    unreadable = 0
+    """The case's scores and how many of its evidences could not be judged against some hit (`Unreadable`: neither a
+    hit nor a miss of the search; the scores are then a lower bound)."""
+    unreadable: set[str] = set()
 
     def matches(evidence, hit):
-        nonlocal unreadable
         try:
             return evidence_matches(evidence, hit, content)
         except Unreadable:
-            unreadable += 1
+            unreadable.add(evidence.key())
             return False
-    scored = score_hits(case.evidence, call.hits, matches, locates)
-    return scored, unreadable
+    return score_hits(case.evidence, call.hits, matches, locates), len(unreadable)
 
 
 def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, variant: Variant,
@@ -141,12 +140,16 @@ def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, v
 
 
 def comparison(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
-    """The variants on the cases every one of them ran as requested."""
+    """The variants on the cases every one of them ran as requested and judged whole: a case any variant could not
+    judge (`Unreadable`) is the evaluator's, not a difference between searches, and is left out."""
     ids = [row["id"] for row in results[0]["cases"]]
-    status = {result["name"]: {row["id"]: row["execution"] for row in result["cases"]} for result in results}
-    common = [case_id for case_id in ids if all(status[name][case_id] in COMPARABLE for name in status)]
+    rows = {result["name"]: {row["id"]: row for row in result["cases"]} for result in results}
+    common = [case_id for case_id in ids
+              if all(rows[name][case_id]["execution"] in COMPARABLE and not rows[name][case_id]["unreadable"]
+                     for name in rows)]
     return {"case_count": len(common),
-            "excluded": [{"id": case_id, "execution": {name: status[name][case_id] for name in status}}
+            "excluded": [{"id": case_id, "execution": {name: rows[name][case_id]["execution"] for name in rows},
+                          "unreadable": {name: rows[name][case_id]["unreadable"] for name in rows}}
                          for case_id in ids if case_id not in common],
             "variants": {result["name"]: summarize([row for row in result["cases"] if row["id"] in common])
                          for result in results} if common else {}}

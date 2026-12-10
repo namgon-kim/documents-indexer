@@ -355,7 +355,8 @@ def test_all_cases_and_the_same_cases_are_two_measurements():
     assert two["overall"]["count"] == 3 and two["overall"]["hit_rate"] == 2 / 3  # all cases, as served
     result = comparison([one, two])
     assert result["case_count"] == 2 and result["excluded"] == [
-        {"id": "1", "execution": {"lexical": "completed", "hybrid": "failed"}}]
+        {"id": "1", "execution": {"lexical": "completed", "hybrid": "failed"},
+         "unreadable": {"lexical": 0, "hybrid": 0}}]
     assert {name: scores["count"] for name, scores in result["variants"].items()} == {"lexical": 2, "hybrid": 2}
     assert comparison([one, run_variant(Fake([search_call(dense="error")] * 2 + [search_call()]), cases, 5, hybrid,
                                         no_cells)])["case_count"] == 1
@@ -559,3 +560,51 @@ def test_an_unreadable_evidence_is_neither_a_hit_nor_the_end_of_the_evaluation()
     assert unreadable == 1 and not scored["hit"] and scored["located_hit"]
     result = run_variant(Fake([call]), cases, 5, variants("lexical", "off")[0], Unreading())
     assert result["unreadable_cases"] == ["x"] and result["cases"][0]["unreadable"] == 1
+
+
+def test_a_case_with_unreadable_evidence_keeps_its_lower_bound_overall_but_not_the_comparison():
+    class Unreading:
+        def readings(self, *_):
+            raise Unreadable("a cell")
+    # two hits and two evidences: each evidence is counted once however many hits it could not be judged against
+    case = parse_cases([{"id": "x", "query": "q", "evidence": [
+        {"document_id": DOC, "page": 1, "row": 1, "contains_line": ["a"]},
+        {"document_id": DOC, "page": 1, "row": 2, "contains_line": ["b"]}]}])[0]
+    call = SearchCall("ok", [{**hit(page_number=1), "rank": 1}, {**hit(page_number=1), "rank": 2}],
+                      {"reranked_count": None, "retrieved_count": 2},
+                      [{"channel": "lexical", "outcome": "ok"}], 1.0)
+    assert score_case(case, call, Unreading())[1] == 2
+    lexical = variants("lexical", "off")[0]
+    cases = numbered(2) + parse_cases([{"id": "x", "query": "q", "evidence": [
+        {"document_id": DOC, "page": 1, "row": 1, "contains_line": ["a"]}]}])
+    first = run_variant(Fake([search_call(dense=None)] * 3), cases, 5, lexical, Unreading())
+    second = run_variant(Fake([search_call(dense=None)] * 3), cases, 5, variants("lexical", "on")[0], no_cells)
+    assert first["unreadable_cases"] == ["x"] and first["overall"]["count"] == 3  # the lower bound is kept
+    result = comparison([first, {**second, "name": "other"}])
+    assert result["case_count"] == 2 and [item["id"] for item in result["excluded"]] == ["x"]
+    assert result["excluded"][0]["unreadable"] == {"lexical": 1, "other": 0}
+
+
+def test_a_search_call_that_fails_for_a_dependency_is_a_failed_case_not_the_end(world, monkeypatch):
+    from indexer.contract.errors import make_error
+    from indexer.tools.common import ToolFailure
+    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
+    world.run()
+    session, _content, _ = evaluation(world)
+    calls = []
+    run = session.agent.deps.executor._dispatch
+
+    def slow_then_fine(call, scope, data):
+        calls.append(call)
+        if len(calls) == 1:
+            raise ToolFailure(make_error("DEPENDENCY_UNAVAILABLE", "down"))
+        return run(call, scope, data)
+    monkeypatch.setattr(session.agent.deps.executor, "_dispatch", slow_then_fine)
+    failed = session.search("장비 예산", 5, channels=("lexical",), rerank=False)
+    assert failed.outcome == "error" and failed.hits == [] and execution(variants("lexical", "off")[0], failed)[0] == "failed"
+    assert session.search("장비 예산", 5, channels=("lexical",), rerank=False).hits  # the next call is served
+    monkeypatch.setattr(session.agent.deps.executor, "_dispatch", lambda *a: (_ for _ in ()).throw(
+        ToolFailure(make_error("TOOL_INPUT_INVALID", "bad"))))
+    with pytest.raises(EvaluationError):  # a mistake of the setup stops it
+        session.search("장비 예산", 5, channels=("lexical",), rerank=False)
+    assert document_id
