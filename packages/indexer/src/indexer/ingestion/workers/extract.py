@@ -53,7 +53,6 @@ from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
 from indexer.ingestion.scheduler.pipeline import publish_after
-from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.table_sources import continuation_chains, table_sources
 from indexer.ingestion.workers.assess import (
@@ -387,14 +386,8 @@ def run(ctx: JobContext) -> None:
         ctx.finish(result | {"held_for_review": True})
         return
     if report.held:
-        with ctx.runtime.stores.db.transaction():
-            mode = ctx.runtime.security.mode(lock=True)  # first: the lock order of a settings save (3.13 #51)
-            ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
-                       expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
-            # a first pass only the disabled mode handled, held after the mode was turned back on
-            reassess = skipped_reassessment(ctx.runtime, ctx.document_id, mode)
-            if reassess is not None:
-                ctx.runtime.stores.jobs.enqueue(reassess)
+        ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
+                   expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
         return
     reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy") if key in ctx.payload}
     publish = publish_after(ctx.document_id, ctx.record.job_id, generation, {

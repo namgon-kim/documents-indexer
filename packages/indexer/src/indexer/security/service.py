@@ -429,10 +429,6 @@ class DocumentAssessment:
     coverage: Completeness | None = None
 
 
-# The coverage of a document only the disabled mode handled: nothing was assessed (contract 3.13 #51).
-NOT_ASSESSED = Completeness(state="unknown", reasons=["not_classified"])
-
-
 @dataclass(frozen=True)
 class ProvisionCheck:
     statuses: tuple[ItemStatus, ...]

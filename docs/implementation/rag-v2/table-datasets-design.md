@@ -232,6 +232,7 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 | `t1` | 기본 데이터 뷰: `_kind='data'`와 `uncertain_total` 행, 숨김 행 포함(`_hidden` 열 노출, 계약 6.5 기본 `include_hidden_rows=true`). 숫자 열은 **기준 단위**로 노출(`unit_state=confirmed`이면 `value*scale`, 그 밖은 적힌 그대로). 열 이름은 표시 이름(큰따옴표 식별자). `_row`는 **원본 격자 행 번호**로 노출한다(`ORDER BY _row` = 표 순서, 계보의 근거). 교차표(긴 형식)는 검증된 합계 열도 뺀다. |
 | `t1__all` | 합계 행 포함 전체(`_kind` 노출) |
 | `t1__cells` | cells 층(`_row, col, text, value_type, num, dt, unit, header, hidden, norm`). `norm`은 NFKC·소문자·글자와 숫자만 남긴 검색 키로, 정확 일치의 후보를 고르는 데 쓴다(후보는 기존 일치 규칙으로 확정). |
+| `t__cell_layout` | 시스템 조회 전용(모델 SQL에는 없음): cells 층의 `_row, col, row_span, col_span, text, raw, header`. 개요와 보안 판별이 큰 표의 머리줄과 앞 행을 표 구조로 읽는 데 쓴다(`QueryService.read_cells`, #51) |
 
 - 카드(§7.4)에 각 열의 기준 단위, 역할, 결측·해석 실패 수를 적는다.
 

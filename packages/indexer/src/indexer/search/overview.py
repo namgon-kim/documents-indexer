@@ -309,7 +309,7 @@ class ContentUnit:
 
 def with_texts(elements: Sequence[Element], texts: Mapping[str, str] | None) -> list[Element]:
     """The elements with the text a model reads of some of them (`texts`, by element id): a table's header and first
-    rows instead of its search summary (contract 2.10, 3.13 #51; `tables.preview`)."""
+    rows instead of its search summary (contract 2.10, 3.13 #51; `ingestion.table_preview`)."""
     if not texts:
         return list(elements)
     return [element.model_copy(update={"text": texts[element.element_id]}) if element.element_id in texts else element

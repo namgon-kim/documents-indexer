@@ -22,6 +22,7 @@ from indexer.store.registration import register_document
 from indexer.store.security.interface import item_lease_key
 
 from tests.support.contract_suite import implementations
+from tests.support.ingestion import use_mode
 from tests.support.store_data import ADMIN, USER, meta
 from tests.support.stores import memory_stores, postgres_stores
 
@@ -68,16 +69,9 @@ def service(stores, gateway=None, **options):
                            wait=options.pop("wait", lambda seconds: None), **options)
 
 
-def set_mode(stores, mode):
-    """The assessment mode in force (#51); `content` goes to the store directly (`use_mode`)."""
-    from tests.support.ingestion import use_mode
-
-    use_mode(stores, mode)
-
-
 def register(stores, document_id="d1", *, owner=USER, policy=None, mode="content"):
     """A document registered under an assessment mode: the element-level (`content`, #61) one unless told."""
-    set_mode(stores, mode)
+    use_mode(stores, mode)
     document = meta(document_id, owner=owner)
     if policy:
         document = type(document).model_validate(document.model_dump() | {"data_policy": policy})

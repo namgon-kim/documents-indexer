@@ -84,7 +84,8 @@ def test_a_large_table_is_judged_by_its_header_and_first_fifty_rows(world):
     world.run()
     [request] = world.assessor.calls
     text = "\n".join(str(unit.content.get("text")) for unit in request.items)
-    assert "사번 | 성명 | 부서" in text and "E00049 | 이름49 | 개발" in text and "E00050" not in text
+    assert "[column header] 0,0: 사번\n[column header] 0,1: 성명\n[column header] 0,2: 부서" in text
+    assert "50,0: E00049" in text and "51,0" not in text and "E00050" not in text
     assert "… (250행 생략)" in text and "300행" not in text  # never the search summary of the table
     ranges = world.stores.security.get_state(document_id).assessment_coverage.unconfirmed_ranges
     [rows] = [item.range.row_range for item in ranges if getattr(item, "range", None) is not None]
@@ -97,7 +98,7 @@ def test_the_overview_reads_a_large_table_as_its_header_and_first_rows(request):
     w = _world(request)
     _publish(w, staff_sheet(), name="staff.xlsx")
     inputs = "\n".join(w.summarizer.inputs)
-    assert "사번 | 성명 | 부서" in inputs and "E00000 | 이름0 | 개발" in inputs and "… (250행 생략)" in inputs
+    assert "[column header] 0,0: 사번" in inputs and "1,0: E00000" in inputs and "… (250행 생략)" in inputs
 
 
 # --- 2: no skipped document misses its re-assessment ---------------------------------------------------------------
@@ -160,3 +161,99 @@ def test_a_judgment_finished_while_waiting_for_the_lease_is_reused(stores):
     late = FakeGateway()
     outcome = _judged_by(stores, late, [item("u1", "가")], seen)
     assert outcome.status == "reused" and late.calls == [] and len(stores.security.list_assessments("d1")) == 1
+
+
+# --- second review --------------------------------------------------------------------------------------------------
+
+def _preview_of(w, document_id):
+    from indexer.ingestion.table_preview import table_previews
+
+    found = table_previews(w.stores, w.stores.models.list_elements(document_id, 1).items)
+    [preview] = found.previews.values()
+    return preview
+
+
+def test_a_row_the_cell_cap_cut_is_neither_shown_nor_counted(world, monkeypatch):
+    """The cells read of a large table stop at a cap: a row it cut is left out with the rest, and the unassessed
+    range starts at that row (100 cells: the header's 3, then 32 rows whole and one cut)."""
+    from indexer.datasets import access
+
+    document_id = world.upload(staff_sheet(), name="staff.xlsx").document_id
+    world.run()
+    monkeypatch.setattr(access, "MAX_CELLS", 100)
+    preview = _preview_of(world, document_id)
+    assert (preview.shown_rows, preview.first_omitted_row) == (32, 33)
+    assert "32,2: 개발" in preview.text and "33,0" not in preview.text and "… (268행 생략)" in preview.text
+
+
+def test_a_table_keeps_its_positions_merged_cells_and_stored_values(world):
+    """A large table is read in the table structure of the assessment: every cell at its position (an empty cell
+    shifts nothing), a value merged over two rows read with both, the stored value beside a formatted one."""
+    book = Workbook()
+    sheet = book.active
+    sheet.append(["성명", "비고", "금액"])
+    for index in range(300):
+        sheet.append([f"이름{index}", None, 1234.5 + index])
+        sheet.cell(row=index + 2, column=3).number_format = "#,##0"
+    sheet["B2"] = "공통 비고"
+    sheet.merge_cells("B2:B3")
+    data = io.BytesIO()
+    book.save(data)
+    document_id = world.upload(data.getvalue(), name="merged.xlsx").document_id
+    world.run()
+    text = _preview_of(world, document_id).text
+    assert "[column header] 0,2: 금액\n1,0: 이름0\n1,1: 공통 비고\n1,2: 1,235\n1,2 value: 1234.5" in text
+    assert "[from above] 1,1: 공통 비고\n2,0: 이름1" in text  # the merged value read with the row it reaches into
+    assert "4,0: 이름3\n4,2: 1,238" in text  # the empty column keeps its place: the amount stays under its header
+
+
+def test_a_reprocess_that_ends_in_failure_registers_the_reassessment(world, monkeypatch):
+    """The document was being reprocessed when the assessment was turned back on; its reprocess failed for good: the
+    job's end registers the re-assessment (`JobContext.ending`), whatever branch ended it."""
+    from indexer.ingestion.failures import DocumentFailed
+    from indexer.ingestion.workers import extract
+
+    use_mode(world.stores, "disabled")
+    document_id = world.upload(docx_bytes("본문")).document_id
+    world.run()
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.ingestion.security.save_settings(None, ADMIN, mode="document")
+    assert world.ingestion.control.reassess_skipped() == []  # a reprocess is waiting: registered when it ends
+    original, failed = extract.parser_output, []
+
+    def failing_once(ctx, record):
+        if not failed:
+            failed.append(True)
+            from indexer.contract.errors import make_error
+            from indexer.contract.ingestion import FailureReason, UserAction
+            raise DocumentFailed(FailureReason.CORRUPTED, make_error("INTERNAL_ERROR", "broken"),
+                                 UserAction.CONTACT_OPERATOR)
+        return original(ctx, record)
+
+    monkeypatch.setattr(extract, "parser_output", failing_once)
+    world.run()
+    state = world.stores.security.get_state(document_id)
+    assert state.assessment_state == "succeeded"  # judged by the re-assessment its failed reprocess registered
+
+
+def test_a_failed_reassessment_does_not_register_itself_again(world, monkeypatch):
+    from indexer.ingestion.failures import DocumentFailed
+    from indexer.ingestion.workers import extract
+
+    use_mode(world.stores, "disabled")
+    document_id = world.upload(docx_bytes("본문")).document_id
+    world.run()
+
+    def broken(ctx, record):
+        from indexer.contract.errors import make_error
+        from indexer.contract.ingestion import FailureReason, UserAction
+        raise DocumentFailed(FailureReason.CORRUPTED, make_error("INTERNAL_ERROR", "broken"),
+                             UserAction.CONTACT_OPERATOR)
+
+    monkeypatch.setattr(extract, "parser_output", broken)
+    world.ingestion.security.save_settings(None, ADMIN, mode="document")
+    assert len(world.ingestion.control.reassess_skipped()) == 1
+    world.run()
+    extracts = [job for job in world.stores.jobs.list_for_document(document_id) if job.job.job_kind == "extract"]
+    assert [job.status.value for job in extracts][-1] == "failed" and len(extracts) == 2  # no loop of retries
+    assert world.stores.security.get_state(document_id).assessment_state == "skipped"

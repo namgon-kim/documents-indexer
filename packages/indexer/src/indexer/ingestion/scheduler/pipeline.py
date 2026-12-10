@@ -29,6 +29,9 @@ PRIORITY_REBUILD = 0
 FAILABLE_PHASES = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING,
                              ProcessingPhase.ASSESSING_SECURITY, ProcessingPhase.EXTRACTING})
 REJECTED = "approval_rejected"  # `cancel_reason` of jobs a security rejection ended
+# Phases a reprocess (3.12) starts from: the first pass is over; and the statuses of a job not finished yet.
+REPROCESSABLE = frozenset({ProcessingPhase.BASIC_PUBLISHED, ProcessingPhase.COMPLETED, ProcessingPhase.HELD_FOR_REVIEW})
+UNFINISHED = frozenset({JobStatus.QUEUED, JobStatus.RETRY_WAIT, JobStatus.PAUSED, JobStatus.LEASED})
 ACTIVE_PHASES = frozenset(ProcessingPhase) - {ProcessingPhase.DELETING, ProcessingPhase.DELETED}
 
 

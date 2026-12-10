@@ -73,6 +73,9 @@ class QueryTarget:
     dataset: TableDataset
 
 
+CELL_LAYOUT = "t__cell_layout"  # the system-only view of a cells layer (`QueryService.read_cells`)
+
+
 class QueryService:
     def __init__(self, objects: ObjectStore, pool: QueryPool, limits: QueryLimits | None = None):
         self.objects, self.pool, self.limits = objects, pool, limits or QueryLimits()
@@ -112,6 +115,23 @@ class QueryService:
         views = tuple(view for table in tables for view in table.views)
         names = tuple(name for table in tables for name in table.columns)
         return self.pool.run(QueryJob(sources=tuple(sources), views=views, sql=sql, limits=self.limits, names=names))
+
+    def read_cells(self, dataset: TableDataset, statements: Sequence[str]) -> list[list[tuple]]:
+        """System reads of a dataset's cells layer with what the model's views leave out: `CELL_LAYOUT` (each cell's
+        position, spans, shown text, stored value and header mark), a view only these jobs get — model SQL never
+        names it (`run` builds the model's views alone). Each statement is fixed text and integers written by the
+        caller; one sandbox job per statement, in order."""
+        table = table_views("t", dataset, 0)
+        layout = (CELL_LAYOUT, f"SELECT r AS _row, c AS col, row_span, col_span, text, raw, header FROM {table.cells}")
+        with ExitStack() as stack:
+            sources = self._sources(stack, [table])
+            found = []
+            for sql in statements:
+                job = QueryJob(sources=tuple(sources), views=(*table.views, layout), sql=sql, limits=self.limits,
+                               require_order=False)
+                frame = ipc.open_stream(self.pool.run(job).arrow_ipc).read_all()
+                found.append([tuple(row.values()) for row in frame.to_pylist()])
+            return found
 
     def _probe(self, sources, tables, sql: str) -> list[tuple]:
         job = QueryJob(sources=tuple(sources), views=tuple(view for table in tables for view in table.views),

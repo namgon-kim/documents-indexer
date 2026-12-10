@@ -199,7 +199,7 @@ class IngestWorker:
         processing = stores.documents.get_processing_state(ctx.document_id)
 
         def record() -> None:
-            with stores.db.transaction():
+            with ctx.ending():  # a final failure ends the job like a completion does (`JobContext.ending`)
                 if (exhausted and job.job_kind != JobKind.DELETE_DOCUMENT and processing is not None
                         and processing.phase in FAILABLE_PHASES):
                     stores.documents.transition(ctx.document_id, ProcessingPhase.FAILED, expected=FAILABLE_PHASES,

@@ -38,6 +38,7 @@ from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobStatus
 from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
+from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
@@ -190,11 +191,26 @@ class JobContext:
             raise outcome["error"]
         return outcome["value"]
 
+    @contextmanager
+    def ending(self) -> Iterator[None]:
+        """The transaction that ends this job — its completion (`finish`, a publication's commit) or its final
+        failure (the runner) — the one place a job's end is handled for the document: once the job is ended inside
+        it, a document only the disabled security assessment mode handled is registered for its re-assessment when
+        its processing is over (contract 3.13 #51, `scheduler.reassess`). The mode is read first, under the settings
+        lock, in the lock order of a settings save."""
+        stores = self.runtime.stores
+        with stores.db.transaction():
+            mode = self.runtime.security.mode(lock=True)
+            yield
+            job = skipped_reassessment(self.runtime, self.document_id, mode, ended=self.record)
+            if job is not None:
+                stores.jobs.enqueue(job)
+
     def finish(self, result: Mapping[str, Any] | None = None, *, phase: ProcessingPhase | None = None,
                expected: Collection[ProcessingPhase] = (), next_jobs: Iterable[NewJob] = (),
                quality_warnings: list[str] | None = None) -> JobRecord:
         stores = self.runtime.stores
-        with stores.db.transaction():
+        with self.ending():
             if phase is not None:
                 stores.documents.transition(self.document_id, phase, expected=expected, fence=self.fence,
                                             quality_warnings=quality_warnings)

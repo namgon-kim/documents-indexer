@@ -20,7 +20,6 @@ from indexer.contract.jobs import JobStatus
 from indexer.contract.publication import PublicationComponents, PublicationStatus
 from indexer.contract.values import Completeness
 from indexer.ingestion.failures import JobStopped, RetryLater
-from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.workers.context import JobContext
 from indexer.search.indexing import IndexWriter
@@ -60,9 +59,7 @@ def run(ctx: JobContext) -> None:
     warnings = list(ctx.payload.get("quality_warnings", []))
     coverage = ctx.payload.get("assessment_coverage")
     try:
-        with stores.db.transaction():
-            # the mode first, under the settings lock (`scheduler.reassess`: the lock order of a settings save)
-            mode = ctx.runtime.security.mode(lock=True)
+        with ctx.ending():  # the job's end: a skipped document's re-assessment is registered here (3.13 #51)
             stores.documents.transition(ctx.document_id, ProcessingPhase.BASIC_PUBLISHED, expected=PUBLISHING_FROM,
                                         fence=ctx.fence, quality_warnings=warnings)
             if coverage is not None:  # the coverage of the generation this publication makes (`extract`)
@@ -71,10 +68,6 @@ def run(ctx: JobContext) -> None:
                                                   manifest.base_generation, ctx.fence)
             stores.jobs.complete(ctx.fence, {"publication_id": committed.publication_id,
                                              "generation": committed.generation})
-            # a document only the disabled mode handled, published after the mode was turned back on (3.13 #51)
-            reassess = skipped_reassessment(ctx.runtime, ctx.document_id, mode)
-            if reassess is not None:
-                stores.jobs.enqueue(reassess)
     except StoreError as error:
         if error.code in _STOPS:
             raise JobStopped(_STOPS[error.code]) from error

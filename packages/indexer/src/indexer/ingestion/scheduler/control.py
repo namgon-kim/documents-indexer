@@ -52,6 +52,8 @@ from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import (
     ACTIVE_PHASES,
     REJECTED,
+    REPROCESSABLE,
+    UNFINISHED,
     delete_document,
     extract_after,
     reprocess_extract,
@@ -67,8 +69,7 @@ from indexer.store.errors import StoreError, store_error
 PAUSABLE = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY,
                       ProcessingPhase.EXTRACTING, ProcessingPhase.REFINING})
 # Reprocessing starts after the first pass (3.12): from a published or held document.
-REPROCESSABLE = frozenset({ProcessingPhase.BASIC_PUBLISHED, ProcessingPhase.COMPLETED, ProcessingPhase.HELD_FOR_REVIEW})
-_WAITING = frozenset({JobStatus.QUEUED, JobStatus.RETRY_WAIT, JobStatus.PAUSED, JobStatus.LEASED})
+_WAITING = UNFINISHED
 
 
 def _not_allowed() -> Error:

@@ -13,6 +13,7 @@
 Internal SQL is built from fixed text and quoted literals and goes through the same validation as model SQL.
 """
 from collections.abc import Sequence
+from dataclasses import dataclass
 
 from indexer.contract.datasets import TableDataset
 from indexer.contract.enums import ElementType
@@ -20,7 +21,7 @@ from indexer.contract.model import Element, TableExtension
 from indexer.contract.query import TableQueryResult
 from indexer.contract.values import ElementRef
 from indexer.datasets.pool import QueryPool
-from indexer.datasets.query import QueryService, QueryTarget
+from indexer.datasets.query import CELL_LAYOUT, QueryService, QueryTarget
 from indexer.datasets.sandbox import QueryLimits
 from indexer.store.datasets.interface import TableDatasetStore
 from indexer.store.errors import StoreError
@@ -53,6 +54,13 @@ def keeps_all_cells(element: Element, dataset: TableDataset) -> bool:
 
 def _literal(value: str) -> str:
     return "'" + value.replace("'", "''") + "'"
+
+
+@dataclass(frozen=True)
+class LeadingCells:
+    """The cells layer rows read (`r, c, row_span, col_span, text, raw, header`) and the last data row read whole."""
+    cells: tuple[tuple, ...]
+    through: int | None
 
 
 class DatasetAccess:
@@ -110,28 +118,33 @@ class DatasetAccess:
             found[(int(row), int(col))] = text
         return dict(sorted(found.items())[:limit])
 
-    def leading_cells(self, ref: ElementRef, element: Element, dataset: TableDataset, rows: int
-                      ) -> tuple[Cells, set[tuple[int, int]]]:
-        """(the header cells and the cells of the first `rows` data rows, the positions of the header cells), read
-        from the cells layer — a large table's element may keep none of them (the preview a model reads of a table,
-        `tables.preview`, contract 2.10 and 3.13 #51)."""
-        found: Cells = {}
-        headers: set[tuple[int, int]] = set()
-        for row, col, text in self._internal_rows(
-                ref, element, dataset, f"SELECT _row, col, text FROM t__cells WHERE header ORDER BY _row, col "
-                                       f"LIMIT {int(MAX_CELLS)}"):
-            found[(int(row), int(col))] = text
-            headers.add((int(row), int(col)))
-        leading = [int(item[0]) for item in self._internal_rows(
-            ref, element, dataset, f"SELECT DISTINCT _row FROM t__cells WHERE NOT header ORDER BY _row "
-                                   f"LIMIT {int(rows)}")]
+    def leading_cells(self, dataset: TableDataset, rows: int) -> LeadingCells | None:
+        """The header cells and the cells of the first `rows` data rows of a dataset's cells layer, each with its
+        position, spans, shown text, stored value and header mark (a large table's element keeps none of its rows):
+        what a model reads of the table (contract 2.10, 3.13 #51). At most `MAX_CELLS` cells are read: a row the cap
+        cut is not counted as read (`through`: the last data row read whole). None when even the header cells pass
+        the cap."""
+        cap = int(MAX_CELLS)
+        columns = "_row, col, row_span, col_span, text, raw, header"
+        # one row past the cap comes back, so a cut is told from a table that ends there
+        reader = QueryService(self.objects, self.pool, QueryLimits(max_rows=cap + 1, max_bytes=16 * 1024 * 1024))
+        headers, leading = reader.read_cells(dataset, [
+            f"SELECT {columns} FROM {CELL_LAYOUT} WHERE header ORDER BY _row, col LIMIT {cap + 1}",
+            f"SELECT DISTINCT _row FROM {CELL_LAYOUT} WHERE NOT header ORDER BY _row LIMIT {int(rows)}"])
+        if len(headers) > cap:
+            return None
+        body: list[tuple] = []
         if leading:
-            for row, col, text in self._internal_rows(
-                    ref, element, dataset, f"SELECT _row, col, text FROM t__cells WHERE NOT header AND _row "
-                                           f"BETWEEN {leading[0]} AND {leading[-1]} ORDER BY _row, col "
-                                           f"LIMIT {int(MAX_CELLS)}"):
-                found[(int(row), int(col))] = text
-        return found, headers
+            first, last = int(leading[0][0]), int(leading[-1][0])
+            [body] = reader.read_cells(dataset, [(
+                f"SELECT {columns} FROM {CELL_LAYOUT} WHERE NOT header AND _row BETWEEN {first} AND {last} "
+                f"ORDER BY _row, col LIMIT {cap - len(headers) + 1}")])
+        read = [int(row[0]) for row in leading]
+        if len(body) > cap - len(headers):  # the cap cut a row: keep only the rows read whole before it
+            cut = int(body[cap - len(headers)][0])
+            body = [row for row in body[:cap - len(headers)] if int(row[0]) < cut]
+            read = [row for row in read if row < cut]
+        return LeadingCells(tuple(headers) + tuple(body), read[-1] if read else None)
 
     def candidates(self, ref: ElementRef, element: Element, dataset: TableDataset, values: Sequence[str],
                    limit: int = MAX_CELLS) -> Cells:
