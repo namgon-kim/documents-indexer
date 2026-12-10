@@ -608,3 +608,24 @@ def test_a_search_call_that_fails_for_a_dependency_is_a_failed_case_not_the_end(
     with pytest.raises(EvaluationError):  # a mistake of the setup stops it
         session.search("장비 예산", 5, channels=("lexical",), rerank=False)
     assert document_id
+
+
+def test_a_dataset_table_whose_dataset_cannot_be_had_is_unreadable_not_read_as_a_grid(world, monkeypatch):
+    content, table, ref = budget_table(world)
+    location = {"document_id": ref.document_id, "source_unit_id": table.source_locations[0].source_unit_id}
+    hit_ = {"element_ref": ref.to_contract()}
+    evidence = one(sheet="예산", contains_line=["금액(원)", "300"])
+    assert any(matches_terms(evidence.contains_line, reading) for reading in content.readings(hit_, evidence, [location]))
+    monkeypatch.setattr(content.datasets, "dataset", lambda element: None)  # the catalog read failed
+    # a small table keeps every cell in its element: still read, from them
+    assert any(matches_terms(["300"], reading) for reading in content.readings(hit_, evidence, [location]))
+    monkeypatch.setattr("indexer.evaluation.content.keeps_all_cells", lambda element: False)  # a large table
+    with pytest.raises(Unreadable, match="dataset"):
+        list(content.readings(hit_, evidence, [location]))
+    case = parse_cases([{"id": "x", "query": "q", "evidence": [{"document_id": ref.document_id, "sheet": "예산",
+                                                                  "contains_line": ["300"]}]}])[0]
+    call = SearchCall("ok", [{**hit_, "rank": 1, "source_locations": [{**location, "unit_kind": "sheet",
+                                                                          "sheet_name": "예산"}]}],
+                      {}, [{"channel": "lexical", "outcome": "ok"}], 1.0)
+    scored, unreadable = score_case(case, call, content)
+    assert unreadable == 1 and not scored["hit"] and scored["located_hit"]  # not judged, never a quiet miss
