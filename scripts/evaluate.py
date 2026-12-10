@@ -53,16 +53,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _line(name: str, scores: dict) -> str:
+    return (f"  {name:<16} hit {scores['hit_rate']:.3f}  recall {scores['recall']:.3f}  mrr {scores['mrr']:.3f}  "
+            f"located {scores['located_hit_rate']:.3f}  p50 {scores['p50_ms']:.0f}ms  p95 {scores['p95_ms']:.0f}ms")
+
+
 def summary(report: dict) -> str:
     snapshot = report["snapshot"]
     lines = [f"snapshot {snapshot['snapshot_id']}: {len(snapshot['documents'])} documents, "
-             + f"{report['case_count']} cases, top-{report['top_k']}"]
+             + f"{report['case_count']} cases, top-{report['top_k']}", "all cases, as each variant served them:"]
     for variant in report["variants"]:
-        lines.append(f"{variant['name']:<16} hit {variant['hit_rate']:.3f}  recall {variant['recall']:.3f}  "
-                     f"mrr {variant['mrr']:.3f}  located {variant['located_hit_rate']:.3f}  "
-                     f"p50 {variant['p50_ms']:.0f}ms  p95 {variant['p95_ms']:.0f}ms  "
-                     f"scored {variant['scored_cases']}/{report['case_count']}"
-                     + (f"  outcomes {variant['outcomes']}" if set(variant["outcomes"]) - {"ok", "empty"} else ""))
+        lines.append(_line(variant["name"], variant["overall"])
+                     + f"  execution {variant['execution']}")
+    compared = report["comparison"]
+    lines.append(f"the same {compared['case_count']} cases for every variant "
+                 f"({len(compared['excluded'])} left out: a step did not run as requested):")
+    lines += [_line(name, scores) for name, scores in compared["variants"].items()]
     return "\n".join(lines)
 
 

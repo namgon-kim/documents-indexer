@@ -1,6 +1,7 @@
 """Retrieval evaluation (issue #54): the case file, where evidence is judged to be, the metrics, and an evaluation run
 through the tool executor over a real snapshot (memory stores; no SQL is involved)."""
 import json
+from types import SimpleNamespace
 
 import pytest
 from indexer.evaluation.assembly import evaluation_agent
@@ -8,7 +9,7 @@ from indexer.evaluation.cases import CaseError, Evidence, parse_cases
 from indexer.evaluation.content import ElementContent
 from indexer.evaluation.location import evidence_matches, locates, matches_terms
 from indexer.evaluation.metrics import score_hits, summarize
-from indexer.evaluation.runner import evaluate, execution, run_variant, variants
+from indexer.evaluation.runner import comparison, evaluate, execution, run_variant, variants
 from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall
 
 from tests.support.agent import agent_world
@@ -25,21 +26,13 @@ def hit(document_id=DOC, *, excerpt="", **location):
 
 
 class FakeContent:
-    """The checked content of a hit's element: its lines, its cells (table coordinates from 0, each read with its
-    headers) and the source units its fragments hold per row."""
+    """What lies in an evidence's source range: the readings `readings` returns for any hit and evidence."""
 
-    def __init__(self, lines=(), cells=None, units=None):
-        self._lines, self._cells, self._units = list(lines), cells or {}, units
+    def __init__(self, readings=()):
+        self._readings = list(readings)
 
-    def lines(self, _hit):
-        return self._lines
-
-    def cell_readings(self, _hit, row, column):
-        return [text for (r, c), text in sorted(self._cells.items())
-                if (row is None or r == row) and (column is None or c == column)]
-
-    def units(self, _hit, row):
-        return None if row is None or self._units is None else self._units.get(row, set())
+    def readings(self, _hit, _expected, _locations):
+        return self._readings
 
 
 no_cells = FakeContent()
@@ -97,12 +90,13 @@ def test_a_pdf_page_case_matches_the_page_of_the_document_only():
     assert not evidence_matches(one(page=4), hit("other", page_number=4), no_cells)
 
 
-def test_contains_line_needs_one_line_of_the_elements_checked_content_with_every_text():
-    content = FakeContent(lines=["교육 계획", "설비비 | 2026년 | 15.25"])
+def test_contains_line_needs_one_reading_of_the_source_range_with_every_text():
+    content = FakeContent(["교육 계획", "설비비 | 2026년 | 15.25"])
     assert evidence_matches(one(page=1, contains_line=["설비비", "15.25"]), hit(page_number=1), content)
     assert not evidence_matches(one(page=1, contains_line=["교육", "15.25"]), hit(page_number=1), content)
-    # the hit's excerpt is a view of that content and decides nothing
+    # the hit's excerpt is a view and decides nothing; a place alone is met by the element being there
     assert not evidence_matches(one(page=1, contains_line=["15.25"]), hit(excerpt="15.25", page_number=1), no_cells)
+    assert evidence_matches(one(page=1), hit(page_number=1), no_cells)
     assert not matches_terms(["15"], "설비비 15.25")  # a number is a whole number
     assert not matches_terms(["15"], "115")
     assert matches_terms(["15"], "설비비 15원")
@@ -125,49 +119,54 @@ def test_an_hwp_body_case_matches_the_section_and_paragraph_counted_from_one():
 
 def test_an_xlsx_case_matches_a_hit_whose_range_holds_the_cells_it_names():
     sheet = {"unit_kind": "sheet", "sheet_name": "예산", "a1_range": "A1:E7"}
-    assert evidence_matches(one(sheet="예산"), hit(**sheet), no_cells)
-    assert evidence_matches(one(sheet="예산", a1_range="c3"), hit(**sheet), no_cells)
-    assert evidence_matches(one(sheet="예산", a1_range="B2:E7"), hit(**sheet), no_cells)
-    assert not evidence_matches(one(sheet="예산", a1_range="F2"), hit(**sheet), no_cells)
-    assert not evidence_matches(one(sheet="예산", a1_range="A1:E8"), hit(**sheet), no_cells)
-    assert not evidence_matches(one(sheet="다른", a1_range="C3"), hit(**sheet), no_cells)
-    assert not evidence_matches(one(sheet="예산", a1_range="C3"), hit(unit_kind="sheet", sheet_name="예산"), no_cells)
+    assert evidence_matches(one(sheet="예산"), hit(**sheet), FakeContent(["x"]))
+    assert evidence_matches(one(sheet="예산", a1_range="c3"), hit(**sheet), FakeContent(["x"]))
+    assert evidence_matches(one(sheet="예산", a1_range="B2:E7"), hit(**sheet), FakeContent(["x"]))
+    assert not evidence_matches(one(sheet="예산", a1_range="F2"), hit(**sheet), FakeContent(["x"]))
+    assert not evidence_matches(one(sheet="예산", a1_range="A1:E8"), hit(**sheet), FakeContent(["x"]))
+    assert not evidence_matches(one(sheet="다른", a1_range="C3"), hit(**sheet), FakeContent(["x"]))
+    assert not evidence_matches(one(sheet="예산", a1_range="C3"), hit(unit_kind="sheet", sheet_name="예산"), FakeContent(["x"]))
 
 
-def test_a_cell_case_is_judged_on_the_cell_read_with_its_headers_not_on_other_cells():
-    # the row header (1,0), the column header (0,1) and two value cells, each read with its headers
-    cells = {(1, 1): "설비비 2026년 15.25", (2, 1): "연구비 2026년 30"}
+def test_a_range_needs_readings_inside_it():
     table = hit(page_number=4)
-    content = FakeContent(cells=cells)
-    assert evidence_matches(one(page=4, row=2, column=2, contains_line=["설비비", "2026년", "15.25"]), table, content)
-    assert not evidence_matches(one(page=4, row=3, column=2, contains_line=["설비비", "15.25"]), table, content)
-    assert evidence_matches(one(page=4, column=2, contains_line=["연구비"]), table, content)  # any row of the column
-    assert evidence_matches(one(page=4, row=3, column=2), table, content)  # the cell exists
-    assert not evidence_matches(one(page=4, row=9, column=2), table, content)
-    assert not evidence_matches(one(page=4, row=2, column=2, contains_line=["설비비"]), hit(page_number=5), content)
-
-
-def test_a_cell_is_on_the_pages_of_its_own_fragment_only():
-    table = {**hit(page_number=4), "source_locations": [
-        {"document_id": DOC, "source_unit_id": "p4", "unit_kind": "page", "page_number": 4},
-        {"document_id": DOC, "source_unit_id": "p5", "unit_kind": "page", "page_number": 5}]}
-    content = FakeContent(cells={(1, 0): "a", (7, 0): "b"}, units={1: {"p4"}, 7: {"p5"}})
-    assert evidence_matches(one(page=4, row=2, column=1), table, content)
-    assert not evidence_matches(one(page=5, row=2, column=1), table, content)
-    assert evidence_matches(one(page=5, row=8, column=1), table, content)
-    assert not evidence_matches(one(page=4, row=8, column=1), table, content)
-    assert evidence_matches(one(page=4), table, content) and evidence_matches(one(page=5), table, content)
+    assert evidence_matches(one(page=4, row=2, column=2, contains_line=["설비비", "2026년", "15.25"]), table,
+                            FakeContent(["설비비 2026년 15.25"]))
+    assert not evidence_matches(one(page=4, row=2, column=2, contains_line=["연구비"]), table,
+                                FakeContent(["설비비 2026년 15.25"]))
+    assert evidence_matches(one(page=4, row=3, column=2), table, FakeContent(["any"]))  # the cell exists
+    assert not evidence_matches(one(page=4, row=9, column=2), table, FakeContent())  # nothing lies in the range
+    assert not evidence_matches(one(sheet="예산", a1_range="Z9"), hit(sheet_name="예산", a1_range="A1:E7"),
+                                FakeContent(["x"]))  # the table does not hold the range
 
 
 def test_finding_the_element_is_kept_apart_from_finding_the_evidence():
     table = hit(page_number=4)
-    content = FakeContent(cells={(1, 1): "설비비 15.25"})
+    content = FakeContent(["설비비 15.25"])
     wrong = one(page=4, row=2, column=2, contains_line=["연구비"])
-    assert locates(wrong, table, content) and not evidence_matches(wrong, table, content)
-    scored = score_hits([wrong], [table], lambda e, h: evidence_matches(e, h, content),
-                        lambda e, h: locates(e, h, content))
+    assert locates(wrong, table) and not evidence_matches(wrong, table, content)
+    scored = score_hits([wrong], [table], lambda e, h: evidence_matches(e, h, content), locates)
     assert scored["located_hit"] and not scored["hit"] and scored["located_reciprocal_rank"] == 1
     assert scored["reciprocal_rank"] == 0
+
+
+def fragments(*pairs):
+    return SimpleNamespace(fragments=[SimpleNamespace(source_unit_id=unit, row_range=SimpleNamespace(
+        start_row=first, end_row=last)) for unit, first, last in pairs])
+
+
+def test_the_source_range_is_cut_to_the_fragments_of_its_pages_then_to_its_rows_column_and_a1_range():
+    table = fragments(("p4", 0, 5), ("p5", 6, 9))
+    windows = ElementContent._windows
+    place = {"a1_range": "B3:F12"}
+    assert windows(table, one(page=4), [place], {"p4"}) == [(0, 5, None, None)]
+    assert windows(table, one(page=5, column=2), [place], {"p5"}) == [(6, 9, 1, 1)]  # a page, a column
+    assert windows(table, one(page=4, row=8), [place], {"p4"}) == []  # row 8 is on the second page's fragment
+    assert windows(table, one(page=5, row=8), [place], {"p5"}) == [(7, 7, None, None)]
+    assert windows(table, one(page=4), [place], set()) == []
+    # a sheet cell is the table's origin plus its position: B3:F12 starts at row 3, column 2
+    assert windows(table, one(sheet="s", a1_range="C4:D5"), [place], {"p4", "p5"}) == [(1, 2, 1, 2)]
+    assert windows(table, one(sheet="s", a1_range="C4:D5", column=1), [place], {"p4"}) == []  # column 1 is B
 
 
 # --- metrics ------------------------------------------------------------------------------------------------------
@@ -176,8 +175,7 @@ def test_finding_the_element_is_kept_apart_from_finding_the_evidence():
 def test_scores_are_hit_recall_and_the_reciprocal_rank_of_the_first_expected_hit():
     expected = [one(page=1), one(page=2), one(page=3)]
     hits = [hit(page_number=9), hit(page_number=2), hit(page_number=2), hit(page_number=1)]
-    scored = score_hits(expected, hits, lambda evidence, item: evidence_matches(evidence, item, no_cells),
-                       lambda evidence, item: locates(evidence, item, no_cells))
+    scored = score_hits(expected, hits, lambda evidence, item: evidence_matches(evidence, item, no_cells), locates)
     assert scored == {"hit": True, "recall": 2 / 3, "reciprocal_rank": 0.5, "first_rank": 2, "located_hit": True,
                       "located_reciprocal_rank": 0.5}
     assert score_hits(expected, [], lambda *_: True, lambda *_: True)["reciprocal_rank"] == 0
@@ -218,7 +216,15 @@ def budget_cases(document_id, other=None):
     cases = [{"id": "sheet", "group": "table", "query": "장비 예산", "evidence": [
                   {"document_id": document_id, "sheet": "예산"}]},
              {"id": "cell", "group": "table", "query": "장비 예산", "evidence": [cell]},
-             {"id": "wrong-cell", "group": "table", "query": "장비 예산", "evidence": [{**cell, "row": 3}]}]
+             {"id": "wrong-cell", "group": "table", "query": "장비 예산", "evidence": [{**cell, "row": 3}]},
+             # the same cell by its A1 range, and a range that does not hold it (B3 is 소모품)
+             {"id": "a1", "group": "table", "query": "장비 예산", "evidence": [
+                 {"document_id": document_id, "sheet": "예산", "a1_range": "B2", "contains_line": ["장비"]}]},
+             {"id": "outside", "group": "table", "query": "장비 예산", "evidence": [
+                 {"document_id": document_id, "sheet": "예산", "a1_range": "B3", "contains_line": ["장비"]}]},
+             # row, column and value of one cell, with the headers over and beside it
+             {"id": "headers", "group": "table", "query": "장비 예산", "evidence": [
+                 {"document_id": document_id, "sheet": "예산", "contains_line": ["금액(원)", "300"]}]}]
     if other:
         cases.append({"id": "denied", "group": "denied", "query": "장비 예산", "evidence": [
             {"document_id": other, "sheet": "예산"}]})
@@ -235,14 +241,17 @@ def test_an_evaluation_scores_what_the_executor_provides_on_one_snapshot(world):
     for variant in report["variants"]:
         rows = {row["id"]: row for row in variant["cases"]}
         assert rows["sheet"]["hit"] and rows["sheet"]["reciprocal_rank"] > 0
-        assert rows["cell"]["hit"] and not rows["wrong-cell"]["hit"]
-        assert variant["hit_rate"] == 2 / 3 and variant["by_group"]["table"]["count"] == 3
-        assert variant["outcomes"] == {"ok": 3}
+        assert rows["cell"]["hit"] and rows["a1"]["hit"] and rows["headers"]["hit"]
+        assert not rows["wrong-cell"]["hit"] and not rows["outside"]["hit"]
+        assert rows["wrong-cell"]["located_hit"] and rows["outside"]["located_hit"]  # the table was found
+        assert variant["overall"]["hit_rate"] == 4 / 6 and variant["overall"]["by_group"]["table"]["count"] == 6
+        assert variant["outcomes"] == {"ok": 6} and variant["execution"]["completed"] == 6
     hybrid = report["variants"][1]
     assert {item["channel"] for item in hybrid["channel_outcomes"]} == {"lexical", "dense"}
     assert {item["channel"] for item in report["variants"][0]["channel_outcomes"]} == {"lexical"}
     assert [model["task_type"] for model in hybrid["models_used"]] == ["embedding"]
     assert report["variants"][0]["models_used"] == [] and report["embedding_spaces"]
+    assert report["comparison"]["case_count"] == 6 and report["comparison"]["excluded"] == []
     assert "장비" not in json.dumps(report["variants"][0]["cases"], ensure_ascii=False)  # ids and ranks only
 
 
@@ -292,47 +301,71 @@ def test_a_changed_snapshot_stops_the_evaluation(world):
         evaluate(session, budget_cases(document_id), 5, variants("lexical", "off"), cells, models)
 
 
-def search_call(*, dense="ok", reranked=3, retrieved=3, rerank_failed=False, page=1):
+def search_call(*, dense="ok", lexical="ok", reranked=3, retrieved=3, rerank_failed=False, page=1):
     hits = [{**hit(page_number=page), "rank": 1}]
-    channels = [{"channel": "lexical", "outcome": "ok"}]
+    channels = [{"channel": "lexical", "outcome": lexical}]
     if dense is not None:
         channels.append({"channel": "dense", "embedding_contract": "c", "outcome": dense})
     return SearchCall("ok", hits, {"reranked_count": reranked, "retrieved_count": retrieved}, channels, 5.0,
                       rerank_failed)
 
 
-def test_each_case_is_judged_by_what_its_search_really_ran():
+def test_each_case_is_classified_by_what_its_search_really_ran():
     hybrid_rerank = variants("hybrid", "on")[0]
-    assert execution(hybrid_rerank, search_call()) == ("as_requested", None)
-    assert execution(hybrid_rerank, search_call(dense="error"))[0] == "fallback"
-    assert execution(hybrid_rerank, search_call(dense=None))[0] == "fallback"  # no dense space was searched
+    assert execution(hybrid_rerank, search_call()) == ("completed", None)
+    assert execution(hybrid_rerank, search_call(dense="error"))[0] == "failed"
+    assert execution(hybrid_rerank, search_call(dense=None))[0] == "failed"  # no dense space was searched
     assert execution(hybrid_rerank, search_call(dense="not_applicable"))[0] == "not_applicable"
-    assert execution(hybrid_rerank, search_call(reranked=None))[0] == "fallback"
+    assert execution(hybrid_rerank, search_call(dense="partial"))[0] == "partial"
+    assert execution(hybrid_rerank, search_call(lexical="error"))[0] == "failed"  # a requested channel failed
+    assert execution(hybrid_rerank, search_call(reranked=None))[0] == "failed"
     assert execution(hybrid_rerank, search_call(reranked=None, rerank_failed=True))[1] == \
-        "the reranking model failed"
+        "reranking: the model failed"
     assert execution(hybrid_rerank, search_call(reranked=None, retrieved=0))[0] == "not_applicable"
-    assert execution(variants("lexical", "off")[0], search_call(dense=None, reranked=None))[0] == "as_requested"
+    assert execution(variants("lexical", "off")[0], search_call(dense=None, reranked=None))[0] == "completed"
+    # one of several dense spaces failing beside one that worked is partial, not completed
+    two_spaces = search_call()
+    two_spaces.channels_used.append({"channel": "dense", "embedding_contract": "d", "outcome": "error"})
+    assert execution(variants("hybrid", "off")[0], two_spaces)[0] == "partial"
 
 
-def test_cases_whose_step_did_not_run_are_listed_and_left_out_of_the_variants_numbers():
-    class Fake:
-        def __init__(self, calls):
-            self.calls = iter(calls)
+class Fake:
+    def __init__(self, calls):
+        self.calls = iter(calls)
 
-        def search(self, *_args, **_kwargs):
-            return next(self.calls)
+    def search(self, *_args, **_kwargs):
+        return next(self.calls)
 
-        def check_snapshot(self):
-            pass
-    cases = parse_cases([{"id": str(index), "query": "q", "evidence": [{"document_id": DOC, "page": 1}]}
-                         for index in range(3)])
-    fake = Fake([search_call(), search_call(dense="error", page=2), search_call(dense="not_applicable")])
-    result = run_variant(fake, cases, 5, variants("hybrid", "off")[0], no_cells)
-    assert result["scored_cases"] == 2 and result["not_applicable_cases"] == 1 and result["count"] == 2
-    assert result["fallback_cases"] == [{"id": "1", "reason": "the dense channel failed"}]
-    assert [row["execution"] for row in result["cases"]] == ["as_requested", "fallback", "not_applicable"]
-    with pytest.raises(EvaluationError):
-        run_variant(Fake([search_call(dense="error")] * 3), cases, 5, variants("hybrid", "off")[0], no_cells)
+    def check_snapshot(self):
+        pass
+
+
+def numbered(count):
+    return parse_cases([{"id": str(index), "query": "q", "evidence": [{"document_id": DOC, "page": 1}]}
+                        for index in range(count)])
+
+
+def test_all_cases_and_the_same_cases_are_two_measurements():
+    cases = numbered(3)
+    lexical, hybrid = variants("all", "off")
+    one = run_variant(Fake([search_call(dense=None, page=1)] * 3), cases, 5, lexical, no_cells)
+    two = run_variant(Fake([search_call(), search_call(dense="error", page=2), search_call(dense="not_applicable")]),
+                      cases, 5, hybrid, no_cells)
+    assert two["execution"] == {"completed": 1, "not_applicable": 1, "partial": 0, "failed": 1}
+    assert two["overall"]["count"] == 3 and two["overall"]["hit_rate"] == 2 / 3  # all cases, as served
+    result = comparison([one, two])
+    assert result["case_count"] == 2 and result["excluded"] == [
+        {"id": "1", "execution": {"lexical": "completed", "hybrid": "failed"}}]
+    assert {name: scores["count"] for name, scores in result["variants"].items()} == {"lexical": 2, "hybrid": 2}
+    assert comparison([one, run_variant(Fake([search_call(dense="error")] * 2 + [search_call()]), cases, 5, hybrid,
+                                        no_cells)])["case_count"] == 1
+
+
+def test_a_variant_in_which_no_case_ran_as_named_stops_the_evaluation():
+    hybrid = variants("hybrid", "off")[0]
+    for outcome in ("error", "not_applicable"):
+        with pytest.raises(EvaluationError):
+            run_variant(Fake([search_call(dense=outcome)] * 2), numbered(2), 5, hybrid, no_cells)
 
 
 def test_a_change_of_the_requesters_access_during_the_evaluation_stops_it(world, monkeypatch):

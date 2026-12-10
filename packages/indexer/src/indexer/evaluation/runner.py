@@ -1,20 +1,25 @@
 """The variants of a retrieval evaluation over one session, and its report.
 
 A variant is a choice the search tool offers (`SearchInput.channels`, `rerank`): lexical only, lexical + dense
-(`hybrid`), each with reranking off or on. Every variant runs every case on the session's one read snapshot, so
-variants and repeated runs differ only in the choice, never in the documents.
+(`hybrid`), each with reranking off or on. Every variant runs every case on the session's one read snapshot.
 
-The numbers must mean what the variant says, so each case is judged by what its search really ran (`execution`):
-a case in which the dense channel or the reranking did not run although there was something to apply it to
-(a failed or skipped step: the result is the lexical or the unranked one) is listed under `fallback_cases` with its
-reason and left out of the variant's numbers; a case with nothing to apply the step to (no candidate to rerank, no
-document indexed in a dense space) counts, and is counted as `not_applicable`. A variant in which no case ran as it
-names stops the evaluation. A case a search could not complete (`partial`: a document's check pending, a channel failed) is scored as the
-requester was given it and is counted in the variant's `outcomes`.
+Two measurements, never mixed (every number is the one `metrics` defines, over the cases it names):
+- `overall` of a variant: all cases, each as that variant's search served it — what the variant is worth in
+  operation, a fallback to a weaker search included;
+- `comparison`: the variants side by side on the same cases — the cases every variant ran as requested — so a
+  difference between variants is the variants', not another set of cases.
 
-The report keeps what two runs need to be compared — the snapshot's documents and their generations, the
-requester's context, the embedding spaces, the models each variant really used and its channels — and no content:
-no query, excerpt or cell text; only ids and ranks of what was provided.
+What a case's search really ran against what the variant names is one classification (`execution`), the same for
+every step:
+- `completed`: every requested step ran;
+- `not_applicable`: nothing to apply it to (no document indexed in a dense space, no candidate to rerank);
+- `partial`: a step ran for part of its targets (a channel or a space failed beside one that worked);
+- `failed`: a requested step did not run (a failed or missing channel or space, a skipped or failed reranking).
+A variant in which no case `completed` is not what it names, and stops the evaluation.
+
+The report keeps what two runs need to be compared — the snapshot's documents and generations, the requester's
+context, the embedding spaces, the models each variant really used and its channels — and no content: no query,
+excerpt or cell text; only ids and ranks of what was provided.
 """
 import hashlib
 import json
@@ -29,7 +34,10 @@ from indexer.evaluation.metrics import score_hits, summarize
 from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall
 
 LEXICAL, DENSE = "lexical", "dense"
-DENSE_RAN = ("ok", "empty", "partial")  # a dense channel that searched (not `error`, not `not_applicable`)
+# in the order of what they say about a case's search: each is worse than the one before
+COMPLETED, NOT_APPLICABLE, PARTIAL, FAILED = "completed", "not_applicable", "partial", "failed"
+ORDER = (COMPLETED, NOT_APPLICABLE, PARTIAL, FAILED)
+COMPARABLE = (COMPLETED, NOT_APPLICABLE)  # the case's result is what the variant names
 
 
 @dataclass(frozen=True)
@@ -55,25 +63,33 @@ def case_key(cases: Sequence[Case]) -> str:
     return hashlib.sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()[:16]
 
 
+def _channel(outcomes: Sequence[str]) -> str:
+    """One channel's runs (one per embedding space for the dense channel) as a status."""
+    worked = any(outcome in ("ok", "empty") for outcome in outcomes)
+    broken = any(outcome == "error" for outcome in outcomes)
+    if not outcomes or (broken and not worked and "partial" not in outcomes):
+        return FAILED
+    if broken or "partial" in outcomes:
+        return PARTIAL
+    return COMPLETED if worked else NOT_APPLICABLE
+
+
 def execution(variant: Variant, call: SearchCall) -> tuple[str, str | None]:
-    """What this case's search really ran against what the variant names: `as_requested`; `not_applicable` (there
-    was nothing the step could be applied to: no document indexed in a dense space, no candidate to rerank); or
-    `fallback` with the reason (a step that failed or was skipped: the result is the lexical or the unranked one)."""
-    status, reason = "as_requested", None
-    if DENSE in variant.channels:
-        dense = [item["outcome"] for item in call.channels_used if item["channel"] == DENSE]
-        if any(outcome in DENSE_RAN for outcome in dense):
-            pass
-        elif dense and all(outcome == "not_applicable" for outcome in dense):
-            status, reason = "not_applicable", "no document of the snapshot is indexed in a dense space"
+    """The status of a case's search against the variant (module doc) and, unless `completed`, why."""
+    steps: list[tuple[str, str]] = []
+    for channel in variant.channels:
+        outcomes = [item["outcome"] for item in call.channels_used if item["channel"] == channel]
+        status = _channel(outcomes)
+        steps.append((status, f"the {channel} channel: {status.replace('_', ' ')}"))
+    if variant.rerank:
+        if call.counts.get("reranked_count") is not None:
+            steps.append((COMPLETED, ""))
+        elif not call.counts.get("retrieved_count"):
+            steps.append((NOT_APPLICABLE, "reranking: no candidate to rerank"))
         else:
-            return "fallback", "the dense channel failed" if "error" in dense else "no dense space was searched"
-    if variant.rerank and call.counts.get("reranked_count") is None:
-        if not call.counts.get("retrieved_count"):
-            status, reason = "not_applicable", "no candidate to rerank"
-        else:
-            return "fallback", "the reranking model failed" if call.rerank_failed else "reranking was skipped"
-    return status, reason
+            steps.append((FAILED, "reranking: the model failed" if call.rerank_failed else "reranking: skipped"))
+    status, reason = max(steps, key=lambda step: ORDER.index(step[0]))
+    return status, None if status == COMPLETED else reason
 
 
 def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, variant: Variant,
@@ -82,7 +98,7 @@ def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, v
     for case in cases:
         call = session.search(case.query, top_k, channels=variant.channels, rerank=variant.rerank)
         scored = score_hits(case.evidence, call.hits, lambda evidence, hit: evidence_matches(evidence, hit, content),
-                            lambda evidence, hit: locates(evidence, hit, content))
+                            locates)
         status, reason = execution(variant, call)
         for item in call.channels_used:
             channels[(item["channel"], item.get("embedding_contract"), item["outcome"])] += 1
@@ -92,22 +108,29 @@ def run_variant(session: EvaluationSession, cases: Sequence[Case], top_k: int, v
                      "execution_reason": reason,
                      "returned": [{"rank": hit.get("rank"), "document_id": hit["element_ref"]["document_id"],
                                    "element_id": hit["element_ref"]["element_id"]} for hit in call.hits]})
-    # A case in which the variant's step did not run is the lexical or unranked result, not the variant's: it is
-    # listed, and left out of the variant's numbers.
-    comparable = [row for row in rows if row["execution"] != "fallback"]
-    if not comparable:
+    counts = Counter(row["execution"] for row in rows)
+    if not counts[COMPLETED]:
         raise EvaluationError(f"{variant.name}: no case ran as the variant names (embedding model, vector index, "
                               "reranking model, policy)")
     session.check_snapshot()
     return {"name": variant.name, "channels": list(variant.channels), "rerank": variant.rerank,
-            "outcomes": dict(sorted(outcomes.items())), "scored_cases": len(comparable),
-            "not_applicable_cases": sum(row["execution"] == "not_applicable" for row in comparable),
-            "fallback_cases": [{"id": row["id"], "reason": row["execution_reason"]}
-                               for row in rows if row["execution"] == "fallback"],
+            "outcomes": dict(sorted(outcomes.items())), "execution": {status: counts[status] for status in ORDER},
             "channel_outcomes": [{"channel": channel, "embedding_contract": contract, "outcome": outcome,
                                   "cases": count} for (channel, contract, outcome), count in sorted(
                                       channels.items(), key=lambda item: tuple(map(str, item[0])))],
-            **summarize(comparable), "cases": rows}
+            "overall": summarize(rows), "cases": rows}
+
+
+def comparison(results: Sequence[dict[str, Any]]) -> dict[str, Any]:
+    """The variants on the cases every one of them ran as requested."""
+    ids = [row["id"] for row in results[0]["cases"]]
+    status = {result["name"]: {row["id"]: row["execution"] for row in result["cases"]} for result in results}
+    common = [case_id for case_id in ids if all(status[name][case_id] in COMPARABLE for name in status)]
+    return {"case_count": len(common),
+            "excluded": [{"id": case_id, "execution": {name: status[name][case_id] for name in status}}
+                         for case_id in ids if case_id not in common],
+            "variants": {result["name"]: summarize([row for row in result["cases"] if row["id"] in common])
+                         for result in results} if common else {}}
 
 
 def evaluate(session: EvaluationSession, cases: Sequence[Case], top_k: int, choices: Sequence[Variant],
@@ -127,4 +150,5 @@ def evaluate(session: EvaluationSession, cases: Sequence[Case], top_k: int, choi
                          "documents": dict(sorted(session.generations.items()))},
             "request_context": session.context.to_contract(),
             "embedding_spaces": [space.to_contract() for space in snapshot.embedding_spaces],
-            "top_k": top_k, "case_count": len(cases), "cases_fingerprint": case_key(cases), "variants": results}
+            "top_k": top_k, "case_count": len(cases), "cases_fingerprint": case_key(cases),
+            "variants": results, "comparison": comparison(results)}

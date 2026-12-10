@@ -1,26 +1,32 @@
-"""The checked content of the element a hit points at: what evidence is judged against (`location`).
+"""The source content of a hit's element inside the range an evidence names — one basis for every evidence.
 
-One basis for every kind of evidence: the element's content that the executor's pre-provision check covers
-(`search.service.rerank_text` — the cell grid of a grid table, otherwise the element text — and, for a dataset
-table, the cells of its cells layer, which the table's check items cover whole). A hit's excerpt is a view of it, cut
-to where the search matched, and decides nothing; a cell is never read from anywhere else.
+An evidence is a source range (a document, a place, optionally rows, a column or an A1 range) and what must be
+found inside it. `readings` gives what lies inside the range, however the element is stored:
 
-- `lines`: the lines of the element's checked text (a grid table: one line per row);
-- `cell_readings`: the cells starting at a position (table coordinates from 0), each read as the table reads it —
-  with the column headers above it and the row headers to its left, since a case's `contains_line` may name the
-  row (`설비비`), the column (`2026년`) and the value (`15.25`) of one cell;
-- `units`: the source units (pages, slides) the table lies on at a row: the table's fragments name the unit and
-  the rows each holds, so a cell is on the pages of its own fragment only.
+- a table: its source cells, always — read from the element's grid, or from the cells layer of its dataset (a
+  large table keeps only its header cells in the element) — never the table's summary text. A cell is read with
+  the column headers above it and the row headers left of it, so one `contains_line` can name a row, a column and a
+  value. The range is cut to the rows of the table's fragments on the evidence's pages or slides, then to the
+  evidence's row, column and A1 range (a sheet cell's position is the table's origin plus its table position);
+- any other element: the lines of its text (`search.service.rerank_text`).
+
+A hit's excerpt is a view cut to where the search matched and is never the basis. A range too large to read whole
+(`datasets.access.MAX_CELLS` cells) stops the evaluation rather than being judged on part of it.
 """
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Cell, Element, TableExtension
 from indexer.contract.values import ElementRef
-from indexer.datasets.access import DatasetAccess
+from indexer.datasets.access import MAX_CELLS, DatasetAccess
+from indexer.evaluation.cases import Evidence, a1_bounds
+from indexer.evaluation.session import EvaluationError
 from indexer.search.service import rerank_text
+from indexer.store.model.coordinates import table_origin
 from indexer.store.model.interface import ModelStore
+
+Window = tuple[int, int, int | None, int | None]  # rows (first, last), columns (first, last) | None: all
 
 
 def _above(header: Cell, row: int, col: int) -> bool:
@@ -42,43 +48,65 @@ class ElementContent:
             self._elements[key] = self.models.get_element(*key)
         return self._elements[key]
 
-    def _table(self, hit: Mapping[str, Any]) -> tuple[Element, TableExtension] | None:
+    def readings(self, hit: Mapping[str, Any], expected: Evidence, locations: Sequence[Mapping[str, Any]]
+                 ) -> list[str]:
+        """What lies in the evidence's source range; `locations`: the hit's locations that are the evidence's."""
         element = self._element(hit["element_ref"])
-        if element is None or element.element_type != ElementType.TABLE or element.extension is None:
-            return None
-        return element, TableExtension.model_validate(element.extension.data)
-
-    def lines(self, hit: Mapping[str, Any]) -> list[str]:
-        element = self._element(hit["element_ref"])
-        return rerank_text(element).splitlines() if element is not None else []
-
-    def units(self, hit: Mapping[str, Any], row: int | None) -> set[str] | None:
-        """The source units of the table's fragments holding `row` (None: no row asked, or not a table)."""
-        table = self._table(hit)
-        if table is None or row is None:
-            return None
-        return {fragment.source_unit_id for fragment in table[1].fragments
-                if fragment.row_range.start_row <= row <= fragment.row_range.end_row}
-
-    def cell_readings(self, hit: Mapping[str, Any], row: int | None, column: int | None) -> list[str]:
-        """Each cell of the hit's table starting in `row` and `column` (None: any), with its headers."""
-        table = self._table(hit)
-        if table is None:
+        if element is None:
             return []
-        element, extension = table
+        if element.element_type != ElementType.TABLE or element.extension is None:
+            return rerank_text(element).splitlines()
+        extension = TableExtension.model_validate(element.extension.data)
+        units = {location["source_unit_id"] for location in locations}
+        readings = []
+        for window in self._windows(extension, expected, locations, units):
+            readings += self._read(hit, element, extension, window)
+        return readings
+
+    @staticmethod
+    def _windows(extension: TableExtension, expected: Evidence, locations: Sequence[Mapping[str, Any]],
+                 units: set[str]) -> list[Window]:
+        first_col = last_col = None
+        row_cut = (0, float("inf"))
+        if expected.column is not None:
+            first_col = last_col = expected.column - 1
+        if expected.row is not None:
+            row_cut = (expected.row - 1, expected.row - 1)
+        if expected.a1_range is not None:
+            left, top, right, bottom = a1_bounds(expected.a1_range)
+            origin_row, origin_col = table_origin(next((location.get("a1_range") for location in locations), None))
+            row_cut = (max(row_cut[0], top - origin_row), min(row_cut[1], bottom - origin_row))
+            first_col = max(first_col if first_col is not None else 0, left - origin_col)
+            last_col = min(last_col if last_col is not None else float("inf"), right - origin_col)
+        windows = []
+        for fragment in extension.fragments:
+            if fragment.source_unit_id not in units:
+                continue
+            first = max(fragment.row_range.start_row, row_cut[0])
+            last = min(fragment.row_range.end_row, row_cut[1])
+            if first <= last and (last_col is None or first_col <= last_col):
+                windows.append((int(first), int(last), first_col, None if last_col is None else int(last_col)))
+        return windows
+
+    def _read(self, hit: Mapping[str, Any], element: Element, extension: TableExtension, window: Window
+              ) -> list[str]:
+        first, last, first_col, last_col = window
         dataset = self.datasets.dataset(element)
         if dataset is not None:
-            texts = self.datasets.cells(ElementRef.model_validate(hit["element_ref"]), element, dataset,
-                                        rows=None if row is None else (row, row),
-                                        columns=None if column is None else (column, column))
+            texts = dict(self.datasets.cells(
+                ElementRef.model_validate(hit["element_ref"]), element, dataset, rows=(first, last),
+                columns=None if first_col is None else (first_col, last_col)))
+            if len(texts) >= MAX_CELLS:
+                raise EvaluationError("an evidence's source range is too large to read whole: name its rows, "
+                                      "column or A1 range")
         else:
             texts = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
-                     if (row is None or cell.row == row) and (column is None or cell.col == column)}
+                     if first <= cell.row <= last and (first_col is None or first_col <= cell.col <= last_col)}
         headers = [cell for cell in extension.cells if cell.is_header]
         readings = []
-        for (cell_row, cell_col), text in sorted(texts.items()):
+        for (row, col), text in sorted(texts.items()):
             context = [header.value.raw or "" for header in headers
-                       if (header.row, header.col) != (cell_row, cell_col)
-                       and (_above(header, cell_row, cell_col) or _left(header, cell_row, cell_col))]
+                       if (header.row, header.col) != (row, col) and (_above(header, row, col) or _left(header, row, col))]
             readings.append(" ".join([*context, text]))
         return readings
+
