@@ -114,13 +114,20 @@ class DatasetAccess:
               rows: tuple[int, int] | None = None, columns: tuple[int, int] | None = None,
               limit: int = MAX_CELLS) -> Cells:
         """Source cells of the range in table coordinates, headers included: all from the element when it keeps every
-        cell, else all from the cells layer, at most `limit`."""
+        cell, else all from the cells layer, at most `limit`. `read_cells` says whether the read was cut."""
+        return self.read_cells(ref, element, dataset, rows=rows, columns=columns, limit=limit)[0]
+
+    def read_cells(self, ref: ElementRef, element: Element, dataset: TableDataset, *,
+                   rows: tuple[int, int] | None = None, columns: tuple[int, int] | None = None,
+                   limit: int = MAX_CELLS) -> tuple[Cells, bool]:
+        """(`cells`, whether cells of the range were left out: more than `limit`, or the internal limits of a read
+        of the cells layer cut it). A caller that must see the whole range splits it when this is true."""
         extension = TableExtension.model_validate(element.extension.data)
         if keeps_all_cells(element):
             found = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
                      if (rows is None or rows[0] <= cell.row <= rows[1])
                      and (columns is None or columns[0] <= cell.col <= columns[1])}
-            return dict(sorted(found.items())[:limit])
+            return dict(sorted(found.items())[:limit]), len(found) > limit
         # every source cell of the range from the cells layer, headers included: its `header` mark is the
         # analysis' (it may be wider than the element's `is_header`), so the element's header cells are not mixed in
         conditions = ["TRUE"]
@@ -129,8 +136,9 @@ class DatasetAccess:
         if columns is not None:
             conditions.append(f"col BETWEEN {int(columns[0])} AND {int(columns[1])}")
         sql = (f"SELECT _row, col, text FROM t__cells WHERE {' AND '.join(conditions)} "
-               f"ORDER BY _row, col LIMIT {int(limit)}")
-        return {(int(row), int(col)): text for row, col, text in self._internal_rows(ref, element, dataset, sql)}
+               f"ORDER BY _row, col LIMIT {int(limit) + 1}")
+        found, cut = self._internal_read(ref, element, dataset, sql)
+        return ({(int(row), int(col)): text for row, col, text in found[:limit]}, cut or len(found) > limit)
 
     def leading_cells(self, dataset: TableDataset, rows: int) -> LeadingCells | None:
         """The header cells and the cells of the first `rows` data rows of a dataset's cells layer — each with its
@@ -163,6 +171,36 @@ class DatasetAccess:
                 body = [row for row in body[:room] if int(row[0]) < first_unread]
         return LeadingCells(tuple(headers) + tuple(body), int(data_rows), first_unread,
                             int(last_row) if last_row is not None else -1)
+
+    def _layout_read(self, dataset: TableDataset, sql: str) -> tuple[list[tuple], bool]:
+        """(the rows of a read of the cells layer's layout view, whether `MAX_CELLS` cut it): one row past the cap
+        comes back, so a cut is told from a table that ends there (as `leading_cells`). A read over the store's
+        result size or cell length limits raises `DatasetQueryError` (`QUERY_LIMIT`), as every read here does."""
+        cap = int(MAX_CELLS)
+        reader = QueryService(self.objects, self.pool, QueryLimits(max_rows=cap + 1, max_bytes=16 * 1024 * 1024))
+        [rows] = reader.read_cells(dataset, [f"{sql} LIMIT {cap + 1}"])
+        return rows[:cap], len(rows) > cap
+
+    def header_band(self, dataset: TableDataset, columns: tuple[int, int] | None = None) -> tuple[list[tuple], bool]:
+        """The header cells above the table's first data row — the column headers, whatever the layout of its records
+        — as `(_row, col, row_span, col_span, text)`, those spanning a column of `columns` (None: all), with whether
+        the cap or the store's limits cut them. The cells layer only."""
+        spanning = "" if columns is None else f" AND col <= {int(columns[1])} AND col + col_span > {int(columns[0])}"
+        return self._layout_read(dataset, (
+            f"SELECT _row, col, row_span, col_span, text FROM {CELL_LAYOUT} WHERE header{spanning} AND _row < "
+            f"(SELECT COALESCE(MIN(_row), 9223372036854775807) FROM {CELL_LAYOUT} WHERE NOT header) "
+            "ORDER BY _row, col"))
+
+    def row_context(self, dataset: TableDataset, rows: tuple[int, int], row_header_columns: Sequence[int]
+                    ) -> tuple[list[tuple], bool]:
+        """The cells that name the rows `rows`: those of the layer's header mark, and those covering a column the
+        structure analysis found to hold row headers — each as `(_row, col, row_span, col_span, text)`, a cell
+        that starts above the rows and spans into them included (a merged row header), with whether the cap cut
+        them. The cells layer only."""
+        covering = "".join(f" OR (col <= {int(col)} AND col + col_span > {int(col)})" for col in row_header_columns)
+        return self._layout_read(dataset, (
+            f"SELECT _row, col, row_span, col_span, text FROM {CELL_LAYOUT} WHERE _row <= {int(rows[1])} "
+            f"AND _row + row_span > {int(rows[0])} AND (header{covering}) ORDER BY _row, col"))
 
     def candidates(self, ref: ElementRef, element: Element, dataset: TableDataset, values: Sequence[str],
                    limit: int = MAX_CELLS) -> Cells:

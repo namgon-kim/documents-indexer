@@ -84,7 +84,7 @@ probe 결과는 게시 청크에서의 후보 일치, 반환·모델 입력에�
 
 `GET /v1/diagnostics/artifacts/{document_id}/{job_id}?index_version=...`는 같은 작업의 초기·최종 파서 요소, 정규화 요소, 작업·게시 청크의 가용성·개수 및 위치 기준 변화 수와 청크 ID 차이를 반환한다. 정규화 전후 값 비교는 원본 `content.text`와 정규화 `text`의 문자 비교이며 의미적 변경 판정은 아니다. 게시 버전 또는 파일이 없으면 `published_snapshot_unavailable`, 문서는 있으나 다른 작업이 게시된 것이 확인되면 `job_not_in_snapshot`, 이전 형식에 작업 ID가 없으면 `job_membership_unknown`을 반환한다. 저장되지 않은 옛 검색·모델 입력이나 원문을 다른 자료로 추정해 복원하지 않는다.
 
-`scripts/evaluate.py CASES --trace search --index-version UUID`는 진단 검색을 각 평가 사례당 한 번 실행하고 색인 버전을 고정한다. `--trace chat`은 사례당 답변 모델을 실제 한 번 호출하므로 비용이 발생하며, `--rerank`는 서버 재순위 설정을 사용한다. chat 진단의 기존 `recall`은 확인 가능한 인용 근거 일치의 하한이며 잘린 셀을 누락으로 확정하지 않는다. 이와 별도로 `model_input_recall`은 본문·해석 문맥의 문자 일치만 집계하며 `model_text_recall`, `model_context_recall`과 `model_metadata_recall`을 각각 제공한다. 셀 위치를 모델 텍스트에 연결할 수 없으면 본문 전달률은 `unknown`이고, 메타데이터 검사 자체가 적용되지 않은 경우 별도 지표는 `null`이다. 답변의 의미적 정답 여부는 별도 검토가 필요하다.
+검색 단계의 평가는 `scripts/evaluate.py`가 맡는다. 검색 API 없이 `search` 도구 실행기를 거쳐 읽기 스냅샷 하나에서 정답 근거 적중을 재며, 사례 형식과 지표, 비교 방식은 [사용자 안내의 검색 품질 평가](../user-guide/03-integration.md)와 `indexer.evaluation` 모듈 설명에 있다. 진단 검색(`--trace`)은 다시 만들지 않았다.
 
 ### 검색 대상과 대화 이력
 
