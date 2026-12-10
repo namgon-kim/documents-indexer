@@ -1499,7 +1499,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 **`disabled` 방식** (#51)
 
 - 판별 기록이 없는 문서는 자동 판별을 하지 않고 생략 기록(`execution_status = skipped`, `mode = disabled`, `classification = null`, 빈 `findings`)을 남긴다. 상태는 `assessment_state = skipped`, `classification = null`, `assessment_coverage = unknown`, `approval_state = not_required`이며 승인 대기 없이 처리·게시한다. 판별하지 않은 문서를 `general`이나 판별 완료로 기록하지 않는다.
-- 이미 판별 기록이 있는 문서(판별·승인·거부)는 그 상태와 기록을 유지한다. 재처리에서도 새로 판별하지 않는다.
+- 이미 판별 기록이 있는 문서(판별·승인·거부)는 그 상태와 기록을 유지한다. 재처리에서도 새로 판별하지 않는다. 같은 원본 파일의 `document` 판별 기록이 있으면 재처리한 세대의 판별 범위는 재사용 규칙(위 판별 범위)대로 정한다. 그런 기록이 없으면(요소 단위 `content` 판별 기록(#61)만 있거나 생략 기록만 있는 문서) 상태의 판별 범위도 그대로 둔다. 판별 방식이 바뀌었다는 이유로 기존 판별 상태를 바꾸지 않는다.
 - 질문·열람 시점에도 판별하지 않는다.
 
 **방식 전환**

@@ -421,3 +421,43 @@ def test_the_rows_left_out_are_the_ones_the_source_names():
     assert "40,0" not in found.text  # a header past the rows shown heads rows not shown
     with pytest.raises(ValueError):
         preview(cells, data_rows=98, first_omitted=None, last_row=99)  # rows left out need their start
+
+
+# --- fifth review ---------------------------------------------------------------------------------------------------
+
+def test_a_content_judged_document_keeps_its_coverage_when_reprocessed_disabled(request):
+    """An element-level (`content`, #61) judgment is no `document` record: reprocessed under `disabled`, the
+    document's state stands, its coverage included — never rewritten to `unknown`."""
+    world = memory_world(request)
+    use_mode(world.stores, "content")
+    document_id = world.upload(docx_bytes("일반 본문")).document_id
+    world.run()
+    before = world.stores.security.get_state(document_id)
+    assert before.assessment_state == "succeeded" and before.assessment_coverage.state != "unknown"
+    use_mode(world.stores, "disabled")
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.run()
+    after = world.stores.security.get_state(document_id)
+    assert after.assessment_coverage == before.assessment_coverage
+    assert (after.classification, after.latest_assessment_id) == (before.classification, before.latest_assessment_id)
+
+
+def test_a_dataset_without_its_cells_layer_is_left_unread(world, monkeypatch):
+    """Every ready dataset has its cells layer; one without it is a broken dataset, not a query to rewrite: the
+    table is unread (and so unassessed), the read raising no wrong-typed error."""
+    from indexer.datasets.access import DatasetAccess
+
+    document_id = world.upload(staff_sheet(), name="staff.xlsx").document_id
+    world.run()
+    found = DatasetAccess.dataset
+
+    def without_cells(self, element):
+        dataset = found(self, element)
+        return dataset and dataset.model_copy(update={"files": [file for file in dataset.files
+                                                                if file.layer != "cells"]})
+
+    monkeypatch.setattr(DatasetAccess, "dataset", without_cells)
+    from indexer.ingestion.table_preview import table_previews
+
+    found_previews = table_previews(world.stores, world.stores.models.list_elements(document_id, 1).items)
+    assert not found_previews.previews and len(found_previews.unread) == 1

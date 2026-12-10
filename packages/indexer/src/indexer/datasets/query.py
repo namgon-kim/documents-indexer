@@ -124,7 +124,8 @@ class QueryService:
         written by the caller; one sandbox job per statement, in order."""
         table = _needed(table_views("t", dataset, 0), frozenset({"t__cells"}))
         if not table.dataset.files:
-            raise DatasetQueryError("데이터셋에 원본 셀 층이 없습니다.")
+            # not a query the caller can rewrite (6.9 codes): every ready dataset has its cells layer (2.5.8)
+            raise ValueError("the dataset has no cells layer")
         layout = (CELL_LAYOUT, f"SELECT r AS _row, c AS col, row_span, col_span, text, raw, header FROM {table.cells}")
         with ExitStack() as stack:
             sources = self._sources(stack, [table])

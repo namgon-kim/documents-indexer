@@ -729,7 +729,9 @@ class SecurityService:
           (and no sensitive unit) fails the assessment, and no content at all is a failure too. One record, written
           under the document version's lease, naming the units judged.
         - `disabled`: a document without any record gets a skipped one (`not_required`, not assessed); a document
-          already assessed is kept as it is, its coverage the one of its document record.
+          already assessed is kept as it is: a `document` judgment of this source covers the units it judged with
+          the same content (as when reused); without one — element-level `content` records (#61), a skipped
+          record — the document's state stands, its coverage included.
         `defer_transient` (a job attempt that is not the last): a retryable failure is raised to the job
         (`AssessmentDeferred`) instead of being recorded."""
         if trigger not in WORKER_TRIGGERS:
@@ -751,8 +753,9 @@ class SecurityService:
 
         if mode == SecurityAssessmentMode.DISABLED and self._security.list_assessments(document_id):
             kept = self._reusable(document_id, source, None)
-            return DocumentAssessment("kept", state, kept.assessment_id if kept else None,
-                                      coverage(matching(kept)))
+            if kept is None:  # 3.13: a mode change never rewrites what the earlier judgment recorded
+                return DocumentAssessment("kept", state, state.latest_assessment_id, state.assessment_coverage)
+            return DocumentAssessment("kept", state, kept.assessment_id, coverage(matching(kept)))
         found = self._reusable(document_id, source, reassessment_id) \
             if mode == SecurityAssessmentMode.DOCUMENT else None
         if found is not None:
