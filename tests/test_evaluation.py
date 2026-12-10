@@ -401,3 +401,56 @@ def test_a_large_table_is_read_whole_in_tiles_and_judged_like_a_small_one(world,
     def hits(report):
         return {row["id"]: (row["hit"], row["located_hit"]) for row in report["variants"][0]["cases"]}
     assert hits(tiled) == hits(whole) and hits(whole)["headers"] == (True, True)
+
+
+def budget_table(world):
+    """(the content reader, the xlsx's dataset table element, its ElementRef contract and the ref as a hit has it)."""
+    from indexer.element_types.bundle import element_ref
+    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
+    world.run()
+    _session, content, _ = evaluation(world)
+    [table] = [item for item in world.stores.models.list_elements(document_id, 1, element_type="table").items
+               if item.extension and item.extension.data.get("representation") == "dataset"]
+    return content, table, element_ref(table)
+
+
+def test_a_cells_read_says_whether_cells_were_left_out(world):
+    content, table, ref = budget_table(world)
+    datasets = content.datasets
+    dataset = datasets.dataset(table)
+    whole, cut = datasets.read_cells(ref, table, dataset)
+    assert not cut and len(whole) >= 30
+    few, cut = datasets.read_cells(ref, table, dataset, limit=3)
+    assert cut and len(few) == 3 and datasets.cells(ref, table, dataset, limit=3) == few
+    exact, cut = datasets.read_cells(ref, table, dataset, limit=len(whole))
+    assert not cut and exact == whole  # exactly the limit is not a cut
+
+
+def test_a_cut_read_is_split_until_every_part_is_whole_and_never_taken_for_the_range(world, monkeypatch):
+    content, table, ref = budget_table(world)
+    dataset, read = content.datasets.dataset(table), content.datasets.read_cells
+    whole = content._cells(ref, table, dataset, (0, 6), (0, 4))
+    calls = []
+
+    def small_reads(ref_, element, dataset_, *, rows=None, columns=None, limit=None):
+        found, _cut = read(ref_, element, dataset_, rows=rows, columns=columns)
+        calls.append((rows, columns))
+        cells = sorted(found.items())
+        return dict(cells[:2]), len(cells) > 2  # the store cuts every read at two cells
+    monkeypatch.setattr(content.datasets, "read_cells", small_reads)
+    assert content._cells(ref, table, dataset, (0, 6), (0, 4)) == whole
+    assert len(calls) > 3
+    monkeypatch.setattr(content.datasets, "read_cells", lambda *a, **k: ({}, True))  # a cell the store cannot read
+    with pytest.raises(EvaluationError, match="too large"):
+        content._cells(ref, table, dataset, (0, 0), (0, 0))
+
+
+def test_a_dataset_tables_cells_are_labelled_by_its_dataset_not_by_the_elements_axes(world, monkeypatch):
+    content, table, ref = budget_table(world)
+
+    def no_axes(*_):
+        raise AssertionError("the element's axes are not the dataset table's structure")
+    monkeypatch.setattr("indexer.evaluation.content._covers", no_axes)
+    location = {"document_id": ref.document_id, "source_unit_id": table.source_locations[0].source_unit_id}
+    readings = list(content.readings({"element_ref": ref.to_contract()}, one(sheet="예산"), [location]))
+    assert any(matches_terms(["금액(원)", "300"], reading) for reading in readings)

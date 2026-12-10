@@ -114,13 +114,20 @@ class DatasetAccess:
               rows: tuple[int, int] | None = None, columns: tuple[int, int] | None = None,
               limit: int = MAX_CELLS) -> Cells:
         """Source cells of the range in table coordinates, headers included: all from the element when it keeps every
-        cell, else all from the cells layer, at most `limit`."""
+        cell, else all from the cells layer, at most `limit`. `read_cells` says whether the read was cut."""
+        return self.read_cells(ref, element, dataset, rows=rows, columns=columns, limit=limit)[0]
+
+    def read_cells(self, ref: ElementRef, element: Element, dataset: TableDataset, *,
+                   rows: tuple[int, int] | None = None, columns: tuple[int, int] | None = None,
+                   limit: int = MAX_CELLS) -> tuple[Cells, bool]:
+        """(`cells`, whether cells of the range were left out: more than `limit`, or the internal limits of a read
+        of the cells layer cut it). A caller that must see the whole range splits it when this is true."""
         extension = TableExtension.model_validate(element.extension.data)
         if keeps_all_cells(element):
             found = {(cell.row, cell.col): cell.value.raw or "" for cell in extension.cells
                      if (rows is None or rows[0] <= cell.row <= rows[1])
                      and (columns is None or columns[0] <= cell.col <= columns[1])}
-            return dict(sorted(found.items())[:limit])
+            return dict(sorted(found.items())[:limit]), len(found) > limit
         # every source cell of the range from the cells layer, headers included: its `header` mark is the
         # analysis' (it may be wider than the element's `is_header`), so the element's header cells are not mixed in
         conditions = ["TRUE"]
@@ -129,8 +136,9 @@ class DatasetAccess:
         if columns is not None:
             conditions.append(f"col BETWEEN {int(columns[0])} AND {int(columns[1])}")
         sql = (f"SELECT _row, col, text FROM t__cells WHERE {' AND '.join(conditions)} "
-               f"ORDER BY _row, col LIMIT {int(limit)}")
-        return {(int(row), int(col)): text for row, col, text in self._internal_rows(ref, element, dataset, sql)}
+               f"ORDER BY _row, col LIMIT {int(limit) + 1}")
+        found, cut = self._internal_read(ref, element, dataset, sql)
+        return ({(int(row), int(col)): text for row, col, text in found[:limit]}, cut or len(found) > limit)
 
     def leading_cells(self, dataset: TableDataset, rows: int) -> LeadingCells | None:
         """The header cells and the cells of the first `rows` data rows of a dataset's cells layer — each with its
