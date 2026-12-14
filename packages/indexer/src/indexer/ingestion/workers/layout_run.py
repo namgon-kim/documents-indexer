@@ -187,13 +187,16 @@ def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
     counted as such (a range of 100 pages unread is 100); the pages an answer reported failed count too. A picture the
     source could not identify has no bytes to send: unread, but nothing a reprocess can read."""
     results = state.get("results", {})
+    pictures = {item["digest"] for item in state.get("native", ()) if NativeImage.from_json(item).analyzable}
     unread = readable = 0
     for unit in state["units"]:
         if unit["unit_id"] in results:
             continue
         count = len(unit["pages"]) if unit.get("image") is None else 1
         unread += count
-        if not str(unit.get("image") or "").startswith("unidentified-"):
+        image = str(unit.get("image") or "")
+        # identified is not readable: a picture of an Office or HWP document has to be one the OCR can be given
+        if not image.startswith("unidentified-") and (not image or "native" not in state or image in pictures):
             readable += count
     lost = len(lost_pages(state, objects))
     return unread + lost, readable + lost
@@ -245,6 +248,7 @@ class LayoutRun:
         # with it (their bytes are not: they are taken from the source again when a picture is sent)
         self.images: NativeImages | None = NativeImages() if record.document.format in NATIVE_FORMATS else None
         self._pictures_taken = False
+        self._plan_saved = bool(found and found.get("source") == source)
         if found and found.get("source") == source:
             self.state = copy.deepcopy(found)  # changed here, stored only by `_save`
             if self.images is not None:
@@ -297,8 +301,9 @@ class LayoutRun:
         units = copy.deepcopy(old["units"])
         known = {unit["unit_id"] for unit in units}
         for page in sorted(failed_pages - confirmed):  # from the answers themselves
-            if any(unit["unit_id"] not in results and page in unit["pages"] for unit in units):
-                continue  # a unit still to read holds it
+            if any(unit["unit_id"] not in results and unit.get("image") is None and page in unit["pages"]
+                   for unit in units):
+                continue  # a page unit still to read holds it (a picture drawn on the page reads the picture only)
             covering = next((unit for unit in units if page in unit["pages"] and unit.get("image") is None), None)
             unit_id, number = f"pages-{page}-{page}", 1
             while unit_id in known:
@@ -497,6 +502,11 @@ class LayoutRun:
     def run(self) -> tuple[Assembly, str | None]:
         """The assembled reading of the document, and the cause when no parser could be used."""
         no_parser = "NO_GATEWAY" if self.ctx.runtime.gateway is None else None
+        if not self._plan_saved:
+            # the plan and what it leaves unread are kept whether or not a parser is ever called: the status and the
+            # list of documents with unprocessed ranges are read from it
+            self._save()
+            self._plan_saved = True
         tried: set[str] = set()
         last_failure: Error | None = None
         # The job's last attempt builds from what was read: what is left is recorded as failed, whatever the cause.

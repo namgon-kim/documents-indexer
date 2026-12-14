@@ -408,12 +408,15 @@ class NativeExtractor:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'PPTX 슬라이드를 읽을 수 없습니다.', 422) from error
 
     @staticmethod
-    def _hwp_attachment(doc, name, kept):
+    def _hwp_attachment(path, name):
         """The bytes of an HWP attachment for analysis, as the other modes read them (a stored payload is raw or
-        raw-deflated); None when over the limit of one attachment or of all (it is then not analyzed)."""
-        if doc.get_size(name) > MAX_IMAGE_BYTES or kept + doc.get_size(name) > MAX_IMAGES_BYTES:
-            return None
-        data = doc.openstream(name).read()
+        raw-deflated), read when the picture that uses it asks: nothing of the other attachments is held meanwhile,
+        and no limit of all of them applies before the pictures to read now are chosen. None when this one is over the
+        limit of one attachment (it cannot be told who it is)."""
+        with olefile.OleFileIO(str(path)) as doc:
+            if doc.get_size(name) > MAX_IMAGE_BYTES:
+                return None
+            data = doc.openstream(name).read()
         if not sniffed_format(data):
             try:
                 data = zlib.decompressobj(-15).decompress(data, MAX_IMAGE_BYTES + 1)
@@ -426,7 +429,7 @@ class NativeExtractor:
 
         self.limitation('HWP 원본 구역과 문단을 보존하지만 편집기의 실제 쪽 배치와 도형 연결 의미는 확인하지 못합니다.')
         try:
-            assets, kept = {}, 0
+            assets = {}
             with olefile.OleFileIO(str(path)) as doc:
                 for name in doc.listdir():
                     if not name or name[0].lower() != 'bindata':
@@ -435,10 +438,7 @@ class NativeExtractor:
                         suffix = Path(name[-1]).suffix.lstrip('.').lower()
                         # A picture reference establishes the unassessed range even when
                         # its storage extension does not identify the embedded format.
-                        data = None
-                        if self.keep_images:
-                            data = self._hwp_attachment(doc, name, kept)
-                            kept += len(data or b'')
+                        data = (lambda name=name: self._hwp_attachment(path, name)) if self.keep_images else None
                         assets[name[-1].casefold()] = (data, suffix)
                         continue
                     if doc.get_size(name) > 20 * 1024 * 1024:
@@ -606,7 +606,12 @@ class NativeExtractor:
                         # The structural package uses placeholder pixels; its
                         # decoded image format is not evidence about the source.
                         suffix = '' if self.mode == 'native_text' and not self.keep_images else image.format
-                        self.image(image._data, suffix, location, layout)
+                        # the picture is identified by the bytes the source holds, not by the PNG the sheet reader
+                        # converts them to for its own use (identifying and converting for OCR are apart)
+                        original = getattr(image, 'ref', None)
+                        data = (lambda original=original: original.getvalue()) \
+                            if self.keep_images and hasattr(original, 'getvalue') else image._data
+                        self.image(data, suffix, location, layout)
                 relations, complete = row_candidates(self.xlsx_sheets)
                 self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,
                                       'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),

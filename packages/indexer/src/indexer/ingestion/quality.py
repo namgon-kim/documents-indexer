@@ -72,7 +72,10 @@ def evaluate(build: ModelBuild, policy: QualityPolicy, source_text_recall: float
     gated: the policy has no threshold for it."""
     units = len(build.source_units)
     missing = _missing(build)
-    regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED]
+    by_generated = {region.region_id for region in build.regions if region.region_id in build.generated_regions}
+    # a label the system made for the structure is no region of the source: neither a share of it nor content
+    regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED
+               and region.region_id not in build.generated_regions]
     if _has_content(build):  # the pictures' readings are a supplement to content the document has (module doc)
         regions = [region for region in regions if region.region_id not in build.picture_regions]
     failed = sum(region.status in (RegionStatus.FAILED, RegionStatus.DEFERRED) for region in regions)
@@ -83,7 +86,7 @@ def evaluate(build: ModelBuild, policy: QualityPolicy, source_text_recall: float
         warnings.append(f"원본 단위 {units}개 중 {missing}개의 내용을 추출하지 못했습니다.")
     if failed_ratio is not None and failed_ratio > policy.max_failed_region_ratio:
         warnings.append(f"영역 {len(regions)}개 중 {failed}개를 처리하지 못했습니다.")
-    if not build.elements:
+    if not any(not any(ref in by_generated for ref in element.region_ids) for element in build.elements):
         warnings.append("추출한 내용이 없습니다.")
     passed = not warnings
     return QualityReport(missing_ratio, failed_ratio, source_text_recall, passed, tuple(warnings),

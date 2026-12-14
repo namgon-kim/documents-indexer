@@ -65,9 +65,11 @@ def _docx(*shades: int) -> bytes:
     return buffer.getvalue()
 
 
-def _pptx(*shades: int) -> bytes:
+def _pptx(*shades: int, text: bool = True) -> bytes:
     deck = Presentation()
-    deck.slides.add_slide(deck.slide_layouts[6])  # a slide without a picture
+    first = deck.slides.add_slide(deck.slide_layouts[6])  # a slide without a picture
+    if text:
+        first.shapes.add_textbox(0, 0, 100000, 100000).text_frame.text = "본문"
     slide = deck.slides.add_slide(deck.slide_layouts[6])
     for shade in shades:
         slide.shapes.add_picture(io.BytesIO(_png(shade)), 0, 0)
@@ -580,6 +582,121 @@ def test_a_stored_plan_without_its_list_of_lost_pages_is_read_from_its_answers()
 def test_a_deck_of_pictures_alone_is_not_made_content_by_the_slide_labels_the_system_writes(world):
     _hold_policy(world)
     _failing_parser(world)
-    document_id = world.upload(_pptx(LOGO, INVOICE, 10), name="p.pptx").document_id
+    document_id = world.upload(_pptx(LOGO, text=False), name="p.pptx").document_id
     world.run()
     assert world.phase(document_id) == "held_for_review"  # "슬라이드 1" is a label, not something the source holds
+
+
+# --- plan kept without a parser call, PDF page and picture states, BMP identity, HWP choice, readable pictures ----
+
+
+class _NoModel(Exception):
+    error = type("E", (), {"code": "MODEL_UNAVAILABLE", "message": "no parser", "retryable": False})()
+
+
+def test_the_plan_is_kept_when_no_parser_is_ever_called(world):
+    from tests.support.ingestion import USER, context
+
+    def refuse(*args, **kwargs):
+        raise _NoModel()
+
+    world.parser.decide = world.parser.invoke = refuse
+    document_id = world.upload(_docx(LOGO, INVOICE), name="p.docx").document_id
+    world.run()
+    reading = world.ingestion.control.status(context(USER), document_id).reading
+    assert reading is not None and reading.unprocessed == 2 and reading.images.waiting == 2
+
+
+def test_pictures_the_source_cannot_give_are_unread_and_not_reprocessable_and_the_plan_says_so(world, monkeypatch):
+    from tests.support.ingestion import USER, context
+
+    monkeypatch.setattr("indexer.parsing.native_documents.MAX_IMAGE_BYTES", 10)  # no attachment can be told apart
+    document_id = world.upload(Path(HWP).read_bytes(), name="p.hwp").document_id
+    world.run()
+    reading = world.ingestion.control.status(context(USER), document_id).reading
+    assert reading.unprocessed > 0 and reading.reprocessable == 0 and "꺼낼 수 없는" in reading.reprocess_unavailable
+
+
+def test_the_identification_of_hwp_pictures_does_not_depend_on_which_are_kept(monkeypatch):
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import read_local
+    from indexer.ingestion.routes.native_images import local_images, read_native_images
+
+    path = Path(HWP)
+    content = read_local(path, DocumentFormat.HWP)
+    everything = read_native_images(path, DocumentFormat.HWP, content)
+    assert len(everything.images) == len(local_images(content)) and everything.data
+    nothing_wanted = read_native_images(path, DocumentFormat.HWP, content, wanted=set())
+    assert nothing_wanted.images == everything.images and not nothing_wanted.data  # chosen apart from identified
+    one = next(iter(everything.data))
+    assert set(read_native_images(path, DocumentFormat.HWP, content, wanted={one}).data) == {one}
+    monkeypatch.setattr("indexer.parsing.native_documents.MAX_IMAGES_BYTES", 1)  # the total limit is for what is kept
+    assert read_native_images(path, DocumentFormat.HWP, content).images == everything.images
+
+
+def test_a_failed_page_is_read_again_even_when_a_picture_drawn_on_it_is_still_unread(world):
+    from dataclasses import replace
+
+    from indexer.ingestion.quality import QualityPolicy
+
+    from tests.support.ingestion import pdf_bytes, with_image
+
+    world.ingestion.runtime.settings = replace(world.ingestion.runtime.settings, layout_unit_attempts=1,
+                                               quality=QualityPolicy(1.0, 1.0, "publish_with_warnings"))
+    world.parser.pages = {1: "one"}
+    world.parser.failed = {1}
+    world.parser.figures = {128: "logo text"}
+    original = world.parser._parse
+
+    def parse(request):
+        if request.format != "pdf":
+            raise BAD
+        return original(request)
+
+    world.parser._parse = parse
+    document_id = world.upload(with_image(pdf_bytes("one"), 1), name="p.pdf").document_id
+    world.run()
+    world.parser.failed = set()
+    world.parser._parse = original
+    sent = len(world.parser.sent)
+    from tests.support.ingestion import USER, context
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
+    world.run()
+    assert ("pdf", (1,)) in world.parser.sent[sent:] and ("png", 128) in world.parser.sent[sent:]
+    assert world.ingestion.control.status(context(USER), document_id).reading.unprocessed == 0
+
+
+def test_a_bmp_in_a_workbook_is_identified_by_its_own_bytes_and_converted_only_for_the_ocr(world):
+    from zipfile import ZIP_DEFLATED
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Scan"
+    sheet["A1"] = "항목"
+    sheet.add_image(XlsxImage(io.BytesIO(_png(INVOICE))), "C3")
+    buffer = io.BytesIO()
+    book.save(buffer)
+    bmp = io.BytesIO()
+    Image.new("L", (32, 32), INVOICE).save(bmp, format="BMP")
+    out = io.BytesIO()
+    with ZipFile(io.BytesIO(buffer.getvalue())) as source, ZipFile(out, "w", ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            target.writestr(info, bmp.getvalue() if info.filename.endswith("image1.png") else source.read(info))
+    world.parser.figures = {(INVOICE, INVOICE, INVOICE): "invoice total"}  # converted for the OCR to RGB
+    document_id = world.upload(out.getvalue(), name="p.xlsx").document_id
+    world.run()
+    assert "invoice total" in {element.text for element in _elements(world, document_id)}
+
+
+def test_what_is_identified_is_not_thereby_readable():
+    from indexer.ingestion.workers.layout_run import unread_ranges
+
+    def unit(name, digest):
+        return {"unit_id": name, "pages": [], "image": digest}
+
+    native = [{"index": 0, "digest": "a", "suffix": "png", "size": 10},
+              {"index": 1, "digest": "b", "suffix": "emf", "size": 10},
+              {"index": 2, "digest": "c", "suffix": "png", "size": 30 * 1024 * 1024}]
+    state = {"units": [unit("image-a", "a"), unit("image-b", "b"), unit("image-c", "c")], "results": {},
+             "native": native}
+    assert unread_ranges(state) == (3, 1)  # all three unread, only the first is one the OCR can be given

@@ -27,7 +27,12 @@ from xml.etree import ElementTree
 from indexer.contract.documents import DocumentFormat
 from indexer.contracts import IndexerError
 from indexer.ingestion.routes.local import LocalContent, streamed_sheets
-from indexer.parsing.native_documents import NativeExtractor
+from indexer.parsing.native_documents import (
+    CONVERTIBLE_IMAGE_FORMATS,
+    IMAGE_FORMATS,
+    MAX_IMAGE_BYTES,
+    NativeExtractor,
+)
 
 LOG = logging.getLogger("indexer.ingestion.native_images")
 
@@ -50,6 +55,12 @@ class NativeImage:
     digest: str
     suffix: str
     size: int
+
+    @property
+    def analyzable(self) -> bool:
+        """Whether the OCR can be given this picture: of a format it takes or that converts to one, and within the
+        size of one picture. Being identified says nothing of this."""
+        return self.size <= MAX_IMAGE_BYTES and self.suffix in IMAGE_FORMATS | CONVERTIBLE_IMAGE_FORMATS
 
     def to_json(self) -> dict[str, Any]:
         return {"index": self.index, "digest": self.digest, "suffix": self.suffix, "size": self.size}
