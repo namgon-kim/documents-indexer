@@ -436,6 +436,9 @@ def test_a_publication_that_does_not_commit_leaves_the_language_and_the_type_as_
     ('{"language": "ko", "type": "보고서"}', (None, None, None)),                   # the object has no summary: a failure
     ('{"summary": null, "language": "ko", "type": "보고서"}', (None, None, None)),
     ('{"summary": "  ", "language": "ko"}', (None, None, None)),
+    ('{"summary": "개요입니다. 이어지는 문장', (None, None, None)),               # cut off: a failed answer, not an overview
+    ('```json\n{"summary": "개요", "language": "ko"', (None, None, None)),
+    ('{"summary": "개요입니다.", "language": }', (None, None, None)),
 ])
 def test_the_reply_is_read_as_the_object_asked_for_and_only_the_shape_of_a_code_is_checked(reply, expected):
     from indexer.search.overview import read_reply
@@ -450,3 +453,23 @@ def test_the_analysis_of_a_publication_with_several_overviews_is_what_they_all_t
     assert agreed([ko, none]) == ko  # one that tells nothing does not disagree
     assert agreed([ko, other]) == OverviewAnalysis(None, "계획서")  # they differ on the language: none
     assert agreed([]) == none
+
+
+def test_a_representation_and_its_analysis_are_one_choice_from_the_publication_they_are_taken_from():
+    """The same representation id in two publications keeps the membership of the one it is taken from: a later
+    publication that told nothing is not overwritten by an earlier one that did, and the reverse."""
+    from types import SimpleNamespace
+
+    from indexer.search.indexing import IndexWriter
+    from indexer.search.overview import OverviewAnalysis
+    item = SimpleNamespace(representation_id="r1")
+    members = {"p1": [SimpleNamespace(representation_id="r1", language="ko", semantic_type="계획서")],
+               "p2": [SimpleNamespace(representation_id="r1", language=None, semantic_type=None)]}
+    store = SimpleNamespace(list_memberships=lambda publication_id: members[publication_id],
+                            representations_of_kinds=lambda publication_id, kinds: [item])
+    fake = SimpleNamespace(publication=store, _earlier=lambda manifest: [SimpleNamespace(publication_id="p1"),
+                                                                         SimpleNamespace(publication_id="p2")])
+    pairs = IndexWriter._earlier_generated(fake, None)
+    assert [told for _, told in pairs] == [OverviewAnalysis("ko", "계획서"), OverviewAnalysis()]
+    taken = {rep.representation_id: told for rep, told in pairs}  # what the writer reads: the last one wins, null too
+    assert taken["r1"] == OverviewAnalysis()

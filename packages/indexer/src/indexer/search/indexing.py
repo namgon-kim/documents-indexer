@@ -129,8 +129,14 @@ class IndexWriter:
         overview = self.models.get_overview(manifest.document_id, manifest.generation)
         representations = represent_elements(elements, registry.get)
         texts = self.table_texts(elements) if self.table_texts is not None else None
-        writer = OverviewWriter(self.gateway, lambda: self._generated(manifest), self.checkpoint, record, texts,
-                                analyses=lambda: self._told(manifest))
+        earlier: list[tuple[Representation, OverviewAnalysis]] = []  # read once, in one order, for both uses
+
+        def made_before() -> list[tuple[Representation, OverviewAnalysis]]:
+            if not earlier:
+                earlier.extend(self._earlier_generated(manifest))
+            return earlier
+        writer = OverviewWriter(self.gateway, lambda: [item for item, _ in made_before()], self.checkpoint, record,
+                                texts, analyses=lambda: {item.representation_id: told for item, told in made_before()})
         representations += writer.write(document, elements, overview.title if overview else None)
         memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
@@ -146,15 +152,21 @@ class IndexWriter:
             representations += list(self.publication.get_representations(kept).values())
         return representations
 
-    def _told(self, manifest: PublicationManifest) -> dict[str, OverviewAnalysis]:
-        """What was told with the overviews already made, from their memberships in the same publications as
-        `_generated`: the analysis belongs to the representation it was recorded with, not to the input it came from."""
-        told: dict[str, OverviewAnalysis] = {}
+    def _earlier_generated(self, manifest: PublicationManifest) -> list[tuple[Representation, OverviewAnalysis]]:
+        """The generated representations already made for the document — by a retried job in this publication, or in
+        its earlier publications (reused by their input digest, `search.overview`) — each with the analysis its own
+        membership in that publication holds. The representation and its analysis are one choice: the same
+        representation id in two publications has the membership of the publication it is taken from, null included."""
+        found: list[tuple[Representation, OverviewAnalysis]] = []
         for publication in self._earlier(manifest):
-            for member in self.publication.list_memberships(publication.publication_id):
-                if member.language or member.semantic_type:
-                    told[member.representation_id] = OverviewAnalysis(member.language, member.semantic_type)
-        return told
+            members = {member.representation_id: member
+                       for member in self.publication.list_memberships(publication.publication_id)}
+            for item in self.publication.representations_of_kinds(publication.publication_id,
+                                                                  [kind.value for kind in GENERATED_KINDS]):
+                member = members.get(item.representation_id)
+                found.append((item, OverviewAnalysis(member.language, member.semantic_type) if member is not None
+                              else OverviewAnalysis()))
+        return found
 
     def _earlier(self, manifest: PublicationManifest) -> list[PublicationManifest]:
         """The publications whose generated representations may be reused: this one (a retried job), then the
@@ -164,13 +176,8 @@ class IndexWriter:
                 + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
 
     def _generated(self, manifest: PublicationManifest) -> list[Representation]:
-        """Generated representations already made for the document: by a retried job in this publication, or in
-        its earlier publications (reused by their input digest, `search.overview`)."""
-        found: list[Representation] = []
-        for publication in self._earlier(manifest):
-            found += self.publication.representations_of_kinds(publication.publication_id,
-                                                               [kind.value for kind in GENERATED_KINDS])
-        return found
+        """The generated representations already made for the document (`_earlier_generated`)."""
+        return [item for item, _ in self._earlier_generated(manifest)]
 
     def index_lexical(self, manifest: PublicationManifest, representations: list[Representation],
                       fence: JobFence) -> PublicationManifest:

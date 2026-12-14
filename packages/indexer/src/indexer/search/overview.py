@@ -399,13 +399,23 @@ def _json_object(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
+def _begins_as_object(text: str) -> bool:
+    body = text.strip()
+    if body.startswith("```"):
+        body = body.strip("`").removeprefix("json").strip()
+    return body.startswith("{")
+
+
 def read_reply(text: str) -> tuple[str | None, OverviewAnalysis]:
     """The overview and what the call told of the document, from its reply (`OVERVIEW_SYSTEM`: one JSON object).
-    A reply that is not a JSON object is the overview itself and tells nothing of the document. A JSON object whose
-    `summary` is not a text is a failed answer: no overview (None), not the object indexed as one."""
+    A reply that is plain text is the overview itself and tells nothing of the document. A JSON object whose
+    `summary` is not a text, and a reply that begins as an object but does not parse, are failed answers: no overview
+    (None), not the pieces of the answer indexed as one."""
     payload = _json_object(text)
     if payload is None:
-        return text.strip(), OverviewAnalysis()
+        # plain text is the overview; an answer that began as the object asked for but is not one (cut off, broken)
+        # is a failed answer, not an overview made of its pieces
+        return (None if _begins_as_object(text) else text.strip()), OverviewAnalysis()
     summary = payload.get("summary")
     if not isinstance(summary, str) or not summary.strip():
         return None, OverviewAnalysis()
