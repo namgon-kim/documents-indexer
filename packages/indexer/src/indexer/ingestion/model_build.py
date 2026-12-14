@@ -137,8 +137,8 @@ class ModelBuild:
     # Regions of individual pictures and of what was read in them (`Block.picture`): the quality gate's ratio leaves
     # them out (`ingestion.quality`).
     picture_regions: frozenset[RegionId] = frozenset()
-    # Regions of labels the system made for the structure (`Block.generated`): not extracted content.
-    generated_regions: frozenset[RegionId] = frozenset()
+    # Regions of labels that name the structure (`Block.structural`): not evidence, not extracted content.
+    structural_regions: frozenset[RegionId] = frozenset()
     # The provider that read an element, for the elements a parser read (`Block.reader`).
     readers: dict[ElementId, str] = field(default_factory=dict)
 
@@ -569,7 +569,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
     return ModelBuild(units, region_list, [candidates[block.index] for block in built], elements, relations,
                       coverage, overview, model_version,
                       frozenset(regions[block.index].region_id for block in blocks if block.picture),
-                      frozenset(regions[block.index].region_id for block in blocks if block.generated),
+                      frozenset(regions[block.index].region_id for block in blocks if block.structural),
                       {by_block[block.index].element_id: block.reader for block in built if block.reader})
 
 
@@ -581,7 +581,7 @@ def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOpti
         output, options, elements, build.relations, build.source_units, registry)})
     return ModelBuild(build.source_units, build.regions, build.candidates, elements, build.relations,
                       build.evidence_coverage, overview, build.model_version, build.picture_regions,
-                      build.generated_regions, build.readers)
+                      build.structural_regions, build.readers)
 
 
 def _mark(text: str) -> str:

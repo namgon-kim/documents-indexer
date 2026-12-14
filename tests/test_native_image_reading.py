@@ -252,7 +252,7 @@ def test_the_readings_of_a_picture_follow_it_at_its_place_and_its_title_is_a_par
     body = {"id": 0, "page": None, "category": "paragraph", "content": {"text": "본문", "html": ""},
             "source_location": location, "_origin": "native_extraction"}
     content = LocalContent("native_pptx", [body, picture], True)
-    images = NativeImages([NativeImage(0, "d" * 64, "png", 10)])
+    images = NativeImages([NativeImage(0, "d" * 64, "png", 10, True)])
     unit = LayoutUnit("image-dddddddddddddddd", (), "d" * 64)
     done = {unit.unit_id: _reading(unit.unit_id, "Quarterly results", "heading")}
     result = assemble_native(content, [unit], done, [], images)
@@ -694,9 +694,75 @@ def test_what_is_identified_is_not_thereby_readable():
     def unit(name, digest):
         return {"unit_id": name, "pages": [], "image": digest}
 
-    native = [{"index": 0, "digest": "a", "suffix": "png", "size": 10},
-              {"index": 1, "digest": "b", "suffix": "emf", "size": 10},
-              {"index": 2, "digest": "c", "suffix": "png", "size": 30 * 1024 * 1024}]
+    native = [{"index": 0, "digest": "a", "suffix": "png", "size": 10, "readable": True},
+              {"index": 1, "digest": "b", "suffix": "emf", "size": 10, "readable": False},
+              {"index": 2, "digest": "c", "suffix": "png", "size": 30 * 1024 * 1024, "readable": False}]
     state = {"units": [unit("image-a", "a"), unit("image-b", "b"), unit("image-c", "c")], "results": {},
              "native": native}
     assert unread_ranges(state) == (3, 1)  # all three unread, only the first is one the OCR can be given
+
+
+# --- readable is what the common preparation says, the limit applies to what can be read, streamed sheets draw too ---
+
+
+def _docx_with(*pictures: bytes) -> bytes:
+    from docx import Document
+
+    document = Document()
+    document.add_paragraph("본문")
+    for data in pictures:
+        document.add_picture(io.BytesIO(data))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def _animated_gif(shade: int) -> bytes:
+    buffer = io.BytesIO()
+    first, second = Image.new("L", (8, 8), shade), Image.new("L", (8, 8), 255 - shade)
+    first.save(buffer, format="GIF", save_all=True, append_images=[second])
+    return buffer.getvalue()
+
+
+def test_pictures_the_ocr_cannot_be_given_take_no_place_in_the_count_of_calls(world):
+    from tests.support.ingestion import USER, context
+
+    world.parser.figures = {INVOICE: "invoice total"}
+    # 100 many-frame pictures (the preparation refuses them) before the one that can be read
+    pictures = [_animated_gif(shade) for shade in range(1, 101)] + [_png(INVOICE)]
+    document_id = world.upload(_docx_with(*pictures), name="p.docx").document_id
+    world.run()
+    assert _sent(world) == [INVOICE] and "invoice total" in {element.text for element in _elements(world, document_id)}
+    reading = world.ingestion.control.status(context(USER), document_id).reading
+    assert reading.unprocessed == 100 and reading.reprocessable == 0  # identified, not readable, not read
+
+
+def test_a_streamed_sheet_draws_pictures_that_are_read_like_any_others(world):
+    book = Workbook()
+    big = book.active
+    big.title = "Big"
+    big.append(["id", "value", "label"])
+    for row in range(1, 6001):
+        big.append([row, row * 2, f"r{row}"])
+    big.add_image(XlsxImage(io.BytesIO(_png(INVOICE))), "E2")
+    buffer = io.BytesIO()
+    book.save(buffer)
+    world.parser.figures = {INVOICE: "invoice total"}
+    document_id = world.upload(buffer.getvalue(), name="p.xlsx").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published" and _sent(world) == [INVOICE]
+    found = [element for element in _elements(world, document_id) if element.text == "invoice total"]
+    assert len(found) == 1 and found[0].source_locations[0].sheet_name == "Big"
+
+
+def test_a_workbook_of_pictures_alone_is_not_made_content_by_its_sheet_names(world):
+    _hold_policy(world)
+    _failing_parser(world)
+    book = Workbook()
+    book.active.title = "Scan"
+    book.active.add_image(XlsxImage(io.BytesIO(_png(LOGO))), "C3")
+    buffer = io.BytesIO()
+    book.save(buffer)
+    document_id = world.upload(buffer.getvalue(), name="p.xlsx").document_id
+    world.run()
+    assert world.phase(document_id) == "held_for_review"  # a sheet's name says where, not what

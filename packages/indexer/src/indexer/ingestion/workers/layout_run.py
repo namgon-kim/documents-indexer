@@ -55,7 +55,6 @@ from indexer.ingestion.routes.layout import (
     LayoutUnit,
     assemble,
     error_code,
-    is_unidentified,
     plan_units,
     read_unit,
     split,
@@ -151,6 +150,17 @@ class Basis(NamedTuple):
     state: dict[str, Any]
 
 
+def unsendable(units: Sequence[Mapping[str, Any]], native: Sequence[Mapping[str, Any]] | None) -> list[str]:
+    """The pictures of a plan no call can carry: one the source could not identify (no bytes to give), and — for an
+    Office or HWP document (`native` is its pictures' identification) — one identified that the OCR cannot be given
+    (`NativeImage.readable`). Who a picture is, whether it can be read and whether it was read are three things; the
+    limit on how many are sent applies to the ones that can be read, after these are told apart."""
+    readable = {item["digest"] for item in native or () if item.get("readable")}
+    return [unit["unit_id"] for unit in units if unit.get("image") is not None
+            and (str(unit["image"]).startswith("unidentified-")
+                 or (native is not None and unit["image"] not in readable))]
+
+
 def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source: str) -> Basis | str:
     """The extraction that made the active generation and its stored plan and results (what a reprocess of the
     unprocessed ranges reuses: not the latest job's), or why there is none (`str`, shown to the requester). The source
@@ -187,16 +197,14 @@ def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
     counted as such (a range of 100 pages unread is 100); the pages an answer reported failed count too. A picture the
     source could not identify has no bytes to send: unread, but nothing a reprocess can read."""
     results = state.get("results", {})
-    pictures = {item["digest"] for item in state.get("native", ()) if NativeImage.from_json(item).analyzable}
+    cannot = set(unsendable(state["units"], state.get("native")))  # identified is not readable
     unread = readable = 0
     for unit in state["units"]:
         if unit["unit_id"] in results:
             continue
         count = len(unit["pages"]) if unit.get("image") is None else 1
         unread += count
-        image = str(unit.get("image") or "")
-        # identified is not readable: a picture of an Office or HWP document has to be one the OCR can be given
-        if not image.startswith("unidentified-") and (not image or "native" not in state or image in pictures):
+        if unit["unit_id"] not in cannot:
             readable += count
     lost = len(lost_pages(state, objects))
     return unread + lost, readable + lost
@@ -261,15 +269,15 @@ class LayoutRun:
                     self.images = read_native_images(path, record.document.format, content)
                 self._pictures_taken = True
             units = plan_units(record.document.format, specs, content, self.settings.layout_range_pages, self.images)
-            unread = [unit.unit_id for unit in units if is_unidentified(unit)]  # no bytes to send
+            native = [image.to_json() for image in self.images.images] if self.images is not None else None
+            unread = unsendable([unit.to_json() for unit in units], native)
             beyond = [unit.unit_id for unit in units if unit.image is not None
-                      and not is_unidentified(unit)][MAX_IMAGES:]  # not sent alone
+                      and unit.unit_id not in unread][MAX_IMAGES:]  # not sent alone
             self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
                           "failures": {}, "failed": unread + beyond, "running": None, "last_progress_at": None,
                           "last_error": None, "left_behind": [], "sent_pages": [], "resent_pages": 0,
                           "image_bytes": 0,
-                          **({"native": [image.to_json() for image in self.images.images]}
-                             if self.images is not None else {})}
+                          **({"native": native} if native is not None else {})}
 
     def _take_over(self, source: str) -> dict[str, Any]:
         """The plan of a reprocess of the unprocessed ranges (3.12 `scope = unprocessed`): the plan and the stored
@@ -313,8 +321,9 @@ class LayoutRun:
             units.append(LayoutUnit(unit_id, (page,), ocr=covering["ocr"] if covering else "auto").to_json())
         if self.images is not None:
             self.images.images = [NativeImage.from_json(item) for item in old.get("native", ())]
+        cannot = unsendable(units, old.get("native"))
+        failed = [unit_id for unit_id in cannot if unit_id not in results]
         waiting = [unit for unit in units if unit["unit_id"] not in results and unit.get("image") is not None]
-        failed = [unit["unit_id"] for unit in waiting if str(unit["image"]).startswith("unidentified-")]
         failed += [unit["unit_id"] for unit in waiting if unit["unit_id"] not in failed][MAX_IMAGES:]
         return {"source": source, "units": units, "results": results, "failures": {}, "failed": failed,
                 "running": None, "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
@@ -355,8 +364,10 @@ class LayoutRun:
         source again when the plan was restored. Pictures that were identified are the plan's, never new ones."""
         if self.images is not None and not self._pictures_taken:
             # the bytes of the pictures still to be read now: the limits apply to these, not to the ones read before
+            cannot = set(unsendable([unit.to_json() for unit in self._units()],
+                                    [image.to_json() for image in self.images.images]))
             pending = [unit.image for unit in self._units() if unit.image is not None and not self._settled(unit)
-                       and not is_unidentified(unit)][:MAX_IMAGES]
+                       and unit.unit_id not in cannot][:MAX_IMAGES]
             self.images.data = read_native_images(path, self.record.document.format, self.content, pending).data
             self._pictures_taken = True
         return self.images

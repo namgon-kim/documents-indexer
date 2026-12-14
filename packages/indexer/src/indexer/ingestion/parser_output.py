@@ -119,9 +119,9 @@ class Block:
     # document's content that the quality gate's ratio leaves out. A page read whole, a page's own scan image, and a
     # document that is itself an image file are not.
     picture: bool = False
-    # A label this system makes to give the source structure a name (`_generated`: a slide's number), which says
-    # nothing the source holds: it is not extracted content.
-    generated: bool = False
+    # A label that names the source's structure (`_structural`: a slide's number, a sheet's name): it says where,
+    # not what, so it is neither a region of evidence nor extracted content.
+    structural: bool = False
     # The provider that read this block (`_reader`), when a parser did; the one the document's own reading gives otherwise.
     reader: str | None = None
 
@@ -331,7 +331,7 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
             asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")),
             deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None,
             failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None,
-            picture=bool(raw.get("_picture")), generated=bool(raw.get("_generated")),
+            picture=bool(raw.get("_picture")), structural=bool(raw.get("_structural")),
             reader=raw["_reader"] if isinstance(raw.get("_reader"), str) else None)
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",
                                            "asset": asset_id})

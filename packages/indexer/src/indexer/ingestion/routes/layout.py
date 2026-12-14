@@ -64,7 +64,7 @@ from indexer.ingestion.routes.pdf_pages import PAGE_ERRORS, page_image, pages_pd
 from indexer.ingestion.runtime import ModelInvoker
 from indexer.model_gateway import ModelCall
 from indexer.parsing.contracts import ParseRequest
-from indexer.parsing.native_documents import MAX_IMAGE_BYTES, image_for_analysis
+from indexer.parsing.native_documents import MAX_IMAGE_BYTES, prepare_for_analysis
 from indexer.parsing.tiff_pages import TiffError, page_png
 from indexer.parsing.visual import figure_reading
 
@@ -230,8 +230,8 @@ def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit,
         held = images.data.get(unit.image) if images is not None else None
         if held is None:
             raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석 한도를 넘었거나 원본에서 꺼내지 못한 그림입니다.", 422)
-        prepared = image_for_analysis(*held)
-        if prepared is None or len(prepared[0]) > MAX_IMAGE_BYTES:
+        prepared = prepare_for_analysis(*held)
+        if prepared is None:
             raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석할 수 없는 형식이거나 너무 큰 그림입니다.", 422)
         return prepared
     if document_format in IMAGE_FORMATS:
@@ -247,10 +247,10 @@ def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit,
     try:
         if unit.image is None:
             return pages_pdf(path, unit.pages), "pdf"
-        prepared = image_for_analysis(*page_image(path, unit.source_page, unit.source_name))
+        prepared = prepare_for_analysis(*page_image(path, unit.source_page, unit.source_name))
     except PAGE_ERRORS as error:
         raise IndexerError("PARSER_INPUT_UNSUPPORTED", "원본에서 이 부분을 꺼내지 못했습니다.", 422) from error
-    if prepared is None or len(prepared[0]) > MAX_IMAGE_BYTES:
+    if prepared is None:
         raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석할 수 없는 형식이거나 너무 큰 그림입니다.", 422)
     return prepared
 

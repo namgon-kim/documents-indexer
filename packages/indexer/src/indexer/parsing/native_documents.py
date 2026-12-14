@@ -75,6 +75,13 @@ def image_for_analysis(data, suffix):
         return None
 
 
+def prepare_for_analysis(data, suffix):
+    """What the OCR is given for a picture, or None when it cannot be given one: the conversion of `image_for_analysis`
+    and the size of what results. The one place that decides it, for whoever asks beforehand and whoever sends."""
+    prepared = image_for_analysis(data, suffix)
+    return None if prepared is None or len(prepared[0]) > MAX_IMAGE_BYTES else prepared
+
+
 class NativeExtractor:
     def __init__(self, parser, mode, checkpoint=None, persist=None, progress=None, save_image=None, *, xlsx_analyzer=None, xlsx_review=None, keep_images=False, wanted=None):
         self.parser, self.mode = parser, mode
@@ -160,6 +167,14 @@ class NativeExtractor:
             style = style.base_style
         return False
 
+    def retain(self, asset_id, size, data, suffix):
+        """Keep the bytes of a picture for analysis when it is one to read now (`wanted`) and within the limits of one
+        picture, of their number and of their total size."""
+        if (asset_id not in self.assets and size <= MAX_IMAGE_BYTES and (self.wanted is None or asset_id in self.wanted)
+                and len(self.assets) < MAX_IMAGES and self.assets_bytes + size <= MAX_IMAGES_BYTES):
+            self.assets[asset_id] = (data, suffix)
+            self.assets_bytes += size
+
     def image(self, data, suffix, location, layout=None, container=None, *, preview=False, ref=None):
         """`ref`: what the source calls the picture where the content itself does not tell (an HWP or HWPX entry);
         it is the picture's identity for whoever pairs two readings of the same source. A picture of an Office package
@@ -168,7 +183,7 @@ class NativeExtractor:
         suffix = suffix.lower().lstrip('.')
         index = self.visual_count
         self.visual_count += 1
-        asset_id, size = None, None
+        asset_id, size, readable = None, None, None
         if self.keep_images and not preview:  # a preview is drawn by this system: not a picture of the source
             data = data() if callable(data) else data
             if data is not None:  # None: not kept (over a limit), so the picture is not identified
@@ -176,11 +191,9 @@ class NativeExtractor:
                 asset_id, size = hashlib.sha256(data).hexdigest(), len(data)
                 if ref is None:
                     ref = f'sha256:{asset_id}'
-            if (data is not None and asset_id not in self.assets and size <= MAX_IMAGE_BYTES
-                    and (self.wanted is None or asset_id in self.wanted) and len(self.assets) < MAX_IMAGES
-                    and self.assets_bytes + size <= MAX_IMAGES_BYTES):
-                self.assets[asset_id] = (data, suffix)
-                self.assets_bytes += size
+            readable = data is not None and size <= MAX_IMAGE_BYTES and prepare_for_analysis(data, suffix) is not None
+            if readable:  # what cannot be given to the OCR takes no place among what is kept to read
+                self.retain(asset_id, size, data, suffix)
         elif self.placeholders and not preview and ref is None:
             from indexer.parsing.office_text_package import placeholder_identity
 
@@ -197,7 +210,7 @@ class NativeExtractor:
             if self.save_image:
                 self.save_image(asset_id, data)
             self.visuals.append((data, suffix, location))
-        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size, 'ref': ref,
+        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size, 'ref': ref, 'readable': readable,
                               'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
                               '_image_is_preview': preview})
 
@@ -301,7 +314,8 @@ class NativeExtractor:
                            '_layout': element['_layout'], '_container': element['_container'],
                            '_image_is_preview': element.get('_image_is_preview', False),
                            **({'_image_bytes': element['size']} if element.get('size') is not None else {}),
-                           **({'_source_ref': element['ref']} if element.get('ref') else {})})
+                           **({'_source_ref': element['ref']} if element.get('ref') else {}),
+                           **({'_readable': element['readable']} if element.get('readable') is not None else {})})
             for item in analyzed.get(index, []):
                 item['_layout'], item['_container'] = element['_layout'], element['_container']
                 output.append(item)
@@ -360,7 +374,7 @@ class NativeExtractor:
             for slide_number, slide in enumerate(deck.slides, 1):
                 location = {'kind': 'pptx_slide', 'slide': slide_number}
                 self.add('heading', f'슬라이드 {slide_number}', f'<h1>슬라이드 {slide_number}</h1>', location)
-                self.elements[-1]['_generated'] = True  # a label this system makes, not text the source holds
+                self.elements[-1]['_structural'] = True  # a label for the structure, not evidence the source holds
 
                 def shapes(items, location=location, grouped=False):
                     for shape in items:
@@ -573,6 +587,7 @@ class NativeExtractor:
                             self.warning(message)
                     self.add('heading', sheet.title, '<h1>' + escape(sheet.title) + '</h1>')
                     self.elements[-1]['_xlsx_sheet'] = sheet.title
+                    self.elements[-1]['_structural'] = True  # a sheet's name says where, not what
                     self._xlsx_regions(sheet_data)
                     if sheet._charts:
                         from indexer.parsing.xlsx_chart_preview import chart_preview, renderer_status

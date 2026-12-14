@@ -28,10 +28,10 @@ from indexer.contract.documents import DocumentFormat
 from indexer.contracts import IndexerError
 from indexer.ingestion.routes.local import LocalContent, streamed_sheets
 from indexer.parsing.native_documents import (
-    CONVERTIBLE_IMAGE_FORMATS,
-    IMAGE_FORMATS,
     MAX_IMAGE_BYTES,
     NativeExtractor,
+    prepare_for_analysis,
+    sniffed_format,
 )
 
 LOG = logging.getLogger("indexer.ingestion.native_images")
@@ -55,25 +55,22 @@ class NativeImage:
     digest: str
     suffix: str
     size: int
-
-    @property
-    def analyzable(self) -> bool:
-        """Whether the OCR can be given this picture: of a format it takes or that converts to one, and within the
-        size of one picture. Being identified says nothing of this."""
-        return self.size <= MAX_IMAGE_BYTES and self.suffix in IMAGE_FORMATS | CONVERTIBLE_IMAGE_FORMATS
+    readable: bool  # the OCR can be given it: what `prepare_for_analysis` says of its bytes, not a guess from its name
 
     def to_json(self) -> dict[str, Any]:
-        return {"index": self.index, "digest": self.digest, "suffix": self.suffix, "size": self.size}
+        return {"index": self.index, "digest": self.digest, "suffix": self.suffix, "size": self.size,
+                "readable": self.readable}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "NativeImage":
-        return cls(data["index"], data["digest"], data["suffix"], data["size"])
+        return cls(data["index"], data["digest"], data["suffix"], data["size"], data["readable"])
 
 
 @dataclass
 class NativeImages:
-    """The pairing of a document's pictures with their identity, and the bytes of the readable ones (by digest;
-    empty when only the pairing was restored)."""
+    """The pictures of a document by who they are, and the bytes of the ones chosen to be read now (by digest; empty
+    when only the identification was restored). Three things are kept apart: who a picture is (its digest), whether the
+    OCR can be given it (`NativeImage.readable`), and whether it was read (the plan's results)."""
     images: list[NativeImage] = field(default_factory=list)
     data: dict[str, tuple[bytes, str]] = field(default_factory=dict)
 
@@ -83,6 +80,37 @@ class NativeImages:
 
 def local_images(content: LocalContent) -> list[Mapping[str, Any]]:
     return [element for element in content.elements if is_image(element)]
+
+
+def _streamed_pictures(path: Path, extractor: NativeExtractor) -> dict[str, dict[str, Any]]:
+    """The pictures drawn by the sheets of an XLSX that was read as streams, as the identifying read finds them
+    (`parsing.xlsx_pictures`): kept like any other when chosen. Their sheets are not read cell by cell, their
+    pictures are read all the same."""
+    from indexer.parsing.xlsx_pictures import sheet_pictures
+    from indexer.parsing.xlsx_stream import WorkbookStream
+
+    found: dict[str, dict[str, Any]] = {}
+    with WorkbookStream(path) as book:
+        large = streamed_sheets(book)
+    if not large:
+        return found
+    with zipfile.ZipFile(path) as archive:
+        for part in large:
+            for picture in sheet_pictures(archive, part.name, part.target):
+                if picture.size > MAX_IMAGE_BYTES:
+                    found.setdefault(f"sha256:{picture.digest}", {"_asset_id": picture.digest, "_readable": False,
+                                                                  "_image_bytes": picture.size,
+                                                                  "_image_format": picture.suffix})
+                    continue
+                data = archive.read(picture.media)
+                suffix = sniffed_format(data) or picture.suffix
+                readable = prepare_for_analysis(data, suffix) is not None
+                found.setdefault(f"sha256:{picture.digest}", {
+                    "_asset_id": picture.digest, "_image_bytes": picture.size, "_image_format": suffix,
+                    "_readable": readable})
+                if readable:
+                    extractor.retain(picture.digest, picture.size, data, suffix)
+    return found
 
 
 @contextmanager
@@ -124,6 +152,11 @@ def read_native_images(path: Path, document_format: DocumentFormat, content: Loc
         LOG.warning("images of a %s source were not read again: %s", document_format.value, error.code)
     except (zipfile.BadZipFile, KeyError, ValueError, IndexError, ElementTree.ParseError) as error:
         LOG.warning("images of a %s source were not read again: %s", document_format.value, type(error).__name__)
+    if document_format == DocumentFormat.XLSX:  # what a sheet draws is no matter of how its cells are read
+        try:
+            found |= {key: value for key, value in _streamed_pictures(path, extractor).items() if key not in found}
+        except (zipfile.BadZipFile, KeyError, ValueError, IndexError, ElementTree.ParseError) as error:
+            LOG.warning("pictures of streamed sheets were not read again: %s", type(error).__name__)
     paired: list[NativeImage] = []
     for local in local_images(content):
         reference = local.get("_source_ref")
@@ -138,8 +171,9 @@ def read_native_images(path: Path, document_format: DocumentFormat, content: Loc
             digest, size, suffix = again["_asset_id"], again["_image_bytes"], again["_image_format"]
         else:
             continue
-        if size is not None:
-            paired.append(NativeImage(image_index(local), digest, suffix, size))
+        if size is not None:  # identified; readable only where the source could be asked again and the OCR given it
+            paired.append(NativeImage(image_index(local), digest, suffix, size,
+                                      bool(again is not None and again.get("_readable"))))
     return NativeImages(paired, dict(extractor.assets))
 
 
