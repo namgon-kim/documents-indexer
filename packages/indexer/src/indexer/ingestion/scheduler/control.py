@@ -63,7 +63,7 @@ from indexer.ingestion.scheduler.pipeline import (
 )
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.source_reading import apply_change
-from indexer.ingestion.workers.layout_run import extraction_progress
+from indexer.ingestion.workers.layout_run import extraction_progress, reading_summary
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError, store_error
@@ -103,7 +103,8 @@ class IngestionControl:
         if facts is not None:
             jobs = self.runtime.stores.jobs.list_for_document(document_id)
             view = build_status_view(context, facts, extraction=extraction_progress(jobs),
-                                     reprocess=reprocess_status(jobs, facts.document.security.approval_state))
+                                     reprocess=reprocess_status(jobs, facts.document.security.approval_state),
+                                     reading=reading_summary(jobs, facts.active_generation))
         if view is None:
             raise IngestionError(not_found_error())
         return view

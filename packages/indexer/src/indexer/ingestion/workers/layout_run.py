@@ -41,7 +41,7 @@ from dataclasses import replace
 from io import BytesIO
 from typing import Any
 
-from indexer.contract.access import ExtractionProgress
+from indexer.contract.access import ExtractionProgress, ReadingSummary
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.jobs import JobKind
 from indexer.contracts import IndexerError
@@ -141,6 +141,26 @@ def extraction_progress(jobs: Sequence[JobRecord]) -> ExtractionProgress | None:
     if not state or latest.status not in UNFINISHED:
         return None
     return ExtractionProgress.model_validate(summary(state))
+
+
+def reading_summary(jobs: Sequence[JobRecord], generation: int | None) -> ReadingSummary | None:
+    """`DocumentStatusView.reading`: the calls of the extraction that made the active generation (not the latest one:
+    a later reprocess that was not published says nothing of what is searched), as counts. None when that extraction
+    called no parser."""
+    if generation is None:
+        return None
+    made = next((job for job in reversed(jobs) if job.job.job_kind == JobKind.EXTRACT
+                 and (job.result or {}).get("generation") == generation), None)
+    state = (made.progress or {}).get(PROGRESS_KEY) if made is not None else None
+    if not state or not state.get("units"):
+        return None
+    images = [unit for unit in state["units"] if unit.get("image") is not None]
+
+    def counts(units: list[dict[str, Any]]) -> dict[str, int]:
+        ids = {unit["unit_id"] for unit in units}
+        done, failed = len(ids & set(state.get("results", {}))), len(ids & set(state.get("failed", ())))
+        return {"units": len(ids), "done": done, "failed": failed, "waiting": len(ids) - done - failed}
+    return ReadingSummary.model_validate({"units": counts(state["units"]), "images": counts(images)})
 
 
 def summary(state: dict[str, Any]) -> dict[str, Any]:

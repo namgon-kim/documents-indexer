@@ -57,6 +57,22 @@ class ExtractionProgress(ContractModel):
     last_error: str | None = None
 
 
+class ReadingCounts(ContractModel):
+    """Parser calls of one kind: in the plan, read, recorded as failed, and left unread (no parser could be used)."""
+    units: int
+    done: int
+    failed: int
+    waiting: int
+
+
+class ReadingSummary(ContractModel):
+    """What the extraction that made the active generation read with a parser (ahead of the contract text: an
+    implementation field): all its calls (pages and images, or the images of an Office or HWP document) and the
+    images alone. `failed` and `waiting` are what the generation leaves unread."""
+    units: ReadingCounts
+    images: ReadingCounts
+
+
 class DocumentStatusView(ContractModel):
     document_id: DocumentId
     file_name: str
@@ -74,6 +90,9 @@ class DocumentStatusView(ContractModel):
     reprocess: ReprocessStatus | None = None
     # Ahead of the contract text: the parser calls of the extraction in progress, None when none runs.
     extraction: ExtractionProgress | None = None
+    # Ahead of the contract text: what the extraction of the active generation read with a parser, None when it
+    # called none (or the generation was not made by an extraction that kept its plan).
+    reading: ReadingSummary | None = None
     # Ahead of the contract text: with `paused`, whether a running job is still finishing its step (`stopping`) or
     # nothing runs any more (`stopped`).
     pause_state: Literal["stopping", "stopped"] | None = None

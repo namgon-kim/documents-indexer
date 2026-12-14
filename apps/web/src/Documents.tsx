@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
 import { Pending } from "./Pending";
-import { ProcessProgress } from "./ProcessProgress";
+import { ProcessProgress, readingLabel } from "./ProcessProgress";
 import {
   APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, REPROCESS_ACTIVE,
   TASK_LABELS, UPLOAD_TASKS, WARNING_LABELS, FAILURE_REASON_LABELS, failureActionLabel, backoff, download, formatBytes, get, locationLabel, post, put,
@@ -458,6 +458,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
     <ProcessProgress status={view}/>
     <div className="document-details">
       {view.warnings.map(warning => <div key={warning} className="settings-inline-notice" role="note">⚠ {WARNING_LABELS[warning] ?? warning}</div>)}
+      {view.reading && view.reading.images.units > 0 && <p className={view.reading.images.failed || view.reading.images.waiting ? "settings-inline-notice" : "hint"}>{readingLabel(view.reading.images)}</p>}
       {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {FAILURE_REASON_LABELS[view.failure.reason] ?? ""} {failureActionLabel(view.failure)}</p>}
       {view.reprocess && REPROCESS_RESULTS[view.reprocess.state] && <p className={view.reprocess.state === "failed"
         || view.reprocess.state === "rejected" ? "settings-inline-notice" : "hint"}>{REPROCESS_RESULTS[view.reprocess.state]}

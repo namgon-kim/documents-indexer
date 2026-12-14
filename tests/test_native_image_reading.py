@@ -364,3 +364,36 @@ def test_chart_previews_drawn_by_the_system_take_no_picture_slot_and_are_not_ren
     extractor.image(lambda: _png(LOGO), "png", None, preview=True)
     extractor.image(lambda: _png(INVOICE), "png", None)
     assert len(extractor.assets) == 1  # the preview is not a picture of the source
+
+
+# --- the status tells how many pictures were read and how many were not -----------------------------------------
+
+
+def test_the_status_tells_how_many_pictures_were_read_failed_or_left_unread(world):
+    from dataclasses import replace
+
+    from tests.support.ingestion import USER, context
+
+    world.ingestion.runtime.settings = replace(world.ingestion.runtime.settings, layout_unit_attempts=1)
+    world.parser.figures = {LOGO: "company logo"}
+    original = world.parser._parse
+
+    def parse(request):
+        if world.parser.held(request)[1] == INVOICE:
+            raise BAD
+        return original(request)
+
+    world.parser._parse = parse
+    document_id = world.upload(_docx(LOGO, INVOICE, LOGO), name="p.docx").document_id
+    world.run()
+    reading = world.ingestion.control.status(context(USER), document_id).reading
+    assert (reading.images.units, reading.images.done, reading.images.failed, reading.images.waiting) == (2, 1, 1, 0)
+    assert reading.units == reading.images  # a document of this format has pictures as its only calls
+
+
+def test_a_document_without_a_parser_call_has_no_reading_summary(world):
+    from tests.support.ingestion import USER, context
+
+    document_id = world.upload(_docx(), name="p.docx").document_id
+    world.run()
+    assert world.ingestion.control.status(context(USER), document_id).reading is None
