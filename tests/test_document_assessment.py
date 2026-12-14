@@ -242,6 +242,28 @@ def test_a_reprocess_judgment_relaxes_the_classification_only_when_its_generatio
     assert world.stores.security.get_state(other).classification == "general"
 
 
+def test_a_final_failure_of_a_reprocess_judgment_is_undetermined_when_its_generation_is_published(world, monkeypatch):
+    """The classification a publication applies follows `effective_classification`: a final failure is
+    `undetermined`, not `sensitive` as the served generation was and not left out."""
+    from indexer.contract.errors import make_error
+    from indexer.security import AssessorReply
+    document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
+    world.run()
+    approve(world, document_id)
+    world.run()
+    assert world.stores.security.get_state(document_id).classification == "sensitive"
+    monkeypatch.setattr(type(world.assessor), "__call__",
+                        lambda self, request: AssessorReply(status="failed",
+                                                            error=make_error("INVALID_REQUEST", "no")))
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", from_step="assess_security")
+    world.run()
+    state = world.stores.security.get_state(document_id)
+    assert state.approval_state == ApprovalState.PENDING and _records(world, document_id)[-1].execution_status == "failed"
+    approve(world, document_id)
+    world.run()
+    assert world.stores.security.get_state(document_id).classification == "undetermined"
+
+
 def test_an_explicit_reassessment_judges_the_same_source_again(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.run()

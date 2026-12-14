@@ -606,8 +606,8 @@ class SecurityService:
         classification = None
         if assessment_id is not None:
             record = self._security.get_assessment(SecurityAssessmentId(assessment_id))
-            if record is not None and record.execution_status == "succeeded":
-                classification = effective_classification(record)
+            if record is not None and record.execution_status in ("succeeded", "failed"):
+                classification = effective_classification(record)  # a final failure is `undetermined`
         return self._security.set_coverage(document_id, coverage, fence, classification)
 
     # --- recording ---------------------------------------------------------------------------------------

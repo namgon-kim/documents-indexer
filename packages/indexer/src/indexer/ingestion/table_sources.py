@@ -58,9 +58,10 @@ def _headerless_unless_marked(make: GridSource) -> GridSource:
     any table."""
     def grid() -> TableGrid:
         made = make()
-        if any(cell.header for cell in made.cells):
-            return made
-        return replace(made, signals=replace(made.signals, header_rows=0))
+        # the uploader's declaration is the source's own statement of its header rows (`header=first_row`: the
+        # one the reader marked; otherwise none), and the columns are those of the file
+        declared = 1 if any(cell.header for cell in made.cells) else 0
+        return replace(made, signals=replace(made.signals, header_rows=declared, source_columns=True))
     return grid
 
 

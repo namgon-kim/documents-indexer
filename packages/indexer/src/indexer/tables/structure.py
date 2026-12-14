@@ -105,7 +105,10 @@ def analyze(grid: TableGrid) -> TableStructure:
             kinds[r] = "blank"
     caption = grid.caption
     start = _first_content_row(kinds)
-    if start is not None and _is_title(anchors, start, grid) and _next_content_row(kinds, start) is not None:
+    # a source that says how many header rows it has (none included) has said what its first row is: a row whose
+    # role is declared is not reclassified by how it looks
+    if (start is not None and grid.signals.header_rows is None and _is_title(anchors, start, grid)
+            and _next_content_row(kinds, start) is not None):
         kinds[start] = "title"
         caption = caption or label(anchors[start][0].text)
         start = _next_content_row(kinds, start)

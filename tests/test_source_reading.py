@@ -196,3 +196,27 @@ def test_a_bigtiff_is_accepted_at_upload(tmp_path, big):
     path = tmp_path / "s.tif"
     path.write_bytes(buffer.getvalue())
     assert detect_format(path, "s.tif").format.value == "tiff"
+
+
+def test_a_declared_header_row_or_its_absence_is_not_reclassified_by_how_the_row_looks(world):
+    """A first row with one value looks like a title to the analysis of document tables; the declaration is the
+    source's own statement of what it is."""
+    rows = [["서울", "", ""], ["부산", "영업", "100"], ["대구", "관리", "200"]]
+    undeclared = world.upload(delimited(rows), name="a.csv").document_id
+    declared = world.upload(delimited(rows), name="b.csv", source_reading={"header": "first_row"},
+                            allow_duplicate=True).document_id
+    world.run()
+    assert record_count(world, undeclared) == 3  # the first row is a record
+    table = dataset_table(world, declared)
+    dataset = world.stores.table_datasets.get(table.extension.data["dataset_id"])
+    assert dataset.row_count == 2 and dataset.columns[0].name == "서울"  # the first row names the columns
+
+
+@pytest.mark.parametrize("header", [None, "first_row"])
+def test_a_column_of_a_csv_is_kept_with_or_without_a_declared_header(world, header):
+    rows = [["부서", "", "지역"], ["영업", "", "서울"], ["관리", "", "부산"]]
+    reading = {"header": header} if header else None
+    document_id = world.upload(delimited(rows), name="e.csv", source_reading=reading).document_id
+    world.run()
+    dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
+    assert len(dataset.columns) == 3 and dataset.row_count == (2 if header else 3)
