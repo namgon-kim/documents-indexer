@@ -159,15 +159,37 @@ class Basis(NamedTuple):
     state: dict[str, Any]
 
 
+def _active_extraction(jobs: Sequence[JobRecord], generation: int):
+    """The extraction that made the active generation and its stored plan, with what later reprocesses of it that
+    published nothing found out about the source's own bytes (a picture they found cannot be given to the OCR): that
+    is a fact about the same source, whether or not it brought content to publish, and what is asked of the
+    unprocessed ranges afterwards has to know it. None when there is no such extraction or it kept no plan."""
+    made = next((job for job in reversed(jobs) if job.job.job_kind == JobKind.EXTRACT
+                 and (job.result or {}).get("generation") == generation), None)
+    state = (made.progress or {}).get(PROGRESS_KEY) if made is not None else None
+    if not state:
+        return made, None
+    learned: dict[str, str] = {}
+    for job in jobs:
+        later = (job.progress or {}).get(PROGRESS_KEY) or {}
+        if (job.job.job_kind == JobKind.EXTRACT and (job.result or {}).get("unchanged")
+                and (later.get("basis") or {}).get("generation") == generation
+                and later.get("source") == state.get("source")):
+            learned |= later.get("unreadable", {})
+    if learned:
+        results = state.get("results", {})
+        state = {**state, "unreadable": {**state.get("unreadable", {}),
+                                         **{unit: why for unit, why in learned.items() if unit not in results}}}
+    return made, state
+
+
 def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source: str) -> Basis | str:
     """The extraction that made the active generation and its stored plan and results (what a reprocess of the
     unprocessed ranges reuses: not the latest job's), or why there is none (`str`, shown to the requester). The source
     has to be the same; a parser change is no reason not to reuse what was read."""
     if generation is None:
         return "활성 세대가 없어 재사용할 파싱 결과가 없습니다."
-    made = next((job for job in reversed(jobs) if job.job.job_kind == JobKind.EXTRACT
-                 and (job.result or {}).get("generation") == generation), None)
-    state = (made.progress or {}).get(PROGRESS_KEY) if made is not None else None
+    made, state = _active_extraction(jobs, generation)
     if not state:
         return "활성 세대를 만든 추출의 파싱 결과가 저장돼 있지 않아 재사용할 수 없습니다."
     if state.get("source") != source:
@@ -214,9 +236,7 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
     called no parser."""
     if generation is None:
         return None
-    made = next((job for job in reversed(jobs) if job.job.job_kind == JobKind.EXTRACT
-                 and (job.result or {}).get("generation") == generation), None)
-    state = (made.progress or {}).get(PROGRESS_KEY) if made is not None else None
+    state = _active_extraction(jobs, generation)[1]
     if not state or not state.get("units"):
         return None
     images = [unit for unit in state["units"] if unit.get("image") is not None]
@@ -300,12 +320,15 @@ class LayoutRun:
     @staticmethod
     def _sha_identified(content: LocalContent) -> list[NativeImage]:
         """What the local reading alone identifies: the pictures it names by their content."""
-        from indexer.ingestion.routes.native_images import image_index, local_images
+        from indexer.ingestion.routes.native_images import local_images
 
-        return [NativeImage(image_index(item), str(item["_source_ref"]).removeprefix("sha256:"),
-                            item.get("_image_format") or "", item["_image_bytes"])
-                for item in local_images(content)
-                if str(item.get("_source_ref") or "").startswith("sha256:") and item.get("_image_bytes") is not None]
+        found: dict[str, NativeImage] = {}
+        for item in local_images(content):
+            reference = str(item.get("_source_ref") or "")
+            if reference.startswith("sha256:") and item.get("_image_bytes") is not None:
+                found.setdefault(reference, NativeImage(reference, reference.removeprefix("sha256:"),
+                                                        item.get("_image_format") or "", item["_image_bytes"]))
+        return list(found.values())
 
     def _take_over(self, source: str) -> dict[str, Any]:
         """The plan of a reprocess of the unprocessed ranges (3.12 `scope = unprocessed`): the plan and the stored
@@ -347,51 +370,34 @@ class LayoutRun:
                 unit_id = f"pages-{page}-{page}-{number}"
             known.add(unit_id)
             units.append(LayoutUnit(unit_id, (page,), ocr=covering["ocr"] if covering else "auto").to_json())
-        native = old.get("native")
-        unreadable = dict(old.get("unreadable", {}))  # of the source's own bytes: not a failure to carry or to drop
+        unreadable = {unit_id: why for unit_id, why in old.get("unreadable", {}).items()
+                      if why != "unidentified"}  # of the source's own bytes: not a failure to carry or to drop
+        native = None
         if self.images is not None:
-            self.images.images = [NativeImage.from_json(item) for item in native or ()]
-            again = [unit for unit in units if str(unit.get("image") or "").startswith("unidentified-")
-                     and unit["unit_id"] not in unreadable and unit["unit_id"] not in results]
-            if again:  # the attempt that made them could not read the source: they are identified now
-                units, native = self._reidentify(units, again, results, unreadable)
-        failed = [unit["unit_id"] for unit in units if unit["unit_id"] not in results
-                  and str(unit.get("image") or "").startswith("unidentified-") and unit["unit_id"] not in unreadable]
-        return {"source": source, "units": units, "results": results, "failures": {}, "failed": failed,
+            # the pictures of this reading of the source are identified again (by reference, never by the order of an
+            # earlier reading), and the plan of the earlier extraction keeps its units and results by digest: what the
+            # source holds now and the plan did not know becomes a unit, the unidentified ones are told afresh
+            try:
+                with ctx.source_file(self.record) as path:
+                    self.images = NativeImages(identify(path, self.record.document.format, self.content))
+            except PicturesUnavailable as error:
+                raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "원본에서 그림을 확인하지 못했습니다.",
+                                            category=ErrorCategory.UNAVAILABLE)) from error
+            current = plan_units(self.record.document.format, self.specs, self.content,
+                                 self.settings.layout_range_pages, self.images)
+            units = [unit for unit in units if not str(unit.get("image") or "").startswith("unidentified-")]
+            known = {unit["unit_id"] for unit in units}
+            for unit in current:
+                if unit.unit_id not in known:
+                    units.append(unit.to_json())
+                if is_unidentified(unit):
+                    unreadable[unit.unit_id] = "unidentified"
+            native = [image.to_json() for image in self.images.images]
+        return {"source": source, "units": units, "results": results, "failures": {}, "failed": [],
                 "running": None, "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
                 "resent_pages": 0, "image_bytes": 0, "images_sent": 0, "lost_pages": [], "reused": sorted(results),
                 "unreadable": unreadable, "basis": {"job_id": basis.job_id, "generation": basis.generation},
                 **({"native": native} if native is not None else {})}
-
-    def _reidentify(self, units, again, results, unreadable):
-        """Identify, in a reprocess, the pictures an earlier attempt could not identify because it could not read the
-        source: the source is asked again (`PicturesUnavailable` is this attempt's, tried again), and a picture it still
-        says nothing of is recorded as unreadable for good."""
-        record = self.record
-        try:
-            with self.ctx.source_file(record) as path:
-                found = identify(path, record.document.format, self.content)
-        except PicturesUnavailable as error:
-            raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "원본에서 그림을 확인하지 못했습니다.",
-                                        category=ErrorCategory.UNAVAILABLE)) from error
-        by_index = {image.index: image for image in found}
-        known = {unit["image"] for unit in units}
-        drop = set()
-        for unit in again:
-            index = int(unit["unit_id"].removeprefix("image-x"))
-            image = by_index.get(index)
-            if image is None:
-                unreadable[unit["unit_id"]] = "unidentified"
-            else:
-                drop.add(unit["unit_id"])
-                if image.digest not in known:
-                    known.add(image.digest)
-                    units.append(LayoutUnit(f"image-{image.digest[:16]}", (), image.digest).to_json())
-        units = [unit for unit in units if unit["unit_id"] not in drop]
-        merged = {image.index: image for image in [*self.images.images, *found]}
-        native = [merged[index].to_json() for index in sorted(merged)]
-        self.images.images = [NativeImage.from_json(item) for item in native]
-        return units, native
 
     @property
     def fresh(self) -> int:
@@ -428,10 +434,10 @@ class LayoutRun:
         now is `PICTURE_BYTES_UNAVAILABLE`: the attempt's, tried again."""
         if self.images is None or unit.image in self.images.data or unit.image in self.images.oversize:
             return
-        batch = [item.image for item in self._units() if item.image is not None and not self._settled(item)
-                 and not is_unidentified(item)][:_BATCH]
-        if unit.image not in batch:
-            batch.insert(0, unit.image)
+        # the picture about to be read first, then the ones after it in the plan's order, within what is held at once
+        batch = [unit.image] + [item.image for item in self._units() if item.image is not None
+                                and item.image != unit.image and not self._settled(item)
+                                and not is_unidentified(item)][:_BATCH - 1]
         try:
             self.images.data, self.images.oversize = fetch(path, self.record.document.format, batch)
         except PicturesUnavailable as error:
@@ -473,7 +479,8 @@ class LayoutRun:
             except Exception as error:
                 raise _CallFailed() from error
 
-        before = (self.state["sent_pages"], self.state["resent_pages"], self.state["image_bytes"])
+        before = (self.state["sent_pages"], self.state["resent_pages"], self.state["image_bytes"],
+                  self.state.get("images_sent", 0))
 
         def sending() -> None:  # recorded before the request goes out: a crash after it never resends it, and its
             self.state["running"].update(sent=True, sent_at=self._now())  # pages or bytes stay counted
@@ -504,7 +511,8 @@ class LayoutRun:
         except _CallFailed as failed:  # the call ended with its own error
             error = failed.__cause__
             if call.sent and _unsent(error):  # it never reached the parser: its reservation is given back
-                self.state["sent_pages"], self.state["resent_pages"], self.state["image_bytes"] = before
+                (self.state["sent_pages"], self.state["resent_pages"], self.state["image_bytes"],
+                 self.state["images_sent"]) = before  # one reservation, given back whole
             self.state["running"] = None
             classified = _classify(error)
             if classified is None:

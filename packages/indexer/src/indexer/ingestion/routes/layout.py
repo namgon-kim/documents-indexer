@@ -56,7 +56,6 @@ from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.routes.native_images import (
     NativeImages,
     distinct,
-    image_index,
     is_image,
     local_images,
 )
@@ -182,16 +181,16 @@ class InputUnreadable(IndexerError):
 
 def _native_units(content: LocalContent, images: NativeImages) -> list[LayoutUnit]:
     """One unit per distinct picture of an Office or HWP document (by the digest of its bytes), in the order they first
-    appear: a picture used many times is read once. A picture the source could not identify (not paired, or over a
-    limit before its bytes were kept) has a unit of its own that is never read (`is_unidentified`), so it is counted
-    with the others as a picture left unread."""
-    paired = images.by_index()
+    appear: a picture used many times is read once. A picture the source did not identify has a unit of its own that is
+    never read (`is_unidentified`), so it is counted with the others as a picture left unread. Pictures are linked to
+    their units by the reference the source gives them, never by the order a reading met them in."""
+    by_ref = images.by_ref()
+    pictures = local_images(content)
     units = [LayoutUnit(f"image-{image.digest[:16]}", (), image.digest)
-             for image in distinct([paired[image_index(element)] for element in local_images(content)
-                                    if image_index(element) in paired])]
-    return units + [LayoutUnit(f"image-x{index}", (), f"{UNIDENTIFIED}{index}")
-                    for index in (image_index(element) for element in local_images(content))
-                    if index not in paired]
+             for image in distinct([by_ref[item["_source_ref"]] for item in pictures
+                                    if item.get("_source_ref") in by_ref])]
+    missing = [item for item in pictures if item.get("_source_ref") not in by_ref]
+    return units + [LayoutUnit(f"image-x{number}", (), f"{UNIDENTIFIED}{number}") for number in range(len(missing))]
 
 
 def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], content: LocalContent,
@@ -533,13 +532,13 @@ def assemble_native(content: LocalContent, units: Sequence[LayoutUnit], done: Ma
     or that could not be identified in the source, is a failed image region; one left for a parser that cannot be used
     is a deferred one. A picture used many times is read once and its readings are placed at each use."""
     by_digest = {unit.image: unit for unit in units if unit.image is not None}
-    paired = images.by_index()
+    by_ref = images.by_ref()
     elements: list[dict[str, Any]] = []
     for element in content.elements:
         if not is_image(element):
             elements.append(element)
             continue
-        found = paired.get(image_index(element))
+        found = by_ref.get(element.get("_source_ref"))
         unit = by_digest.get(found.digest) if found is not None else None
         outcome = ("failed" if unit is None else "read" if unit.unit_id in done else
                    "failed" if unit.unit_id in failed else "deferred")

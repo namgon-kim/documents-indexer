@@ -248,11 +248,11 @@ def test_the_readings_of_a_picture_follow_it_at_its_place_and_its_title_is_a_par
     location = {"kind": "pptx_slide", "slide": 3}
     picture = {"id": "image-0", "page": None, "category": "image", "content": {"text": "", "html": ""},
                "source_location": location, "_origin": "native_image", "_asset_id": None, "_visual_id": "image-0",
-               "_container": "shape-4", "_layout": {"space": "pptx_emu"}}
+               "_source_ref": "sha256:" + "d" * 64, "_container": "shape-4", "_layout": {"space": "pptx_emu"}}
     body = {"id": 0, "page": None, "category": "paragraph", "content": {"text": "본문", "html": ""},
             "source_location": location, "_origin": "native_extraction"}
     content = LocalContent("native_pptx", [body, picture], True)
-    images = NativeImages([NativeImage(0, "d" * 64, "png", 10)])
+    images = NativeImages([NativeImage("sha256:" + "d" * 64, "d" * 64, "png", 10)])
     unit = LayoutUnit("image-dddddddddddddddd", (), "d" * 64)
     done = {unit.unit_id: _reading(unit.unit_id, "Quarterly results", "heading")}
     result = assemble_native(content, [unit], done, [], images)
@@ -316,8 +316,8 @@ def test_every_picture_of_a_real_hwp_is_identified_and_its_bytes_are_fetched_apa
     content = read_local(path, DocumentFormat.HWP)
     images = identify(path, DocumentFormat.HWP, content)
     assert local_images(content), "the fixture holds pictures"
-    assert [image.index for image in images] == [int(element["_visual_id"].removeprefix("image-"))
-                                                for element in local_images(content)]
+    assert [image.ref for image in images] == list(dict.fromkeys(element["_source_ref"]
+                                                                 for element in local_images(content)))
     digests = {image.digest for image in images}
     data, oversize = fetch(path, DocumentFormat.HWP, digests)
     assert set(data) == digests and not oversize  # identified first, bytes obtained for the ones asked for
@@ -472,7 +472,7 @@ def test_a_picture_the_source_could_not_identify_is_counted_as_one_left_unread()
     picture = {"id": "image-3", "page": None, "category": "image", "content": {"text": "", "html": ""},
                "source_location": None, "_origin": "native_image", "_asset_id": None, "_visual_id": "image-3"}
     units = plan_units(DocumentFormat.HWP, [], LocalContent("native_hwp", [picture], True), 10, NativeImages([]))
-    assert [(unit.unit_id, unit.image) for unit in units] == [("image-x3", "unidentified-3")]
+    assert [(unit.unit_id, unit.image) for unit in units] == [("image-x0", "unidentified-0")]
 
 
 def test_the_provider_label_of_a_document_read_by_two_parsers_names_both():
@@ -911,3 +911,100 @@ def test_a_source_that_cannot_be_identified_just_now_is_not_a_document_without_p
     world.clock.advance(minutes=1)
     world.run()
     assert world.phase(document_id) == "basic_published" and world.parser.requests
+
+
+# --- links by what the source gives, not by a reading's numbering; new facts; one reservation; the plan's order ---
+
+
+def _content_of(*refs: str, first_index: int = 0) -> LocalContent:
+    pictures = [{"id": f"image-{first_index + n}", "page": None, "category": "image",
+                 "content": {"text": "", "html": ""}, "source_location": {"kind": "pptx_slide", "slide": 1},
+                 "_origin": "native_image", "_asset_id": None, "_visual_id": f"image-{first_index + n}",
+                 "_source_ref": ref} for n, ref in enumerate(refs)]
+    return LocalContent("native_pptx", pictures, True)
+
+
+def test_a_reading_is_linked_to_the_picture_by_its_reference_whatever_number_a_reading_gave_it():
+    refs = ["sha256:" + "a" * 64, "sha256:" + "b" * 64]
+    images = NativeImages([NativeImage(refs[0], "a" * 64, "png", 10), NativeImage(refs[1], "b" * 64, "png", 10)])
+    units = [LayoutUnit("image-" + "a" * 16, (), "a" * 64), LayoutUnit("image-" + "b" * 16, (), "b" * 64)]
+    done = {units[0].unit_id: _reading(units[0].unit_id, "text of A"),
+            units[1].unit_id: _reading(units[1].unit_id, "text of B")}
+    for first in (0, 1):  # a chart preview that renders in one reading and not in the other shifts every number
+        elements = assemble_native(_content_of(*refs, first_index=first), units, done, [], images).elements
+        texts = [item["content"]["text"] for item in elements if item.get("_origin") == "visual_analysis"]
+        assert texts == ["text of A", "text of B"]
+
+
+def _docx_of(*pictures: bytes) -> bytes:
+    return _docx_with(*pictures)
+
+
+def test_what_a_reprocess_found_unreadable_is_known_to_the_next_even_though_it_published_nothing(world, monkeypatch):
+    from zipfile import ZIP_DEFLATED
+
+    from indexer.ingestion.errors import IngestionError
+
+    from tests.support.ingestion import USER, context
+
+    for module in ("indexer.ingestion.workers.layout_run", "indexer.parsing.native_documents"):
+        monkeypatch.setattr(f"{module}.MAX_IMAGES", 1)
+    good = _docx_of(_png(LOGO), _png(INVOICE))
+    out = io.BytesIO()
+    with ZipFile(io.BytesIO(good)) as source, ZipFile(out, "w", ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            data = source.read(info)
+            target.writestr(info, _corrupt_png() if data == _png(INVOICE) else data)
+    world.parser.figures = {LOGO: "company logo"}
+    document_id = world.upload(out.getvalue(), name="p.docx").document_id
+    world.run()  # one picture read, the other left by the limit
+    status = lambda: world.ingestion.control.status(context(USER), document_id).reading
+    assert status().unprocessed == 1 and status().reprocessable == 1 and status().reprocess_unavailable is None
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
+    world.run()  # it finds the picture damaged: nothing new to publish, but something new is known
+    assert _extract_job(world, document_id).result["unchanged"] is True
+    assert status().unprocessed == 1 and status().reprocessable == 0 and status().reprocess_unavailable
+    with pytest.raises(IngestionError):
+        world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
+
+
+def _extract_job(world, document_id):
+    return [job for job in world.stores.jobs.list_for_document(document_id) if job.job.job_kind.value == "extract"][-1]
+
+
+def test_a_request_that_never_reached_the_parser_gives_back_the_whole_reservation(world, monkeypatch):
+    from indexer.contracts import IndexerError
+
+    for module in ("indexer.ingestion.workers.layout_run", "indexer.parsing.native_documents"):
+        monkeypatch.setattr(f"{module}.MAX_IMAGES", 1)
+    world.parser.figures = {INVOICE: "invoice total"}
+    original, calls = world.parser._parse, []
+
+    def parse(request):
+        calls.append(1)
+        if len(calls) == 1:
+            raise IndexerError("PARSER_CONNECTION_FAILED", "unreachable", 503, retryable=True)
+        return original(request)
+
+    world.parser._parse = parse
+    document_id = world.upload(_docx(INVOICE), name="p.docx").document_id
+    world.run()
+    world.clock.advance(minutes=1)
+    world.run()
+    assert "invoice total" in {element.text for element in _elements(world, document_id)}  # the one place was kept
+
+
+def test_the_bytes_of_pictures_are_obtained_in_the_order_asked_so_the_first_is_never_left_out(monkeypatch):
+    import hashlib
+
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.native_images import fetch
+
+    from tests.support.ingestion import USER  # noqa: F401
+    path = Path("/tmp/order.docx")
+    first, second = _png(LOGO), _png(INVOICE)
+    path.write_bytes(_docx_of(first, second))  # the package holds them in this order
+    digest = {data: hashlib.sha256(data).hexdigest() for data in (first, second)}
+    monkeypatch.setattr("indexer.parsing.native_documents.MAX_IMAGES_BYTES", len(second) + 1)  # room for one
+    kept, _ = fetch(path, DocumentFormat.DOCX, [digest[second], digest[first]])
+    assert list(kept) == [digest[second]]  # the one asked for first, not the one the package holds first

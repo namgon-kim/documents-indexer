@@ -56,19 +56,20 @@ class PicturesUnavailable(Exception):
 
 @dataclass(frozen=True)
 class NativeImage:
-    """A picture of the local reading and who it is: its digest, format and size. Nothing of whether it can be read
-    or was read: those are decided on its bytes and recorded by the plan."""
-    index: int
+    """A picture and who it is: the reference the source gives it (`_source_ref`, what the local reading and a later
+    reading of the same source both name it by), its digest, format and size. The order in which a reading met it is
+    no part of this: it is how a reading numbers its pictures, and two readings number them differently."""
+    ref: str
     digest: str
     suffix: str
     size: int
 
     def to_json(self) -> dict[str, Any]:
-        return {"index": self.index, "digest": self.digest, "suffix": self.suffix, "size": self.size}
+        return {"ref": self.ref, "digest": self.digest, "suffix": self.suffix, "size": self.size}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "NativeImage":
-        return cls(data["index"], data["digest"], data["suffix"], data["size"])
+        return cls(data["ref"], data["digest"], data["suffix"], data["size"])
 
 
 @dataclass
@@ -78,18 +79,19 @@ class NativeImages:
     data: dict[str, tuple[bytes, str]] = field(default_factory=dict)
     oversize: set[str] = field(default_factory=set)  # fetched pictures over the size of one picture (no bytes kept)
 
-    def by_index(self) -> dict[int, NativeImage]:
-        return {image.index: image for image in self.images}
+    def by_ref(self) -> dict[str, NativeImage]:
+        return {image.ref: image for image in self.images}
 
 
 def local_images(content: LocalContent) -> list[Mapping[str, Any]]:
     return [element for element in content.elements if is_image(element)]
 
 
-def _package_media(path: Path, wanted: Collection[str]) -> tuple[dict[str, tuple[bytes, str]], set[str]]:
+def _package_media(path: Path, wanted: Sequence[str]) -> tuple[dict[str, tuple[bytes, str]], set[str]]:
     """The payloads of the `wanted` pictures of an Office package, taken from the package's media parts themselves:
     what the structural reader can decode, or a sheet is read as a stream, decides nothing of which pictures there are
-    or of their bytes. Within the limits on how many and how much are held at once."""
+    or of their bytes. In the order asked (the plan's): the first is held before the ones after it, so when the limits
+    on how much is held at once are reached it is the later ones that are left for the next ask."""
     from indexer.parsing.native_documents import MAX_IMAGES, MAX_IMAGES_BYTES
     from indexer.parsing.office_text_package import image_parts
     from indexer.parsing.xlsx_pictures import digest_of
@@ -98,9 +100,13 @@ def _package_media(path: Path, wanted: Collection[str]) -> tuple[dict[str, tuple
     oversize: set[str] = set()
     held = 0
     with zipfile.ZipFile(path) as archive:
+        part_of: dict[str, tuple[str, int]] = {}
         for name in sorted(image_parts(archive)):
             digest, size = digest_of(archive, name)
-            if digest not in wanted or digest in data or digest in oversize:
+            part_of.setdefault(digest, (name, size))
+        for digest in dict.fromkeys(wanted):
+            name, size = part_of.get(digest, (None, 0))
+            if name is None:
                 continue
             if size > MAX_IMAGE_BYTES:
                 oversize.add(digest)
@@ -135,7 +141,7 @@ def identify(path: Path, document_format: DocumentFormat, content: LocalContent)
     pictures = local_images(content)
     found = _second_read(path, document_format, set())[0] if any(
         not str(item.get("_source_ref") or "sha256:").startswith("sha256:") for item in pictures) else {}
-    identified = []
+    identified: dict[str, NativeImage] = {}
     for local in pictures:
         reference = local.get("_source_ref")
         if not reference:
@@ -148,8 +154,8 @@ def identify(path: Path, document_format: DocumentFormat, content: LocalContent)
         else:
             continue  # the second read gave this entry no picture: the source cannot be asked who it is
         if size is not None:
-            identified.append(NativeImage(image_index(local), digest, suffix or "", size))
-    return identified
+            identified.setdefault(reference, NativeImage(reference, digest, suffix or "", size))
+    return list(identified.values())
 
 
 def fetch(path: Path, document_format: DocumentFormat, wanted: Collection[str]
@@ -160,7 +166,7 @@ def fetch(path: Path, document_format: DocumentFormat, wanted: Collection[str]
     is one the source gave no bytes for."""
     if document_format in _OFFICE_PACKAGES:  # named by their content: taken from the package's media parts
         try:
-            return _package_media(path, set(wanted))
+            return _package_media(path, wanted)
         except (OSError, zipfile.BadZipFile, KeyError, ValueError, ElementTree.ParseError) as error:
             raise PicturesUnavailable(type(error).__name__) from error
     extractor = _second_read(path, document_format, wanted)[1]
