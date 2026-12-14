@@ -183,6 +183,29 @@ def test_a_reprocess_the_quality_gate_does_not_publish_is_not_assessed(world, mo
     assert world.stores.documents.get_document(document_id).document.source_reading == SourceReading(delimiter=";")
 
 
+def test_a_reprocess_that_is_not_published_leaves_the_coverage_of_the_served_generation(world, monkeypatch):
+    """The coverage is the generation's: a reprocess's becomes the state's when its generation is published."""
+    from indexer.contract.jobs import JobKind, JobStatus
+    from indexer.ingestion.failures import JobStopped
+    from indexer.ingestion.scheduler import runner
+    from indexer.office_inspection import SheetLimits
+    data = "\r\n".join(f"{index};{index * 2}" for index in range(120)).encode() + b"\r\n"
+    document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
+    world.run()
+    served = world.stores.security.get_state(document_id).assessment_coverage
+    monkeypatch.setattr("indexer.office_inspection.NATIVE_SHEET_LIMITS",
+                        SheetLimits(rows=50, columns=100, cells=2000, cell_elements=100_000))
+
+    def stopped(ctx):
+        raise JobStopped(JobStatus.PAUSED)  # the publication does not happen
+    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, stopped)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                      source_reading={"header": "first_row"})
+    world.run()
+    assert len(_records(world, document_id)) == 2  # the reprocess was judged ...
+    assert world.stores.security.get_state(document_id).assessment_coverage == served  # ... the served one stands
+
+
 def test_an_explicit_reassessment_judges_the_same_source_again(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.run()

@@ -789,7 +789,12 @@ class SecurityService:
                     assessment, judged = made
                 covered = coverage(judged)
                 self._security.assessment_leases.renew(key, lease.fencing_token, self._ttl)  # for the recording
-                state = self.record(assessment, coverage=covered, fencing_tokens=[lease.fencing_token])
+                # The coverage belongs to the generation it was computed from. A reprocess's generation is not served
+                # yet: its coverage becomes the state's when that generation is published (`publish` sets it from the
+                # job payload), so a reprocess that is held, fails or is cancelled leaves the served generation's
+                # coverage as it was. The first pass has no served generation, its coverage is the state's now.
+                state = self.record(assessment, coverage=None if trigger == "reprocess" else covered,
+                                    fencing_tokens=[lease.fencing_token])
             except StoreError as error:
                 # the lease was lost while the units were judged or before the record, or the document is gone
                 if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:

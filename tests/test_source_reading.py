@@ -31,13 +31,16 @@ def test_a_table_nobody_declared_a_header_for_keeps_every_record_in_sql(world, r
     assert applied(world, document_id, "header")["value"] == "none"
 
 
-def test_a_file_with_an_uneven_row_is_read_with_its_own_delimiter_and_the_ragged_row_is_said(world, tmp_path):
+def test_a_file_with_an_uneven_row_is_read_with_the_declared_delimiter_and_the_ragged_row_is_said(world, tmp_path):
     from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.failures import DocumentFailed
     from indexer.ingestion.routes.local import read_local
     path = tmp_path / "u.csv"
     path.write_bytes("id;부서;금액\r\n1;영업\r\n2;개발;200\r\n".encode())
-    content = read_local(path, DocumentFormat.CSV)
-    assert tuple(content.notes["source_reading"]["delimiter"].values()) == (";", "structure")
+    with pytest.raises(DocumentFailed):  # not told from the file: nothing vouches for the semicolon
+        read_local(path, DocumentFormat.CSV)
+    content = read_local(path, DocumentFormat.CSV, SourceReading(delimiter=";"))
+    assert content.notes["source_reading"]["delimiter"] == {"value": ";", "basis": "declared"}
     assert any("열 수" in item for item in content.notes["limitations"])  # per-row widths are checked apart
 
 
@@ -112,18 +115,28 @@ def reprocess(world, document_id, change=None):
 
 
 def test_a_reprocess_keeps_the_declaration_changes_it_or_takes_it_back_and_it_is_the_documents_once_published(world):
+    document_id = world.upload(delimited([["부서", "금액"], ["영업", "10"]]), name="d.csv",
+                               source_reading={"header": "first_row"}).document_id
+    world.run()
+    assert declared_of(world, document_id) == SourceReading(header="first_row")
+    reprocess(world, document_id)  # nothing said: what was declared stays
+    assert declared_of(world, document_id) == SourceReading(header="first_row")
+    reprocess(world, document_id, {"text_encoding": "utf-8"})  # one field changes, the others are kept
+    assert declared_of(world, document_id) == SourceReading(text_encoding="utf-8", header="first_row")
+    assert applied(world, document_id) == {"value": "UTF-8", "basis": "declared"}
+    reprocess(world, document_id, {"text_encoding": "auto", "header": "auto"})  # back to what is told from the file
+    assert declared_of(world, document_id) is None
+    assert applied(world, document_id, "header") == {"value": "none", "basis": "not_declared"}
+
+
+def test_a_reprocess_that_takes_back_a_needed_delimiter_fails_and_keeps_the_declaration_and_the_generation(world):
     document_id = world.upload(delimited([["부서", "금액"], ["영업", "10"]], ";"), name="d.csv",
                                source_reading={"delimiter": ";"}).document_id
     world.run()
+    before = [element.text for element in elements(world, document_id)]
+    reprocess(world, document_id, {"delimiter": "auto"})  # the file alone does not tell it
     assert declared_of(world, document_id) == SourceReading(delimiter=";")
-    reprocess(world, document_id)  # nothing said: what was declared stays
-    assert declared_of(world, document_id) == SourceReading(delimiter=";")
-    reprocess(world, document_id, {"header": "first_row"})  # one field changes, the others are kept
-    assert declared_of(world, document_id) == SourceReading(delimiter=";", header="first_row")
-    assert applied(world, document_id, "header") == {"value": "first_row", "basis": "declared"}
-    reprocess(world, document_id, {"delimiter": "auto", "header": "auto"})  # back to what is told from the file
-    assert declared_of(world, document_id) is None
-    assert applied(world, document_id, "delimiter")["basis"] == "structure"
+    assert [element.text for element in elements(world, document_id)] == before
 
 
 def test_a_reprocess_that_fails_keeps_the_published_generation_and_the_declaration(world):
@@ -155,13 +168,17 @@ def test_a_csv_is_records_whatever_its_first_rows_look_like(world):
 
 
 @pytest.mark.parametrize("text,expected", [
-    ("id;부서;금액\n1\n2;개발;200\n", (";", "structure")),   # one ragged row does not make the comma the delimiter
-    ("a;b|c\nd;e|f\n", (",", "undetermined")),               # two candidates split equally: not decided
-    ("id,tag;g\n1,a;b\n", (",", "extension")),                # the extension's own splits as many: it stays
+    ("a,b\n1,2\n", (",", "extension")),                       # the extension's delimiter splits every record
+    ("id,tag;g\n1,a;b\n", (",", "extension")),                # so does another: that is no reason to doubt it
     ("x\ny\n", (",", "extension")),                            # nothing splits: one column
-    ("a;b\n1,5;2,5\n3,5;4,5\n", (";", "structure")),        # decimal commas in a semicolon file
+    ("id;부서;금액\n1\n2;개발;200\n", (",", "undetermined")),  # only another candidate splits: nobody can vouch
+    ("a;b\n1,5;2,5\n3,5;4,5\n", (",", "undetermined")),      # a semicolon file with decimal commas
+    ("x\n1;2\n3\n", (",", "undetermined")),                   # a one-column file whose value holds a semicolon
+    ("a;b|c\nd;e|f\n", (",", "undetermined")),
 ])
-def test_the_delimiter_is_the_one_that_splits_most_records_and_a_tie_is_not_decided(text, expected):
+def test_another_delimiters_ability_to_split_is_never_the_delimiter(text, expected):
+    """The delimiter is the extension's, confirmed by splitting every record; what only another candidate splits is
+    not decided — the uploader declares it (`SourceReading.delimiter`)."""
     from indexer.parsing.delimited import detect_delimiter
     assert detect_delimiter(text, ",") == expected
 

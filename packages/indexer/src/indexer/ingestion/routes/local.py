@@ -224,10 +224,9 @@ def _streamed_sheets(book) -> list:
     return large
 
 
-_DELIMITER_STRUCTURE = ("확장자의 구분자로는 레코드가 일정한 열 수로 나뉘지 않고 {delimiter} 구분자로만 나뉘어, 파일 구조에 따라 "
-                        "{delimiter}로 읽었습니다.")
-_DELIMITER_UNDETERMINED = ("구분자를 확정할 수 없습니다: 확장자의 구분자로는 레코드가 일정한 열 수로 나뉘지 않고 다른 구분자 후보가 "
-                           "여럿입니다. 잘못된 열 구조로 게시하지 않습니다. 파일을 쉼표(CSV) 또는 탭(TSV) 구분 형식으로 저장해 다시 올려 주세요.")
+_DELIMITER_UNDETERMINED = ("구분자를 확정할 수 없습니다: 확장자의 구분자가 모든 레코드를 나누지 않고 다른 구분자로 나뉘는 레코드가 "
+                           "있어, 어느 쪽이 파일의 구분자인지 파일만으로는 알 수 없습니다. 잘못된 열 구조로 게시하지 않습니다. "
+                           "구분자를 지정해 다시 처리하거나 파일을 쉼표(CSV) 또는 탭(TSV) 구분 형식으로 저장해 다시 올려 주세요.")
 
 
 _PARTIAL_LIMITATION = ("직접 추출 한도를 넘는 데이터 표는 데이터셋으로 적재했습니다. 업로드 보안 판별은 머리글과 앞부분 "
@@ -341,7 +340,6 @@ def _delimited(path: Path, document_format: DocumentFormat, reading=None) -> Loc
     from indexer.office_inspection import MAX_XML_BYTES
     from indexer.office_inspection import NATIVE_SHEET_LIMITS as limits
     from indexer.parsing.delimited import (
-        STRUCTURE,
         UNDETERMINED,
         DelimitedFile,
         MalformedDelimited,
@@ -361,8 +359,6 @@ def _delimited(path: Path, document_format: DocumentFormat, reading=None) -> Loc
             raise DocumentFailed(FailureReason.UNSUPPORTED_FORMAT,
                                  make_error("INVALID_FORMAT", _DELIMITER_UNDETERMINED,
                                             category=ErrorCategory.INVALID_REQUEST), UserAction.CONVERT_FORMAT)
-        if file.delimiter_basis == STRUCTURE:
-            notes.setdefault("limitations", []).append(_DELIMITER_STRUCTURE.format(delimiter=repr(file.delimiter)))
         # beyond the direct-extraction limits by cells, or by bytes (a few huge fields): read as a stream
         oversize = path.stat().st_size > MAX_XML_BYTES
         measure = file.measure(limits.exceeds)

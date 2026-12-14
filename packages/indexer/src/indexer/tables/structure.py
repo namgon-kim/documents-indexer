@@ -121,7 +121,9 @@ def analyze(grid: TableGrid) -> TableStructure:
     for r in range(grid.rows):
         if kinds[r] == "data" and band and not records and _repeats_header(anchors[r], leaves):
             kinds[r] = "repeated_header"
-    row_headers = _row_header_columns(grid, anchors, values, kinds, numeric_cols)
+    # a record format has no row-header columns and no cross-table reading: its meaning is the same whether it is
+    # analysed here or loaded as a stream (`datasets.build`), only the way it is stored differs
+    row_headers = set() if records else _row_header_columns(grid, anchors, values, kinds, numeric_cols)
     names = _unique_names(paths)
     columns = [Column(col=c, path=paths[c], name=names[c],
                       unit=_column_unit(anchors, band, c), row_header=c in row_headers) for c in range(grid.cols)]
@@ -130,12 +132,16 @@ def analyze(grid: TableGrid) -> TableStructure:
     if not records:
         _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reasons)
     shape = _shape(grid, anchors, values, kinds, band, columns, row_headers, numeric_cols, row_units)
-    if band:
+    if records and any(kind == "data" for kind in kinds):
+        shape = "records"
+    if band and not records:
         columns = _total_columns(columns, values, kinds, numeric_cols, band)
     data = [r for r, kind in enumerate(kinds) if kind in ("data", "total", "uncertain_total")]
     if shape == "irregular":
         state: State = "unresolved"
         reasons.append("irregular_layout")
+    elif records and not band:
+        state = "unresolved"  # nobody said what names the columns: the same state a streamed file has
     elif source == "source":
         state = "source"
     else:

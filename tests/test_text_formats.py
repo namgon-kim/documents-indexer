@@ -163,7 +163,8 @@ def test_csv_and_tsv_become_a_dataset_whatever_their_delimiter_and_encoding(worl
     if encoding == "utf-16":
         data = b"\xff\xfe" + delimited(CSV_ROWS, delimiter, "utf-16-le")
     # nobody can tell from the values that the first row names the columns: the uploader says so
-    document_id = world.upload(data, name=name, source_reading={"header": "first_row"}).document_id
+    reading = {"header": "first_row", "delimiter": delimiter}
+    document_id = world.upload(data, name=name, source_reading=reading).document_id
     world.run()
     assert world.phase(document_id) == "basic_published"
     table = dataset_table(world, document_id)
@@ -233,13 +234,16 @@ def test_a_comma_file_whose_fields_hold_semicolons_stays_a_comma_file(world, tmp
     assert [cells[key] for key in sorted(cells)] == ["id", "tag;group;type", "1", "a;b;c", "2", "d;e;f"]
 
 
-def test_another_delimiter_is_taken_only_when_the_extensions_does_not_split_the_records(world, tmp_path: Path):
+def test_another_delimiter_is_never_taken_from_what_the_file_could_be_split_by(world, tmp_path: Path):
+    from indexer.contract.documents import SourceReading
+    from indexer.ingestion.failures import DocumentFailed
     rows = [["부서", "품목", "금액"], ["영업", "장비", "100"], ["개발", "교육", "300"]]
     path = tmp_path / "x.csv"
-    path.write_bytes(delimited(rows, ";"))  # a semicolon file named .csv: exactly one other delimiter fits
-    content = read_local(path, DocumentFormat.CSV)
-    assert tuple(content.notes["source_reading"]["delimiter"].values()) == (";", "structure")
-    assert any("파일 구조" in item for item in content.notes["limitations"])
+    path.write_bytes(delimited(rows, ";"))  # a semicolon file named .csv: nothing in it vouches for the semicolon
+    with pytest.raises(DocumentFailed):
+        read_local(path, DocumentFormat.CSV)
+    content = read_local(path, DocumentFormat.CSV, SourceReading(delimiter=";"))  # the uploader says so
+    assert tuple(content.notes["source_reading"]["delimiter"].values()) == (";", "declared")
     assert content.elements[0]["content"]["html"].count("<td>") == 9  # three columns, not one
 
 
@@ -284,6 +288,31 @@ def test_a_small_csv_of_text_keeps_every_row_in_its_table(world):
     datasets = world.agent.deps.datasets
     cells = datasets.cells(element_ref(table), table, datasets.dataset(table))
     assert [cells[key] for key in sorted(cells)] == ["서울", "강남", "부산", "해운대"]  # the first row is data
+
+
+@pytest.mark.parametrize("header", [None, "first_row"])
+def test_a_csv_has_the_same_structure_whether_it_is_read_directly_or_as_a_stream(world, monkeypatch, header):
+    """Large is a way of storing and reading, never another meaning: a CSV that looks like a cross table to the
+    analysis of document tables is records in both, with the same columns, state and answers."""
+    rows = [["구분", "2022", "2023"]] + [[f"항목{index}", str(index), str(index * 2)] for index in range(80)]
+    reading = {"header": header} if header else None
+
+    def structure(name):
+        document_id = world.upload(delimited(rows), name=name, source_reading=reading,
+                                   allow_duplicate=True).document_id
+        world.run()
+        assert world.phase(document_id) == "basic_published"
+        table = dataset_table(world, document_id)
+        dataset = world.stores.table_datasets.get(table.extension.data["dataset_id"])
+        total = run_query(world, table, 'select count(*) as n from t1').result.output["rows"][0][0]["raw"]
+        return (dataset.shape, dataset.layout, dataset.structure_state, dataset.header_source, dataset.row_count,
+                [column.name for column in dataset.columns], total)
+
+    direct = structure("direct.csv")
+    monkeypatch.setattr("indexer.office_inspection.NATIVE_SHEET_LIMITS",
+                        SheetLimits(rows=50, columns=100, cells=2000, cell_elements=100_000))
+    assert structure("streamed.csv") == direct
+    assert direct[0:2] == ("records", "records")
 
 
 def large_csv(rows: int, *, uneven: bool = False) -> bytes:

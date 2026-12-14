@@ -5,13 +5,12 @@ what is a guess is recorded as one and never settles the structure of the data. 
 contract 2.4) is the person's statement and is applied as it is; what is not declared is:
 - the encoding (`parsing.text_encoding`): told from the bytes of the whole file, with its basis; a part that does not
   decode under it stops the reading, nothing is replaced;
-- the delimiter: the extension's own (a comma for CSV, a tab for TSV) when it splits nearly every record into
-  several fields. Another delimiter (a comma, a tab, a semicolon or a pipe) is taken only when the extension's splits
-  hardly any record and exactly one other does. How many fields the records have, and whether they all have the same
-  number, is no evidence about which delimiter it is: a wider table under another delimiter is not a reason, and an
-  uneven file keeps its delimiter (`id;부서;금액` / `1;영업` / `2;개발;200` is a semicolon file with an uneven row —
-  that is checked apart, below). When several others fit, the table would have columns nobody can vouch for: the file
-  is not read (`undetermined`);
+- the delimiter: the extension's own (a comma for CSV, a tab for TSV). That another delimiter could split the
+  records is not evidence for it — a one-column file holds semicolons in its values, a semicolon file holds commas —
+  so it never settles the delimiter, and neither does how many fields the records have. The extension's delimiter is
+  confirmed when it splits every record, and kept when no other candidate splits any (a single column). When it
+  does not split every record and another candidate splits some, nothing can vouch for either: the file is not read
+  (`undetermined`) until the uploader declares the delimiter (`SourceReading.delimiter`);
 - the header row is **not** told from the content: whether a first record names the columns or is data cannot be
   decided from the values (`서울,미정` / `부산,100` reads either way). Declared `first_row`, the first record's fields
   are the column names (`<th>` cells in a table within the direct extraction limits, header cells in a streamed
@@ -51,7 +50,7 @@ csv.field_size_limit(10 * 1024 * 1024)
 
 SAMPLE_CHARS = 1024 * 1024  # of decoded text read to tell the delimiter
 DELIMITER_RECORDS = 200  # records of it that are looked at
-EXTENSION, STRUCTURE, UNDETERMINED, DECLARED = "extension", "structure", "undetermined", "declared"
+EXTENSION, UNDETERMINED, DECLARED = "extension", "undetermined", "declared"
 
 
 class MalformedDelimited(ValueError):
@@ -81,18 +80,13 @@ def _split_share(text: str, delimiter: str) -> float:
 
 
 def detect_delimiter(text: str, nominal: str) -> tuple[str, str]:
-    """(delimiter, basis), decided by comparing how many records each candidate splits, never by a threshold:
-    the extension's own is kept unless another candidate splits strictly more records; that one is taken when it is
-    the only one with the most (`structure`, said in the processing record). Several candidates splitting equally
-    more than the extension's own is not decided (`undetermined`): the uploader declares it."""
-    shares = {item: _split_share(text, item) for item in CANDIDATES}
-    shares.setdefault(nominal, _split_share(text, nominal))
-    best = max(shares.values())
-    if shares[nominal] >= best:
+    """(delimiter, basis): the extension's own — `extension` — when it splits every record or when no other candidate
+    splits any; otherwise `undetermined`. The ability of another candidate to split records is never taken as the
+    file's delimiter (module doc)."""
+    if _split_share(text, nominal) == 1.0:
         return nominal, EXTENSION
-    leaders = [item for item, share in shares.items() if share == best]
-    if len(leaders) == 1:
-        return leaders[0], STRUCTURE
+    if all(_split_share(text, item) == 0.0 for item in CANDIDATES if item != nominal):
+        return nominal, EXTENSION
     return nominal, UNDETERMINED
 
 

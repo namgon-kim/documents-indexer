@@ -276,7 +276,9 @@ class TableLayers:
 def build_layers(grid: TableGrid, structure: TableStructure) -> TableLayers:
     anchors = grid.anchors()
     cells = tuple(cell_rows(grid, structure, anchors))
-    if structure.state == "unresolved":
+    if structure.state == "unresolved" and structure.shape != "records":
+        # a table whose structure could not be told has no records; a record format without a declared header
+        # is `unresolved` only in what names its columns (`열1`…), its records are the same as a streamed file's
         return TableLayers(structure, "none", (), (), cells)
     if structure.shape == "cross_tab":
         columns, records = _long(grid, structure, anchors)
