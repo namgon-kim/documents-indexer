@@ -397,3 +397,17 @@ def test_a_document_without_a_parser_call_has_no_reading_summary(world):
     document_id = world.upload(_docx(), name="p.docx").document_id
     world.run()
     assert world.ingestion.control.status(context(USER), document_id).reading is None
+
+
+# --- security: what is read in a picture is assessed before it is provided --------------------------------------
+
+
+@pytest.mark.parametrize("kind", SOURCES)
+def test_a_marking_read_in_a_picture_holds_the_document_for_approval(world, kind):
+    from tests.support.ingestion import USER, context
+
+    world.parser.figures = {INVOICE: "기밀 사항 4,200"}
+    document_id = world.upload(SOURCES[kind](INVOICE), name=f"p.{kind}").document_id
+    world.run()
+    view = world.ingestion.control.status(context(USER), document_id)
+    assert view.approval_state == "pending" and not view.searchable  # the text of the picture was judged too
