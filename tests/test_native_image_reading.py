@@ -296,3 +296,35 @@ def test_a_table_read_in_a_picture_is_a_reading_never_the_sources_own_table():
     provider = {element.provenance.origin: sources[element.element_id]().provider
                 for element in build.elements if element.element_id in sources}
     assert provider == {Origin.SOURCE: "native_docx", Origin.MODEL_GENERATED: "paddle_vl"}
+
+
+# --- HWP (binary): a real document with tables and pictures -----------------------------------------------------
+
+
+HWP = "tests/fixtures/hwp/document-with-tables-images.hwp"
+
+
+def test_every_picture_of_a_real_hwp_is_paired_with_the_local_reading_and_kept():
+    from pathlib import Path
+
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import read_local
+    from indexer.ingestion.routes.native_images import distinct, local_images, read_native_images
+
+    path = Path(HWP)
+    content = read_local(path, DocumentFormat.HWP)
+    found = read_native_images(path, DocumentFormat.HWP, content)
+    assert local_images(content), "the fixture holds pictures"
+    assert [image.index for image in found.images] == [int(element["_visual_id"].removeprefix("image-"))
+                                                      for element in local_images(content)]
+    assert all(image.readable and image.digest in found.data for image in found.images)
+    assert {image.digest for image in found.images} == set(found.data)
+    assert len(distinct(found.images)) == len(found.data)
+
+
+def test_a_real_hwp_is_read_by_its_pictures_alone(world):
+    document_id = world.upload(open(HWP, "rb").read(), name="p.hwp").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert world.parser.requests and all(request.format in ("png", "jpg") for request in world.parser.requests)
+    assert not [request for request in world.parser.requests if request.format == "hwp"]  # never the document

@@ -43,6 +43,16 @@ def _local(tag):
     return tag.rsplit('}', 1)[-1]
 
 
+def sniffed_format(value):
+    """The raster format a payload's own signature names, or None (what a name's extension claims is not evidence)."""
+    return ('png' if value.startswith(b'\x89PNG\r\n\x1a\n') else
+            'jpg' if value.startswith(b'\xff\xd8\xff') else
+            'gif' if value.startswith((b'GIF87a', b'GIF89a')) else
+            'bmp' if value.startswith(b'BM') else
+            'tiff' if value.startswith((b'II*\x00', b'MM\x00*')) else
+            'webp' if value.startswith(b'RIFF') and value[8:12] == b'WEBP' else None)
+
+
 def image_for_analysis(data, suffix):
     """Convert a single raster to PNG for OCR without changing the stored original."""
     if suffix in IMAGE_FORMATS:
@@ -155,8 +165,10 @@ class NativeExtractor:
         asset_id, size = None, None
         if self.keep_images:
             data = data() if callable(data) else data
-            asset_id, size = hashlib.sha256(data).hexdigest(), len(data)
-            if (asset_id not in self.assets and size <= MAX_IMAGE_BYTES and len(self.assets) < MAX_IMAGES
+            if data is not None:  # None: not kept (over a limit), so the picture is not identified
+                suffix = sniffed_format(data) or suffix
+                asset_id, size = hashlib.sha256(data).hexdigest(), len(data)
+            if (data is not None and asset_id not in self.assets and size <= MAX_IMAGE_BYTES and len(self.assets) < MAX_IMAGES
                     and self.assets_bytes + size <= MAX_IMAGES_BYTES):
                 self.assets[asset_id] = (data, suffix)
                 self.assets_bytes += size
@@ -377,12 +389,26 @@ class NativeExtractor:
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'PPTX 슬라이드를 읽을 수 없습니다.', 422) from error
 
+    @staticmethod
+    def _hwp_attachment(doc, name, kept):
+        """The bytes of an HWP attachment for analysis, as the other modes read them (a stored payload is raw or
+        raw-deflated); None when over the limit of one attachment or of all (it is then not analyzed)."""
+        if doc.get_size(name) > MAX_IMAGE_BYTES or kept + doc.get_size(name) > MAX_IMAGES_BYTES:
+            return None
+        data = doc.openstream(name).read()
+        if not sniffed_format(data):
+            try:
+                data = zlib.decompressobj(-15).decompress(data, MAX_IMAGE_BYTES + 1)
+            except zlib.error:
+                pass
+        return data if len(data) <= MAX_IMAGE_BYTES else None
+
     def _hwp(self, path):
         from indexer.parsing.hwp_structure import HwpStructure
 
         self.limitation('HWP 원본 구역과 문단을 보존하지만 편집기의 실제 쪽 배치와 도형 연결 의미는 확인하지 못합니다.')
         try:
-            assets = {}
+            assets, kept = {}, 0
             with olefile.OleFileIO(str(path)) as doc:
                 for name in doc.listdir():
                     if not name or name[0].lower() != 'bindata':
@@ -391,20 +417,17 @@ class NativeExtractor:
                         suffix = Path(name[-1]).suffix.lstrip('.').lower()
                         # A picture reference establishes the unassessed range even when
                         # its storage extension does not identify the embedded format.
-                        assets[name[-1].casefold()] = (None, suffix)
+                        data = None
+                        if self.keep_images:
+                            data = self._hwp_attachment(doc, name, kept)
+                            kept += len(data or b'')
+                        assets[name[-1].casefold()] = (data, suffix)
                         continue
                     if doc.get_size(name) > 20 * 1024 * 1024:
                         self.warning('너무 큰 HWP 첨부 요소는 분석하지 않았습니다.')
                         continue
                     data = doc.openstream(name).read()
-                    def image_format(value):
-                        return ('png' if value.startswith(b'\x89PNG\r\n\x1a\n') else
-                                'jpg' if value.startswith(b'\xff\xd8\xff') else
-                                'gif' if value.startswith((b'GIF87a', b'GIF89a')) else
-                                'bmp' if value.startswith(b'BM') else
-                                'tiff' if value.startswith((b'II*\x00', b'MM\x00*')) else
-                                'webp' if value.startswith(b'RIFF') and value[8:12] == b'WEBP' else None)
-                    if not image_format(data):
+                    if not sniffed_format(data):
                         try:
                             data = zlib.decompressobj(-15).decompress(data, 20 * 1024 * 1024 + 1)
                         except zlib.error:
@@ -412,7 +435,7 @@ class NativeExtractor:
                     if len(data) > 20 * 1024 * 1024:
                         self.warning('너무 큰 HWP 첨부 요소는 분석하지 않았습니다.')
                         continue
-                    suffix = image_format(data)
+                    suffix = sniffed_format(data)
                     if suffix:
                         if len(assets) >= 100 or sum(len(asset[0]) for asset in assets.values()) + len(data) > 100 * 1024 * 1024:
                             raise IndexerError('NATIVE_IMAGE_LIMIT', 'HWP 이미지 수 또는 크기가 직접 처리 범위를 넘습니다.', 413)

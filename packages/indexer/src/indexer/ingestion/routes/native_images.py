@@ -87,12 +87,16 @@ def read_native_images(path: Path, document_format: DocumentFormat, content: Loc
     paired: list[NativeImage] = []
     position = 0
     for local in local_images(content):
-        if position < len(found) and _key(found[position]) == _key(local):
-            element = found[position]
-            digest = element["_asset_id"]
+        # the next picture of this reading at the local one's place (one the source reader drops is passed over)
+        at = next((index for index in range(position, len(found)) if _key(found[index]) == _key(local)), None)
+        if at is None:
+            continue
+        position = at + 1
+        element = found[at]
+        digest = element["_asset_id"]
+        if digest is not None:  # a picture whose bytes were not kept (over a limit) is not identified
             paired.append(NativeImage(image_index(local), digest, element["_image_format"], element["_image_bytes"],
                                       digest in extractor.assets))
-            position += 1
     return NativeImages(paired, dict(extractor.assets))
 
 
