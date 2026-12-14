@@ -301,6 +301,8 @@ def _value_at(anchors, structure: TableStructure, row: int, col: int) -> tuple[P
 
 def _used_columns(grid: TableGrid, structure: TableStructure, anchors) -> list[Column]:
     data = structure.data_rows
+    if grid.signals.source_columns:  # the columns of the source exist whatever their values and header
+        return list(structure.columns)
     return [column for column in structure.columns
             if column.path or any(_value_at(anchors, structure, r, column.col)[0].kind != "empty" for r in data)]
 

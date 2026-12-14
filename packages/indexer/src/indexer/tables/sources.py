@@ -13,8 +13,11 @@ from typing import Any, Literal
 from indexer.contract.model import TableExtension
 from indexer.contract.values import QualityStatus
 from indexer.tables.grid import GridCell, GridSignals, TableGrid
-from indexer.tables.values import EMPTY, Parsed, from_source
+from indexer.tables.values import EMPTY, Parsed, from_source, parse_text
 
+# `value_type` of a cell record whose source holds text only (CSV, TSV): its value is what `parse_text` reads from
+# the shown text, as for the cells of any other table made from text.
+SOURCE_TEXT = "source_text"
 _A1 = re.compile(r"^([A-Z]{1,3})([1-9][0-9]*)$")
 
 
@@ -40,6 +43,8 @@ def a1_range(ref: str) -> tuple[int, int, int, int]:
 
 def xlsx_parsed(record: Mapping[str, Any]) -> tuple[Parsed, Literal["cached", "not_calculated"] | None]:
     """The value of an XLSX cell record (`value`/`value_type` hold a formula's stored result)."""
+    if record.get("value_type") == SOURCE_TEXT:  # a text source (CSV): the value is read from the shown text
+        return parse_text(str(record.get("display_text") or "")), None
     formula = bool(record.get("formula"))
     if formula and record.get("cache_status") == "missing":
         return EMPTY, "not_calculated"

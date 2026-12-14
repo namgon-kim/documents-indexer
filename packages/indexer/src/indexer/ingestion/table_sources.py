@@ -9,12 +9,13 @@ A table split across pages (`CONTINUES` relations) becomes one grid on its first
 Grids are made only when called, so a failure is that table's alone.
 """
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from functools import partial
 from typing import Any
 
 from indexer.contract.enums import ElementType, RelationType
 from indexer.contract.model import TableExtension
-from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
+from indexer.ingestion.formats import LOCAL_FORMATS, TABULAR_TEXT_FORMATS
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.tables.grid import TableGrid, merge_grids
 from indexer.tables.sources import grid_from_element, grid_from_xlsx_region
@@ -28,7 +29,7 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
 
     regions = {(region.get("sheet"), f"{region.get('start')}:{region.get('end')}"): region
                for item in output.elements if isinstance(region := item.get("_xlsx_region"), Mapping)}
-    origin = "source" if output.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS else "parser"
+    origin = "source" if output.format in LOCAL_FORMATS else "parser"
     sources: dict[str, GridSource | Mapping[str, Any]] = {}
     for element in build.elements:
         if element.element_type != ElementType.TABLE or element.extension is None:
@@ -44,10 +45,24 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
             sources[element.element_id] = partial(grid_from_xlsx_region, region,
                                                   header_confirmed=region_confirmed(region))
         else:
-            sources[element.element_id] = partial(
-                grid_from_element, extension, origin=origin, route="native" if origin == "source" else "layout",
-                provider=output.provider, page=location.page_number if location else None)
+            make = partial(grid_from_element, extension, origin=origin, route="native" if origin == "source" else "layout",
+                           provider=output.provider, page=location.page_number if location else None)
+            sources[element.element_id] = _headerless_unless_marked(make) if output.format in TABULAR_TEXT_FORMATS \
+                else make
     return _merge_continuations(build, sources)
+
+
+def _headerless_unless_marked(make: GridSource) -> GridSource:
+    """A delimited file's table: its first record is a header only where the uploader declared it (the reader marks
+    those cells); everywhere else the source declares no header row. The rest of the structure is the analysis of
+    any table."""
+    def grid() -> TableGrid:
+        made = make()
+        # the uploader's declaration is the source's own statement of its header rows (`header=first_row`: the
+        # one the reader marked; otherwise none), and the columns are those of the file
+        declared = 1 if any(cell.header for cell in made.cells) else 0
+        return replace(made, signals=replace(made.signals, header_rows=declared, source_columns=True))
+    return grid
 
 
 def continuation_chains(build) -> list[list[str]]:

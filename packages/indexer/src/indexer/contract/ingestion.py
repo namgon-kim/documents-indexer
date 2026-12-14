@@ -147,7 +147,9 @@ class SecurityAssessmentTargetItem(ContractModel):
 class SecurityAssessmentTarget(ContractModel):
     generation: Generation | None
     items: list[SecurityAssessmentTargetItem]
-    # the source file a `document`-mode assessment judged (`Document.file.sha256`, #51): its reuse key
+    # the source a `document`-mode assessment judged (#51): its reuse key. `Document.file.sha256`, followed by `+` and
+    # the fingerprint of the declared reading of a text source when there is one (`source_reading`): the same file
+    # read another way is other content
     source_sha256: str | None = None
 
 

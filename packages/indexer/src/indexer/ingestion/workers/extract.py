@@ -38,6 +38,7 @@ from contextlib import contextmanager
 
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
+from indexer.contract.documents import DocumentFormat
 from indexer.contract.enums import ElementType
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase, SecurityAssessmentMode
@@ -47,12 +48,13 @@ from indexer.contract.values import Completeness, CoverageGapReason, ElementRang
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import RetryLater
-from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS
+from indexer.ingestion.formats import LOCAL_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
 from indexer.ingestion.scheduler.pipeline import publish_after
+from indexer.ingestion.source_reading import effective, fingerprint
 from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.table_sources import continuation_chains, table_sources
 from indexer.ingestion.workers.assess import (
@@ -90,7 +92,7 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     specs = specs_of(units)
     content = load_local_content(ctx, record)
-    if document.format in NATIVE_FORMATS | PLAIN_TEXT_FORMATS:
+    if document.format in LOCAL_FORMATS:
         return local_output(ctx.document_id, document.format, content, units), None
     assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
@@ -125,9 +127,18 @@ def _stream_source(ctx: JobContext, record: DocumentRecord, region: Mapping) -> 
 
     sheet = region["stream"]["sheet"]
     width = len(region["stream"]["columns"])
+    delimited = region["stream"].get("format") == "csv"  # a CSV/TSV file's table, not a sheet of a workbook
 
     @contextmanager
     def rows():
+        if delimited:
+            from indexer.parsing.delimited import DelimitedFile, iter_data_rows
+
+            nominal = "\t" if record.document.format == DocumentFormat.TSV else ","
+            with ctx.source_file(record) as path:  # read as the assessment and the scan read it: the same reading
+                yield iter_data_rows(DelimitedFile(path, nominal, effective(record.document, ctx.payload)),
+                                     data_sheet_from_json(sheet))
+            return
         with ctx.source_file(record) as path, WorkbookStream(path) as book:
             yield book.iter_data_rows(data_sheet_from_json(sheet))
 
@@ -240,7 +251,7 @@ def classify_document(ctx: JobContext, record: DocumentRecord, output: ParserOut
     `ingestion.table_preview`), the text those units leave out and the source units' labels, judged as one document
     version by `SecurityService.assess_document`. The coverage is the generation's by what was judged successfully
     (or the reused judgment covers): every other unit, the rows a table preview left out, pictures, unread regions,
-    failed pages stay unassessed. Returns (coverage, state)."""
+    failed pages stay unassessed. Returns (coverage, state, the id of the record that judged this generation or None)."""
     security = ctx.runtime.security
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     previews = table_previews(ctx.runtime.stores, build.elements)
@@ -271,13 +282,15 @@ def classify_document(ctx: JobContext, record: DocumentRecord, output: ParserOut
         ctx.document_id, judged, trigger=options["trigger"], requested_by=options["requested_by"],
         generation=generation, coverage=coverage, request_policy=options["request_policy"],
         reassessment_id=ctx.record.job_id if reprocess.get("from_step") == "assess_security" else None,
-        defer_transient=options["defer_transient"])
+        defer_transient=options["defer_transient"],
+        reading_key=fingerprint(effective(record.document, ctx.payload)))
     if outcome.status == "unavailable":  # the document was deleted or the write lost its lease
         ctx.document()
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
     if outcome.status == "incomplete":  # another caller runs the same assessment, or no model the request allows
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 문서의 보안 판별이 진행 중입니다."))
-    return outcome.coverage, outcome.state
+    judged_here = outcome.status in ("assessed", "reused")  # a kept or skipped record judged no generation
+    return outcome.coverage, outcome.state, outcome.assessment_id if judged_here else None
 
 
 def _settled(ctx: JobContext, statuses) -> None:
@@ -371,26 +384,30 @@ def run(ctx: JobContext) -> None:
     ctx.checkpoint(approval_gate=False)
     # From the dataset build on no approval-gated checkpoint: an assessment result that needs approval leaves the
     # decision to the `publish` job, which waits for it.
-    content = load_local_content(ctx, record)
-    if by_content:
-        coverage = assess_generation(ctx, record, output, build, checks, generation, content)
-        state = None
-    else:
-        coverage, state = classify_document(ctx, record, output, build, checks, generation, content)
-    result["assessment_coverage"] = coverage.state
     if report.held and ctx.payload.get("reprocess") is not None:
         # A reprocess does not take a published document back to review: the new generation is not published
-        # and the active one stays (the job result records why).
+        # and the active one stays (the job result records why). It is decided before the generation is assessed:
+        # what is never published does not change the security state the published generation is under.
         ctx.finish(result | {"held_for_review": True})
         return
+    content = load_local_content(ctx, record)
+    if "source_reading" in content.notes:  # how a text source was read, and by what each was decided (unchanged source)
+        result["source_reading"] = content.notes["source_reading"]
+    if by_content:
+        coverage = assess_generation(ctx, record, output, build, checks, generation, content)
+        state, judged = None, None
+    else:
+        coverage, state, judged = classify_document(ctx, record, output, build, checks, generation, content)
+    result["assessment_coverage"] = coverage.state
     if report.held:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
         return
-    reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy") if key in ctx.payload}
+    reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy", "source_reading") if key in ctx.payload}
     publish = publish_after(ctx.document_id, ctx.record.job_id, generation, {
         "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
-        "assessment_coverage": coverage.to_contract(), **reprocess}, priority=ctx.record.job.priority)
+        "assessment_coverage": coverage.to_contract(),
+        **({"assessment_id": judged} if judged and reprocess else {}), **reprocess}, priority=ctx.record.job.priority)
     if (state is not None and not reprocess
             and state.approval_state in (ApprovalState.PENDING, ApprovalState.REJECTED)):
         # 3.13 #51: the first pass waits for the decision in `assessing_security`; its `publish` job is not leased

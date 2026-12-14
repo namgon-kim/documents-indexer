@@ -147,17 +147,21 @@ def next_version(state: DocumentSecurityState, now: datetime, **changes) -> Docu
         dict(state) | changes | {"state_version": state.state_version + 1, "updated_at": now})
 
 
-def replaced_coverage(state: DocumentSecurityState | None, coverage: Completeness,
-                      deleted_at: datetime | None) -> Completeness | None:
-    """`coverage` as the document's new `assessment_coverage` (the coverage of the generation being published,
-    3.13), or None when it is already the current value."""
+def published_changes(state: DocumentSecurityState | None, coverage: Completeness,
+                      classification: SecurityClassification | None, deleted_at: datetime | None) -> dict:
+    """What publishing a generation changes in the state (3.13): its `assessment_coverage`, and with a
+    `classification` — the one the generation's own document assessment gave — the `classification` the served
+    generation is under. Empty when both already are the current values."""
     if state is None:
         raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
     if deleted_at is not None:
         raise store_error("DOCUMENT_NOT_FOUND", "document is deleted")
-    if state.assessment_coverage.to_contract() == coverage.to_contract():
-        return None
-    return coverage
+    changes: dict = {}
+    if state.assessment_coverage.to_contract() != coverage.to_contract():
+        changes["assessment_coverage"] = coverage
+    if classification is not None and state.classification != classification:
+        changes["classification"] = classification
+    return changes
 
 
 # The state of one item in the records (3.13 판별 여부): `assessed` — a confirmed result for the same range, kind and
@@ -242,10 +246,10 @@ class SecurityStore(Protocol):
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState: ...
 
-    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
-                     ) -> DocumentSecurityState:
-        """Replace `assessment_coverage` with the coverage of the generation the job publishes (3.13) under the
-        job's fence (`STALE_WORKER` otherwise), in one locked transaction. A deleted document is
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence,
+                     classification: SecurityClassification | None = None) -> DocumentSecurityState:
+        """Replace `assessment_coverage` — and `classification`, when given — with those of the generation the job
+        publishes (3.13) under the job's fence (`STALE_WORKER` otherwise), in one locked transaction. A deleted document is
         `DOCUMENT_NOT_FOUND`."""
 
     def get_state(self, document_id: DocumentId) -> DocumentSecurityState | None: ...

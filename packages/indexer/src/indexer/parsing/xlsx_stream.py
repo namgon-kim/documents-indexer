@@ -82,7 +82,7 @@ class DataSheet:
 
     @property
     def start(self) -> str:
-        return f"{get_column_letter(self.left)}{self.header_row}"
+        return f"{get_column_letter(self.left)}{max(self.header_row, 1)}"  # no header row (0): the data starts at 1
 
     @property
     def end(self) -> str:

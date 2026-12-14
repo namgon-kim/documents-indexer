@@ -76,6 +76,20 @@ def test_4_5_set_tags_normalizes_and_rejects_invalid(stores):
         stores.documents.set_tags("d1", ["x" * 65], USER)
 
 
+def test_2_4_source_reading_is_stored_with_the_document_and_replaced_or_cleared(stores):
+    from indexer.contract.documents import SourceReading
+    register(stores, meta("d1", source_reading=SourceReading(text_encoding="cp949", delimiter=";")))
+    assert stores.documents.get_document("d1").document.source_reading == SourceReading(text_encoding="cp949",
+                                                                                         delimiter=";")
+    stores.documents.set_source_reading("d1", SourceReading(header="first_row"))
+    record = stores.documents.get_document("d1")
+    assert record.document.source_reading == SourceReading(header="first_row") and record.meta_version == 2
+    stores.documents.set_source_reading("d1", None)
+    assert stores.documents.get_document("d1").document.source_reading is None
+    register(stores, meta("d2"))
+    assert stores.documents.get_document("d2").document.source_reading is None
+
+
 def test_4_5_deleted_document_rejects_meta_writes(stores):
     register(stores, meta("d1"))
     stores.clock.advance(minutes=1)

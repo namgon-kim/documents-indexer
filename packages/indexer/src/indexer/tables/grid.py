@@ -50,8 +50,11 @@ class GridFragment:
 
 @dataclass(frozen=True, kw_only=True)
 class GridSignals:
-    header_rows: int | None = None          # header rows the source declares (Excel table, repeated DOCX rows)
+    header_rows: int | None = None          # header rows the source declares (Excel table, repeated DOCX rows); 0:
+    #                                       the source declares none (a CSV nobody said has a header); None: not told
     totals_rows: int = 0                    # totals rows the source declares at the bottom (Excel table)
+    # every column of the grid is a column of the source (a delimited file): kept whatever its values
+    source_columns: bool = False
     hidden_rows: frozenset[int] = frozenset()
     hidden_cols: frozenset[int] = frozenset()
 

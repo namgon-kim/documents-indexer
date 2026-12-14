@@ -61,12 +61,17 @@ def extract_after(document_id: DocumentId, parent_job: JobId, priority: int = PR
 
 
 def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[str, Any],
-                      data_policy: DataPolicy, requested_by: dict[str, Any] | None = None) -> NewJob:
+                      data_policy: DataPolicy, requested_by: dict[str, Any] | None = None, *,
+                      source_reading: Mapping[str, Any] | None = None) -> NewJob:
     """A reprocess of the whole document from `extract` (3.12); the request fields are the merge key and the
-    requester's policy (`data_policy`) applies to the whole reprocess."""
+    requester's policy (`data_policy`) applies to the whole reprocess. `source_reading`: the declaration this
+    reprocess reads the source with (the document's own after the request's change; empty: none), when the request
+    changes it — every read of the reprocess uses it, and the document takes it when the reprocess is published."""
     return _job(JobKind.EXTRACT, document_id, f"extract:{document_id}:reprocess:{event_id}",
                 priority=PRIORITY_REPROCESS, payload={"reprocess": dict(request),
                                                       "data_policy": data_policy.to_contract(),
+                                                      **({"source_reading": dict(source_reading)}
+                                                         if source_reading is not None else {}),
                                                       **({"requested_by": requested_by} if requested_by else {})})
 
 

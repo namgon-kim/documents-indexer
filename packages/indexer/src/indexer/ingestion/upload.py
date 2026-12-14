@@ -16,10 +16,10 @@
 import hashlib
 import shutil
 import tempfile
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import BinaryIO, Literal
+from typing import Any, BinaryIO, Literal
 
 from indexer.access import (
     DocumentFacts,
@@ -38,13 +38,14 @@ from indexer.contract.common import (
     RequestContext,
     combine_policies,
 )
-from indexer.contract.documents import DocumentFormat, Validity
+from indexer.contract.documents import DocumentFormat, SourceReading, Validity
 from indexer.contract.errors import make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.formats import detect_format
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import upload_inspect
+from indexer.ingestion.source_reading import declare
 from indexer.model_gateway import validate_selection
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentMeta
@@ -63,7 +64,8 @@ class UploadRequest:
     model_selection: ModelSelection | None = None
     document_external_transfer: Literal["denied"] | None = None  # 10.2 `document_policy` (only tightens)
     conversation_id: ConversationId | None = None
-    allow_duplicate: bool = False  # existing upload option (10.4): register even when a duplicate is visible
+    allow_duplicate: bool = False
+    source_reading: SourceReading | Mapping[str, Any] | None = None  # contract 2.4: how a text source is read  # existing upload option (10.4): register even when a duplicate is visible
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,18 @@ class UploadService:
     def __init__(self, runtime: IngestionRuntime):
         self.runtime = runtime
 
+    @staticmethod
+    def _reading(request: UploadRequest) -> SourceReading | None:
+        """What the uploader declared (`SourceReading`); a declaration is checked against the format in `_register`
+        once the format is detected, and a malformed one is refused here."""
+        reading = request.source_reading
+        if reading is None or isinstance(reading, SourceReading):
+            return reading
+        try:
+            return SourceReading.model_validate(dict(reading))
+        except ValueError as error:
+            raise IngestionError(make_error("INVALID_REQUEST", "source_reading 값이 올바르지 않습니다.")) from error
+
     def _check_request(self, request: UploadRequest) -> UploadRequest:
         """The request with its collection settled (D-10), or the refusal."""
         context = request.context
@@ -173,7 +187,7 @@ class UploadService:
         try:
             if spooled.size == 0:
                 raise IngestionError(ingestion_error("INVALID_FORMAT", "빈 파일입니다."))
-            detected = detect_format(spooled.path, request.file_name)
+            detected = detect_format(spooled.path, request.file_name, self._reading(request))
             if not request.allow_duplicate and (visible := self._visible_duplicates(request.context, spooled.sha256)):
                 raise self._duplicate_error(visible)
             document_id = DocumentId(new_uuid7())
@@ -208,6 +222,8 @@ class UploadService:
         }
         if request.model_selection:
             values["model_selection"] = request.model_selection
+        if declared := declare(request.source_reading, document_format):
+            values["source_reading"] = declared
         if request.conversation_id is not None:
             values["conversation_id"] = request.conversation_id
         meta = DocumentMeta.model_validate(values)

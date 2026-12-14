@@ -21,6 +21,11 @@ A case whose evidence could not be read from the store even in its smallest piec
 `unreadable_cases` with the number of its evidences that could not be judged: its score in `overall` is a lower
 bound (kept: that is what was measured), and it is not in the `comparison`.
 
+Before any search, every case is resolved against the stored metadata of its documents (`documents`): the place it
+names must exist in the document, and what the place is becomes the source unit a hit is placed by. A case that
+does not fit stops the evaluation (all of them listed); a case on a document the requester cannot read stays as it
+is, can never be found, and is listed under `unresolved_cases`.
+
 The report keeps what two runs need to be compared — the snapshot's documents and generations, the requester's
 context, the embedding spaces, the models each variant really used and its channels — and no content: no query,
 excerpt or cell text; only ids and ranks of what was provided.
@@ -33,6 +38,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from indexer.evaluation.cases import Case
+from indexer.evaluation.documents import resolve_cases
 from indexer.evaluation.location import Content, evidence_matches, locates
 from indexer.evaluation.metrics import score_hits, summarize
 from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog, SearchCall, Unreadable
@@ -159,6 +165,8 @@ def evaluate(session: EvaluationSession, cases: Sequence[Case], top_k: int, choi
              content: Content, models: ModelUseLog | None = None) -> dict[str, Any]:
     if not cases:
         raise ValueError("provide at least one evaluation case")
+    resolution = resolve_cases(session, cases)  # a case that does not fit its document stops it before any search
+    cases = resolution.cases
     results = []
     for variant in choices:
         if models is not None:
@@ -173,4 +181,4 @@ def evaluate(session: EvaluationSession, cases: Sequence[Case], top_k: int, choi
             "request_context": session.context.to_contract(),
             "embedding_spaces": [space.to_contract() for space in snapshot.embedding_spaces],
             "top_k": top_k, "case_count": len(cases), "cases_fingerprint": case_key(cases),
-            "variants": results, "comparison": comparison(results)}
+            "unresolved_cases": resolution.unresolved, "variants": results, "comparison": comparison(results)}

@@ -9,6 +9,7 @@ from indexer.contract.ingestion import (
     DocumentSecurityState,
     SecurityAssessment,
     SecurityAssessmentSettings,
+    SecurityClassification,
     SecurityDecision,
 )
 from indexer.contract.values import Completeness, Page
@@ -29,7 +30,7 @@ from indexer.store.security.interface import (
     initial_state,
     item_states,
     next_version,
-    replaced_coverage,
+    published_changes,
     settings_revision,
 )
 
@@ -92,16 +93,16 @@ class MemorySecurityStore:
                                           document_events.security_data(state, new_state), self._clock())
             return new_state
 
-    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
-                     ) -> DocumentSecurityState:
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence,
+                     classification: SecurityClassification | None = None) -> DocumentSecurityState:
         with self._db.transaction():
             deleted_at = self._deleted_at(document_id)
             state = self._db.table(STATES).get(document_id)
             verify_fence(self._db, fence, self._clock())
-            replaced = replaced_coverage(state, coverage, deleted_at)
-            if replaced is None:
+            changes = published_changes(state, coverage, classification, deleted_at)
+            if not changes:
                 return state
-            state = next_version(state, self._clock(), assessment_coverage=replaced)
+            state = next_version(state, self._clock(), **changes)
             self._db.table(STATES)[document_id] = state
             return state
 

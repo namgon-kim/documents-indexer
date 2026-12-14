@@ -3,7 +3,7 @@
 Reused signals (I-06 기존 코드 재사용): `inspection.inspect` (PDF pages, text layer vs. scan
 candidates, encryption; HWP encryption bit; HWPX package checks) and `office_inspection.inspect_office` (XLSX
 sheets, PPTX slides, archive limits). New here: the HWP distribution-document bit and the unit lists of
-DOCX/HWP/HWPX/plain text. There is no document page limit (I-06 주의). Category judgment and region detection
+DOCX/HWP/HWPX/plain text, the pages of a TIFF. There is no document page limit (I-06 주의). Category judgment and region detection
 (I-06 step 3, I-07) are not part of this pass: units are `not_classified`.
 """
 import re
@@ -24,11 +24,13 @@ from indexer.contracts import IndexerError
 from indexer.element_types.identity import source_unit_id
 from indexer.ingestion.errors import ingestion_error
 from indexer.ingestion.failures import DocumentFailed
+from indexer.ingestion.formats import TEXT_FORMATS
 from indexer.ingestion.parser_output import UnitSpec, default_source_layer
 from indexer.ingestion.scheduler.pipeline import assess_after, extract_after
 from indexer.ingestion.workers.context import JobContext
 from indexer.inspection import inspect as inspect_package
 from indexer.office_inspection import inspect_office
+from indexer.parsing.tiff_pages import page_count
 
 HWP_ENCRYPTED, HWP_DISTRIBUTION = 0b10, 0b100
 _HWP_SECTION = re.compile(r"Section(\d+)")
@@ -93,6 +95,9 @@ def unit_specs(path: Path, document_format: DocumentFormat) -> list[UnitSpec]:
                     for page in range(1, result.pages + 1)]
         if document_format in (DocumentFormat.PNG, DocumentFormat.JPEG):
             return [UnitSpec(SourceUnitKind.PAGE, 1, "1", SourceLayer.IMAGE)]
+        if document_format == DocumentFormat.TIFF:  # one page per image of the file, each read as a page image
+            return [UnitSpec(SourceUnitKind.PAGE, page, str(page), SourceLayer.IMAGE)
+                    for page in range(1, page_count(path) + 1)]
         if document_format == DocumentFormat.XLSX:
             outline = inspect_office(path)
             return [UnitSpec(SourceUnitKind.SHEET, ordinal, sheet["name"], layer)
@@ -105,12 +110,12 @@ def unit_specs(path: Path, document_format: DocumentFormat) -> list[UnitSpec]:
             return [UnitSpec(spec.unit_kind, spec.ordinal, spec.label, layer) for spec in _hwp_units(path)]
         if document_format == DocumentFormat.HWPX:
             return [UnitSpec(spec.unit_kind, spec.ordinal, spec.label, layer) for spec in _hwpx_units(path)]
-        if document_format in (DocumentFormat.DOCX, DocumentFormat.TXT, DocumentFormat.MARKDOWN):
+        if document_format in (DocumentFormat.DOCX, *TEXT_FORMATS):
             return [UnitSpec(SourceUnitKind.WHOLE_FILE, 1, None, layer)]
     except IndexerError as error:
         code = "ARCHIVE_LIMIT" if error.code in {"ARCHIVE_LIMIT", "UPLOAD_LIMIT"} else error.code
         raise failure(code if code in FAILURES else "INVALID_DOCUMENT") from error
-    except (ValueError, KeyError, OSError, zipfile.BadZipFile) as error:
+    except (ValueError, KeyError, OSError, zipfile.BadZipFile) as error:  # TiffError is a ValueError
         raise failure("INVALID_DOCUMENT") from error
     raise failure("INVALID_FORMAT")
 

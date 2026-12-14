@@ -14,6 +14,7 @@ A retried job finds its representations, records and points and does not embed a
   active publication is `GENERATION_MISMATCH`, never success.
 """
 from indexer.contract.common import Actor
+from indexer.contract.documents import SourceReading
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ProcessingPhase, SecurityAssessmentMode
 from indexer.contract.jobs import JobStatus
@@ -63,7 +64,12 @@ def run(ctx: JobContext) -> None:
             stores.documents.transition(ctx.document_id, ProcessingPhase.BASIC_PUBLISHED, expected=PUBLISHING_FROM,
                                         fence=ctx.fence, quality_warnings=warnings)
             if coverage is not None:  # the coverage of the generation this publication makes (`extract`)
-                ctx.runtime.security.set_coverage(ctx.document_id, Completeness.model_validate(coverage), ctx.fence)
+                ctx.runtime.security.set_coverage(ctx.document_id, Completeness.model_validate(coverage), ctx.fence,
+                                                  ctx.payload.get("assessment_id"))
+            if "source_reading" in ctx.payload:  # the reading this reprocess read the source with becomes the document's
+                declared = ctx.payload["source_reading"]  # only when its generation is published: a reprocess that
+                stores.documents.set_source_reading(  # fails leaves the declaration and the generation as they were
+                    ctx.document_id, SourceReading.model_validate(declared) if declared else None)
             committed = stores.publication.commit(ctx.document_id, manifest.publication_id,
                                                   manifest.base_generation, ctx.fence)
             stores.jobs.complete(ctx.fence, {"publication_id": committed.publication_id,

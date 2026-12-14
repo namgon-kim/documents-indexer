@@ -84,7 +84,9 @@ def _tapped(rows, sink: CellSink | None):
 
 @dataclass(frozen=True)
 class StreamSource:
-    """A streamed XLSX sheet: one header row and data rows read from the source (`rows()` opens a pass)."""
+    """A streamed XLSX sheet or delimited file: one header row and data rows read from the source (`rows()` opens a
+    pass). `header_row` 0: the source has no header row the system knows of — the columns get technical names
+    (`열1`, `열2`...), every record is a data row, and the structure is `unresolved`, never `source`."""
     sheet: str
     header_row: int
     left: int
@@ -204,7 +206,7 @@ class DatasetBuilder:
         hidden_rows, last_row, formulas = [], 0, 0
         with source.rows() as rows:
             for index, (sheet_row, hidden, cells) in enumerate(rows):
-                grid_row = sheet_row - source.header_row
+                grid_row = sheet_row - source.header_row if source.header_row else sheet_row - 1
                 values = [_stream_value(cells.get(col)) for col in columns]
                 records.write([(index, [grid_row], "data", hidden, "accepted",
                                 *(convert(spec, value, text) for spec, (value, text) in zip(specs, values,
@@ -219,8 +221,9 @@ class DatasetBuilder:
                     self.checkpoint()
         files = {"cells": cells_writer.close(), "records": records.close()}
         dataset = TableDataset(
-            **base, status="ready", shape="records", layout="records", structure_state="source",
-            header_source="source", caption=source.caption, row_count=count, column_count=len(specs),
+            **base, status="ready", shape="records", layout="records",
+            structure_state="source" if source.header_row else "unresolved",
+            header_source="source" if source.header_row else "none", caption=source.caption, row_count=count, column_count=len(specs),
             content_hash=_content_hash(files), grid_rows=last_row + 1, grid_cols=len(columns), hidden_rows=hidden_rows,
             formula_cells=formulas,
             files=[_file_info(layer, file) for layer, file in files.items()], columns=_column_infos(specs))

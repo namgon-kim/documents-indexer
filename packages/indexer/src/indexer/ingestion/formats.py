@@ -4,7 +4,8 @@ The file name's extension names the claimed format and the content must match it
 as the PoC upload did (`apps/api/main.py`, `documents.SUPPORTED_FORMATS`). Package formats are checked against
 the PoC archive limits (entries, expanded size, encrypted or unsafe member names) before anything opens them.
 `PROCESSABLE` is what this ingestion path extracts; other detectable formats are refused at upload with
-`INVALID_FORMAT` so nothing is stored for them.
+`INVALID_FORMAT` so nothing is stored for them. Text files (TXT, Markdown, CSV, TSV) must be in an encoding that
+`parsing.text_encoding` reads all of (checked on the whole file); TIFF is read page by page as page images.
 """
 import zipfile
 from dataclasses import dataclass
@@ -12,10 +13,10 @@ from pathlib import Path, PurePosixPath
 
 from indexer.contract.documents import DocumentFormat
 from indexer.ingestion.errors import IngestionError, ingestion_error
+from indexer.parsing.text_encoding import UndetectableEncoding, detect_file
 
 MAX_ARCHIVE_ENTRIES = 10_000
 MAX_ARCHIVE_EXPANDED_BYTES = 500 * 1024 * 1024
-TEXT_PROBE_BYTES = 1024 * 1024
 
 OLE = bytes.fromhex("D0CF11E0A1B11AE1")
 _EXTENSIONS: dict[str, DocumentFormat] = {
@@ -48,8 +49,11 @@ PACKAGE_MARKERS = {DocumentFormat.DOCX: "word/document.xml", DocumentFormat.XLSX
 NATIVE_FORMATS = frozenset({DocumentFormat.DOCX, DocumentFormat.PPTX, DocumentFormat.XLSX, DocumentFormat.HWP,
                             DocumentFormat.HWPX})
 PLAIN_TEXT_FORMATS = frozenset({DocumentFormat.TXT, DocumentFormat.MARKDOWN})
-PAGE_IMAGE_FORMATS = frozenset({DocumentFormat.PDF, DocumentFormat.PNG, DocumentFormat.JPEG})
-PROCESSABLE = NATIVE_FORMATS | PLAIN_TEXT_FORMATS | PAGE_IMAGE_FORMATS
+TABULAR_TEXT_FORMATS = frozenset({DocumentFormat.CSV, DocumentFormat.TSV})  # one table, read locally
+TEXT_FORMATS = PLAIN_TEXT_FORMATS | TABULAR_TEXT_FORMATS  # read with a detected encoding (`text_encoding`)
+LOCAL_FORMATS = NATIVE_FORMATS | TEXT_FORMATS  # read from the source file alone, no parser (`routes.local`)
+PAGE_IMAGE_FORMATS = frozenset({DocumentFormat.PDF, DocumentFormat.PNG, DocumentFormat.JPEG, DocumentFormat.TIFF})
+PROCESSABLE = LOCAL_FORMATS | PAGE_IMAGE_FORMATS
 
 
 @dataclass(frozen=True)
@@ -82,19 +86,17 @@ def _check_package(path: Path, document_format: DocumentFormat) -> None:
         raise _invalid("문서 압축 형식이 올바르지 않습니다.") from error
 
 
-def _check_text(path: Path) -> None:
-    with path.open("rb") as stream:
-        probe = stream.read(TEXT_PROBE_BYTES)
-    if b"\x00" in probe:
-        raise _invalid("텍스트 파일이 아닙니다.")
+def _check_text(path: Path, reading=None) -> None:
+    """The whole file is text in a supported encoding (`parsing.text_encoding`, read as a stream) — the one the
+    uploader declared, else the one told from the bytes; otherwise it is refused with what to do, never stored to
+    be read as garbled letters."""
     try:
-        probe.decode("utf-8")
-    except UnicodeDecodeError as error:
-        if error.start < len(probe) - 3:  # a multi-byte character cut by the probe boundary is fine
-            raise _invalid("UTF-8 텍스트로 읽을 수 없습니다.") from error
+        detect_file(path, reading.text_encoding if reading else None)
+    except UndetectableEncoding as error:
+        raise _invalid(error.reason) from error
 
 
-def detect_format(path: Path, file_name: str) -> DetectedFormat:
+def detect_format(path: Path, file_name: str, reading=None) -> DetectedFormat:
     """`INVALID_FORMAT` for an unknown extension, content that does not match it or a format this path does not
     process; `ARCHIVE_LIMIT`/`ENCRYPTED_FILE` for packages over the limits or encrypted."""
     document_format = _EXTENSIONS.get(PurePosixPath(file_name).suffix.lower())
@@ -105,7 +107,7 @@ def detect_format(path: Path, file_name: str) -> DetectedFormat:
     if not signature:
         raise _invalid("빈 파일입니다.")
     expected = {DocumentFormat.PDF: (b"%PDF-",), DocumentFormat.PNG: (b"\x89PNG\r\n\x1a\n",),
-                DocumentFormat.JPEG: (b"\xff\xd8\xff",), DocumentFormat.TIFF: (b"II*\x00", b"MM\x00*"),
+                DocumentFormat.JPEG: (b"\xff\xd8\xff",), DocumentFormat.TIFF: (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"),
                 DocumentFormat.HWP: (OLE,), DocumentFormat.DOC: (OLE,), DocumentFormat.XLS: (OLE,),
                 DocumentFormat.PPT: (OLE,), DocumentFormat.MSG: (OLE,)}
     if document_format in PACKAGE_MARKERS:
@@ -115,7 +117,7 @@ def detect_format(path: Path, file_name: str) -> DetectedFormat:
         if not signature.startswith(expected[document_format]):
             raise _invalid("파일 내용과 확장자가 일치하지 않습니다.")
     else:
-        _check_text(path)
+        _check_text(path, reading)
     if document_format not in PROCESSABLE:
         raise _invalid("이 문서 형식은 아직 처리하지 않습니다. 지원 형식으로 변환해 올려 주세요.")
     if document_format in PACKAGE_MARKERS:

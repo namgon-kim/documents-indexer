@@ -67,6 +67,8 @@ def summary(report: dict) -> str:
         lines.append(_line(variant["name"], variant["overall"])
                      + f"  execution {variant['execution']}"
                      + (f"  unreadable {variant['unreadable_cases']}" if variant["unreadable_cases"] else ""))
+    if report["unresolved_cases"]:
+        lines.append(f"cases on documents this requester cannot read (never found): {report['unresolved_cases']}")
     compared = report["comparison"]
     lines.append(f"the same {compared['case_count']} cases for every variant "
                  f"({len(compared['excluded'])} left out: a step did not run as requested):")
@@ -97,6 +99,9 @@ def main(argv: list[str] | None = None) -> int:
         session = EvaluationSession(agent, context, embedding_model_ids=args.embedding_models)
         report = evaluate(session, cases, args.top_k, variants(args.channels, args.rerank),
                           ElementContent(agent.deps.models, agent.deps.datasets), models)
+    except CaseError as error:  # a case that does not fit its document: nothing was searched
+        print(f"evaluate: {error}", file=sys.stderr)
+        return 2
     except (EvaluationError, DatasetQueryError) as error:
         print(f"evaluate: {error}", file=sys.stderr)
         return 1

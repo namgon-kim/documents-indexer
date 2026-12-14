@@ -23,8 +23,8 @@ CONTEXT = {"actor": USER.to_contract(),
            "data_policy": {"external_transfer": "allowed", "policy_version": "p1"}}
 
 
-def meta(document_id="d1", *, owner=USER, parent=None, tags=("a",), access_tags=("team",), collection="c1"
-         ) -> DocumentMeta:
+def meta(document_id="d1", *, owner=USER, parent=None, tags=("a",), access_tags=("team",), collection="c1",
+         source_reading=None) -> DocumentMeta:
     values = {
         "document_id": document_id, "collection_id": collection, "tags": list(tags), "title": None,
         "file": {"file_name": "a.pdf", "media_type": "application/pdf", "size_bytes": 3, "sha256": "ab" * 32,
@@ -35,6 +35,8 @@ def meta(document_id="d1", *, owner=USER, parent=None, tags=("a",), access_tags=
         "owner": owner.to_contract(), "created_at": TS,
         "retention": {"retention_expires_at": None, "legal_hold": False},
     }
+    if source_reading is not None:
+        values["source_reading"] = source_reading.to_contract()
     if parent:
         values["parent"] = {"document_id": parent, "attachment_path": ["a.zip", "b.pdf"]}
     return DocumentMeta.model_validate(values)

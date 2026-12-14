@@ -1,12 +1,14 @@
 """Retrieval evaluation (issue #54): the case file, where evidence is judged to be, the metrics, and an evaluation run
 through the tool executor over a real snapshot (memory stores; no SQL is involved)."""
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
 from indexer.evaluation.assembly import evaluation_agent
 from indexer.evaluation.cases import CaseError, Evidence, parse_cases
 from indexer.evaluation.content import ElementContent
+from indexer.evaluation.documents import resolve_cases
 from indexer.evaluation.location import evidence_matches, locates, matches_terms
 from indexer.evaluation.metrics import score_hits, summarize
 from indexer.evaluation.runner import comparison, evaluate, execution, run_variant, score_case, variants
@@ -19,9 +21,10 @@ from tests.support.ingestion import OTHER, context
 DOC = "doc"
 
 
-def hit(document_id=DOC, *, excerpt="", **location):
+def hit(document_id=DOC, *, excerpt="", unit="u1", **location):
+    """A hit located in source unit `unit` (the id every location of a hit carries)."""
     return {"element_ref": {"document_id": document_id, "generation": 1, "element_id": "e1"}, "excerpt": excerpt,
-            "source_locations": [{"document_id": document_id, "source_unit_id": "u1", "unit_kind": "page",
+            "source_locations": [{"document_id": document_id, "source_unit_id": unit, "unit_kind": "page",
                                   **location}]}
 
 
@@ -38,8 +41,17 @@ class FakeContent:
 no_cells = FakeContent()
 
 
-def one(**fields) -> Evidence:
-    return parse_cases([{"id": "c", "query": "q", "evidence": [{"document_id": DOC, **fields}]}])[0].evidence[0]
+def one(unit="u1", **fields) -> Evidence:
+    """An evidence as written, resolved to source unit `unit` (what `documents.resolve_evidence` does from a
+    document's stored metadata; `unit=None`: not resolved)."""
+    written = parse_cases([{"id": "c", "query": "q", "evidence": [{"document_id": DOC, **fields}]}])[0].evidence[0]
+    return replace(written, unit_id=unit)
+
+
+def resolved_cases(raw):
+    """Cases whose evidence all lie in source unit `u1`, the unit `hit` and `search_call` place their hits in."""
+    return [replace(case, evidence=tuple(replace(item, unit_id="u1") for item in case.evidence))
+            for case in parse_cases(raw)]
 
 
 # --- the case file -----------------------------------------------------------------------------------------------
@@ -55,21 +67,27 @@ def test_the_former_case_format_is_read_unchanged():
 
 
 @pytest.mark.parametrize("evidence", [
-    {"document_id": "d"},  # no location
-    {"document_id": "d", "page": 1, "slide": 2},  # two locations
+    {"document_id": "d", "page": 1, "slide": 2},  # two places
     {"document_id": "d", "page": 0},  # counted from 1
-    {"document_id": "d", "page": 1, "a1_range": "A1"},  # a range belongs to a sheet
     {"document_id": "d", "sheet": "s", "a1_range": "A:B"},  # not a cell or range of cells
     {"document_id": "d", "sheet": "s", "a1_range": "not a range"},
     {"document_id": "d", "slide": 1, "paragraph": 1},  # a paragraph belongs to a section
+    {"document_id": "d", "sheet": " "},
     {"document_id": "d", "page": 1, "row": 0},
     {"document_id": "d", "page": 1, "contains_line": "text"},
     {"document_id": "d", "page": 1, "unknown": 1},
     {"page": 1},
 ])
-def test_an_evidence_that_names_no_single_location_is_refused(evidence):
+def test_an_evidence_that_is_not_well_formed_is_refused(evidence):
     with pytest.raises(CaseError):
         parse_cases([{"id": "c", "query": "q", "evidence": [evidence]}])
+
+
+def test_the_place_is_optional_in_the_case_file_because_a_whole_file_has_none():
+    for raw in ({"document_id": "d"}, {"document_id": "d", "row": 2, "column": 3},
+                {"document_id": "d", "a1_range": "b2:c9", "contains_line": ["x"]}):
+        [evidence] = parse_cases([{"id": "c", "query": "q", "evidence": [raw]}])[0].evidence
+        assert evidence.unit_id is None  # what it means is read from the document's metadata
 
 
 def test_cases_need_unique_ids_queries_and_evidence_and_repeated_evidence_is_one():
@@ -81,67 +99,68 @@ def test_cases_need_unique_ids_queries_and_evidence_and_repeated_evidence_is_one
     assert len(parse_cases([{"id": "a", "query": "q", "evidence": [evidence, dict(evidence)]}])[0].evidence) == 1
 
 
+def test_resolving_a_unit_does_not_change_what_an_evidence_says():
+    assert one("p4", page=4).key() == one(None, page=4).key()
+
+
 # --- where evidence is --------------------------------------------------------------------------------------------
 
 
-def test_a_pdf_page_case_matches_the_page_of_the_document_only():
-    assert evidence_matches(one(page=4), hit(page_number=4), no_cells)
-    assert not evidence_matches(one(page=4), hit(page_number=5), no_cells)
-    assert not evidence_matches(one(page=4), hit("other", page_number=4), no_cells)
+def test_an_evidence_is_where_its_source_unit_is():
+    assert evidence_matches(one("p4", page=4), hit(unit="p4"), no_cells)
+    assert not evidence_matches(one("p4", page=4), hit(unit="p5"), no_cells)
+    assert not evidence_matches(one("p4", page=4), hit("other", unit="p4"), no_cells)
+    assert not evidence_matches(one(None, page=4), hit(unit="p4"), no_cells)  # not resolved: located nowhere
 
 
 def test_contains_line_needs_one_reading_of_the_source_range_with_every_text():
     content = FakeContent(["교육 계획", "설비비 | 2026년 | 15.25"])
-    assert evidence_matches(one(page=1, contains_line=["설비비", "15.25"]), hit(page_number=1), content)
-    assert not evidence_matches(one(page=1, contains_line=["교육", "15.25"]), hit(page_number=1), content)
+    assert evidence_matches(one(page=1, contains_line=["설비비", "15.25"]), hit(), content)
+    assert not evidence_matches(one(page=1, contains_line=["교육", "15.25"]), hit(), content)
     # the hit's excerpt is a view and decides nothing; a place alone is met by the element being there
-    assert not evidence_matches(one(page=1, contains_line=["15.25"]), hit(excerpt="15.25", page_number=1), no_cells)
-    assert evidence_matches(one(page=1), hit(page_number=1), no_cells)
+    assert not evidence_matches(one(page=1, contains_line=["15.25"]), hit(excerpt="15.25"), no_cells)
+    assert evidence_matches(one(page=1), hit(), no_cells)
     assert not matches_terms(["15"], "설비비 15.25")  # a number is a whole number
     assert not matches_terms(["15"], "115")
     assert matches_terms(["15"], "설비비 15원")
 
 
-def test_a_pptx_slide_case_matches_the_slide():
-    assert evidence_matches(one(slide=3), hit(slide_number=3, unit_kind="slide"), no_cells)
-    assert not evidence_matches(one(slide=3), hit(slide_number=2, unit_kind="slide"), no_cells)
-    assert not evidence_matches(one(slide=3), hit(page_number=3), no_cells)
-
-
-def test_an_hwp_body_case_matches_the_section_and_paragraph_counted_from_one():
+def test_a_paragraph_narrows_an_hwp_section_and_counts_from_one():
     place = {"unit_kind": "section", "paragraph_path": [1, 4]}  # the document model counts from 0
-    assert evidence_matches(one(section=2), hit(**place), no_cells)
-    assert evidence_matches(one(section=2, paragraph=5), hit(**place), no_cells)
-    assert not evidence_matches(one(section=2, paragraph=4), hit(**place), no_cells)
-    assert not evidence_matches(one(section=1), hit(**place), no_cells)
-    assert not evidence_matches(one(section=1), hit(unit_kind="section"), no_cells)  # no paragraph path: not placed
+    assert evidence_matches(one("s2", section=2), hit(unit="s2", **place), no_cells)
+    assert evidence_matches(one("s2", section=2, paragraph=5), hit(unit="s2", **place), no_cells)
+    assert not evidence_matches(one("s2", section=2, paragraph=4), hit(unit="s2", **place), no_cells)
+    assert not evidence_matches(one("s1", section=1), hit(unit="s2", **place), no_cells)
+    assert not evidence_matches(one("s2", section=2, paragraph=1), hit(unit="s2", unit_kind="section"), no_cells)
 
 
-def test_an_xlsx_case_matches_a_hit_whose_range_holds_the_cells_it_names():
-    sheet = {"unit_kind": "sheet", "sheet_name": "예산", "a1_range": "A1:E7"}
-    assert evidence_matches(one(sheet="예산"), hit(**sheet), FakeContent(["x"]))
-    assert evidence_matches(one(sheet="예산", a1_range="c3"), hit(**sheet), FakeContent(["x"]))
-    assert evidence_matches(one(sheet="예산", a1_range="B2:E7"), hit(**sheet), FakeContent(["x"]))
-    assert not evidence_matches(one(sheet="예산", a1_range="F2"), hit(**sheet), FakeContent(["x"]))
-    assert not evidence_matches(one(sheet="예산", a1_range="A1:E8"), hit(**sheet), FakeContent(["x"]))
-    assert not evidence_matches(one(sheet="다른", a1_range="C3"), hit(**sheet), FakeContent(["x"]))
-    assert not evidence_matches(one(sheet="예산", a1_range="C3"), hit(unit_kind="sheet", sheet_name="예산"), FakeContent(["x"]))
+def test_an_a1_range_narrows_a_sheet_or_a_files_table_by_the_range_the_hit_holds():
+    sheet = {"unit_kind": "sheet", "unit": "sh1", "a1_range": "A1:E7"}
+    assert evidence_matches(one("sh1", sheet="예산"), hit(**sheet), FakeContent(["x"]))
+    assert evidence_matches(one("sh1", sheet="예산", a1_range="c3"), hit(**sheet), FakeContent(["x"]))
+    assert evidence_matches(one("sh1", sheet="예산", a1_range="B2:E7"), hit(**sheet), FakeContent(["x"]))
+    assert not evidence_matches(one("sh1", sheet="예산", a1_range="F2"), hit(**sheet), FakeContent(["x"]))
+    assert not evidence_matches(one("sh1", sheet="예산", a1_range="A1:E8"), hit(**sheet), FakeContent(["x"]))
+    assert not evidence_matches(one("sh1", sheet="예산", a1_range="C3"), hit(unit="sh1"), FakeContent(["x"]))
+    # a CSV is one whole-file unit with no sheet: its rows and columns are the range
+    csv = hit(unit="f1", unit_kind="whole_file", a1_range="A1:D40")
+    assert evidence_matches(one("f1", a1_range="B2:C9"), csv, FakeContent(["x"]))
+    assert not evidence_matches(one("f1", a1_range="B2:E9"), csv, FakeContent(["x"]))
+    assert not evidence_matches(one("f1", a1_range="B2"), hit(unit="f1", unit_kind="whole_file"), FakeContent(["x"]))
 
 
 def test_a_range_needs_readings_inside_it():
-    table = hit(page_number=4)
+    table = hit()
     assert evidence_matches(one(page=4, row=2, column=2, contains_line=["설비비", "2026년", "15.25"]), table,
                             FakeContent(["설비비 2026년 15.25"]))
     assert not evidence_matches(one(page=4, row=2, column=2, contains_line=["연구비"]), table,
                                 FakeContent(["설비비 2026년 15.25"]))
     assert evidence_matches(one(page=4, row=3, column=2), table, FakeContent(["any"]))  # the cell exists
     assert not evidence_matches(one(page=4, row=9, column=2), table, FakeContent())  # nothing lies in the range
-    assert not evidence_matches(one(sheet="예산", a1_range="Z9"), hit(sheet_name="예산", a1_range="A1:E7"),
-                                FakeContent(["x"]))  # the table does not hold the range
 
 
 def test_finding_the_element_is_kept_apart_from_finding_the_evidence():
-    table = hit(page_number=4)
+    table = hit()
     content = FakeContent(["설비비 15.25"])
     wrong = one(page=4, row=2, column=2, contains_line=["연구비"])
     assert locates(wrong, table) and not evidence_matches(wrong, table, content)
@@ -173,8 +192,8 @@ def test_the_source_range_is_cut_to_the_fragments_of_its_pages_then_to_its_rows_
 
 
 def test_scores_are_hit_recall_and_the_reciprocal_rank_of_the_first_expected_hit():
-    expected = [one(page=1), one(page=2), one(page=3)]
-    hits = [hit(page_number=9), hit(page_number=2), hit(page_number=2), hit(page_number=1)]
+    expected = [one("p1", page=1), one("p2", page=2), one("p3", page=3)]
+    hits = [hit(unit="p9"), hit(unit="p2"), hit(unit="p2"), hit(unit="p1")]
     scored = score_hits(expected, hits, lambda evidence, item: evidence_matches(evidence, item, no_cells), locates)
     assert scored == {"hit": True, "recall": 2 / 3, "reciprocal_rank": 0.5, "first_rank": 2, "located_hit": True,
                       "located_reciprocal_rank": 0.5}
@@ -295,14 +314,15 @@ def test_a_variant_that_did_not_run_what_it_names_stops_the_evaluation(world, mo
 def test_a_changed_snapshot_stops_the_evaluation(world):
     document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
     world.run()
-    session, cells, models = evaluation(world)
+    session, cells, _models = evaluation(world)
+    cases = resolve_cases(session, budget_cases(document_id)).cases
     session.generations[document_id] = 2  # the pinned state is no longer what the snapshot shows
     with pytest.raises(EvaluationError, match="snapshot"):
-        evaluate(session, budget_cases(document_id), 5, variants("lexical", "off"), cells, models)
+        run_variant(session, cases, 5, variants("lexical", "off")[0], cells)
 
 
 def search_call(*, dense="ok", lexical="ok", reranked=3, retrieved=3, rerank_failed=False, page=1):
-    hits = [{**hit(page_number=page), "rank": 1}]
+    hits = [{**hit(unit=f"u{page}"), "rank": 1}]
     channels = [{"channel": "lexical", "outcome": lexical}]
     if dense is not None:
         channels.append({"channel": "dense", "embedding_contract": "c", "outcome": dense})
@@ -341,7 +361,7 @@ class Fake:
 
 
 def numbered(count):
-    return parse_cases([{"id": str(index), "query": "q", "evidence": [{"document_id": DOC, "page": 1}]}
+    return resolved_cases([{"id": str(index), "query": "q", "evidence": [{"document_id": DOC, "page": 1}]}
                         for index in range(count)])
 
 
@@ -554,7 +574,7 @@ def test_an_unreadable_evidence_is_neither_a_hit_nor_the_end_of_the_evaluation()
             raise Unreadable("a cell")
     cases = numbered(1)
     call = search_call()
-    cases = parse_cases([{"id": "x", "query": "q", "evidence": [{"document_id": DOC, "page": 1, "row": 1,
+    cases = resolved_cases([{"id": "x", "query": "q", "evidence": [{"document_id": DOC, "page": 1, "row": 1,
                                                                  "contains_line": ["a"]}]}])
     scored, unreadable = score_case(cases[0], call, Unreading())
     assert unreadable == 1 and not scored["hit"] and scored["located_hit"]
@@ -567,7 +587,7 @@ def test_a_case_with_unreadable_evidence_keeps_its_lower_bound_overall_but_not_t
         def readings(self, *_):
             raise Unreadable("a cell")
     # two hits and two evidences: each evidence is counted once however many hits it could not be judged against
-    case = parse_cases([{"id": "x", "query": "q", "evidence": [
+    case = resolved_cases([{"id": "x", "query": "q", "evidence": [
         {"document_id": DOC, "page": 1, "row": 1, "contains_line": ["a"]},
         {"document_id": DOC, "page": 1, "row": 2, "contains_line": ["b"]}]}])[0]
     call = SearchCall("ok", [{**hit(page_number=1), "rank": 1}, {**hit(page_number=1), "rank": 2}],
@@ -575,7 +595,7 @@ def test_a_case_with_unreadable_evidence_keeps_its_lower_bound_overall_but_not_t
                       [{"channel": "lexical", "outcome": "ok"}], 1.0)
     assert score_case(case, call, Unreading())[1] == 2
     lexical = variants("lexical", "off")[0]
-    cases = numbered(2) + parse_cases([{"id": "x", "query": "q", "evidence": [
+    cases = numbered(2) + resolved_cases([{"id": "x", "query": "q", "evidence": [
         {"document_id": DOC, "page": 1, "row": 1, "contains_line": ["a"]}]}])
     first = run_variant(Fake([search_call(dense=None)] * 3), cases, 5, lexical, Unreading())
     second = run_variant(Fake([search_call(dense=None)] * 3), cases, 5, variants("lexical", "on")[0], no_cells)
@@ -621,6 +641,7 @@ def test_a_dataset_table_whose_dataset_cannot_be_had_is_unreadable_not_read_as_a
         list(content.readings(hit_, evidence, [location]))
     case = parse_cases([{"id": "x", "query": "q", "evidence": [{"document_id": ref.document_id, "sheet": "예산",
                                                                   "contains_line": ["300"]}]}])[0]
+    case = replace(case, evidence=(replace(case.evidence[0], unit_id=location["source_unit_id"]),))
     call = SearchCall("ok", [{**hit_, "rank": 1, "source_locations": [{**location, "unit_kind": "sheet",
                                                                           "sheet_name": "예산"}]}],
                       {}, [{"channel": "lexical", "outcome": "ok"}], 1.0)

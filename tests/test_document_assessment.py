@@ -131,6 +131,139 @@ def test_a_sensitive_user_upload_waits_before_its_publication_and_the_approval_c
     assert world.stores.publication.generation_state(document_id).active_generation == 2
 
 
+def test_the_judgment_of_one_reading_of_a_text_source_is_not_reused_for_another_reading(world):
+    """The same bytes read another way are other content: a changed reading is judged again, an unchanged one is not."""
+    data = "부서;금액\r\n영업;10\r\n".encode()
+    document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
+    world.run()
+    calls = len(world.assessor.calls)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")  # nothing changes
+    world.run()
+    assert len(world.assessor.calls) == calls and len(_records(world, document_id)) == 1
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                      source_reading={"header": "first_row"})
+    world.run()
+    assert len(world.assessor.calls) == calls + 1
+    first, second = _records(world, document_id)
+    assert first.target.source_sha256 != second.target.source_sha256
+    assert second.target.source_sha256.startswith(first.target.source_sha256.split("+")[0] + "+")
+
+
+def test_returning_to_an_earlier_reading_is_judged_again_so_the_state_follows_the_reading_in_force(world):
+    """A → B → A: the record of the first A is not the state's basis (B's record is the latest): reusing it would
+    answer with B's state."""
+    data = "부서;금액\r\n영업;10\r\n".encode()
+    document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
+    world.run()
+    for change in ({"header": "first_row"}, {"header": "auto"}):
+        world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", source_reading=change)
+        world.run()
+    records = _records(world, document_id)
+    assert len(records) == 3 and len(world.assessor.calls) == 3
+    assert records[0].target.source_sha256 == records[2].target.source_sha256 != records[1].target.source_sha256
+    assert world.stores.security.get_state(document_id).latest_assessment_id == records[2].assessment_id
+
+
+def test_a_reprocess_the_quality_gate_does_not_publish_is_not_assessed(world, monkeypatch):
+    """What is never published does not change the security state the published generation is under."""
+    import dataclasses
+
+    from indexer.ingestion.workers import extract
+    document_id = world.upload("부서;금액\r\n영업;10\r\n".encode(), name="d.csv",
+                               source_reading={"delimiter": ";"}).document_id
+    world.run()
+    real, calls = extract.evaluate, len(world.assessor.calls)
+    monkeypatch.setattr(extract, "evaluate", lambda *args: dataclasses.replace(real(*args), held=True))
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                      source_reading={"header": "first_row"})
+    world.run()
+    assert len(world.assessor.calls) == calls and len(_records(world, document_id)) == 1
+    assert world.stores.publication.generation_state(document_id).active_generation == 1
+    from indexer.contract.documents import SourceReading
+    assert world.stores.documents.get_document(document_id).document.source_reading == SourceReading(delimiter=";")
+
+
+def test_a_reprocess_that_is_not_published_leaves_the_coverage_of_the_served_generation(world, monkeypatch):
+    """The coverage is the generation's: a reprocess's becomes the state's when its generation is published."""
+    from indexer.contract.jobs import JobKind, JobStatus
+    from indexer.ingestion.failures import JobStopped
+    from indexer.ingestion.scheduler import runner
+    from indexer.office_inspection import SheetLimits
+    data = "\r\n".join(f"{index};{index * 2}" for index in range(120)).encode() + b"\r\n"
+    document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
+    world.run()
+    served = world.stores.security.get_state(document_id).assessment_coverage
+    monkeypatch.setattr("indexer.office_inspection.NATIVE_SHEET_LIMITS",
+                        SheetLimits(rows=50, columns=100, cells=2000, cell_elements=100_000))
+
+    def stopped(ctx):
+        raise JobStopped(JobStatus.PAUSED)  # the publication does not happen
+    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, stopped)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                      source_reading={"header": "first_row"})
+    world.run()
+    assert len(_records(world, document_id)) == 2  # the reprocess was judged ...
+    assert world.stores.security.get_state(document_id).assessment_coverage == served  # ... the served one stands
+
+
+def test_a_reprocess_judgment_relaxes_the_classification_only_when_its_generation_is_published(world, monkeypatch,
+                                                                                                tmp_path):
+    from indexer.contract.jobs import JobKind
+    from indexer.ingestion.routes import local
+    from indexer.ingestion.scheduler import runner
+    from indexer.ingestion.workers import assess
+    document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
+    world.run()
+    approve(world, document_id)
+    world.run()
+    other = world.upload(docx_bytes("기밀 별도 조건")).document_id  # for the same judgment with its generation published
+    world.run()
+    approve(world, other)
+    world.run()
+    assert world.stores.security.get_state(document_id).classification == "sensitive"
+    general = tmp_path / "general.docx"
+    general.write_bytes(docx_bytes("일반 본문"))
+    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(general, fmt))
+    real = runner.HANDLERS[JobKind.PUBLISH]
+
+    def stopped(ctx):
+        from indexer.contract.jobs import JobStatus
+        from indexer.ingestion.failures import JobStopped
+        raise JobStopped(JobStatus.PAUSED)
+    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, stopped)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", from_step="assess_security")
+    world.run()
+    # judged general, not served: the served generation stays under what it was
+    assert [r.classification for r in _records(world, document_id)] == ["sensitive", "general"]
+    assert world.stores.security.get_state(document_id).classification == "sensitive"
+    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, real)
+    world.ingestion.control.reprocess(context(USER), other, reason="user_request", from_step="assess_security")
+    world.run()
+    assert world.stores.security.get_state(other).classification == "general"
+
+
+def test_a_final_failure_of_a_reprocess_judgment_is_undetermined_when_its_generation_is_published(world, monkeypatch):
+    """The classification a publication applies follows `effective_classification`: a final failure is
+    `undetermined`, not `sensitive` as the served generation was and not left out."""
+    from indexer.contract.errors import make_error
+    from indexer.security import AssessorReply
+    document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
+    world.run()
+    approve(world, document_id)
+    world.run()
+    assert world.stores.security.get_state(document_id).classification == "sensitive"
+    monkeypatch.setattr(type(world.assessor), "__call__",
+                        lambda self, request: AssessorReply(status="failed",
+                                                            error=make_error("INVALID_REQUEST", "no")))
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", from_step="assess_security")
+    world.run()
+    state = world.stores.security.get_state(document_id)
+    assert state.approval_state == ApprovalState.PENDING and _records(world, document_id)[-1].execution_status == "failed"
+    approve(world, document_id)
+    world.run()
+    assert world.stores.security.get_state(document_id).classification == "undetermined"
+
+
 def test_an_explicit_reassessment_judges_the_same_source_again(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.run()

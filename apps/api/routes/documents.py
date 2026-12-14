@@ -23,7 +23,7 @@ from indexer.access import (
     not_found_error,
 )
 from indexer.contract.common import Permission, RequestContext, access_fingerprint
-from indexer.contract.documents import Document
+from indexer.contract.documents import Document, SourceReadingChange
 from indexer.contract.errors import make_error
 from indexer.contract.values import Continuation, ElementRange, Page
 from indexer.ingestion.assembly import dataset_access
@@ -52,6 +52,7 @@ class ReprocessBody(Body):
     requested_route: str | None = None
     from_step: Literal["assess_security", "extract", "build_model", "represent", "embed"] | None = None
     model_selection: dict[str, list[str]] | None = None
+    source_reading: SourceReadingChange | None = None
 
 
 class TagsBody(Body):
@@ -284,7 +285,7 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
 def reprocess(context: RequestContextDep, s: ServicesDep, doc: UUID, body: ReprocessBody):
     return s.ingestion.control.reprocess(context, document_id(doc), reason=body.reason, region_ids=body.region_ids,
                                          requested_route=body.requested_route, from_step=body.from_step,
-                                         model_selection=body.model_selection)
+                                         model_selection=body.model_selection, source_reading=body.source_reading)
 
 
 @router.put("/v1/documents/{doc}/tags")

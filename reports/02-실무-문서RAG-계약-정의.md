@@ -584,9 +584,24 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `owner` | `Actor \| null` (1.7) | Y? | 문서 소유자 = 업로드한 사용자와 업로드 당시 역할. 하위 문서는 상위와 같다. 바뀌지 않는다. 신규 업로드는 항상 값이 있어야 하며 없으면 `INVALID_REQUEST`다. `null`은 기존 문서 이행에서 업로더를 확인할 수 없는 경우(소유자 미확정)에만 쓰며, 시스템 행위자나 임의 사용자로 대신하지 않는다. 미확정 소유자는 4.9 판정 4의 소유자 일치에 쓰이지 않는다. 이런 문서의 판별·접근 이행은 구현계획에서 정한다(12.4) |
 | `security` | `DocumentSecurityState` (3.13) | Y | 현재 보안 분류·판별·승인 상태 |
 | `model_selection` | `ModelSelection` (1.10) | N | 업로드 때 사용자가 고른 모델. 재처리 요청의 선택이 이보다 우선한다 |
+| `source_reading` | `SourceReading` | N | 텍스트 원본(`txt`·`md`·`csv`·`tsv`)을 어떻게 읽을지 사용자가 **지정한** 값. 없으면 파일에서 판별한 값으로 읽는다. 아래 "`SourceReading`" |
 | `created_at` | `timestamp` | Y | 업로드 시각 |
 | `retention` | `{ retention_expires_at: timestamp \| null, legal_hold: boolean }` | Y | 보존 정책(4.6) |
 | `conversation_id` | `ConversationId` | N | 대화 중 올린 임시 문서일 때. 대화가 끝나면 삭제하거나 영구 문서로 전환한다(구조 방안 4.4) |
+
+**`SourceReading`** — 텍스트 원본을 읽는 방식의 지정값. 모든 필드가 선택이며, 빠진 필드는 파일에서 판별한다.
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `text_encoding` | `string` | 인코딩 이름(`utf-8`, `utf-16-le`, `utf-16-be`, `cp949`·`euc-kr` 등 별칭 허용). `txt`·`md`·`csv`·`tsv` |
+| `delimiter` | `"," \| "\t" \| ";" \| "\|"` | 구분자. `csv`·`tsv`만 |
+| `header` | `first_row` \| `none` | 첫 행이 열 이름인지. `csv`·`tsv`만. `first_row`일 때만 첫 행을 헤더로 표시하고, 지정이 없으면 값만 보고 헤더를 추정하지 않는다(첫 행은 데이터다) |
+
+- **지정값과 적용값:** `Document.source_reading`은 사용자가 말한 값이다. 실제로 **적용한** 값과 그 근거(`declared`·`signature`·`ascii`·`valid_utf8`·`ks_x_1001`·`extension`·`structure`·`not_declared`)는 처리 세대의 `extract` 결과 `source_reading`에 `{ text_encoding, delimiter, header }` 각각 `{ value, basis }`로 남는다. `declared`는 "사용자가 지정한 값을 적용했다"는 뜻이며 그 값이 객관적으로 옳다는 뜻이 아니다.
+- **우선순위:** 지정값이 자동 판별보다 앞선다. 다만 지정한 인코딩이 파일의 BOM과 다르거나 파일 전체를 해독할 수 없으면 대체 판별 없이 오류(`INVALID_FORMAT`)다. 자동 판별 값은 라이브러리의 점수만으로 정하지 않고 바이트가 뒷받침할 때만 받는다(CP949는 파일 전체가 KS X 1001 영역일 때). BOM 없는 UTF-16, 지원하지 않는 인코딩(GB18030·CP932 등)과 후보가 여럿인 짧은 텍스트는 판별하지 않고 지정을 요청한다.
+- **같은 설정을 쓰는 곳:** 업로드 검증, 보안 판별, 추출, 대용량 스트림 적재는 모두 같은 유효 설정(`payload.source_reading` 또는 `Document.source_reading`)으로 원본을 읽는다.
+- **재처리:** `ReprocessRequest.source_reading`(`SourceReadingChange`)은 필드를 생략하면 기존 지정을 유지하고 `"auto"`면 지정을 취소해 자동 판별로 돌아간다. 요청 시점에 합성해 작업 `payload.source_reading`에 싣고, 문서의 지정값은 그 재처리가 **게시된 때** 바뀐다. 재처리가 실패하면 기존 게시 세대와 지정값이 그대로 남는다.
+- **보안 판별 재사용:** 같은 바이트라도 읽는 방식이 다르면 다른 내용이므로 `SecurityAssessmentTarget.source_sha256`에 지정값의 지문을 `+`로 붙이고, 판별 결과를 다른 읽기에 재사용하지 않는다.
 
 **`SourceFile`**
 
@@ -1359,8 +1374,9 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `requested_route` | `RouteId` | N | 사용자·운영자가 경로를 지정한 경우 |
 | `from_step` | `assess_security` \| `extract` \| `build_model` \| `represent` \| `embed` | N | 다시 처리를 시작할 처리 단계(`JobKind`). 생략하면 `extract`. 앞 단계의 유효한 결과는 재사용한다. `assess_security`는 내용이 같아도 현재 판별 지침으로 다시 판별하며(3.13 판별 여부와 재사용의 예외), 결과는 "분류 결합과 승인 유지"를 따른다. `document` 방식에서는 같은 원본이어도 문서를 다시 판별한다 |
 | `model_selection` | `ModelSelection` (1.10) | N | 이 재처리에 쓸 모델. `embedding`을 고르면 그 모델의 임베딩 공간 색인을 추가하며 기존 공간을 지우지 않는다(구조 방안 5.1 신규 모델 추가) |
+| `source_reading` | `SourceReadingChange` | N | 텍스트 원본을 읽는 방식의 변경(2.4 `SourceReading`). 생략한 필드는 기존 지정을 유지하고 `"auto"`는 지정을 취소한다 |
 
-- 대상 영역·사유·`requested_route`·`model_selection`·`from_step`이 모두 같은 대기 중 요청만 합친다. 응답은 `{ accepted: boolean, job_ids: JobId[], merged_into?: JobId }`다. 질문 경로는 결과를 기다리지 않는다.
+- 대상 영역·사유·`requested_route`·`model_selection`·`from_step`·`source_reading`이 모두 같은 대기 중 요청만 합친다. 응답은 `{ accepted: boolean, job_ids: JobId[], merged_into?: JobId }`다. 질문 경로는 결과를 기다리지 않는다.
 - 재처리 요청을 하나의 작업으로 합쳐 새 모델 호출을 수행할 때는 결합 정책을 만족하고 실제 처리 조건이 같아야 한다. 이미 적법하게 생성된 불변 결과는 새 외부 전송이 발생하지 않고 현재 접근·보존·처리 조건을 만족하면 기존 재사용 규칙으로 활용할 수 있다. 재사용으로 새로운 외부 전송 금지를 우회하지 않는다.
 - 승인 상태가 `pending`·`rejected`인 문서의 재처리 요청은 `SECURITY_APPROVAL_REQUIRED`로 거부한다. 
 
@@ -1394,7 +1410,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `document_id` | `DocumentId` | Y | |
 | `trigger` | `upload` \| `reprocess` \| `query` \| `direct_read` | Y | 업로드, 재처리, 질문 중, 일반 직접 열람 |
 | `mode` | `SecurityAssessmentMode` | Y | 이 기록을 만든 판별 방식. 판별을 실행한 시점의 설정 |
-| `target` | `{ generation: Generation \| null, source_sha256: string \| null, items: { source_range: SourceRange, evidence_kind: EvidenceKind, content_hash: string, subject: AssessmentSubject }[] }` | Y | 실제로 판별한 원본 범위·근거 종류와 그 내용의 해시. `content` 방식에서는 이 범위만 판별된 것이며 문서 전체를 뜻하지 않는다. 업로드 판별은 `generation = null`. `document` 방식에서는 판별한 세대, 원본 파일 해시와 판별한 내용 단위(`subject.kind = content_unit`)이며 기록 하나가 문서 버전 전체의 판별이다. 생략 기록은 `items`가 빈 목록이다 |
+| `target` | `{ generation: Generation \| null, source_sha256: string \| null, items: { source_range: SourceRange, evidence_kind: EvidenceKind, content_hash: string, subject: AssessmentSubject }[] }` | Y | 실제로 판별한 원본 범위·근거 종류와 그 내용의 해시. `content` 방식에서는 이 범위만 판별된 것이며 문서 전체를 뜻하지 않는다. 업로드 판별은 `generation = null`. `document` 방식에서는 판별한 세대, 원본 파일 해시(텍스트 원본에 지정값이 있으면 `+`와 그 지문을 붙인다. 2.4 `SourceReading`)와 판별한 내용 단위(`subject.kind = content_unit`)이며 기록 하나가 문서 버전 전체의 판별이다. 생략 기록은 `items`가 빈 목록이다 |
 | `execution_status` | `succeeded` \| `failed` \| `skipped` | Y | 실행 결과. 분류와 별개. `skipped`는 `disabled` 방식의 생략 기록이다 |
 | `classification` | `SecurityClassification \| null` | Y? | `target` 범위의 판별 결과. `failed`·`skipped`면 `null` |
 | `provenance` | `Provenance` (1.4) | Y | 판별 출처(`model_generated`)와 결과 전체의 확실성(`confidence`) |
@@ -1437,7 +1453,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 
 - 위 표는 판별 방식과 관계없이 같다. 판별 결과가 아닌 사실(판별하지 않은 범위가 있음, 개요 생성 실패 등)로 승인 대기로 전환하지 않는다. `disabled` 방식의 생략은 판별 결과가 아니며 아래 `disabled` 방식 규칙을 따른다.
 
-**분류 결합과 승인 유지** — 판별 결과를 기록할 때 다음 순서로 `DocumentSecurityState`를 갱신한다. `document` 방식의 분류는 아래 `document` 방식 규칙이 정하고, 승인 유지(3·4)는 두 방식에 같이 적용한다. 판별 결과 기록과 상태 갱신은 한 번에 반영한다(`SecurityStore.record_assessment`, 4.5). 최초 판별용 범위의 결과가 아직 정산되지 않았으면 아래 판정은 잠정 결합에만 쓰며 승인 필요 여부는 아래 판별 실행 규칙의 최초 판별 조건에서 확정한다.
+**분류 결합과 승인 유지** — 판별 결과를 기록할 때 다음 순서로 `DocumentSecurityState`를 갱신한다. `document` 방식의 분류는 아래 `document` 방식 규칙이 정하되, 아직 게시되지 않은 재처리 세대의 판별은 서빙 중인 세대의 `classification`을 더 엄격하게만 바꾸고 완화하지 않으며(승인 판정은 판별 시점에 그대로 적용) 그 분류는 세대가 게시될 때 상태가 되고, 승인 유지(3·4)는 두 방식에 같이 적용한다. 판별 결과 기록과 상태 갱신은 한 번에 반영한다(`SecurityStore.record_assessment`, 4.5). 최초 판별용 범위의 결과가 아직 정산되지 않았으면 아래 판정은 잠정 결합에만 쓰며 승인 필요 여부는 아래 판별 실행 규칙의 최초 판별 조건에서 확정한다.
 
 1. **결합:** `classification`은 성공한 판별 결과들 중 가장 제한적인 값이다(`general` < `undetermined` < `sensitive`). 재시도 후의 최종 실패는 결합에서 `undetermined`로 다룬다. 일부 범위의 결과로 분류를 낮추지 않는다.
 2. **실패·미확정 우선:** 새 판별이 최종 실패이거나 `undetermined`면, 기존 분류와 승인 상태에 관계없이 위 표의 해당 행을 적용해 `pending`으로 둔다. 분류가 이전과 같아도 생략하지 않는다.
@@ -1537,7 +1553,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `cancel` | `deleting`·`deleted`를 뺀 모든 단계 | 문서 삭제 절차(4.6)와 같다. `phase → deleting`. 되돌릴 수 없다 |
 | `pause` | `uploaded`·`inspecting`·`assessing_security`·`extracting`·`refining`, 정밀 처리 작업이 대기 중인 `basic_published`. 승인 상태가 `pending`·`rejected`인 문서는 제외 | `pause` 설정, 대기 작업 `paused`, 실행 중 작업은 다음 체크포인트에서 `paused`(3.12). 보안 판별도 멈춘다 |
 | `resume` | `pause`가 있음 | `pause` 해제, `paused` 작업을 `queued`로 |
-| `retry` | `phase = failed` | `phase → inspecting`, 새 작업 등록. 유효한 체크포인트와 원시 산출물은 재사용 |
+| `retry` | `phase = failed` | `phase → inspecting`, 새 작업 등록. 유효한 체크포인트와 원시 산출물은 재사용. 본문에 `source_reading`(`SourceReadingChange`)을 담으면 다시 읽기 전에 문서의 지정값을 바꾼다. 인코딩·구분자를 판별하지 못해 실패한 문서가 지정값으로 다시 처리되는 경로다. 실패 문서에는 게시된 세대가 없으므로 지정값이 바로 문서의 값이 된다 |
 
 - 재처리는 `ReprocessRequest`(3.12)로 받는다.
 - 판정 순서: (1) 승인 상태가 `pending`·`rejected`이고 요청이 `pause`·`resume`·`retry`·재처리이면 `SECURITY_APPROVAL_REQUIRED`. 승인 대기·거부 문서에서 받는 제어는 `cancel`뿐이며, 승인·거부는 3.13의 승인 결정으로 한다. (2) 그 외에 위 표의 받는 상태가 아니면 `CONTROL_NOT_ALLOWED`.
@@ -2786,8 +2802,8 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET /v1/documents/{document_id}/regions` | `status?`, `content_type?`, `cursor` | `Page<Region>` | 내용 | 영역 목록 |
 | `GET /v1/documents/{document_id}/regions/{region_id}/image` | — | 영역 이미지 | 내용 | 영역 목록·근거·보안 승인 |
 | `GET /v1/documents/{document_id}/elements/{element_id}` | `generation?`, `range?` | `ReadView`(6.4) | 내용 | 표·도식 확인·보안 승인 |
-| `POST /v1/documents/{document_id}/cancel` · `/pause` · `/resume` · `/retry` | `{ context, reason? }` | `DocumentStatusView` (`cancel`은 `202`) | 변경 | 업로드·문서 상태 (3.14) |
-| `POST /v1/documents/{document_id}/reprocess` | `{ context, region_ids?, requested_route?, from_step?, model_selection?, reason }` | `202` 3.12 응답 | 변경 | 문서 상태·영역 목록 |
+| `POST /v1/documents/{document_id}/cancel` · `/pause` · `/resume` · `/retry` | `{ context, reason? }` (`/retry`는 `source_reading?` 추가) | `DocumentStatusView` (`cancel`은 `202`) | 변경 | 업로드·문서 상태 (3.14) |
+| `POST /v1/documents/{document_id}/reprocess` | `{ context, region_ids?, requested_route?, from_step?, model_selection?, source_reading?, reason }` | `202` 3.12 응답 | 변경 | 문서 상태·영역 목록 |
 | `PUT /v1/documents/{document_id}/tags` | `{ context, tags: string[] }` | `{ document_id, tags }` | 변경 | 문서 상태(일반 문서 태그). 재임베딩하지 않으며 보안·접근 상태를 바꾸지 않는다 |
 | `PUT /v1/documents/{document_id}/access-tags` | `{ context, access_tags: string[] }` | `{ document_id, access_tags }` | 변경. 처리 중인 문서는 `CONTROL_NOT_ALLOWED`(4.9 처리 중 접근 권한 변경) | 접근 태그 변경(구조 방안 4.4). 받을 수 있는 조건은 4.9 "처리 중 접근 권한 변경"을 따른다. 받으면 재임베딩 없이 반영하고 하위 문서에 전파하며, 접근을 줄이는 변경은 색인 반영 전에도 막는다(4.9) |
 | `POST /v1/documents/{document_id}/overrides` | `{ context, region_id, input_hash, target, operation, value? }` | `Override` | 변경. 대상 요소는 내용 접근이 필요 | 표·도식 확인·검토 |
@@ -2806,7 +2822,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET`·`PUT /v1/security-assessment-settings` | `PUT`: `{ context, additional_instructions: string \| null }` | `SecurityAssessmentSettings`(3.13) | 설정 | 보안 판별 설정. 판별 모델은 `task-model-defaults`의 `security_assessment`로 지정 |
 
 - **실행의 끝 상태와 답변:** `POST /v1/runs`(`wait = true`), `GET /v1/runs/{run_id}`, `POST .../cancel`이 돌려주는 값은 다음과 같다. `queued`·`running`·`answering`이면 `answer = null`이다. `completed`면 실행 결과로 `answer`가 만들어진다(모든 `AnswerStatus`). 끝난 실행을 다시 조회할 때는 9.5에 따라 `answer = null`일 수 있다. `cancelled`면 8.5의 조건을 만족할 때만 `answer`가 있다. `failed`면 `answer = null`이고 `run.stop_reason = internal_error`다. `wait = false`는 `202 { run_id }`만 돌려주고 결과는 조회·이벤트로 받는다. 모든 외부 실행 조회 및 응답에 9.5의 접근 판정을 적용한다.
-- 업로드(`POST /v1/ingest`)는 기존 경로를 유지하고 `context` 파트, `collection_id`, `tags`, `model_selection`, `document_policy: { external_transfer?: denied }`(문서별 정책을 금지로만 강화, 1.7), 임시 문서용 `conversation_id` 필드를 추가한다. 권한에 `document_upload`가 있어야 한다. 파일마다 별도 `Document`와 승인 상태를 만든다(3.13). 본문은 객체 저장소로 스트리밍하며 상한은 200MB다(구조 방안 1.1).
+- 업로드(`POST /v1/ingest`)는 기존 경로를 유지하고 `context` 파트, `collection_id`, `tags`, `model_selection`, `document_policy: { external_transfer?: denied }`(문서별 정책을 금지로만 강화, 1.7), `source_reading`(JSON `SourceReading`, 2.4), 임시 문서용 `conversation_id` 필드를 추가한다. 권한에 `document_upload`가 있어야 한다. 파일마다 별도 `Document`와 승인 상태를 만든다(3.13). 본문은 객체 저장소로 스트리밍하며 상한은 200MB다(구조 방안 1.1).
 - 문서 삭제는 기존 `DELETE /v1/ingest/{document_id}`를 유지하며 `POST .../cancel`과 같은 처리(3.14, 4.6)다. 접근은 변경이다.
 - 개별 원본 제공(기존 `GET /v1/ingest/{document_id}/source`)은 4.9의 원본 열람·다운로드 규칙을 따른다. 업로더 및 Admin·팀장은 승인 대기 중에도 동일 경로에서 원본 자체를 열거나 다운로드할 수 있다. 승인 검토 화면에서도 같은 경로를 사용하며 판별 상세는 검토 API로 조회한다. 하위 원본 포함 여부는 같은 원본 제공 조건으로 확인하고, 접근할 수 없는 내용을 분리할 수 없으면 원본 제공만 미발견으로 처리한다. 원본 파일의 자동 재작성 기능은 추가하지 않는다. 객체 저장소의 직접 접근 URL 등으로 권한 판정을 우회할 수 없어야 한다.
 - 모델 설정 API는 인증 정보를 응답·로그·오류 메시지에 넣지 않는다. `credential`을 생략한 `PUT`은 기존 인증 정보를 유지한다.

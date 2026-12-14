@@ -89,7 +89,7 @@ from indexer.contract.model_refs import ModelUsage
 from indexer.contract.values import Completeness, Origin, Provenance
 from indexer.deadline import DeadlineExceeded, model_expired, model_remaining
 from indexer.security.items import AssessmentItem, content_size
-from indexer.security.rules import derive_next_state, is_searchable, item_keys
+from indexer.security.rules import derive_next_state, effective_classification, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
 from indexer.store.documents.interface import DocumentRecord, DocumentStore
 from indexer.store.errors import StoreError, store_error
@@ -597,11 +597,18 @@ class SecurityService:
         return [state == "assessed" for state in self._security.item_states(document_id,
                                                                             [item_key(item) for item in items])]
 
-    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
-                     ) -> DocumentSecurityState:
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence,
+                     assessment_id: str | None = None) -> DocumentSecurityState:
         """Record the `assessment_coverage` of the generation the job publishes (3.13; computed from that
-        generation's content, `ingestion.workers.assess.coverage_of_model`), under the job's fence."""
-        return self._security.set_coverage(document_id, coverage, fence)
+        generation's content, `ingestion.workers.assess.coverage_of_model`), under the job's fence. With the
+        `assessment_id` of the `document` record that judged that generation, its classification becomes the one
+        the served generation is under (it was only held back while the generation was not served)."""
+        classification = None
+        if assessment_id is not None:
+            record = self._security.get_assessment(SecurityAssessmentId(assessment_id))
+            if record is not None and record.execution_status in ("succeeded", "failed"):
+                classification = effective_classification(record)  # a final failure is `undetermined`
+        return self._security.set_coverage(document_id, coverage, fence, classification)
 
     # --- recording ---------------------------------------------------------------------------------------
 
@@ -613,8 +620,8 @@ class SecurityService:
 
     def record(self, assessment: SecurityAssessment, *,
                initial_item_keys: Iterable[ItemKey] | None = None, coverage: Completeness | None = None,
-               keep_approval: bool = False, fencing_tokens: Sequence[int] | None = None
-               ) -> DocumentSecurityState:
+               keep_approval: bool = False, fencing_tokens: Sequence[int] | None = None,
+               unpublished: bool = False) -> DocumentSecurityState:
         """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict).
 
         `keep_approval` (query-time and direct-read results, #61 review R04): a `general` result recorded with the
@@ -638,7 +645,7 @@ class SecurityService:
             next_state = derive_next_state(state, assessment, history,
                                            self._security.list_decisions(assessment.document_id), owner,
                                            now=self._clock(), initial_item_keys=keys, coverage=coverage,
-                                           keep_approval=keep_approval)
+                                           keep_approval=keep_approval, unpublished=unpublished)
             try:
                 return self._security.record_assessment(assessment, state.state_version, next_state,
                                                         fencing_tokens)
@@ -713,9 +720,12 @@ class SecurityService:
                         requested_by: Actor, generation: Generation,
                         coverage: Callable[[Collection[int] | None], Completeness],
                         request_policy: DataPolicy | None = None, reassessment_id: str | None = None,
-                        defer_transient: bool = False) -> DocumentAssessment:
+                        defer_transient: bool = False, reading_key: str | None = None) -> DocumentAssessment:
         """The `document`- or `disabled`-mode assessment of one document version (contract 3.13 #51), by the mode in
-        force when it starts. `units`: the content units of the generation, each judged whole in one item.
+        force when it starts. `reading_key`: what the uploader's declared reading of a text source adds to the
+        identity of its content (`ingestion.source_reading.fingerprint`): the same file read another way (another
+        encoding, delimiter or header) is other content, and its judgment is never taken from the record of the
+        other reading. `units`: the content units of the generation, each judged whole in one item.
         `coverage(judged)`: the generation's `assessment_coverage` when the units at the indexes `judged` are the
         ones judged successfully (None: nothing of the document was ever judged) — computed from what was judged,
         never from what was extracted (3.13 판별 범위).
@@ -743,7 +753,7 @@ class SecurityService:
         mode = self.mode()
         if mode == SecurityAssessmentMode.CONTENT:
             raise ValueError("the content mode is not implemented")
-        source = record.document.file.sha256
+        source = record.document.file.sha256 + (f"+{reading_key}" if reading_key else "")
 
         def matching(found: SecurityAssessment | None) -> Collection[int] | None:
             if found is None:
@@ -773,12 +783,12 @@ class SecurityService:
                                               coverage(matching(found)))
             try:
                 if mode == SecurityAssessmentMode.DISABLED:
-                    assessment, judged = self._skipped(record.document, trigger, requested_by, generation), None
+                    assessment, judged = self._skipped(record.document, trigger, requested_by, generation, source), None
                 else:
                     made = self._judged(record.document, list(units), trigger=trigger,
                                         requested_by=requested_by, generation=generation,
                                         request_policy=request_policy, reassessment_id=reassessment_id,
-                                        defer_transient=defer_transient,
+                                        defer_transient=defer_transient, source=source,
                                         renew=lambda: self._security.assessment_leases.renew(
                                             key, lease.fencing_token, self._ttl))
                     if made is None:
@@ -786,7 +796,13 @@ class SecurityService:
                     assessment, judged = made
                 covered = coverage(judged)
                 self._security.assessment_leases.renew(key, lease.fencing_token, self._ttl)  # for the recording
-                state = self.record(assessment, coverage=covered, fencing_tokens=[lease.fencing_token])
+                # What belongs to a generation is applied when that generation is published: a reprocess's coverage
+                # and classification become the state's at its publication (`publish` → `set_coverage`), so one
+                # that is held, fails or is cancelled leaves what the served generation is under; the approval
+                # a restriction needs is decided now. The first pass has no served generation.
+                unpublished = trigger == "reprocess"
+                state = self.record(assessment, coverage=None if unpublished else covered, unpublished=unpublished,
+                                    fencing_tokens=[lease.fencing_token])
             except StoreError as error:
                 # the lease was lost while the units were judged or before the record, or the document is gone
                 if error.code not in {"STALE_WORKER", "DOCUMENT_NOT_FOUND"}:
@@ -799,20 +815,24 @@ class SecurityService:
 
     def _reusable(self, document_id: DocumentId, source: str, reassessment_id: str | None
                   ) -> SecurityAssessment | None:
-        """The document record a judgment of this source file reuses: the explicit re-assessment's own record, else
-        the latest final `document` record of the same source file."""
+        """The document record a judgment of this source reuses: the explicit re-assessment's own record, else the
+        latest final `document` record when it is of the same source. Only the latest: the document's state is
+        derived from the records up to it, so an earlier record of the same source (the source read one way, then
+        another, then the first way again) is not the state's basis, and reusing it would answer with the state of
+        the other reading; the source is judged again and that record becomes the latest."""
         if reassessment_id is not None:
             return self._security.get_assessment(reassessment_record_id(reassessment_id, document_id, "document"))
-        return next((item for item in reversed(self._security.list_assessments(document_id))
-                     if item.mode == SecurityAssessmentMode.DOCUMENT and item.target.source_sha256 == source
-                     and item.execution_status in ("succeeded", "failed")), None)
+        latest = next((item for item in reversed(self._security.list_assessments(document_id))
+                       if item.mode == SecurityAssessmentMode.DOCUMENT
+                       and item.execution_status in ("succeeded", "failed")), None)
+        return latest if latest is not None and latest.target.source_sha256 == source else None
 
-    def _skipped(self, document: Document, trigger: Trigger, requested_by: Actor, generation: Generation
-                 ) -> SecurityAssessment:
+    def _skipped(self, document: Document, trigger: Trigger, requested_by: Actor, generation: Generation,
+                 source: str) -> SecurityAssessment:
         criteria, _ = self.criteria()
         return SecurityAssessment(
             assessment_id=SecurityAssessmentId(new_uuid7()), document_id=document.document_id, trigger=trigger,
-            target=SecurityAssessmentTarget(generation=generation, items=[], source_sha256=document.file.sha256),
+            target=SecurityAssessmentTarget(generation=generation, items=[], source_sha256=source),
             execution_status="skipped", classification=None,
             provenance=Provenance(origin=Origin.MODEL_GENERATED, confidence=None),
             findings=[], criteria=criteria, model=None, requested_by=requested_by, assessed_at=self._clock(),
@@ -820,7 +840,8 @@ class SecurityService:
 
     def _judged(self, document: Document, units: list[AssessmentItem], *, trigger: Trigger, requested_by: Actor,
                 generation: Generation, request_policy: DataPolicy | None, reassessment_id: str | None,
-                defer_transient: bool, renew: Callable[[], Any]) -> tuple[SecurityAssessment, list[int]] | None:
+                defer_transient: bool, source: str, renew: Callable[[], Any]
+                ) -> tuple[SecurityAssessment, list[int]] | None:
         """The document's record from one assessor request over its units (`assess_document`) and the indexes of the
         units judged successfully — the record's target names those only (3.13 판별 범위); None: a request-only
         restriction."""
@@ -878,7 +899,7 @@ class SecurityService:
                               if reassessment_id is not None else SecurityAssessmentId(new_uuid7())),
             "document_id": document.document_id, "trigger": trigger,
             "target": SecurityAssessmentTarget(
-                generation=generation, source_sha256=document.file.sha256,
+                generation=generation, source_sha256=source,
                 items=[SecurityAssessmentTargetItem(source_range=units[index].source_range,
                                                     evidence_kind=units[index].evidence_kind,
                                                     content_hash=units[index].content_hash,

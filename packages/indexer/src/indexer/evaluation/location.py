@@ -4,9 +4,10 @@ A hit is an item of the saved output of the `search` tool (`tools.search.checked
 (`element_ref`) and where that element lies (`source_locations`). Only what the executor provided is compared, so a
 document the requester cannot read, or content whose check did not pass, is never a hit.
 
-`locates` — the element is where the case says ("the table was found"): the document and one of the element's
-locations: the `page` or `slide`; the `sheet` whose range holds the evidence's `a1_range`; the HWP `section` (and
-`paragraph`; the paragraph path counts from 0).
+`locates` — the element is where the case says ("the table was found"): one of its locations is the source unit the
+evidence's place was resolved to from the document's stored metadata (`documents`: a page, a sheet, a slide, a section,
+or the whole file of a CSV or TXT), and holds the evidence's `a1_range` and `paragraph` when it names them. An evidence
+that was not resolved (its document is not readable by the requester) is located nowhere.
 
 `evidence_matches` — the evidence is in it ("the evidence was found"): the evidence is one source range — its
 location narrowed by `row`, `column` and `a1_range` — and `contains_line` must be found inside that range
@@ -53,21 +54,18 @@ def _range_holds(outer: str, inner: str) -> bool:
 
 
 def _located(expected: Evidence, location: Mapping[str, Any]) -> bool:
-    if expected.page is not None:
-        return location.get("page_number") == expected.page
-    if expected.slide is not None:
-        return location.get("slide_number") == expected.slide
-    if expected.sheet is not None:
-        if location.get("sheet_name") != expected.sheet:
-            return False
-        if expected.a1_range is None:
-            return True
-        held = location.get("a1_range")
-        return bool(held) and _range_holds(held, expected.a1_range)
-    path = location.get("paragraph_path")
-    if not path or len(path) != 2 or path[0] + 1 != expected.section:
+    """A location of the hit is the evidence's: the source unit its place was resolved to (`documents`), then the
+    narrowing the unit itself carries — the A1 range a sheet's or a file's table holds, the HWP paragraph."""
+    if expected.unit_id is None or location.get("source_unit_id") != expected.unit_id:
         return False
-    return expected.paragraph is None or path[1] + 1 == expected.paragraph
+    if expected.a1_range is not None:
+        held = location.get("a1_range")
+        if not held or not _range_holds(held, expected.a1_range):
+            return False
+    if expected.paragraph is not None:
+        path = location.get("paragraph_path")  # [section, paragraph] from 0
+        return bool(path) and len(path) == 2 and path[1] + 1 == expected.paragraph
+    return True
 
 
 def _locations(expected: Evidence, hit: Mapping[str, Any]) -> list[Mapping[str, Any]]:
