@@ -290,6 +290,24 @@ def test_a_small_csv_of_text_keeps_every_row_in_its_table(world):
     assert [cells[key] for key in sorted(cells)] == ["서울", "강남", "부산", "해운대"]  # the first row is data
 
 
+def test_a_declared_header_whose_values_are_empty_is_the_first_record_in_a_stream_as_in_a_direct_reading(
+        world, monkeypatch):
+    data = b",\r\n\xec\x98\x81\xec\x97\x85,10\r\n\xea\xb4\x80\xeb\xa6\xac,20\r\n"  # an empty header, two records
+
+    def counts(name):
+        document_id = world.upload(data, name=name, source_reading={"header": "first_row"},
+                                   allow_duplicate=True).document_id
+        world.run()
+        assert world.phase(document_id) == "basic_published"
+        dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
+        return dataset.row_count, len(dataset.columns)
+
+    direct = counts("direct.csv")
+    monkeypatch.setattr("indexer.office_inspection.NATIVE_SHEET_LIMITS",
+                        SheetLimits(rows=1, columns=100, cells=2000, cell_elements=100_000))
+    assert counts("streamed.csv") == direct == (2, 2)
+
+
 def large_csv(rows: int, *, uneven: bool = False) -> bytes:
     body = [["학생번호", "학과", "학년", "평점", "입학일", "장학금(천원)"]]
     for index in range(rows):

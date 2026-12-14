@@ -130,9 +130,11 @@ class DelimitedFile:
                     "파일을 확인해 다시 올려 주세요.") from error
 
     def rows(self) -> Iterator[tuple[int, list[str]]]:
-        """(row number from 1, fields) of every non-empty record; the numbers count the file's records."""
+        """(row number from 1, fields) of every non-empty record, and of the first record whatever it holds when it
+        is the declared header (the header is the file's first record, as in a direct reading); the numbers count
+        the file's records."""
         for number, record in enumerate(self.records(), 1):
-            if any(field.strip() for field in record):
+            if any(field.strip() for field in record) or (number == 1 and self.header):
                 yield number, record
 
     def measure(self, limit: Callable[[int, int], bool] | None = None) -> Measure:
