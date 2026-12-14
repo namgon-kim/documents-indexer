@@ -41,9 +41,9 @@ def extract_result(world, document_id) -> dict:
 @pytest.mark.parametrize("name,data,label", [
     ("a.txt", TEXT.encode("cp949"), "CP949(EUC-KR)"),
     ("b.md", TEXT.encode("euc-kr", errors="ignore"), "CP949(EUC-KR)"),
-    ("c.txt", b"\xff\xfe" + TEXT.encode("utf-16-le"), "UTF-16LE BOM"),
+    ("c.txt", b"\xff\xfe" + TEXT.encode("utf-16-le"), "UTF-16LE"),
     ("d.md", TEXT.encode("utf-16-be"), "UTF-16BE"),
-    ("e.txt", b"\xef\xbb\xbf" + TEXT.encode("utf-8"), "UTF-8 BOM"),
+    ("e.txt", b"\xef\xbb\xbf" + TEXT.encode("utf-8"), "UTF-8"),
     ("f.txt", TEXT.encode("utf-8"), "UTF-8"),
 ])
 def test_korean_text_in_any_of_its_encodings_is_published_and_searched_without_garbled_letters(world, name, data,
@@ -84,31 +84,41 @@ def test_a_text_that_breaks_late_is_refused_at_upload_because_the_whole_file_is_
     assert world.stores.objects.list_keys("documents") == []
 
 
-def test_an_encoding_that_is_a_guess_is_said_to_be_one_in_the_processing_record(world, tmp_path: Path):
+def test_an_encoding_only_the_detector_found_is_said_to_be_a_detection_in_the_processing_record(world, tmp_path: Path):
     path = tmp_path / "x.txt"
-    path.write_bytes("똠양꿍 레시피\n".encode("cp949"))  # CP949 extension syllables: no other supported encoding reads it
+    path.write_bytes(TEXT.encode("cp949"))
     content = read_local(path, DocumentFormat.TXT)
-    assert content.notes["source_encoding_basis"] == "cp949_extension"
-    assert any("확정하지는 못했습니다" in item for item in content.notes["limitations"])
-    certain = tmp_path / "y.txt"
-    certain.write_bytes("대한민국\n".encode("cp949"))
-    assert read_local(certain, DocumentFormat.TXT).notes["source_encoding_basis"] == "ks_x_1001"
-    assert "limitations" not in read_local(certain, DocumentFormat.TXT).notes
+    assert content.notes["source_encoding_basis"] == "detected"
+    assert any("자동 감지" in item for item in content.notes["limitations"])
+    for data, basis in (("한글 문서\n".encode(), "valid_utf8"), (b"plain\n", "ascii"),
+                        (b"\xff\xfe" + TEXT.encode("utf-16-le"), "signature")):
+        path.write_bytes(data)
+        content = read_local(path, DocumentFormat.TXT)
+        assert content.notes["source_encoding_basis"] == basis and "limitations" not in content.notes
+    path.write_bytes(TEXT.encode("cp949"))
     document_id = world.upload(path.read_bytes(), name="x.txt").document_id
     world.run()
-    assert extract_result(world, document_id)["source_encoding_basis"] == "cp949_extension"
+    assert extract_result(world, document_id)["source_encoding_basis"] == "detected"
+
+
+def test_short_cp949_text_is_not_published_as_a_guess(world):
+    for word in ("대한민국", "김민수", "똠양꿍"):
+        with pytest.raises(IngestionError) as error:
+            world.upload(word.encode("cp949"), name="short.txt")
+        assert error.value.code == "INVALID_FORMAT" and "UTF-8" in error.value.error.message
+    assert world.stores.objects.list_keys("documents") == []
 
 
 def test_a_large_csv_whose_hangul_starts_after_the_first_megabyte_is_read_in_cp949(world):
     body = "12345678,90123456\n" * 70_000  # > 1 MiB of ASCII
-    data = b"a,b\n" + body.encode() + "가나다,라마바\n".encode("cp949")
+    paragraph = "2026년도 교육혁신 사업 계획서입니다. 설비비는 일부 변경될 수 있습니다. 담당자는 김민수입니다."
+    data = b"a,b\n" + body.encode() + "\n".join(f"{paragraph} {index}번,{index}" for index in range(30)).encode("cp949")
     assert len(data) > 1024 * 1024
     document_id = world.upload(data, name="late.csv").document_id
     world.run()
     assert world.phase(document_id) == "basic_published"
-    table = dataset_table(world, document_id)
-    dataset = world.stores.table_datasets.get(table.extension.data["dataset_id"])
-    assert dataset.row_count == 70_001
+    dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
+    assert dataset.row_count == 70_000 + 1 + 30  # every record, the first line included
     assert extract_result(world, document_id)["source_encoding"] == "CP949(EUC-KR)"
 
 
@@ -189,19 +199,16 @@ def test_a_csv_without_a_header_or_with_uneven_rows_still_becomes_a_table_and_sa
     assert world.phase(document_id) == "basic_published"
 
 
-def test_only_a_header_that_is_known_to_be_one_is_marked_and_no_row_is_ever_dropped_for_it(tmp_path: Path):
+def test_the_reader_marks_no_header_and_no_row_is_ever_dropped_for_one(tmp_path: Path):
+    """Whether a first row names the columns or is data cannot be told from the values: the table analysis infers it
+    and says so; the reader never does, so `서울,미정` / `부산,100` keeps both rows as rows."""
     path = tmp_path / "h.csv"
-
-    def html(rows):
+    for rows in ([["부서", "금액"], ["영업", "10"], ["개발", "20"]], [["서울", "미정"], ["부산", "100"], ["대구", "200"]],
+                 [["서울", "강남"], ["부산", "해운대"]], [["2026", "10"], ["2027", "20"]]):
         path.write_bytes(delimited(rows))
-        return read_local(path, DocumentFormat.CSV).elements[0]["content"]["html"]
-    confirmed = html([["부서", "금액"], ["영업", "10"], ["개발", "20"]])  # values below names: a header
-    assert confirmed.count("<th") == 2 and confirmed.count("<tr>") == 3
-    text_only = html([["서울", "강남"], ["부산", "해운대"]])  # names or data? not known: the first row stays data
-    assert "<th" not in text_only and text_only.count("<tr>") == 2 and "서울" in text_only
-    assert "<th" not in html([["2026", "10"], ["2027", "20"]])  # a value: it cannot be a header
-    assert "<th" not in html([["a", "a"], ["1", "2"]])  # a repeated name cannot be one
-    assert "<th" not in html([["a", ""], ["1", "2"]])  # an empty one neither
+        html = read_local(path, DocumentFormat.CSV).elements[0]["content"]["html"]
+        assert "<th" not in html and html.count("<tr>") == len(rows)
+        assert all(cell in html for row in rows for cell in row)
 
 
 def test_a_comma_file_whose_fields_hold_semicolons_stays_a_comma_file(world, tmp_path: Path):
@@ -210,36 +217,56 @@ def test_a_comma_file_whose_fields_hold_semicolons_stays_a_comma_file(world, tmp
     path.write_bytes(delimited(rows))
     content = read_local(path, DocumentFormat.CSV)
     assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (",", "extension")
-    assert content.elements[0]["content"]["html"].count("<td>") == 4 and "limitations" not in content.notes
+    assert content.elements[0]["content"]["html"].count("<td>") == 6 and "limitations" not in content.notes
     document_id = world.upload(path.read_bytes(), name="s.csv").document_id
     world.run()
-    dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
-    assert [column.name for column in dataset.columns] == ["id", "tag;group;type"] and dataset.row_count == 2
+    table = dataset_table(world, document_id)
+    datasets = world.agent.deps.datasets
+    cells = datasets.cells(element_ref(table), table, datasets.dataset(table))
+    assert [cells[key] for key in sorted(cells)] == ["id", "tag;group;type", "1", "a;b;c", "2", "d;e;f"]
 
 
-def test_another_delimiter_is_taken_only_when_the_extensions_does_not_split_the_records(tmp_path: Path):
+def test_another_delimiter_is_taken_only_when_the_extensions_does_not_split_the_records(world, tmp_path: Path):
     rows = [["부서", "품목", "금액"], ["영업", "장비", "100"], ["개발", "교육", "300"]]
     path = tmp_path / "x.csv"
-    path.write_bytes(delimited(rows, ";"))  # a semicolon file named .csv
+    path.write_bytes(delimited(rows, ";"))  # a semicolon file named .csv: exactly one other delimiter fits
     content = read_local(path, DocumentFormat.CSV)
     assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (";", "structure")
     assert any("파일 구조" in item for item in content.notes["limitations"])
-    assert content.elements[0]["content"]["html"].count("<td>") == 6  # three columns, not one
-    both = tmp_path / "y.csv"  # no delimiter of the file's own, but two others fit: the extension's stays
-    both.write_bytes(b"a;b|c\nd;e|f\n")
-    content = read_local(both, DocumentFormat.CSV)
-    assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (",", "undetermined")
-    assert any("확정하지 못했습니다" in item for item in content.notes["limitations"])
+    assert content.elements[0]["content"]["html"].count("<td>") == 9  # three columns, not one
 
 
-def test_a_large_csv_whose_header_is_not_known_is_refused_not_loaded_with_a_row_lost(world, small_limits):
-    for name, rows, reason in (("text.csv", [["서울", "강남"], ["부산", "해운대"]] * 150, "모두 글자"),
-                               ("numbers.csv", [[str(index + 1), str(index * 3 + 7)] for index in range(300)], "값이")):
+def test_a_delimiter_that_cannot_be_decided_stops_the_document_instead_of_publishing_a_guessed_table(world, tmp_path):
+    from indexer.ingestion.failures import DocumentFailed
+    path = tmp_path / "y.csv"
+    path.write_bytes(b"a;b|c\nd;e|f\n")  # no delimiter of the file's own, two others fit equally
+    with pytest.raises(DocumentFailed) as failure:
+        read_local(path, DocumentFormat.CSV)
+    assert "구분자를 확정할 수 없습니다" in failure.value.error.message
+    document_id = world.upload(path.read_bytes(), name="y.csv").document_id
+    world.run()
+    state = world.stores.documents.get_processing_state(document_id)
+    assert state.phase == "failed" and "구분자를 확정할 수 없습니다" in state.failure.error.message
+    assert not elements(world, document_id)  # nothing was published
+
+
+def test_a_large_csv_is_read_headerless_with_technical_column_names_and_every_record(world, small_limits):
+    for name, rows in (("text.csv", [["서울", "강남"], ["부산", "해운대"]] * 150),
+                       ("numbers.csv", [[str(index + 1), str(index * 3 + 7)] for index in range(300)]),
+                       ("named.csv", [["이름", "구분"]] + [[f"사람{index}", "가" if index % 2 else "나"] for index in range(300)])):
         document_id = world.upload(delimited(rows), name=name).document_id
         world.run()
-        state = world.stores.documents.get_processing_state(document_id)
-        assert state.phase == "failed" and state.failure.error.code == "NATIVE_TABLE_LIMIT"
-        assert reason in state.failure.error.message and "잃거나" in state.failure.error.message
+        assert world.phase(document_id) == "basic_published"
+        table = dataset_table(world, document_id)
+        dataset = world.stores.table_datasets.get(table.extension.data["dataset_id"])
+        assert [column.name for column in dataset.columns] == ["열1", "열2"]  # technical, not made up from a guess
+        assert dataset.row_count == len(rows)  # the first record is data like the others
+        assert (dataset.structure_state, dataset.header_source) == ("unresolved", "none")
+        counted = run_query(world, table, "select count(*) as n from t1")
+        assert counted.result.output["rows"][0][0]["raw"] == str(len(rows))
+        datasets = world.agent.deps.datasets
+        cells = datasets.cells(element_ref(table), table, dataset)
+        assert [cells[(0, 0)], cells[(0, 1)]] == rows[0]  # table row 0 is the file's first record
 
 
 def test_a_small_csv_of_text_keeps_every_row_in_its_table(world):
@@ -272,7 +299,7 @@ def test_a_large_csv_is_read_as_a_stream_into_a_dataset_with_a_sampled_assessmen
     path.write_bytes(large_csv(300))
     content = read_local(path, DocumentFormat.CSV)
     [streamed] = content.elements
-    assert streamed["_xlsx_region"]["stream"]["format"] == "csv" and streamed["content"]["html"].count("<tr>") == 21
+    assert streamed["_xlsx_region"]["stream"]["format"] == "csv" and streamed["content"]["html"].count("<tr>") == 20  # sample rows only: there is no header row
     assert streamed["source_location"] == {"kind": "csv_range", "sheet": None, "start": "A1", "end": "F301"}
     assert content.notes["partial_whole_file"] and content.notes["source_encoding"] == "CP949(EUC-KR)"
     document_id = world.upload(large_csv(300), name="big.csv").document_id
@@ -280,15 +307,13 @@ def test_a_large_csv_is_read_as_a_stream_into_a_dataset_with_a_sampled_assessmen
     assert world.phase(document_id) == "basic_published"
     table = dataset_table(world, document_id)
     dataset = world.stores.table_datasets.get(table.extension.data["dataset_id"])
-    assert dataset.status == "ready" and dataset.row_count == 300 and dataset.structure_state == "source"
-    columns = {column.name: column for column in dataset.columns}
-    assert columns["학과"].sql_type == "VARCHAR" and columns["입학일"].sql_type == "DATE"
-    assert columns["평점"].sql_type == "DECIMAL(38,1)" and (columns["장학금(천원)"].unit, columns["장학금(천원)"].scale) == (
-        "원", 1000)
-    groups = run_query(world, table, 'select "학과", count(*) as n from t1 group by "학과" order by "학과"')
-    assert sorted(row[1]["raw"] for row in groups.result.output["rows"]) == ["75", "75", "75", "75"]
+    assert dataset.status == "ready" and dataset.row_count == 301  # the header line is a record like the others
+    assert (dataset.structure_state, dataset.header_source) == ("unresolved", "none")
+    assert [column.name for column in dataset.columns] == [f"열{number}" for number in range(1, 7)]
+    groups = run_query(world, table, 'select "열2", count(*) as n from t1 group by "열2" order by "열2"')
+    assert sorted(row[1]["raw"] for row in groups.result.output["rows"]) == ["1", "75", "75", "75", "75"]
     state = world.ingestion.security.state(document_id)
-    assert state.assessment_coverage.state == "partial"  # the header and a sample only, as a streamed sheet
+    assert state.assessment_coverage.state == "partial"  # a sample of the records only, as a streamed sheet
     assert table.source_locations[0].a1_range == "A1:F301" and table.source_locations[0].unit_kind.value == "whole_file"
 
 
@@ -375,13 +400,13 @@ def test_a_page_that_cannot_be_rendered_fails_that_page_not_the_document(scans, 
     assert pages == {1, 3}  # page 2 stays unread and visible as such
 
 
-def unsupported_second_page(shades=(10, 200, 90)) -> bytes:
-    """A multi-page TIFF whose second page declares a compression nothing here decodes (JPEG 2000 in TIFF)."""
+def unsupported_page(number: int, shades=(10, 200, 90)) -> bytes:
+    """A multi-page TIFF whose page `number` declares a compression nothing here decodes (JPEG 2000 in TIFF)."""
     import struct
     data = bytearray(tiff(shades))
     order = "<" if data[:2] == b"II" else ">"
     offset = struct.unpack(order + "I", data[4:8])[0]
-    for _ in range(1):  # the second directory
+    for _ in range(number - 1):  # follow the chain to that page's directory
         count = struct.unpack(order + "H", data[offset:offset + 2])[0]
         offset = struct.unpack(order + "I", data[offset + 2 + 12 * count:offset + 6 + 12 * count])[0]
     count = struct.unpack(order + "H", data[offset:offset + 2])[0]
@@ -392,27 +417,45 @@ def unsupported_second_page(shades=(10, 200, 90)) -> bytes:
     return bytes(data)
 
 
-def test_listing_the_pages_never_decodes_one_so_a_bad_page_does_not_hide_the_others(tmp_path):
+@pytest.mark.parametrize("bad", [1, 2, 3])
+def test_any_one_undecodable_page_fails_that_page_only_whichever_it_is(tmp_path, bad):
+    """The first page too: each page is opened through its own directory, never through the real first one."""
     from indexer.parsing.tiff_pages import TiffPageError, page_count, page_png
     path = tmp_path / "s.tif"
-    path.write_bytes(unsupported_second_page())
+    path.write_bytes(unsupported_page(bad))
     assert page_count(path) == 3  # the directories are counted, no page is set up
-    for page in (1, 3):
+    for page in (1, 2, 3):
+        if page == bad:
+            with pytest.raises(TiffPageError):  # a decoder's KeyError is that page's error, not a crash
+                page_png(path, page)
+        else:
+            with Image.open(io.BytesIO(page_png(path, page))) as image:
+                assert image.format == "PNG"
+                assert image.getpixel((0, 0))[0] == {1: 10, 2: 200, 3: 90}[page]
+
+
+def test_each_page_is_the_page_asked_for_and_the_source_file_is_not_changed(tmp_path):
+    from indexer.parsing.tiff_pages import page_png
+    path = tmp_path / "s.tif"
+    path.write_bytes(tiff([10, 120, 230]))
+    before = path.read_bytes()
+    shades = []
+    for page in (3, 1, 2):
         with Image.open(io.BytesIO(page_png(path, page))) as image:
-            assert image.format == "PNG"
-    with pytest.raises(TiffPageError):  # a decoder's KeyError is that page's error, not a crash
-        page_png(path, 2)
+            shades.append(image.getpixel((0, 0))[0])
+    assert shades == [230, 10, 120] and path.read_bytes() == before
 
 
 def test_a_tiff_with_one_undecodable_page_is_published_with_the_others_read(scans):
-    scans.parser.figures = {(10, 10, 10): "첫째", (90, 90, 90): "셋째"}
-    document_id = scans.upload(unsupported_second_page(), name="mixed.tif").document_id
-    scans.run()
-    assert scans.phase(document_id) != "failed"
-    assert [unit.ordinal for unit in scans.stores.documents.list_source_units(document_id)] == [1, 2, 3]
-    pages = {element.source_locations[0].page_number for element in scans.stores.models.list_elements(
-        document_id, 1).items if element.text}
-    assert pages == {1, 3}
+    for bad, readable in ((1, {2, 3}), (2, {1, 3}), (3, {1, 2})):
+        scans.parser.figures = {(10, 10, 10): "첫째", (200, 200, 200): "둘째", (90, 90, 90): "셋째"}
+        document_id = scans.upload(unsupported_page(bad), name=f"mixed{bad}.tif", allow_duplicate=True).document_id
+        scans.run()
+        assert scans.phase(document_id) != "failed"
+        assert [unit.ordinal for unit in scans.stores.documents.list_source_units(document_id)] == [1, 2, 3]
+        pages = {element.source_locations[0].page_number for element in scans.stores.models.list_elements(
+            document_id, 1).items if element.text}
+        assert pages == readable
 
 
 def test_the_page_list_is_read_from_the_directory_chain_of_classic_and_big_tiff_and_a_broken_chain_is_refused(tmp_path):

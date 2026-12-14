@@ -9,21 +9,20 @@ recorded as one and never settles the structure of the data:
   extension's does not split the file into steady records and exactly one other does — a wider table under another
   delimiter is no evidence that it is the right one (a comma file whose fields hold semicolons stays a comma
   file). When several others fit, the extension's stays and the basis says `undetermined`;
-- the header row, which is a state of knowledge about the first record (`header_state`): `confirmed` when its fields
-  are distinct texts and the rows below hold values (numbers, dates) where it holds names; `denied` when it cannot
-  be a header (an empty or repeated field, a value); `uncertain` when it could be either (a table of text only:
-  `서울,강남` / `부산,해운대`). Only `confirmed` marks header cells. The first record is a row of data until then:
-  nothing is dropped for a header that is not known to be one.
+- the header row is **not** told from the content: whether a first record names the columns or is data cannot be
+  decided from the values (`서울,미정` / `부산,100` reads either way). The reader marks no header; a table within the
+  direct extraction limits goes to the table analysis, which infers a header and records that it did
+  (`structure_state = inferred`), and a streamed table is read headerless: columns with technical names
+  (`열1`, `열2`...), every record a data row, the structure `unresolved`. Nothing is dropped for a header that is
+  not known to be one, and no column name is made up from a guess.
 
 A row with fewer fields than the table's widest is padded with empty fields (a CSV omits trailing empty fields);
 the count of such rows is reported, as an uneven file is something to know about.
 
 A table too large for direct extraction (`office_inspection.NATIVE_SHEET_LIMITS`, as an XLSX sheet) is scanned as
-a stream like a streamed sheet (`xlsx_stream`): it must be a uniform data table (a confirmed header row, every row of
-the header's width) and then yields a `DataSheet` (with `source = csv`) and the data rows as cell records of the
-sheet's own shape, whose values are read from their shown text (`tables.sources.SOURCE_TEXT`). A large table whose
-header is not confirmed is not loaded: it would need the first record taken for a header, or invented column names,
-and a data row lost or a name made up is worse than a refusal that says why.
+a stream like a streamed sheet (`xlsx_stream`): it must be a uniform table (every record the width of the first) and
+then yields a `DataSheet` (with `source = csv`, `header_row = 0`: no header row) and the records as cell records of
+the sheet's own shape, whose values are read from their shown text (`tables.sources.SOURCE_TEXT`).
 
 Rows and columns count from 1 as in a sheet: the cell of row 3, column 2 is `B3`, whatever the delimiter.
 """
@@ -32,7 +31,6 @@ import io
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
-from itertools import chain, islice
 from pathlib import Path
 
 from openpyxl.utils import get_column_letter
@@ -40,7 +38,6 @@ from openpyxl.utils import get_column_letter
 from indexer.parsing.text_encoding import ACTION, TextEncoding, UndetectableEncoding, detect_file
 from indexer.parsing.xlsx_stream import SAMPLE_ROWS, DataSheet, NotUniform
 from indexer.tables.sources import SOURCE_TEXT
-from indexer.tables.values import parse_text
 
 CANDIDATES = (",", "\t", ";", "|")
 csv.field_size_limit(10 * 1024 * 1024)
@@ -48,9 +45,7 @@ csv.field_size_limit(10 * 1024 * 1024)
 SAMPLE_CHARS = 1024 * 1024  # of decoded text read to tell the delimiter
 DELIMITER_RECORDS = 200  # records of it that are looked at
 CONSISTENT = 0.9  # the share of records with the modal number of fields that makes a delimiter steady
-HEADER_SAMPLE = 200  # data records read before the header is judged
 EXTENSION, STRUCTURE, UNDETERMINED = "extension", "structure", "undetermined"
-CONFIRMED, DENIED, UNCERTAIN = "confirmed", "denied", "uncertain"
 
 
 @dataclass(frozen=True)
@@ -81,25 +76,6 @@ def detect_delimiter(text: str, nominal: str) -> tuple[str, str]:
     if len(others) == 1:
         return others[0], STRUCTURE
     return nominal, UNDETERMINED if others else EXTENSION
-
-
-def _kind(text: str) -> str:
-    return parse_text(text).kind
-
-
-def header_state(first: list[str], below: list[list[str]]) -> tuple[str, str]:
-    """(state, why) of the first record as a header (module doc). `below`: the records after it."""
-    if not first or any(not cell.strip() for cell in first):
-        return DENIED, "머리글에 빈 칸이 있습니다"
-    if len({cell.strip() for cell in first}) != len(first):
-        return DENIED, "머리글에 같은 이름이 있습니다"
-    if any(_kind(cell) != "text" for cell in first):
-        return DENIED, "첫 행에 숫자·날짜 같은 값이 있습니다"
-    for index in range(len(first)):
-        column = [row[index] for row in below if index < len(row) and _kind(row[index]) != "empty"]
-        if column and 2 * sum(_kind(cell) != "text" for cell in column) >= len(column):
-            return CONFIRMED, ""  # the rows below hold values where the first row holds a name
-    return UNCERTAIN, "첫 행이 머리글인지 데이터인지 값의 종류로 가려지지 않습니다(모두 글자)"
 
 
 class DelimitedFile:
@@ -166,25 +142,20 @@ def cell_record(row: int, column: int, text: str) -> dict:
 
 def scan_data_table(file: DelimitedFile, observe: Callable[[list[dict]], Callable[[int, dict], None]] | None = None
                     ) -> DataSheet:
-    """Check a table as a uniform data table and collect what its dataset needs before any row is loaded, as
-    `WorkbookStream.scan_data_sheet`: the first record is a confirmed header (judged on the records below it, so the
-    first records are held until then), every later record has the header's width."""
-    pending = file.rows()
-    first = next(pending, None)
-    if first is None:
-        raise NotUniform("머리글 다음에 데이터 행이 없습니다")
-    held = list(islice(pending, HEADER_SAMPLE))
-    state, why = header_state(first[1], [fields for _, fields in held])
-    if state != CONFIRMED:
-        raise NotUniform(f"{why}. 첫 행을 데이터로 잃거나 머리글을 지어내지 않도록 적재하지 않습니다")
-    header_row = first[0]
-    header = [cell_record(header_row, column, text) for column, text in enumerate(first[1], 1)]
-    add = observe(header) if observe is not None else (lambda _index, _cell: None)
+    """Check a table as a uniform table and collect what its dataset needs before any row is loaded, as
+    `WorkbookStream.scan_data_sheet`: every record has the width of the first. There is no header row (module
+    doc): the columns are named `열1`, `열2`... and every record is data."""
+    width = 0
     count = last_row = 0
     sample: list[tuple[int, dict[int, dict]]] = []
-    for row, fields in chain(held, pending):
-        if len(fields) != len(header):
-            raise NotUniform(f"{row}행의 열 수({len(fields)})가 머리글({len(header)})과 다릅니다")
+    add: Callable[[int, dict], None] = lambda _index, _cell: None
+    for row, fields in file.rows():
+        if not width:
+            width = len(fields)
+            if observe is not None:
+                add = observe([cell_record(0, column, f"열{column}") for column in range(1, width + 1)])
+        elif len(fields) != width:
+            raise NotUniform(f"{row}행의 열 수({len(fields)})가 첫 행({width})과 다릅니다")
         cells = {column: cell_record(row, column, text) for column, text in enumerate(fields, 1) if text.strip()}
         for column, cell in cells.items():
             add(column - 1, cell)
@@ -193,8 +164,8 @@ def scan_data_table(file: DelimitedFile, observe: Callable[[list[dict]], Callabl
         if len(sample) < SAMPLE_ROWS:
             sample.append((row, cells))
     if count == 0:
-        raise NotUniform("머리글 다음에 데이터 행이 없습니다")
-    return DataSheet(None, "csv", header_row, 1, len(header), last_row, count, 0, header, sample)
+        raise NotUniform("데이터 행이 없습니다")
+    return DataSheet(None, "csv", 0, 1, width, last_row, count, 0, [], sample)
 
 
 def iter_data_rows(file: DelimitedFile, sheet: DataSheet) -> Iterator[tuple[int, bool, dict[int, dict]]]:

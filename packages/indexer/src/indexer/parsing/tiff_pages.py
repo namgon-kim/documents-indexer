@@ -1,18 +1,17 @@
 """The pages of a TIFF file as page images (issue #56).
 
-A TIFF holds any number of pages (frames); each is one source unit (`page`), sent to the layout analysis as an image
-like a PNG or JPEG document is. The source file is never changed: a page is rendered to a PNG for the request only.
+A TIFF holds any number of pages; each is one source unit (`page`), sent to the layout analysis as an image like a
+PNG or JPEG document is. The source file is never changed: a page is rendered to a PNG for the request only.
 
-Listing the pages and decoding one are separate, because one page that cannot be decoded must not take the others
-with it:
-- `page_count` reads the file's own directory of images — the chain of image file directories (IFDs) — and nothing
-  else: no pixel and no compression is looked at. Pillow's frame count (`n_frames`) sets up every frame, so a single
-  frame with a compression Pillow cannot decode makes it fail for the whole file; the chain is walked here. Page
-  `n` is the `n`-th directory, as Pillow's `seek(n - 1)` counts frames. Classic TIFF and BigTIFF are read;
-- `page_png` decodes one page, alone: it seeks to it without counting the frames after it. A page over
-  `MAX_PAGE_PIXELS`, or one Pillow cannot decode, is `TiffPageError`: that page is unread, the others are not
-  affected. (Pillow sets up the first directory when it opens a file, so a first page that cannot be decoded makes
-  every page report it.)
+Listing the pages and decoding one are separate, and each page is decoded on its own, so one page that cannot be
+decoded never takes the others with it:
+- `page_count` reads the file's own chain of image file directories (IFDs) — one per page — and nothing else: no
+  pixel, no compression. Pillow's frame count (`n_frames`) sets up every frame, so one frame Pillow cannot decode
+  fails it for the whole file. Classic TIFF and BigTIFF are read;
+- `page_png` opens the file for Pillow through a read-only view whose only difference is the file header's pointer
+  to the first directory, which points at the wanted page's. Pillow then opens that page as its first and only one:
+  no other directory is looked at, not even the real first page's. A page over `MAX_PAGE_PIXELS`, or one Pillow
+  cannot decode, is `TiffPageError`: that page is unread, the others are not affected.
 
 Compression: what Pillow decodes — uncompressed, LZW, PackBits, Deflate (Adobe), JPEG and, with libtiff, CCITT Group
 3/4 (the usual scanner formats). Transparency is flattened to white and 16-bit or palette pages are converted to
@@ -20,6 +19,7 @@ Compression: what Pillow decodes — uncompressed, LZW, PackBits, Deflate (Adobe
 """
 import io
 import struct
+from functools import lru_cache
 from pathlib import Path
 
 from PIL import Image
@@ -50,19 +50,20 @@ def _header(stream) -> tuple[str, bool, int]:
     raise TiffError("TIFF 파일이 아닙니다.")
 
 
-def page_count(path: Path) -> int:
-    """The number of image directories of the file, from the chain itself (module doc)."""
+def _directories(path: Path) -> tuple[str, bool, tuple[int, ...]]:
+    """(byte order, BigTIFF, the offset of each page's directory) from the directory chain itself."""
     try:
         with path.open("rb") as stream:
             order, big, offset = _header(stream)
             size = path.stat().st_size
             count_format, entry, next_format, count_bytes = ("Q", 20, "Q", 8) if big else ("H", 12, "I", 2)
             seen: set[int] = set()
-            pages = 0
+            offsets: list[int] = []
             while offset:
-                if offset in seen or offset >= size or pages >= MAX_PAGES:
+                if offset in seen or offset >= size or len(offsets) >= MAX_PAGES:
                     raise TiffError("TIFF 파일의 쪽 목록이 손상되었습니다.")
                 seen.add(offset)
+                offsets.append(offset)
                 stream.seek(offset)
                 raw = stream.read(count_bytes)
                 if len(raw) < count_bytes:
@@ -73,21 +74,74 @@ def page_count(path: Path) -> int:
                 if len(following) < (8 if big else 4):
                     raise TiffError("TIFF 파일의 쪽 목록이 손상되었습니다.")
                 offset = struct.unpack(order + next_format, following)[0]
-                pages += 1
     except (OSError, struct.error) as error:
         raise TiffError("TIFF 파일을 열 수 없습니다.") from error
-    if pages == 0:
+    if not offsets:
         raise TiffError("TIFF 파일에 쪽이 없습니다.")
-    return pages
+    return order, big, tuple(offsets)
+
+
+@lru_cache(maxsize=8)
+def _chain(path: str, size: int, modified: int) -> tuple[str, bool, tuple[int, ...]]:
+    return _directories(Path(path))
+
+
+def _pages(path: Path):
+    status = path.stat()
+    return _chain(str(path), status.st_size, status.st_mtime_ns)
+
+
+def page_count(path: Path) -> int:
+    """The number of image directories of the file, from the chain itself (module doc)."""
+    return len(_pages(path)[2])
+
+
+class _FirstDirectoryAt(io.RawIOBase):
+    """Read-only view of a TIFF file in which the header's pointer to the first directory is `offset`: Pillow opens
+    that directory as the file's first image. Every other byte is the file's own; the file is not changed."""
+
+    def __init__(self, path: Path, at: int, pointer: bytes):
+        super().__init__()
+        self._file = path.open("rb", buffering=0)
+        self._at, self._pointer = at, pointer
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def seek(self, offset: int, whence: int = io.SEEK_SET) -> int:
+        return self._file.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._file.tell()
+
+    def fileno(self) -> int:  # libtiff reads pages by directory offset from the real file: no copy in memory
+        return self._file.fileno()
+
+    def readinto(self, buffer) -> int:
+        start = self._file.tell()
+        count = self._file.readinto(buffer) or 0
+        for index in range(max(start, self._at), min(start + count, self._at + len(self._pointer))):
+            buffer[index - start] = self._pointer[index - self._at]
+        return count
+
+    def close(self) -> None:
+        self._file.close()
+        super().close()
 
 
 def page_png(path: Path, page: int) -> bytes:
     """Page `page` (from 1) as PNG bytes."""
+    order, big, offsets = _pages(path)
+    if not 1 <= page <= len(offsets):
+        raise TiffPageError("없는 쪽입니다.")
+    pointer = struct.pack(order + ("Q" if big else "I"), offsets[page - 1])
     try:
-        with Image.open(path) as image:
+        with _FirstDirectoryAt(path, 8 if big else 4, pointer) as view, Image.open(view) as image:
             if image.format != "TIFF":
                 raise TiffError("TIFF 파일이 아닙니다.")
-            image.seek(page - 1)  # this page's directory only: the frames after it are not set up
             if image.width * image.height > MAX_PAGE_PIXELS:
                 raise TiffPageError("쪽 이미지가 너무 큽니다.")
             return _png(image)

@@ -141,16 +141,16 @@ def _encoding_failure(error: UndetectableEncoding) -> DocumentFailed:
                           UserAction.CONVERT_FORMAT)
 
 
-_INFERRED_ENCODING = ("인코딩을 {label}로 읽었지만 확정하지는 못했습니다: 바이트가 CP949의 확장 영역을 쓰고, Shift_JIS 같은 다른 2바이트 "
-                      "인코딩의 바이트와 겹쳐 구분되지 않습니다. 글자가 깨져 보이면 파일을 UTF-8로 저장해 다시 올려 주세요.")
+_DETECTED_ENCODING = ("인코딩을 자동 감지해 {label}로 읽었습니다(감지는 근거일 뿐 확정이 아닙니다). 글자가 깨져 보이면 파일을 "
+                      "UTF-8로 저장해 다시 올려 주세요.")
 
 
 def _encoding_notes(notes: dict[str, Any], encoding) -> None:
-    """What the bytes were read as, and by what it was told (`parsing.text_encoding`); a reading that is a guess
-    is said to be one."""
+    """What the bytes were read as, and by what it was decided (`parsing.text_encoding`); a reading that is a
+    detection, not a fact, is said to be one."""
     notes["source_encoding"], notes["source_encoding_basis"] = encoding.label, encoding.basis
-    if encoding.inferred:
-        notes.setdefault("limitations", []).append(_INFERRED_ENCODING.format(label=encoding.label))
+    if encoding.detected:
+        notes.setdefault("limitations", []).append(_DETECTED_ENCODING.format(label=encoding.label))
 
 
 def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
@@ -219,10 +219,12 @@ def _streamed_sheets(book) -> list:
     return large
 
 
-_DELIMITER_NOTES = {
-    "structure": "확장자의 구분자로는 레코드가 일정한 열 수로 나뉘지 않고 {delimiter} 구분자로 나뉘어, 파일 구조에 따라 {delimiter}로 읽었습니다.",
-    "undetermined": "확장자의 구분자로 나뉘지 않고 구분자 후보가 여럿이어서 확정하지 못했습니다. 확장자의 구분자({delimiter})로 읽었습니다.",
-}
+_DELIMITER_STRUCTURE = ("확장자의 구분자로는 레코드가 일정한 열 수로 나뉘지 않고 {delimiter} 구분자로만 나뉘어, 파일 구조에 따라 "
+                        "{delimiter}로 읽었습니다.")
+_DELIMITER_UNDETERMINED = ("구분자를 확정할 수 없습니다: 확장자의 구분자로는 레코드가 일정한 열 수로 나뉘지 않고 다른 구분자 후보가 "
+                           "여럿입니다. 잘못된 열 구조로 게시하지 않습니다. 파일을 쉼표(CSV) 또는 탭(TSV) 구분 형식으로 저장해 다시 올려 주세요.")
+
+
 _PARTIAL_LIMITATION = ("직접 추출 한도를 넘는 데이터 표는 데이터셋으로 적재했습니다. 업로드 보안 판별은 머리글과 앞부분 "
                        "표본 행으로 했고, 나머지 행은 판별하지 않은 범위로 남습니다.")
 
@@ -235,15 +237,16 @@ def _sheet_elements(sheet, profiles, kind: str = "xlsx_range") -> list[dict[str,
     columns = range(sheet.left, sheet.right + 1)
     header = "".join(f'<th scope="col" style="white-space: pre-wrap">{escape(cell["display_text"])}</th>'
                      for cell in sheet.headers)
+    head_row = f"<tr>{header}</tr>" if sheet.headers else ""  # a delimited file has no header row
     body = "".join("<tr>" + "".join(f'<td style="white-space: pre-wrap">{escape(cells[col]["display_text"])}</td>'
                                     if col in cells else "<td></td>" for col in columns) + "</tr>"
                    for _, cells in sheet.sample)
     text = "\n".join([cell["display_text"] for cell in sheet.headers]
                       + [cells[col]["display_text"] for _, cells in sheet.sample for col in columns if col in cells])
     location = {"kind": kind, "sheet": sheet.name, "start": sheet.start, "end": sheet.end}
-    table = {"page": None, "category": "table", "content": {"text": text, "html": f"<table><tr>{header}</tr>{body}</table>"},
+    table = {"page": None, "category": "table", "content": {"text": text, "html": f"<table>{head_row}{body}</table>"},
              "source_location": location, "_origin": "native_extraction", "_container": None,
-             "_layout": {"space": "xlsx_region", "row_offset": sheet.header_row - 1, "column_offset": sheet.left - 1,
+             "_layout": {"space": "xlsx_region", "row_offset": max(sheet.header_row, 1) - 1, "column_offset": sheet.left - 1,
                          "boundary_origin": "uniform", "boundary_status": "verified"},
              "_xlsx_region": stream_region(sheet, profiles)}
     if kind == "csv_range":
@@ -314,14 +317,85 @@ def _xlsx(path: Path) -> LocalContent:
     return LocalContent("native_xlsx", elements, True, notes)
 
 
-def _csv_html(records: list[list[str]], columns: int, header: bool) -> str:
+def _csv_html(records: list[list[str]], columns: int) -> str:
     """The table markup of the records of a delimited file: rows of `columns` cells (a short record is padded
-    with empty cells), the first row as column headers when it is the header."""
+    with empty cells). No cell is marked as a header: whether the first record is one is not told from the values;
+    the table analysis infers it and records that it did (`parsing.delimited`)."""
     rows = []
-    for index, record in enumerate(records):
-        tag, scope = ("th", ' scope="col"') if header and index == 0 else ("td", "")
-        cells = "".join(f"<{tag}{scope}>{escape(record[column])}</{tag}>" if column < len(record)
-                        else f"<{tag}{scope}></{tag}>" for column in range(columns))
+    for record in records:
+        cells = "".join(f"<td>{escape(record[column])}</td>" if column < len(record) else "<td></td>"
+                        for column in range(columns))
+        rows.append(f"<tr>{cells}</tr>")
+    return f"<table>{''.join(rows)}</table>"
+
+
+def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
+    """CSV/TSV: one table element (module doc)."""
+    from indexer.ingestion.datasets import profiler
+    from indexer.parsing.xlsx_stream import NotUniform, WorkbookStream, write_without_sheets
+
+    try:
+        with WorkbookStream(path) as book:
+            large = _streamed_sheets(book)
+            if not large:
+                return _native(path, DocumentFormat.XLSX)
+            order = [part.name for part in book.sheets]
+            streamed: dict[str, list[dict[str, Any]]] = {}
+            for part in large:
+                ordinal = order.index(part.name) + 1
+                LOG.info("xlsx sheet %s is beyond the direct-extraction limits (%s bytes); reading it as a stream",
+                         ordinal, part.size)
+                profiles: list = []
+                try:
+                    sheet = book.scan_data_sheet(part, profiler(profiles))
+                except NotUniform as error:
+                    raise _limit_failure("NATIVE_TABLE_LIMIT", f"{ordinal}번째 시트가 직접 추출 한도를 넘고, 데이터셋으로 "
+                                         f"바로 적재할 수 있는 데이터 시트가 아닙니다: {error}") from error
+                LOG.info("xlsx sheet %s scanned: %s data rows x %s columns", ordinal, sheet.row_count,
+                         len(sheet.headers))
+                streamed[part.name] = _sheet_elements(sheet, profiles)
+            rest = [name for name in order if name not in streamed]
+            native_groups: dict[str, list[dict[str, Any]]] = {}
+            notes: dict[str, Any] = {}
+            if rest:
+                with tempfile.TemporaryDirectory() as folder:
+                    copy = Path(folder) / "rest.xlsx"
+                    write_without_sheets(path, {part.target for part in large}, copy)
+                    native = _native(copy, DocumentFormat.XLSX)
+                notes = {key: value for key, value in native.notes.items() if key in ("warnings", "limitations")}
+                current = None
+                for element in native.elements:
+                    current = element.get("_xlsx_sheet", current)
+                    native_groups.setdefault(current, []).append(element)
+                leading = native_groups.pop(None, [])
+            else:
+                leading = []
+    except DocumentFailed:
+        raise
+    except (zipfile.BadZipFile, KeyError, ValueError, IndexError, ElementTree.ParseError) as error:
+        raise DocumentFailed(FailureReason.CORRUPTED,
+                             make_error("INVALID_DOCUMENT", "문서 내부 구조를 확인할 수 없습니다.",
+                                        category=ErrorCategory.INVALID_REQUEST),
+                             UserAction.CONVERT_FORMAT) from error
+    elements = list(leading)
+    for name in order:
+        elements += streamed.get(name) or native_groups.get(name, [])
+    for index, element in enumerate(elements):
+        element["id"] = index
+    notes["limitations"] = [*notes.get("limitations", []), _PARTIAL_LIMITATION.replace("데이터 표", "데이터 시트")]
+    notes["partial_sheets"] = list(streamed)
+    notes["absent_kinds"] = absent_kinds(path, DocumentFormat.XLSX)
+    return LocalContent("native_xlsx", elements, True, notes)
+
+
+def _csv_html(records: list[list[str]], columns: int) -> str:
+    """The table markup of the records of a delimited file: rows of `columns` cells (a short record is padded
+    with empty cells). No cell is marked as a header: whether the first record is one is not told from the values;
+    the table analysis infers it and records that it did (`parsing.delimited`)."""
+    rows = []
+    for record in records:
+        cells = "".join(f"<td>{escape(record[column])}</td>" if column < len(record) else "<td></td>"
+                        for column in range(columns))
         rows.append(f"<tr>{cells}</tr>")
     return f"<table>{''.join(rows)}</table>"
 
@@ -331,14 +405,7 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
     from indexer.ingestion.datasets import profiler
     from indexer.office_inspection import MAX_XML_BYTES
     from indexer.office_inspection import NATIVE_SHEET_LIMITS as limits
-    from indexer.parsing.delimited import (
-        CONFIRMED,
-        EXTENSION,
-        HEADER_SAMPLE,
-        DelimitedFile,
-        header_state,
-        scan_data_table,
-    )
+    from indexer.parsing.delimited import STRUCTURE, UNDETERMINED, DelimitedFile, scan_data_table
     from indexer.parsing.xlsx_stream import NotUniform
 
     nominal = "\t" if document_format == DocumentFormat.TSV else ","
@@ -347,9 +414,12 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
         file = DelimitedFile(path, nominal)
         _encoding_notes(notes, file.encoding)
         notes["delimiter"], notes["delimiter_basis"] = file.delimiter, file.delimiter_basis
-        if file.delimiter_basis != EXTENSION:  # the extension's delimiter was not the one taken, or could not be
-            notes.setdefault("limitations", []).append(_DELIMITER_NOTES[file.delimiter_basis].format(
-                delimiter=repr(file.delimiter)))
+        if file.delimiter_basis == UNDETERMINED:  # not read: a table of the wrong columns is not published
+            raise DocumentFailed(FailureReason.UNSUPPORTED_FORMAT,
+                                 make_error("INVALID_FORMAT", _DELIMITER_UNDETERMINED,
+                                            category=ErrorCategory.INVALID_REQUEST), UserAction.CONVERT_FORMAT)
+        if file.delimiter_basis == STRUCTURE:
+            notes.setdefault("limitations", []).append(_DELIMITER_STRUCTURE.format(delimiter=repr(file.delimiter)))
         # beyond the direct-extraction limits by cells, or by bytes (a few huge fields): read as a stream
         oversize = path.stat().st_size > MAX_XML_BYTES
         measure = file.measure(limits.exceeds)
@@ -374,8 +444,6 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
             if not records:
                 return LocalContent(f"native_{document_format.value}", [], True, notes)
             columns = max(len(record) for record in records)
-            state, _ = header_state(records[0], records[1:1 + HEADER_SAMPLE])
-            header = state == CONFIRMED  # a first row that may be data stays data: only a known header is marked
             uneven = sum(len(record) != columns for record in records if any(field.strip() for field in record))
             if uneven:
                 notes.setdefault("limitations", []).append(
@@ -383,7 +451,7 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
             end = f"{get_column_letter(columns)}{len(records)}"
             text = "\n".join(" | ".join(record) for record in records)
             elements = [{"page": None, "category": "table",
-                         "content": {"text": text, "html": _csv_html(records, columns, header)},
+                         "content": {"text": text, "html": _csv_html(records, columns)},
                          "source_location": {"kind": "csv_range", "start": "A1", "end": end},
                          "_origin": "native_extraction", "_container": None}]
     except UndetectableEncoding as error:
