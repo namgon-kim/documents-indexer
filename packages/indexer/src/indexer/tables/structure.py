@@ -105,8 +105,7 @@ def analyze(grid: TableGrid) -> TableStructure:
             kinds[r] = "blank"
     caption = grid.caption
     start = _first_content_row(kinds)
-    records = grid.signals.records
-    if start is not None and not records and _is_title(anchors, start, grid) and _next_content_row(kinds, start) is not None:
+    if start is not None and _is_title(anchors, start, grid) and _next_content_row(kinds, start) is not None:
         kinds[start] = "title"
         caption = caption or label(anchors[start][0].text)
         start = _next_content_row(kinds, start)
@@ -119,29 +118,22 @@ def analyze(grid: TableGrid) -> TableStructure:
     paths = _paths(anchors, band, grid.cols)
     leaves = [path[-1].casefold() if path else "" for path in paths]
     for r in range(grid.rows):
-        if kinds[r] == "data" and band and not records and _repeats_header(anchors[r], leaves):
+        if kinds[r] == "data" and band and _repeats_header(anchors[r], leaves):
             kinds[r] = "repeated_header"
-    # a record format has no row-header columns and no cross-table reading: its meaning is the same whether it is
-    # analysed here or loaded as a stream (`datasets.build`), only the way it is stored differs
-    row_headers = set() if records else _row_header_columns(grid, anchors, values, kinds, numeric_cols)
+    row_headers = _row_header_columns(grid, anchors, values, kinds, numeric_cols)
     names = _unique_names(paths)
     columns = [Column(col=c, path=paths[c], name=names[c],
                       unit=_column_unit(anchors, band, c), row_header=c in row_headers) for c in range(grid.cols)]
     row_units = {r: unit for r in range(grid.rows) if kinds[r] == "data"
                  for unit in [_row_unit(anchors[r], row_headers)] if unit}
-    if not records:
-        _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reasons)
+    _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reasons)
     shape = _shape(grid, anchors, values, kinds, band, columns, row_headers, numeric_cols, row_units)
-    if records and any(kind == "data" for kind in kinds):
-        shape = "records"
-    if band and not records:
+    if band:
         columns = _total_columns(columns, values, kinds, numeric_cols, band)
     data = [r for r, kind in enumerate(kinds) if kind in ("data", "total", "uncertain_total")]
     if shape == "irregular":
         state: State = "unresolved"
         reasons.append("irregular_layout")
-    elif records and not band:
-        state = "unresolved"  # nobody said what names the columns: the same state a streamed file has
     elif source == "source":
         state = "source"
     else:

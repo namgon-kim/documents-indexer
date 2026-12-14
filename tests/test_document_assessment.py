@@ -206,6 +206,42 @@ def test_a_reprocess_that_is_not_published_leaves_the_coverage_of_the_served_gen
     assert world.stores.security.get_state(document_id).assessment_coverage == served  # ... the served one stands
 
 
+def test_a_reprocess_judgment_relaxes_the_classification_only_when_its_generation_is_published(world, monkeypatch,
+                                                                                                tmp_path):
+    from indexer.contract.jobs import JobKind
+    from indexer.ingestion.routes import local
+    from indexer.ingestion.scheduler import runner
+    from indexer.ingestion.workers import assess
+    document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
+    world.run()
+    approve(world, document_id)
+    world.run()
+    other = world.upload(docx_bytes("기밀 별도 조건")).document_id  # for the same judgment with its generation published
+    world.run()
+    approve(world, other)
+    world.run()
+    assert world.stores.security.get_state(document_id).classification == "sensitive"
+    general = tmp_path / "general.docx"
+    general.write_bytes(docx_bytes("일반 본문"))
+    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(general, fmt))
+    real = runner.HANDLERS[JobKind.PUBLISH]
+
+    def stopped(ctx):
+        from indexer.contract.jobs import JobStatus
+        from indexer.ingestion.failures import JobStopped
+        raise JobStopped(JobStatus.PAUSED)
+    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, stopped)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", from_step="assess_security")
+    world.run()
+    # judged general, not served: the served generation stays under what it was
+    assert [r.classification for r in _records(world, document_id)] == ["sensitive", "general"]
+    assert world.stores.security.get_state(document_id).classification == "sensitive"
+    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, real)
+    world.ingestion.control.reprocess(context(USER), other, reason="user_request", from_step="assess_security")
+    world.run()
+    assert world.stores.security.get_state(other).classification == "general"
+
+
 def test_an_explicit_reassessment_judges_the_same_source_again(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.run()

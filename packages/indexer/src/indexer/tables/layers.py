@@ -276,9 +276,7 @@ class TableLayers:
 def build_layers(grid: TableGrid, structure: TableStructure) -> TableLayers:
     anchors = grid.anchors()
     cells = tuple(cell_rows(grid, structure, anchors))
-    if structure.state == "unresolved" and structure.shape != "records":
-        # a table whose structure could not be told has no records; a record format without a declared header
-        # is `unresolved` only in what names its columns (`열1`…), its records are the same as a streamed file's
+    if structure.state == "unresolved":
         return TableLayers(structure, "none", (), (), cells)
     if structure.shape == "cross_tab":
         columns, records = _long(grid, structure, anchors)
@@ -303,6 +301,8 @@ def _value_at(anchors, structure: TableStructure, row: int, col: int) -> tuple[P
 
 def _used_columns(grid: TableGrid, structure: TableStructure, anchors) -> list[Column]:
     data = structure.data_rows
+    if grid.signals.header_rows == 0:  # the source says it has no header: its columns exist whatever their values
+        return list(structure.columns)
     return [column for column in structure.columns
             if column.path or any(_value_at(anchors, structure, r, column.col)[0].kind != "empty" for r in data)]
 

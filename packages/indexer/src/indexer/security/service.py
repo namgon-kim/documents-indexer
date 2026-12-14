@@ -89,7 +89,7 @@ from indexer.contract.model_refs import ModelUsage
 from indexer.contract.values import Completeness, Origin, Provenance
 from indexer.deadline import DeadlineExceeded, model_expired, model_remaining
 from indexer.security.items import AssessmentItem, content_size
-from indexer.security.rules import derive_next_state, is_searchable, item_keys
+from indexer.security.rules import derive_next_state, effective_classification, is_searchable, item_keys
 from indexer.store.base import Clock, new_uuid7, utc_now
 from indexer.store.documents.interface import DocumentRecord, DocumentStore
 from indexer.store.errors import StoreError, store_error
@@ -597,11 +597,18 @@ class SecurityService:
         return [state == "assessed" for state in self._security.item_states(document_id,
                                                                             [item_key(item) for item in items])]
 
-    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence
-                     ) -> DocumentSecurityState:
+    def set_coverage(self, document_id: DocumentId, coverage: Completeness, fence: JobFence,
+                     assessment_id: str | None = None) -> DocumentSecurityState:
         """Record the `assessment_coverage` of the generation the job publishes (3.13; computed from that
-        generation's content, `ingestion.workers.assess.coverage_of_model`), under the job's fence."""
-        return self._security.set_coverage(document_id, coverage, fence)
+        generation's content, `ingestion.workers.assess.coverage_of_model`), under the job's fence. With the
+        `assessment_id` of the `document` record that judged that generation, its classification becomes the one
+        the served generation is under (it was only held back while the generation was not served)."""
+        classification = None
+        if assessment_id is not None:
+            record = self._security.get_assessment(SecurityAssessmentId(assessment_id))
+            if record is not None and record.execution_status == "succeeded":
+                classification = effective_classification(record)
+        return self._security.set_coverage(document_id, coverage, fence, classification)
 
     # --- recording ---------------------------------------------------------------------------------------
 
@@ -613,8 +620,8 @@ class SecurityService:
 
     def record(self, assessment: SecurityAssessment, *,
                initial_item_keys: Iterable[ItemKey] | None = None, coverage: Completeness | None = None,
-               keep_approval: bool = False, fencing_tokens: Sequence[int] | None = None
-               ) -> DocumentSecurityState:
+               keep_approval: bool = False, fencing_tokens: Sequence[int] | None = None,
+               unpublished: bool = False) -> DocumentSecurityState:
         """Record one assessment with the state derived by the 3.13 rules (re-derived on a CAS conflict).
 
         `keep_approval` (query-time and direct-read results, #61 review R04): a `general` result recorded with the
@@ -638,7 +645,7 @@ class SecurityService:
             next_state = derive_next_state(state, assessment, history,
                                            self._security.list_decisions(assessment.document_id), owner,
                                            now=self._clock(), initial_item_keys=keys, coverage=coverage,
-                                           keep_approval=keep_approval)
+                                           keep_approval=keep_approval, unpublished=unpublished)
             try:
                 return self._security.record_assessment(assessment, state.state_version, next_state,
                                                         fencing_tokens)
@@ -789,11 +796,12 @@ class SecurityService:
                     assessment, judged = made
                 covered = coverage(judged)
                 self._security.assessment_leases.renew(key, lease.fencing_token, self._ttl)  # for the recording
-                # The coverage belongs to the generation it was computed from. A reprocess's generation is not served
-                # yet: its coverage becomes the state's when that generation is published (`publish` sets it from the
-                # job payload), so a reprocess that is held, fails or is cancelled leaves the served generation's
-                # coverage as it was. The first pass has no served generation, its coverage is the state's now.
-                state = self.record(assessment, coverage=None if trigger == "reprocess" else covered,
+                # What belongs to a generation is applied when that generation is published: a reprocess's coverage
+                # and classification become the state's at its publication (`publish` → `set_coverage`), so one
+                # that is held, fails or is cancelled leaves what the served generation is under; the approval
+                # a restriction needs is decided now. The first pass has no served generation.
+                unpublished = trigger == "reprocess"
+                state = self.record(assessment, coverage=None if unpublished else covered, unpublished=unpublished,
                                     fencing_tokens=[lease.fencing_token])
             except StoreError as error:
                 # the lease was lost while the units were judged or before the record, or the document is gone

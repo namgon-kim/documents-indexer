@@ -159,12 +159,13 @@ def test_effective_reading_is_the_jobs_when_it_has_one_else_the_documents(world)
     assert effective(record.document, {"source_reading": {}}) is None
 
 
-def test_a_csv_is_records_whatever_its_first_rows_look_like(world):
-    """Title, repeated-header and totals inference belongs to document tables: a CSV row is a record."""
-    rows = [["서울", "", ""], ["부산", "영업", "100"], ["대구", "관리", "200"], ["합계", "", "300"], ["부서", "영업", "5"]]
-    document_id = world.upload(delimited(rows), name="r.csv").document_id
+def test_a_column_of_a_csv_without_a_declared_header_is_kept_whatever_its_values(world):
+    """The columns of the source exist whether or not they hold values."""
+    rows = [["서울", "", "강남"], ["부산", "", "해운대"], ["대구", "", "수성"]]
+    document_id = world.upload(delimited(rows), name="e.csv").document_id
     world.run()
-    assert record_count(world, document_id) == len(rows)
+    dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
+    assert [column.name for column in dataset.columns] == ["열1", "열2", "열3"] and dataset.row_count == 3
 
 
 @pytest.mark.parametrize("text,expected", [

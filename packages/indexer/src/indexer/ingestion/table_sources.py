@@ -53,15 +53,14 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
 
 
 def _headerless_unless_marked(make: GridSource) -> GridSource:
-    """A delimited file's table: a record format, so every row is a record and no title, repeated header or totals
-    row is inferred; its first record is a header only where the uploader declared it (the reader marks those
-    cells), everywhere else the source declares no header row — small or large alike."""
+    """A delimited file's table: its first record is a header only where the uploader declared it (the reader marks
+    those cells); everywhere else the source declares no header row. The rest of the structure is the analysis of
+    any table."""
     def grid() -> TableGrid:
         made = make()
-        signals = replace(made.signals, records=True)
-        if not any(cell.header for cell in made.cells):
-            signals = replace(signals, header_rows=0)
-        return replace(made, signals=signals)
+        if any(cell.header for cell in made.cells):
+            return made
+        return replace(made, signals=replace(made.signals, header_rows=0))
     return grid
 
 

@@ -64,7 +64,8 @@ def run(ctx: JobContext) -> None:
             stores.documents.transition(ctx.document_id, ProcessingPhase.BASIC_PUBLISHED, expected=PUBLISHING_FROM,
                                         fence=ctx.fence, quality_warnings=warnings)
             if coverage is not None:  # the coverage of the generation this publication makes (`extract`)
-                ctx.runtime.security.set_coverage(ctx.document_id, Completeness.model_validate(coverage), ctx.fence)
+                ctx.runtime.security.set_coverage(ctx.document_id, Completeness.model_validate(coverage), ctx.fence,
+                                                  ctx.payload.get("assessment_id"))
             if "source_reading" in ctx.payload:  # the reading this reprocess read the source with becomes the document's
                 declared = ctx.payload["source_reading"]  # only when its generation is published: a reprocess that
                 stores.documents.set_source_reading(  # fails leaves the declaration and the generation as they were

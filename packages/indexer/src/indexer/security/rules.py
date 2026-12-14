@@ -120,7 +120,8 @@ def _ids(assessments: Iterable[SecurityAssessment]) -> list[str]:
 def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, history: Sequence[SecurityAssessment],
                       decisions: Sequence[SecurityDecision], owner: Actor, *, now: datetime,
                       initial_item_keys: Iterable[tuple[str, str, str]] | None = None,
-                      coverage: Completeness | None = None, keep_approval: bool = False) -> DocumentSecurityState:
+                      coverage: Completeness | None = None, keep_approval: bool = False,
+                      unpublished: bool = False) -> DocumentSecurityState:
     """The state to record with `new` (3.13 분류 결합과 승인 유지, 최초 판별).
 
     `history` holds the document's recorded assessments in recording order, without `new`. While the state is
@@ -131,6 +132,11 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
 
     A `document`- or `disabled`-mode record (#51) follows `_document_state`; the rules below are the `content` mode's.
 
+    `unpublished` (a `document` record of a generation that is not served yet): the approval is decided as for any
+    record, so a restriction waits for its decision before the publication, but the `classification` the served
+    generation is under is only made stricter, never relaxed, by a judgment of content that is not served; the
+    record's own classification becomes the state's when its generation is published (`set_coverage`).
+
     `keep_approval` (a query-time or direct-read result, #61 review R04): the approval state and its basis stay
     as they are — a question never decides approval. Only a succeeded `general` result is recorded that way (it
     never raises the combined classification); any other result of a question is not recorded at all.
@@ -138,7 +144,7 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
     if keep_approval and (new.execution_status != "succeeded" or new.classification != GENERAL):
         raise ValueError("only a general result is recorded without deciding the approval")
     if new.mode != SecurityAssessmentMode.CONTENT:
-        return _document_state(state, new, history, owner, now=now, coverage=coverage)
+        return _document_state(state, new, history, owner, now=now, coverage=coverage, unpublished=unpublished)
     ordered = [*history, new]
     valid = valid_assessments(ordered)
     combined = most_restrictive([state.classification, effective_classification(new)])
@@ -183,7 +189,8 @@ def derive_next_state(state: DocumentSecurityState, new: SecurityAssessment, his
 
 
 def _document_state(state: DocumentSecurityState, new: SecurityAssessment, history: Sequence[SecurityAssessment],
-                    owner: Actor, *, now: datetime, coverage: Completeness | None) -> DocumentSecurityState:
+                    owner: Actor, *, now: datetime, coverage: Completeness | None,
+                    unpublished: bool = False) -> DocumentSecurityState:
     """The state after a `document`- or `disabled`-mode record (contract 3.13 #51). A document record judges the
     whole document version: its classification replaces the earlier ones (rule 1's "never lowered by a part" is
     about parts) and it alone is the approval basis; the approval table and rules 2–4 apply to it. A skipped record
@@ -205,8 +212,9 @@ def _document_state(state: DocumentSecurityState, new: SecurityAssessment, histo
             approval, basis = state.approval_state, [new.assessment_id]  # rule 3: the new record replaces the basis
         else:
             approval, basis = approval_needed(classification, owner), [new.assessment_id]  # rule 4
+    held = most_restrictive([state.classification, classification]) if unpublished else classification
     return DocumentSecurityState(
-        classification=classification, assessment_coverage=coverage or state.assessment_coverage,
+        classification=held, assessment_coverage=coverage or state.assessment_coverage,
         assessment_state=new.execution_status, latest_assessment_id=new.assessment_id, approval_state=approval,
         approval_basis_assessment_ids=basis, state_version=state.state_version, updated_at=now)
 

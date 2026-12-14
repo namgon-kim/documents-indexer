@@ -290,31 +290,6 @@ def test_a_small_csv_of_text_keeps_every_row_in_its_table(world):
     assert [cells[key] for key in sorted(cells)] == ["서울", "강남", "부산", "해운대"]  # the first row is data
 
 
-@pytest.mark.parametrize("header", [None, "first_row"])
-def test_a_csv_has_the_same_structure_whether_it_is_read_directly_or_as_a_stream(world, monkeypatch, header):
-    """Large is a way of storing and reading, never another meaning: a CSV that looks like a cross table to the
-    analysis of document tables is records in both, with the same columns, state and answers."""
-    rows = [["구분", "2022", "2023"]] + [[f"항목{index}", str(index), str(index * 2)] for index in range(80)]
-    reading = {"header": header} if header else None
-
-    def structure(name):
-        document_id = world.upload(delimited(rows), name=name, source_reading=reading,
-                                   allow_duplicate=True).document_id
-        world.run()
-        assert world.phase(document_id) == "basic_published"
-        table = dataset_table(world, document_id)
-        dataset = world.stores.table_datasets.get(table.extension.data["dataset_id"])
-        total = run_query(world, table, 'select count(*) as n from t1').result.output["rows"][0][0]["raw"]
-        return (dataset.shape, dataset.layout, dataset.structure_state, dataset.header_source, dataset.row_count,
-                [column.name for column in dataset.columns], total)
-
-    direct = structure("direct.csv")
-    monkeypatch.setattr("indexer.office_inspection.NATIVE_SHEET_LIMITS",
-                        SheetLimits(rows=50, columns=100, cells=2000, cell_elements=100_000))
-    assert structure("streamed.csv") == direct
-    assert direct[0:2] == ("records", "records")
-
-
 def large_csv(rows: int, *, uneven: bool = False) -> bytes:
     body = [["학생번호", "학과", "학년", "평점", "입학일", "장학금(천원)"]]
     for index in range(rows):

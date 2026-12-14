@@ -251,7 +251,7 @@ def classify_document(ctx: JobContext, record: DocumentRecord, output: ParserOut
     `ingestion.table_preview`), the text those units leave out and the source units' labels, judged as one document
     version by `SecurityService.assess_document`. The coverage is the generation's by what was judged successfully
     (or the reused judgment covers): every other unit, the rows a table preview left out, pictures, unread regions,
-    failed pages stay unassessed. Returns (coverage, state)."""
+    failed pages stay unassessed. Returns (coverage, state, the id of the record that judged this generation or None)."""
     security = ctx.runtime.security
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     previews = table_previews(ctx.runtime.stores, build.elements)
@@ -289,7 +289,8 @@ def classify_document(ctx: JobContext, record: DocumentRecord, output: ParserOut
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
     if outcome.status == "incomplete":  # another caller runs the same assessment, or no model the request allows
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 문서의 보안 판별이 진행 중입니다."))
-    return outcome.coverage, outcome.state
+    judged_here = outcome.status in ("assessed", "reused")  # a kept or skipped record judged no generation
+    return outcome.coverage, outcome.state, outcome.assessment_id if judged_here else None
 
 
 def _settled(ctx: JobContext, statuses) -> None:
@@ -394,9 +395,9 @@ def run(ctx: JobContext) -> None:
         result["source_reading"] = content.notes["source_reading"]
     if by_content:
         coverage = assess_generation(ctx, record, output, build, checks, generation, content)
-        state = None
+        state, judged = None, None
     else:
-        coverage, state = classify_document(ctx, record, output, build, checks, generation, content)
+        coverage, state, judged = classify_document(ctx, record, output, build, checks, generation, content)
     result["assessment_coverage"] = coverage.state
     if report.held:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
@@ -405,7 +406,8 @@ def run(ctx: JobContext) -> None:
     reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy", "source_reading") if key in ctx.payload}
     publish = publish_after(ctx.document_id, ctx.record.job_id, generation, {
         "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
-        "assessment_coverage": coverage.to_contract(), **reprocess}, priority=ctx.record.job.priority)
+        "assessment_coverage": coverage.to_contract(),
+        **({"assessment_id": judged} if judged and reprocess else {}), **reprocess}, priority=ctx.record.job.priority)
     if (state is not None and not reprocess
             and state.approval_state in (ApprovalState.PENDING, ApprovalState.REJECTED)):
         # 3.13 #51: the first pass waits for the decision in `assessing_security`; its `publish` job is not leased
