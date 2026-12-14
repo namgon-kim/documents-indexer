@@ -3,6 +3,7 @@ and each picture alone is sent for OCR (`routes.layout`, `routes.native_images`)
 draws: one reading per distinct picture, results kept per attempt, a failed picture is a gap and not a failed
 document, and nothing leaves a document whose policy denies external transfer."""
 import io
+from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
@@ -305,8 +306,6 @@ HWP = "tests/fixtures/hwp/document-with-tables-images.hwp"
 
 
 def test_every_picture_of_a_real_hwp_is_paired_with_the_local_reading_and_kept():
-    from pathlib import Path
-
     from indexer.contract.documents import DocumentFormat
     from indexer.ingestion.routes.local import read_local
     from indexer.ingestion.routes.native_images import distinct, local_images, read_native_images
@@ -323,7 +322,7 @@ def test_every_picture_of_a_real_hwp_is_paired_with_the_local_reading_and_kept()
 
 
 def test_a_real_hwp_is_read_by_its_pictures_alone(world):
-    document_id = world.upload(open(HWP, "rb").read(), name="p.hwp").document_id
+    document_id = world.upload(Path(HWP).read_bytes(), name="p.hwp").document_id
     world.run()
     assert world.phase(document_id) == "basic_published"
     assert world.parser.requests and all(request.format in ("png", "jpg") for request in world.parser.requests)
