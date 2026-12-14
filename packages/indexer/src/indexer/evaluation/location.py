@@ -57,6 +57,10 @@ def _located(expected: Evidence, location: Mapping[str, Any]) -> bool:
         return location.get("page_number") == expected.page
     if expected.slide is not None:
         return location.get("slide_number") == expected.slide
+    if expected.sheet is None and expected.section is None:  # a range of a CSV/TSV file: its whole-file unit
+        held = location.get("a1_range")
+        return (location.get("unit_kind") == "whole_file" and not location.get("sheet_name") and bool(held)
+                and _range_holds(held, expected.a1_range))
     if expected.sheet is not None:
         if location.get("sheet_name") != expected.sheet:
             return False

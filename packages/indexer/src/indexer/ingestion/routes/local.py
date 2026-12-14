@@ -312,6 +312,7 @@ def _csv_html(records: list[list[str]], columns: int, header: bool) -> str:
 def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
     """CSV/TSV: one table element (module doc)."""
     from indexer.ingestion.datasets import profiler
+    from indexer.office_inspection import MAX_XML_BYTES
     from indexer.office_inspection import NATIVE_SHEET_LIMITS as limits
     from indexer.parsing.delimited import DelimitedFile, looks_like_header, scan_data_table
     from indexer.parsing.xlsx_stream import NotUniform
@@ -321,8 +322,10 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
     try:
         file = DelimitedFile(path, nominal)
         notes["source_encoding"] = file.encoding.label
+        # beyond the direct-extraction limits by cells, or by bytes (a few huge fields): read as a stream
+        oversize = path.stat().st_size > MAX_XML_BYTES
         measure = file.measure(limits.exceeds)
-        if limits.exceeds(measure.rows, measure.columns):
+        if oversize or limits.exceeds(measure.rows, measure.columns):
             profiles: list = []
             try:
                 sheet = scan_data_table(file, profiler(profiles))

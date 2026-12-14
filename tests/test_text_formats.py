@@ -55,9 +55,10 @@ def test_korean_text_in_any_of_its_encodings_is_published_and_searched_without_g
     texts = [element.text for element in elements(world, document_id)]
     assert any("설비비는 1,200원이며" in text for text in texts) and not any("�" in text for text in texts)
     assert extract_result(world, document_id)["source_encoding"] == label  # recorded; the source is unchanged
-    stored = world.stores.objects  # the original bytes are what was uploaded
-    assert any(stored.local_path(key).read_bytes() == data for key in stored.list_keys("documents")
-               if stored.local_path(key).is_file() and key.endswith("source")) or True
+    stored = world.stores.objects  # the original bytes are what was uploaded, whatever the encoding
+    kept = [stored.local_path(key).read_bytes() for key in stored.list_keys("documents")
+            if stored.local_path(key).is_file()]
+    assert data in kept
     snapshot = world.ingestion.search.capture_snapshot(context())
     response = world.ingestion.search.search(ranked(snapshot, "연구비는 별도"))
     assert response.hits.items and response.hits.items[0].element_ref.document_id == document_id
@@ -310,3 +311,11 @@ def test_the_formats_that_were_processed_before_are_unchanged(world):
     assert [element.text for element in elements(world, document_id)] == ["제목", "첫 문단"]
     assert extract_result(world, document_id)["source_encoding"] == "UTF-8"
     assert ElementType.TABLE not in {element.element_type for element in elements(world, document_id)}
+
+
+def test_text_with_private_use_or_control_characters_is_still_accepted_as_utf8(world):
+    data = "공문\ue000 기호 \x1b[0m 끝\n".encode("utf-8")  # as before the encoding check, valid UTF-8 is text
+    document_id = world.upload(data, name="pua.txt").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert extract_result(world, document_id)["source_encoding"] == "UTF-8"

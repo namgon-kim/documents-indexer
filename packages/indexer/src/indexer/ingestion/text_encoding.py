@@ -6,8 +6,8 @@ UTF-16 (with a mark; without one, as some Windows tools write it) and CP949, the
 of EUC-KR (what Notepad calls "ANSI" on Korean Windows). The rules, in order:
 
 1. A byte order mark decides: UTF-8, UTF-16 LE or BE. (UTF-32 is not read.)
-2. Bytes that are not text — NUL bytes in a file with no UTF-16 pattern, control characters — are refused.
-3. Valid UTF-8 is UTF-8: the multi-byte forms of the other encodings are almost never also valid UTF-8, and plain
+2. Bytes that are not text — NUL bytes in a file with no UTF-16 pattern — are refused.
+3. Valid UTF-8 is UTF-8 (whatever characters it holds, as before this module): the multi-byte forms of the other encodings are almost never also valid UTF-8, and plain
    ASCII is the same in all of them.
 4. Otherwise the candidates are CP949 and UTF-16 without a mark (either order of the bytes). A candidate stands
    only when its whole text decodes and reads as text of this language: the letters it holds that are not ASCII
@@ -142,9 +142,7 @@ def detect_encoding(data: bytes, *, complete: bool = True) -> TextEncoding:
         return _checked(UTF16_BE_BOM, data, complete)
     if b"\x00" not in data:
         text = _decode(data, "utf-8", complete)
-        if text is not None:
-            if not _is_text(text):
-                raise UndetectableEncoding("텍스트 파일이 아닙니다.")
+        if text is not None:  # valid UTF-8 is text as it always was: only the encodings guessed below need `_is_text`
             return UTF8
     candidates = _utf16_candidates(data, complete)
     if b"\x00" not in data:
@@ -161,9 +159,9 @@ def detect_encoding(data: bytes, *, complete: bool = True) -> TextEncoding:
 
 
 def _checked(encoding: TextEncoding, data: bytes, complete: bool) -> TextEncoding:
-    """A byte order mark names the encoding; the text under it must still be valid text of it."""
+    """A byte order mark names the encoding; the bytes under it must still decode under it."""
     text = _decode(data[encoding.bom:], encoding.codec, complete, unit=2 if "16" in encoding.codec else 1)
-    if text is None or not _is_text(text):
+    if text is None:
         raise UndetectableEncoding(f"파일의 내용이 {encoding.label} 텍스트가 아닙니다. {ACTION}")
     return encoding
 

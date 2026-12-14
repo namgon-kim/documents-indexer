@@ -6,7 +6,8 @@
 ```
 
 An evidence names a document and one location kind: `page` (PDF and other paged documents), `sheet` with an
-optional `a1_range` (XLSX), `slide` (PPTX) or `section` with an optional `paragraph` (HWP). Every number is
+optional `a1_range` (XLSX), `a1_range` alone (a CSV or TSV file: the rows and
+columns of the file, as A1 ranges count), `slide` (PPTX) or `section` with an optional `paragraph` (HWP). Every number is
 counted from 1, as people count; the document model's own coordinates (a table's cells, an HWP paragraph path)
 start at 0 and are converted where they are compared (`location`). `row` and `column` pick a cell of the table
 the evidence lies in (the cell where it starts); `contains_line` lists what must be on the same line (of the
@@ -71,18 +72,20 @@ def parse_evidence(raw: Any, where: str) -> Evidence:
     if not isinstance(document_id, str) or not document_id:
         raise CaseError(f"{where}: document_id is required")
     kinds = [key for key in _LOCATION_KEYS if raw.get(key) is not None]
-    if len(kinds) != 1:
-        raise CaseError(f"{where}: name exactly one of page, sheet, slide or section")
-    kind = kinds[0]
+    file_range = not kinds and raw.get("a1_range") is not None  # a CSV/TSV file: rows and columns of the file
+    if len(kinds) != 1 and not file_range:
+        raise CaseError(f"{where}: name exactly one of page, sheet, slide or section (or only an a1_range "
+                        "for a CSV or TSV file)")
+    kind = kinds[0] if kinds else "file"
     fields: dict[str, Any] = {"document_id": document_id}
     if kind == "sheet":
         if not isinstance(raw["sheet"], str) or not raw["sheet"]:
             raise CaseError(f"{where}: sheet is the sheet's name")
         fields["sheet"] = raw["sheet"]
-    else:
+    elif kind != "file":
         fields[kind] = _positive(raw[kind], kind, where)
     if raw.get("a1_range") is not None:
-        if kind != "sheet":
+        if kind not in ("sheet", "file"):
             raise CaseError(f"{where}: a1_range goes with sheet")
         fields["a1_range"] = parse_a1(raw["a1_range"], where)
     if raw.get("paragraph") is not None:

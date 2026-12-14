@@ -626,3 +626,14 @@ def test_a_dataset_table_whose_dataset_cannot_be_had_is_unreadable_not_read_as_a
                       {}, [{"channel": "lexical", "outcome": "ok"}], 1.0)
     scored, unreadable = score_case(case, call, content)
     assert unreadable == 1 and not scored["hit"] and scored["located_hit"]  # not judged, never a quiet miss
+
+
+def test_a_csv_evidence_is_a_range_of_the_files_rows_and_columns():
+    file_unit = {"unit_kind": "whole_file", "a1_range": "A1:D40"}
+    assert evidence_matches(one(a1_range="B2:C9"), hit(**file_unit), FakeContent(["x"]))
+    assert not evidence_matches(one(a1_range="B2:E9"), hit(**file_unit), FakeContent(["x"]))  # outside the table
+    assert not evidence_matches(one(a1_range="B2"), hit(unit_kind="sheet", sheet_name="s", a1_range="A1:D40"),
+                                FakeContent(["x"]))  # a sheet's range is named by its sheet
+    assert not evidence_matches(one(a1_range="B2"), hit(unit_kind="whole_file"), FakeContent(["x"]))
+    with pytest.raises(CaseError):
+        parse_cases([{"id": "c", "query": "q", "evidence": [{"document_id": DOC}]}])

@@ -34,7 +34,9 @@ def page_count(path: Path) -> int:
             if image.format != "TIFF":
                 raise TiffError("TIFF 파일이 아닙니다.")
             return int(getattr(image, "n_frames", 1))
-    except (UnidentifiedImageError, OSError, SyntaxError, Image.DecompressionBombError) as error:
+    except Image.DecompressionBombError as error:  # a page far over `MAX_PAGE_PIXELS`: not a damaged file
+        raise TiffError("쪽 이미지가 처리 한도(화소 수)를 크게 넘습니다. 해상도를 낮춰 다시 올려 주세요.") from error
+    except (UnidentifiedImageError, OSError, SyntaxError) as error:
         raise TiffError("TIFF 파일을 열 수 없습니다.") from error
 
 
