@@ -122,6 +122,9 @@ class MemoryDocumentStore:
     def set_tags(self, document_id: DocumentId, tags: list[str], actor: Actor) -> DocumentRecord:
         return self._change(document_id, tags=normalize_tags(tags))
 
+    def set_language(self, document_id: DocumentId, language: str | None) -> DocumentRecord:
+        return self._change(document_id, language=language)
+
     def set_source_reading(self, document_id: DocumentId, reading) -> DocumentRecord:
         return self._change(document_id, source_reading=reading)
 

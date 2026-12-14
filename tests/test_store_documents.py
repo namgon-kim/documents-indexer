@@ -90,6 +90,13 @@ def test_2_4_source_reading_is_stored_with_the_document_and_replaced_or_cleared(
     assert stores.documents.get_document("d2").document.source_reading is None
 
 
+def test_2_4_the_language_of_the_published_generation_is_set_and_cleared(stores):
+    register(stores, meta("d1"))
+    assert stores.documents.set_language("d1", "ko").document.language == "ko"
+    assert stores.documents.set_language("d1", None).document.language is None
+    assert stores.documents.get_document("d1").document.language is None
+
+
 def test_4_5_deleted_document_rejects_meta_writes(stores):
     register(stores, meta("d1"))
     stores.clock.advance(minutes=1)

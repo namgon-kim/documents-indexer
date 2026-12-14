@@ -94,6 +94,20 @@ def test_4_5_write_generation_round_trip(stores):
     assert stores.models.get_element("d1", generation, table.element_id).extension.data["cells"]
 
 
+def test_2_10_the_type_of_a_sealed_generation_is_completed_once(stores):
+    build = model()
+    generation, token = prepared(stores)
+    write_all(stores, build, generation, token)
+    stores.models.seal_generation("d1", generation, token)
+    assert stores.models.get_overview("d1", generation).semantic_type is None
+    stores.models.complete_overview("d1", generation, "계약서")
+    stores.models.complete_overview("d1", generation, "계약서")  # the same value again: nothing
+    assert stores.models.get_overview("d1", generation).semantic_type == "계약서"
+    assert code(lambda: stores.models.complete_overview("d1", generation, "보고서")) == "GENERATION_NOT_PREPARING"
+    assert code(lambda: stores.models.complete_overview("d1", generation + 1, "계약서")) == "RESOURCE_NOT_FOUND"
+    assert stores.models.get_overview("d1", generation).semantic_type == "계약서"
+
+
 def test_4_5_split_loading_is_idempotent_and_conflicts_are_rejected(stores):
     build = model()
     generation, token = prepared(stores)

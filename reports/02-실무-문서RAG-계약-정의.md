@@ -578,7 +578,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `category_segments` | `CategorySegment[]` | Y? | 사전 범주(3.3). 판단 전이면 `null`, 범주를 두지 않기로 했으면 빈 목록 |
 | `validity` | `Validity` | Y | 유효 상태. 열거값: `effective`, `superseded`, `scheduled`, `unknown` |
 | `effective_date` | `date \| null` | Y? | 시행일 |
-| `language` | `string \| null` | Y? | 주 언어(BCP 47, 예: `ko`) |
+| `language` | `string \| null` | Y? | 주 언어(BCP 47, 예: `ko`). 그 세대의 개요 생성 호출이 본문에서 판단해 알려 준 값이며, 확장자·일부 문자·키워드로 정하지 않는다. 알려 주지 않았거나 코드가 아니면 `null`이다. 세대를 게시할 때 그 세대의 값으로 바뀐다 |
 | `access_tags` | `string[]` | Y | 앞단이 부여한 접근 태그. 하위 문서는 상위에서 상속 |
 | `data_policy` | `DataPolicy` (1.7) | Y | 문서별 정책. 하위 문서는 상위 정책과 결합한 값(1.7)이며 상위보다 완화될 수 없다 |
 | `owner` | `Actor \| null` (1.7) | Y? | 문서 소유자 = 업로드한 사용자와 업로드 당시 역할. 하위 문서는 상위와 같다. 바뀌지 않는다. 신규 업로드는 항상 값이 있어야 하며 없으면 `INVALID_REQUEST`다. `null`은 기존 문서 이행에서 업로더를 확인할 수 없는 경우(소유자 미확정)에만 쓰며, 시스템 행위자나 임의 사용자로 대신하지 않는다. 미확정 소유자는 4.9 판정 4의 소유자 일치에 쓰이지 않는다. 이런 문서의 판별·접근 이행은 구현계획에서 정한다(12.4) |
@@ -951,7 +951,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `generation` | `Generation` | Y | |
 | `title` | `string \| null` | Y? | |
 | `issuer` | `string \| null` | Y? | 발행 주체 |
-| `semantic_type` | `string \| null` | Y? | 검색 필터용 의미 유형(공문·규정 등). 처리 경로 선택에 쓰지 않는다 |
+| `semantic_type` | `string \| null` | Y? | 검색 필터용 의미 유형(공문·규정 등). 처리 경로 선택에 쓰지 않는다. 그 세대의 개요 생성 호출(문서 개요 표현을 만드는 호출)이 요약과 함께 알려 준 한 단어·구이며, 호출을 더하지 않는다. 판단하기 어렵다고 하면 `null`이다. 세대를 봉인한 뒤에 알려지므로 그 세대를 게시하는 트랜잭션에서 한 번만 채우고(`ModelStore.complete_overview`) 이후 바뀌지 않는다 |
 | `document_date` | `date \| null` | Y? | |
 | `outline` | `ElementId[]` | Y | 최상위 섹션 순서 |
 | `summary` | `{ text: string, provenance: Provenance } \| null` | Y? | |
@@ -962,6 +962,8 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
   - SQL 질의용 해석 층(`records`)의 행과 행 수(`TableDataset.row_count`)는 쓰지 않는다. 교차표는 원본 행보다 레코드가 많고, 구조를 해석하지 못한 표는 셀이 있어도 레코드가 없기 때문이다.
   - 셀 수 상한(데이터셋 질의 상한)에 걸려 끝까지 읽지 못한 행은 보여 주지 않고 생략한 행으로 센다. 원본 셀 층을 읽지 못한 표는 내용 없이 두며 검색용 요약으로 대신하지 않는다.
 - 보안 판별의 `document` 방식(3.13)은 문서 개요·섹션 요약과 같은 내용 단위 분할을 쓰지만, 개요 생성과 별개인 판별 호출이며 결과는 `SecurityAssessment`로 기록한다. 개요·요약 텍스트를 판별 대상으로 삼지 않고, 개요 생성의 실패·생략·호출 한도는 판별에 영향을 주지 않는다.
+- 문서 개요 표현의 끝에는 개요 생성 호출이 알려 준 `언어: <BCP 47>`과 `유형: <한 구>` 줄이 붙는다. 검증을 통과한 값만 남기며(코드 형식이 아니거나 `모름`이면 줄을 두지 않는다), 같은 입력으로 재사용한 개요도 값을 그대로 가져온다. 게시 작업이 이 줄에서 `Document.language`와 개요의 `semantic_type`을 한 번에 반영하므로 게시되지 않은 재처리는 기존 세대의 값을 바꾸지 않는다.
+- 표·도식·이미지의 포함 여부는 새 필드를 두지 않고 기존 값으로 판단한다. 요소가 있으면 포함이고, 요소 수(`element_counts`)에 없다는 사실은 없다는 뜻이 아니다. 없다고 확인한 것은 근거 종류별 범위(`may_contain = no`, 파일 구조가 그 종류를 담을 수 없을 때)뿐이며, 읽지 못한 쪽·미처리 영역은 `unknown`이다.
 - `summary`, `outline`, 섹션 요약, 문서 개요 표현은 이 문서 자신의 요소로만 만든다. 하위 문서의 내용을 상위 문서의 개요·요약·표현에 넣지 않는다(구조 방안 2장 하위 문서 규칙). 하위 문서 목록은 접근 판정(4.9)을 통과한 하위 문서만 보인다.
 
 ---

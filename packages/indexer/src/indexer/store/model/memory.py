@@ -213,6 +213,20 @@ class MemoryModelStore:
                 result.setdefault(key[2], []).append(self._db.table(COVERAGE)[key])
             return {unit_id: sorted(items, key=coverage_order) for unit_id, items in result.items()}
 
+    def complete_overview(self, document_id: DocumentId, generation: Generation, semantic_type: str | None) -> None:
+        with self._db.transaction():
+            self._live_document(document_id)
+            row = self._db.table(GENERATIONS).get((document_id, generation))
+            if row is None or row.overview is None:
+                raise store_error("RESOURCE_NOT_FOUND", "the generation has no overview")
+            current = row.overview.semantic_type
+            if current == semantic_type:
+                return
+            if current is not None:
+                raise store_error("GENERATION_NOT_PREPARING", "the overview was completed with another value")
+            self._db.table(GENERATIONS)[(document_id, generation)] = replace(
+                row, overview=row.overview.model_copy(update={"semantic_type": semantic_type}))
+
     def get_overview(self, document_id: DocumentId, generation: Generation) -> DocumentOverview | None:
         with self._db.transaction():
             row = self._db.table(GENERATIONS).get((document_id, generation))

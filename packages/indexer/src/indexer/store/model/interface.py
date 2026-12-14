@@ -186,6 +186,13 @@ class ModelStore(Protocol):
 
     def get_overview(self, document_id: DocumentId, generation: Generation) -> DocumentOverview | None: ...
 
+    def complete_overview(self, document_id: DocumentId, generation: Generation, semantic_type: str | None) -> None:
+        """Set `semantic_type` of the generation's overview (2.10): what the overview call of its publication said of
+        the document, known only after the generation was sealed. Written once, before the generation is published,
+        in the publication's own transaction; the same value again is a no-op, another one when it is set is a
+        `GENERATION_NOT_PREPARING` conflict (a generation never changes after that)."""
+        ...
+
     def list_relations(self, document_id: DocumentId, generation: Generation) -> list[Relation]: ...
 
     def get_lineage(self, document_id: DocumentId, from_generation: Generation, to_generation: Generation

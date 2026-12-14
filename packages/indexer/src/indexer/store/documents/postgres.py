@@ -180,6 +180,16 @@ class PostgresDocumentStore:
     def set_tags(self, document_id: DocumentId, tags: list[str], actor: Actor) -> DocumentRecord:
         return self._change(document_id, "tags", tags)
 
+    def set_language(self, document_id: DocumentId, language: str | None) -> DocumentRecord:
+        with self._db.transaction() as conn:
+            row = self._row(conn, document_id, lock="FOR UPDATE")
+            if row is None:
+                raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+            ensure_not_deleted(row["deleted_at"])
+            self._db.run(conn, "UPDATE {documents}.documents SET language = %s, meta_version = meta_version + 1 "
+                               "WHERE document_id = %s", (language, document_id))
+            return self._record(conn, self._row(conn, document_id))
+
     def set_source_reading(self, document_id: DocumentId, reading) -> DocumentRecord:
         with self._db.transaction() as conn:
             row = self._row(conn, document_id, lock="FOR UPDATE")
