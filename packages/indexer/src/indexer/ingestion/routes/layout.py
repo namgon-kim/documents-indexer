@@ -410,13 +410,17 @@ class _Drawn:
         (a table stays a table, with its cells). An OCR element that is one of the page read's elements read again
         (`_same_element`: same place and same content) is left out: it adds nothing, and a table read twice must not
         become two datasets. Any other is kept. Unread, the image is a failed or deferred image region."""
+        # `_picture`: an individual picture sent alone, read or not, and what was read in it (the quality gate's ratio
+        # leaves these out); a picture not sent alone (a page's own scan, a rotated page's image) is the page's
+        mark = {"_picture": True} if self.outcome is not None else {}
         if self.outcome != "read":
             failed = self.outcome == "failed" or (self.outcome is None and page_lost)
-            return [_unread(self.element, failed=failed)]
+            return [{**_unread(self.element, failed=failed), **mark}]
         readings = figure_reading(self.result["elements"], visual_id=self.visual_id,
                                   asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item))
-        return [{**self.element, "_visual_id": self.visual_id},
-                *[item for item in readings if not any(_same_element(item, element) for element in parsed)]]
+        return [{**self.element, "_visual_id": self.visual_id, **mark},
+                *[{**item, **mark} for item in readings if not any(_same_element(item, element)
+                                                                   for element in parsed)]]
 
 
 def _source_lines(text: Sequence[Mapping[str, Any]], parsed: Sequence[Mapping[str, Any]]

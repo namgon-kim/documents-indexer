@@ -478,3 +478,31 @@ def test_tables_read_by_two_parsers_name_both_and_stand_for_neither():
     assert reader_of({"a": {"provider": "upstage"}, "b": {"provider": "paddle_vl"}, "c": {"provider": "upstage"}}) \
         == "paddle_vl+upstage"
     assert reader_of({}) is None
+
+
+def test_a_scanned_pages_own_image_is_the_page_not_a_picture_for_the_quality_gate():
+    from indexer.contract.common import AttemptId, DocumentId, Generation
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.model_build import BuildOptions, build_model
+    from indexer.ingestion.parser_output import ParserOutput
+    from indexer.ingestion.quality import QualityPolicy, evaluate
+
+    def page(number, **mark):
+        return {"page": number, "category": "image", "content": {"text": "", "html": ""},
+                "coordinates": [{"x": 0, "y": 0}, {"x": 1, "y": 0}, {"x": 1, "y": 1}, {"x": 0, "y": 1}],
+                "_origin": "native_image", "_asset_id": f"{number:064d}", **mark}
+
+    def text(number):
+        return {"page": number, "category": "paragraph", "content": {"text": f"본문 {number}", "html": ""}}
+
+    # pages 1-2: their own scan images whose read failed (not sent alone); pages 3-4: text
+    elements = [page(1, _failed="image"), page(2, _failed="image"), text(3), text(4)]
+    build = build_model(ParserOutput(DocumentId("d1"), DocumentFormat.PDF, "pdf", elements, page_count=4),
+                        BuildOptions(generation=Generation(0), attempt_id=AttemptId("a1")))
+    report = evaluate(build, QualityPolicy(0.6, 0.3, "hold_for_review"))
+    assert report.failed_region_ratio == 0.5 and report.held  # the pages' failures keep the whole gate
+    # the same regions as individual pictures sent alone are a supplement, left out of the ratio
+    elements = [page(1, _failed="image", _picture=True), page(2, _failed="image", _picture=True), text(3), text(4)]
+    build = build_model(ParserOutput(DocumentId("d1"), DocumentFormat.PDF, "pdf", elements, page_count=4),
+                        BuildOptions(generation=Generation(0), attempt_id=AttemptId("a1")))
+    assert evaluate(build, QualityPolicy(0.6, 0.3, "hold_for_review")).failed_region_ratio == 0.0

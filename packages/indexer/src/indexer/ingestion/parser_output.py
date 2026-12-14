@@ -115,13 +115,10 @@ class Block:
     deferred: str | None = None  # `page` | `image`: content left for a parser that could not be used (3.5)
     failed: str | None = None  # `page` | `image`: content a parser was asked to read and could not (3.5 `failed`)
     input_hash: str = ""
-
-    @property
-    def picture(self) -> bool:
-        """An individual picture of the document (a picture drawn on a page or placed by an Office or HWP source, read
-        or not) or what was read in it: the picture's own reading is a supplement to the document's content, not
-        part of it. A page read whole, and a document that is itself an image file, are not."""
-        return bool(self.asset_id) or "image" in (self.deferred, self.failed)
+    # An individual picture sent alone for OCR (`_picture`), read or not, or what was read in it: a supplement to the
+    # document's content that the quality gate's ratio leaves out. A page read whole, a page's own scan image, and a
+    # document that is itself an image file are not.
+    picture: bool = False
 
     @property
     def unread(self) -> bool:
@@ -328,7 +325,8 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
                 raw.get("_source_label"), str) else None,
             asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")),
             deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None,
-            failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None)
+            failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None,
+            picture=bool(raw.get("_picture")))
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",
                                            "asset": asset_id})
         blocks.append(block)
