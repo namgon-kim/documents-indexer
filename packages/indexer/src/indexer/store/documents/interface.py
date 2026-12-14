@@ -143,6 +143,12 @@ class DocumentStore(Protocol):
         declared). It changes how the same file is read: the caller sets it only where the document is read again
         (a retry of a failed document, the publication of a reprocess)."""
 
+    def set_language(self, document_id: DocumentId, language: str | None) -> DocumentRecord:
+        """The main language of the generation that is being published (`Document.language`, #58), as its
+        overview call told it (None when it did not): written in the publication's own transaction, so the document
+        and the generation it serves agree."""
+        ...
+
     def set_access_tags(self, document_id: DocumentId, access_tags: list[str], actor: Actor) -> DocumentRecord:
         """Stores the tags; whether the change is allowed (4.9, processing documents) is the caller's check."""
 

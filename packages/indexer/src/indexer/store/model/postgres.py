@@ -309,6 +309,25 @@ class PostgresModelStore:
             result.setdefault(row["source_unit_id"], []).append(EvidenceCoverage.model_validate(row["record"]))
         return {unit_id: sorted(items, key=coverage_order) for unit_id, items in result.items()}
 
+    def complete_overview(self, document_id: DocumentId, generation: Generation, semantic_type: str | None) -> None:
+        with self._db.transaction() as conn:
+            self._live_document(conn, document_id)
+            row = self._db.one(conn, """SELECT overview FROM {model}.generations WHERE document_id = %s
+                AND generation = %s FOR UPDATE""", (document_id, generation))
+            if row is None or not row["overview"]:
+                raise store_error("RESOURCE_NOT_FOUND", "the generation has no overview")
+            overview = DocumentOverview.model_validate(row["overview"])
+            if overview.semantic_type == semantic_type:
+                return
+            active = self._db.one(conn, """SELECT active_generation FROM {publication}.document_state
+                WHERE document_id = %s""", (document_id,))
+            if overview.semantic_type is not None or (active and active["active_generation"] is not None
+                                                      and generation <= active["active_generation"]):
+                raise store_error("GENERATION_NOT_PREPARING", "the generation is published or already completed")
+            self._db.run(conn, """UPDATE {model}.generations SET overview = %s WHERE document_id = %s
+                AND generation = %s""", (jsonb(overview.model_copy(update={"semantic_type": semantic_type})
+                                               .to_contract()), document_id, generation))
+
     def get_overview(self, document_id: DocumentId, generation: Generation) -> DocumentOverview | None:
         with self._db.transaction() as conn:
             row = self._db.one(conn, """SELECT overview FROM {model}.generations WHERE document_id = %s

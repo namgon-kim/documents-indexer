@@ -13,6 +13,7 @@ A retried job finds its representations, records and points and does not embed a
 - Recovery (4.2 작업 복구): a job that stopped after its commit finds its manifest `active` and finishes; another
   active publication is `GENERATION_MISMATCH`, never success.
 """
+from indexer.contract.capabilities import RepresentationKind
 from indexer.contract.common import Actor
 from indexer.contract.documents import SourceReading
 from indexer.contract.errors import make_error
@@ -24,7 +25,7 @@ from indexer.ingestion.failures import JobStopped, RetryLater
 from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.workers.context import JobContext
 from indexer.search.indexing import IndexWriter
-from indexer.search.overview import GENERATED_KINDS
+from indexer.search.overview import GENERATED_KINDS, OverviewAnalysis, agreed
 from indexer.security import NOT_COMPLETED
 from indexer.security.elements import generated_text_item
 from indexer.store.errors import StoreError
@@ -66,6 +67,15 @@ def run(ctx: JobContext) -> None:
             if coverage is not None:  # the coverage of the generation this publication makes (`extract`)
                 ctx.runtime.security.set_coverage(ctx.document_id, Completeness.model_validate(coverage), ctx.fence,
                                                   ctx.payload.get("assessment_id"))
+            # what the overview call of this publication said of the document is the generation's and the document's
+            # in the publication's transaction (a reprocess that is not published changes neither)
+            overviews = {item.representation_id for item in stores.publication.representations_of_kinds(
+                manifest.publication_id, [RepresentationKind.DOCUMENT_OVERVIEW.value])}
+            analysis = agreed(OverviewAnalysis(member.language, member.semantic_type)
+                              for member in stores.publication.list_memberships(manifest.publication_id)
+                              if member.representation_id in overviews)
+            stores.models.complete_overview(ctx.document_id, generation, analysis.semantic_type)
+            stores.documents.set_language(ctx.document_id, analysis.language)
             if "source_reading" in ctx.payload:  # the reading this reprocess read the source with becomes the document's
                 declared = ctx.payload["source_reading"]  # only when its generation is published: a reprocess that
                 stores.documents.set_source_reading(  # fails leaves the declaration and the generation as they were

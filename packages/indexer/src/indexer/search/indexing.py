@@ -38,12 +38,21 @@ from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
 from indexer.search.embedding import embedding_parts, length_error, record_hash, smaller_limit, space_limit
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
-from indexer.search.overview import GENERATED_KINDS, OverviewWriter
+from indexer.search.overview import GENERATED_KINDS, OverviewAnalysis, OverviewWriter
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
+
+
+def _first_told(pairs: Sequence[tuple[Representation, OverviewAnalysis]]) -> dict[str, OverviewAnalysis]:
+    """The analysis of each representation id in the order of preference (`IndexWriter._earlier`: this publication,
+    then the latest earlier ones): the first found stands, as for the overview that is reused with it."""
+    told: dict[str, OverviewAnalysis] = {}
+    for item, analysis in pairs:
+        told.setdefault(item.representation_id, analysis)
+    return told
 
 
 @dataclass
@@ -117,7 +126,11 @@ class IndexWriter:
                 publication_id=manifest.publication_id, representation_id=item.representation_id,
                 element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
                 quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
-                effective_date=document.effective_date, semantic_type=None)
+                effective_date=document.effective_date, semantic_type=told(item).semantic_type,
+                language=told(item).language)
+
+        def told(item: Representation) -> OverviewAnalysis:  # what was told with this overview (nothing otherwise)
+            return writer.analysis_of.get(item.representation_id, OverviewAnalysis())
 
         def record(item: Representation) -> None:  # a generated one, kept at once (recording again is a no-op)
             self.publication.record_representations(manifest.publication_id, [item], [membership(item)], fence)
@@ -125,8 +138,15 @@ class IndexWriter:
         overview = self.models.get_overview(manifest.document_id, manifest.generation)
         representations = represent_elements(elements, registry.get)
         texts = self.table_texts(elements) if self.table_texts is not None else None
-        representations += OverviewWriter(self.gateway, lambda: self._generated(manifest), self.checkpoint,
-                                          record, texts).write(document, elements, overview.title if overview else None)
+        earlier: list[tuple[Representation, OverviewAnalysis]] = []  # read once, in one order, for both uses
+
+        def made_before() -> list[tuple[Representation, OverviewAnalysis]]:
+            if not earlier:
+                earlier.extend(self._earlier_generated(manifest))
+            return earlier
+        writer = OverviewWriter(self.gateway, lambda: [item for item, _ in made_before()], self.checkpoint, record,
+                                texts, analyses=lambda: _first_told(made_before()))
+        representations += writer.write(document, elements, overview.title if overview else None)
         memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
@@ -141,17 +161,33 @@ class IndexWriter:
             representations += list(self.publication.get_representations(kept).values())
         return representations
 
-    def _generated(self, manifest: PublicationManifest) -> list[Representation]:
-        """Generated representations already made for the document: by a retried job in this publication, or in
-        its earlier publications (reused by their input digest, `search.overview`)."""
-        found: list[Representation] = []
-        listed = self.publication.list_for_document(manifest.document_id)  # in generation order
-        publications = ([item for item in listed if item.publication_id == manifest.publication_id]
-                        + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
-        for publication in publications:
-            found += self.publication.representations_of_kinds(publication.publication_id,
-                                                               [kind.value for kind in GENERATED_KINDS])
+    def _earlier_generated(self, manifest: PublicationManifest) -> list[tuple[Representation, OverviewAnalysis]]:
+        """The generated representations already made for the document — by a retried job in this publication, or in
+        its earlier publications (reused by their input digest, `search.overview`) — each with the analysis its own
+        membership in that publication holds. The representation and its analysis are one choice: the same
+        representation id in two publications has the membership of the first publication it is found in (the
+        order of `_earlier`), null included."""
+        found: list[tuple[Representation, OverviewAnalysis]] = []
+        for publication in self._earlier(manifest):  # in the order of preference
+            members = {member.representation_id: member
+                       for member in self.publication.list_memberships(publication.publication_id)}
+            for item in self.publication.representations_of_kinds(publication.publication_id,
+                                                                  [kind.value for kind in GENERATED_KINDS]):
+                member = members.get(item.representation_id)
+                found.append((item, OverviewAnalysis(member.language, member.semantic_type) if member is not None
+                              else OverviewAnalysis()))
         return found
+
+    def _earlier(self, manifest: PublicationManifest) -> list[PublicationManifest]:
+        """The publications whose generated representations may be reused: this one (a retried job), then the
+        latest earlier ones."""
+        listed = self.publication.list_for_document(manifest.document_id)  # in generation order
+        return ([item for item in listed if item.publication_id == manifest.publication_id]
+                + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
+
+    def _generated(self, manifest: PublicationManifest) -> list[Representation]:
+        """The generated representations already made for the document (`_earlier_generated`)."""
+        return [item for item, _ in self._earlier_generated(manifest)]
 
     def index_lexical(self, manifest: PublicationManifest, representations: list[Representation],
                       fence: JobFence) -> PublicationManifest:

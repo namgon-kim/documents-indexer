@@ -39,6 +39,7 @@ CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-
 # (#51) and `source_reading` (#56, 2.4 and 3.12) are in the contract text of the working tree (reports/02), not yet
 # in that branch.
 ACCEPTED_DIFFERENCES = ["Document: extra source_reading", "ReprocessRequest: extra source_reading",
+                        "RepresentationMembership: extra language",
                         "Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reprocess, warnings",
                         "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra check_error, rerank_error, unchecked_ranges",
                         "SecurityAssessment: extra mode", "SecurityAssessmentSettings: extra mode",
