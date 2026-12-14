@@ -14,6 +14,11 @@ Done when:
 - contract text, implementation docs and tests changed together with the code;
 - everything is committed and pushed, and the final message says what was and was not verified.
 
+Use what fits, without being told where: the code and impact tools in the global tool guidance (Serena for symbols,
+Code Review Graph for the blast radius of a change), the skills for property-based tests, module-boundary checks,
+test-strength checks and library documentation (`hypothesis`, `import-linter`, `mutmut`, `find-docs`),
+`simplify` on your own diff, and past sessions (`sessions:recall`) before re-deciding something already decided.
+
 Do not: change the meaning of a requirement or contract to make the work easier, cover a symptom instead of its
 cause, decide what cannot be known, or touch changes that are not yours.
 
