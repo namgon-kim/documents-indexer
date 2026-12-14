@@ -53,7 +53,11 @@ export interface ExtractionProgress {
 }
 
 export interface ReadingCounts { units: number; done: number; failed: number; waiting: number; }
-export interface ReadingSummary { units: ReadingCounts; images: ReadingCounts; }
+export interface ReadingSummary {
+  units: ReadingCounts; images: ReadingCounts;
+  // Ranges a reprocess of the unprocessed ranges would read, and why it cannot be asked for (null: it can).
+  unprocessed: number; reprocess_unavailable: string | null;
+}
 
 export interface DocumentAttributes {
   collection_id: string;

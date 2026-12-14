@@ -458,6 +458,12 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
     <ProcessProgress status={view}/>
     <div className="document-details">
       {view.warnings.map(warning => <div key={warning} className="settings-inline-notice" role="note">⚠ {WARNING_LABELS[warning] ?? warning}</div>)}
+      {view.reading && view.reading.unprocessed > 0 && <p className="hint">읽지 못한 범위 {view.reading.unprocessed}곳{" "}
+        {view.reading.reprocess_unavailable ? `· 지금은 다시 읽을 수 없어요: ${view.reading.reprocess_unavailable}`
+          : "· 읽지 못한 곳만 다시 읽을 수 있어요."}
+        {!view.reading.reprocess_unavailable && REPROCESSABLE.has(view.phase) && !blocked && !reprocessing &&
+          <button className="secondary" disabled={busy} onClick={() => void act(() => post(`/v1/documents/${id}/reprocess`, session,
+            { reason: "user_request", scope: "unprocessed" }))}>읽지 못한 범위만 다시 읽기</button>}</p>}
       {view.reading && view.reading.images.units > 0 && <p className={view.reading.images.failed || view.reading.images.waiting ? "settings-inline-notice" : "hint"}>{readingLabel(view.reading.images)}</p>}
       {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {FAILURE_REASON_LABELS[view.failure.reason] ?? ""} {failureActionLabel(view.failure)}</p>}
       {view.reprocess && REPROCESS_RESULTS[view.reprocess.state] && <p className={view.reprocess.state === "failed"

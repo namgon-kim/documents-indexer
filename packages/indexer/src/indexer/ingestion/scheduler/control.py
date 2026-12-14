@@ -49,6 +49,7 @@ from indexer.contract.jobs import (
     ReprocessRequester,
 )
 from indexer.ingestion.errors import IngestionError, ingestion_error
+from indexer.ingestion.routes.layout import parser_available
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import (
     ACTIVE_PHASES,
@@ -63,7 +64,13 @@ from indexer.ingestion.scheduler.pipeline import (
 )
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.source_reading import apply_change
-from indexer.ingestion.workers.layout_run import extraction_progress, reading_summary
+from indexer.ingestion.workers.layout_run import (
+    Basis,
+    extraction_progress,
+    reading_summary,
+    unprocessed_basis,
+    unprocessed_count,
+)
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError, store_error
@@ -104,10 +111,35 @@ class IngestionControl:
             jobs = self.runtime.stores.jobs.list_for_document(document_id)
             view = build_status_view(context, facts, extraction=extraction_progress(jobs),
                                      reprocess=reprocess_status(jobs, facts.document.security.approval_state),
-                                     reading=reading_summary(jobs, facts.active_generation))
+                                     reading=self.reading(facts, jobs))
         if view is None:
             raise IngestionError(not_found_error())
         return view
+
+    def unprocessed_unavailable(self, facts: DocumentFacts, jobs, requested: DataPolicy | None = None) -> str | None:
+        """Why the unprocessed ranges of the document cannot be reprocessed now (3.12 `scope = unprocessed`), None
+        when they can: nothing reusable from the extraction that made the active generation, nothing left unread, or no
+        parser the document's data policy (combined with the requester's) lets it use. Never decided by whether
+        external transfer is denied, but by whether a parser that satisfies the policy exists."""
+        basis = unprocessed_basis(jobs, facts.active_generation, facts.document.file.sha256)
+        if not isinstance(basis, Basis):
+            return basis
+        if unprocessed_count(basis.state) == 0:
+            return "읽지 못했거나 읽지 않은 범위가 없습니다."
+        document = facts.document
+        if requested is not None:
+            document = document.model_copy(update={"data_policy": combined_policy(document.data_policy, requested)})
+        if not parser_available(self.runtime.gateway, document):
+            return "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 파서가 없습니다."
+        return None
+
+    def reading(self, facts: DocumentFacts, jobs):
+        """`DocumentStatusView.reading` with whether the unprocessed ranges can be reprocessed (and why not)."""
+        summary = reading_summary(jobs, facts.active_generation)
+        if summary is None or facts.active_generation is None:
+            return summary
+        return summary.model_copy(update={"reprocess_unavailable": self.unprocessed_unavailable(facts, jobs)}
+                                  if summary.unprocessed else {})
 
     def reprocess_status(self, facts: DocumentFacts) -> ReprocessStatus | None:
         """The latest reprocess of the document, apart from its active generation (`DocumentStatusView.reprocess`)."""
@@ -239,7 +271,8 @@ class IngestionControl:
     def reprocess(self, context: RequestContext, document_id: DocumentId, *, reason: str,
                   region_ids: Sequence[str] | None = None, requested_route: str | None = None,
                   from_step: str | None = None, model_selection: dict | None = None,
-                  source_reading: SourceReadingChange | dict | None = None) -> dict[str, Any]:
+                  source_reading: SourceReadingChange | dict | None = None,
+                  scope: str | None = None) -> dict[str, Any]:
         """Accept a `ReprocessRequest` (3.12) as a new `extract` of the whole document into a new generation
         that the `publish` job publishes like the first pass; the active generation stays searchable meanwhile.
 
@@ -250,23 +283,28 @@ class IngestionControl:
         model selection and step is merged into (3.12): `{accepted, job_ids, merged_into}`. The requester's
         `data_policy` travels with the job (`payload.data_policy`; merged requests combine theirs) and every
         model call of the reprocess (extract, assessment, embedding) uses it with the document's own policy."""
+        scope = None if scope == "all" else scope  # the default: one request, one merge key
         request = ReprocessRequest(document_id=document_id, region_ids=list(region_ids) if region_ids else None,
                                    reason=reason, requested_by=ReprocessRequester(actor=context.actor),
                                    data_policy=context.data_policy, requested_route=requested_route,
                                    from_step=from_step, model_selection=model_selection or None,
-                                   source_reading=source_reading or None)
+                                   source_reading=source_reading or None, scope=scope)
         # `assess_security` (3.12): the document and disabled modes judge the document version again in the
         # extraction (3.13 #51); the content mode's step-wise rerun does not exist yet
         steps = (None, "extract") if self.runtime.security.mode() == SecurityAssessmentMode.CONTENT \
             else (None, "extract", "assess_security")
-        if request.region_ids or request.requested_route or request.model_selection or (
+        if scope == "unprocessed":
+            unsupported = (make_error("INVALID_REQUEST", "미처리 범위 재처리는 영역·경로·단계·모델 지정과 함께 쓸 수 없습니다.")
+                           if request.region_ids or request.requested_route or request.model_selection
+                           or request.from_step or request.source_reading else None)
+        elif request.region_ids or request.requested_route or request.model_selection or (
                 request.from_step not in steps):
             unsupported = make_error("CAPABILITY_UNAVAILABLE",
                                      "영역 단위·경로 지정·단계 지정·모델 지정 재처리는 아직 지원하지 않습니다.")
         else:
             unsupported = None
         key = request.model_dump(mode="json", include={"region_ids", "reason", "requested_route", "model_selection",
-                                                       "from_step", "source_reading"}, exclude_none=True)
+                                                       "from_step", "source_reading", "scope"}, exclude_none=True)
         settled: list[SourceReading | None] = []  # the declaration the document has once this reprocess is published
         stores = self.runtime.stores
         merged: list[str] = []
@@ -276,6 +314,11 @@ class IngestionControl:
                 return unsupported
             if facts.processing.phase not in REPROCESSABLE:
                 return _not_allowed()
+            if scope == "unprocessed":
+                reason = self.unprocessed_unavailable(facts, stores.jobs.list_for_document(document_id),
+                                                      request.data_policy)
+                if reason is not None:
+                    return make_error("CAPABILITY_UNAVAILABLE", f"미처리 범위를 다시 처리할 수 없습니다: {reason}")
             if request.source_reading is not None:
                 try:
                     settled[:] = [apply_change(facts.document.source_reading, request.source_reading,

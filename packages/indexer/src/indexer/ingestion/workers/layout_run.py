@@ -36,10 +36,10 @@ again, and until it ends it keeps its slot in the provider's concurrency cap (`m
 import copy
 import json
 import logging
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from io import BytesIO
-from typing import Any
+from typing import Any, NamedTuple
 
 from indexer.contract.access import ExtractionProgress, ReadingSummary
 from indexer.contract.errors import Error, ErrorCategory, make_error
@@ -144,6 +144,38 @@ def extraction_progress(jobs: Sequence[JobRecord]) -> ExtractionProgress | None:
     return ExtractionProgress.model_validate(summary(state))
 
 
+class Basis(NamedTuple):
+    """The extraction an unprocessed-range reprocess takes over (`unprocessed_basis`)."""
+    job_id: str
+    generation: int
+    state: dict[str, Any]
+
+
+def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source: str) -> Basis | str:
+    """The extraction that made the active generation and its stored plan and results (what a reprocess of the
+    unprocessed ranges reuses: not the latest job's), or why there is none (`str`, shown to the requester). The source
+    has to be the same; a parser change is no reason not to reuse what was read."""
+    if generation is None:
+        return "활성 세대가 없어 재사용할 파싱 결과가 없습니다."
+    made = next((job for job in reversed(jobs) if job.job.job_kind == JobKind.EXTRACT
+                 and (job.result or {}).get("generation") == generation), None)
+    state = (made.progress or {}).get(PROGRESS_KEY) if made is not None else None
+    if not state:
+        return "활성 세대를 만든 추출의 파싱 결과가 저장돼 있지 않아 재사용할 수 없습니다."
+    if state.get("source") != source:
+        return "활성 세대를 만든 추출이 읽은 원본과 지금 원본이 달라 재사용할 수 없습니다."
+    return Basis(made.job_id, generation, state)
+
+
+def unprocessed_count(state: Mapping[str, Any]) -> int:
+    """What a stored plan left unread and a reprocess can read: its units without a result (failed, or never read) and
+    the pages an answer reported failed. A picture the source could not identify has no bytes to send and is not
+    counted."""
+    unread = [unit for unit in state["units"] if unit["unit_id"] not in state.get("results", {})
+              and not str(unit.get("image") or "").startswith("unidentified-")]
+    return len(unread) + len(state.get("lost_pages", ()))
+
+
 def reading_summary(jobs: Sequence[JobRecord], generation: int | None) -> ReadingSummary | None:
     """`DocumentStatusView.reading`: the calls of the extraction that made the active generation (not the latest one:
     a later reprocess that was not published says nothing of what is searched), as counts. None when that extraction
@@ -161,7 +193,11 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None) -> Readin
         ids = {unit["unit_id"] for unit in units}
         done, failed = len(ids & set(state.get("results", {}))), len(ids & set(state.get("failed", ())))
         return {"units": len(ids), "done": done, "failed": failed, "waiting": len(ids) - done - failed}
-    return ReadingSummary.model_validate({"units": counts(state["units"]), "images": counts(images)})
+    lost = len(state.get("lost_pages", ()))  # pages an answer reported failed: unread, with no unit of their own
+    pages = counts(state["units"])
+    pages |= {"units": pages["units"] + lost, "failed": pages["failed"] + lost}
+    return ReadingSummary.model_validate({"units": pages, "images": counts(images),
+                                          "unprocessed": unprocessed_count(state)})
 
 
 def summary(state: dict[str, Any]) -> dict[str, Any]:
@@ -189,6 +225,8 @@ class LayoutRun:
             self.state = copy.deepcopy(found)  # changed here, stored only by `_save`
             if self.images is not None:
                 self.images.images = [NativeImage.from_json(item) for item in self.state.get("native", ())]
+        elif (ctx.payload.get("reprocess") or {}).get("scope") == "unprocessed":
+            self.state = self._take_over(source)
         else:
             if self.images is not None:
                 with ctx.source_file(record) as path:
@@ -204,6 +242,56 @@ class LayoutRun:
                           "image_bytes": 0,
                           **({"native": [image.to_json() for image in self.images.images]}
                              if self.images is not None else {})}
+
+    def _take_over(self, source: str) -> dict[str, Any]:
+        """The plan of a reprocess of the unprocessed ranges (3.12 `scope = unprocessed`): the plan and the stored
+        results of the extraction that made the active generation, taken as they are (copied under this job's own
+        keys, so they stay as long as this job's results do). What was read is read by no one again; the units without
+        a result, and the pages an answer reported failed, are what is read now. Nothing of the earlier failures is
+        carried over: no attempt count, no unit recorded as failed. The basis is fixed here, in this job's progress:
+        a later attempt keeps it whatever the active generation becomes. When there is none the job is refused: it is
+        never turned into a reading of the whole document."""
+        ctx, stores = self.ctx, self.ctx.runtime.stores
+        generation = stores.publication.generation_state(ctx.document_id)
+        basis = unprocessed_basis(stores.jobs.list_for_document(ctx.document_id),
+                                  generation.active_generation if generation else None, source)
+        if isinstance(basis, str):
+            raise IndexerError("CAPABILITY_UNAVAILABLE", basis, 422)
+        old = basis.state
+        results = {}
+        for unit_id, key in old.get("results", {}).items():
+            with stores.objects.get(key) as stream:
+                data = stream.read()
+            results[unit_id] = ctx.put_object(
+                f"{document_prefix(ctx.document_id)}/raw/{ctx.record.job_id}/attempt-{ctx.fence.fencing_token}/"
+                f"{unit_id}.json", BytesIO(data))
+        units = copy.deepcopy(old["units"])
+        known = {unit["unit_id"] for unit in units}
+        for page in old.get("lost_pages", ()):
+            if any(unit["unit_id"] not in results and page in unit["pages"] for unit in units):
+                continue  # a unit still to read holds it
+            covering = next((unit for unit in units if page in unit["pages"] and unit.get("image") is None), None)
+            unit_id, number = f"pages-{page}-{page}", 1
+            while unit_id in known:
+                number += 1
+                unit_id = f"pages-{page}-{page}-{number}"
+            known.add(unit_id)
+            units.append(LayoutUnit(unit_id, (page,), ocr=covering["ocr"] if covering else "auto").to_json())
+        if self.images is not None:
+            self.images.images = [NativeImage.from_json(item) for item in old.get("native", ())]
+        waiting = [unit for unit in units if unit["unit_id"] not in results and unit.get("image") is not None]
+        failed = [unit["unit_id"] for unit in waiting if str(unit["image"]).startswith("unidentified-")]
+        failed += [unit["unit_id"] for unit in waiting if unit["unit_id"] not in failed][MAX_IMAGES:]
+        return {"source": source, "units": units, "results": results, "failures": {}, "failed": failed,
+                "running": None, "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
+                "resent_pages": 0, "image_bytes": 0, "lost_pages": [], "reused": sorted(results),
+                "basis": {"job_id": basis.job_id, "generation": basis.generation},
+                **({"native": old["native"]} if "native" in old else {})}
+
+    @property
+    def fresh(self) -> int:
+        """Pages and pictures this job got confirmed itself, beyond the results it took over."""
+        return self.state.get("fresh", 0)
 
     # --- state ---
 
@@ -299,6 +387,12 @@ class LayoutRun:
             f"{self.ctx.fence.fencing_token}/{unit.unit_id}.json",
             BytesIO(json.dumps(result, ensure_ascii=False, sort_keys=True).encode()))
         self.state["results"][unit.unit_id] = key
+        # what this job newly got confirmed (pages an answer vouches for, or a picture read): a reprocess that got
+        # none leaves the active generation as it is
+        self.state["fresh"] = self.state.get("fresh", 0) + (1 if unit.image is not None
+                                                            else len(result.get("confirmed_pages", ())))
+        self.state["lost_pages"] = sorted((set(self.state.get("lost_pages", ())) - set(result.get("confirmed_pages", ())))
+                                          | set(result.get("failed_pages", ())))
         self.state["running"], self.state["last_progress_at"] = None, self._now()
         self._read_again(unit, result.get("unconfirmed_pages", ()))
         try:

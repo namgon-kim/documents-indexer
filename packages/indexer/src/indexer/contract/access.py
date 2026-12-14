@@ -71,6 +71,10 @@ class ReadingSummary(ContractModel):
     images alone. `failed` and `waiting` are what the generation leaves unread."""
     units: ReadingCounts
     images: ReadingCounts
+    # What a reprocess of the unprocessed ranges (3.12 `scope = unprocessed`) would read now, and why it cannot be
+    # asked for (None: it can) — no result to reuse, or no parser the document's data policy lets it use.
+    unprocessed: int = 0
+    reprocess_unavailable: str | None = None
 
 
 class DocumentStatusView(ContractModel):

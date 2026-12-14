@@ -35,7 +35,7 @@ from indexer.tools.read import element_view
 from pydantic import Field, TypeAdapter, ValidationError
 from starlette.concurrency import run_in_threadpool
 
-from apps.api.deps import Body, Services, ServicesDep, document_id, not_found, signed_in
+from apps.api.deps import Body, Services, ServicesDep, document_id, not_found, require_permission, signed_in
 from apps.api.request_context import RequestContextDep
 
 router = APIRouter(dependencies=[Depends(signed_in)])
@@ -53,6 +53,7 @@ class ReprocessBody(Body):
     from_step: Literal["assess_security", "extract", "build_model", "represent", "embed"] | None = None
     model_selection: dict[str, list[str]] | None = None
     source_reading: SourceReadingChange | None = None
+    scope: Literal["all", "unprocessed"] | None = None
 
 
 class TagsBody(Body):
@@ -94,17 +95,27 @@ def _owner_or_approver(context: RequestContext, document: Document) -> bool:
 
 
 @router.get("/v1/documents")
-def list_documents(context: RequestContextDep, s: ServicesDep, cursor: str | None = None):
+def list_documents(context: RequestContextDep, s: ServicesDep, cursor: str | None = None,
+                   unprocessed: bool = False):
     """4.9 문서 목록: documents the requester may see through the progress-status path, each as its
-    `DocumentStatusView`. Document attributes (collection, tags, format, size) are added for documents the
+    `DocumentStatusView`. `unprocessed`: only documents whose active generation leaves ranges a parser did not
+    read (`DocumentStatusView.reading.unprocessed`). Document attributes (collection, tags, format, size) are added for documents the
     requester may access (`can_access`) or owns; other documents carry the status view only."""
     stores = s.ingestion.runtime.stores
 
     def visible(document: Document) -> bool:
-        return can_view_status(context, DocumentFacts(document=document))
+        if not can_view_status(context, DocumentFacts(document=document)):
+            return False
+        if not unprocessed:
+            return True
+        facts = s.ingestion.control.facts(document.document_id)
+        reading = s.ingestion.control.reading(facts, stores.jobs.list_for_document(document.document_id)) \
+            if facts is not None else None
+        return reading is not None and reading.unprocessed > 0
 
     page = stores.documents.list_documents(visible, cursor, PAGE_SIZE,
-                                           conditions={"fingerprint": access_fingerprint(context)},
+                                           conditions={"fingerprint": access_fingerprint(context),
+                                                       "unprocessed": unprocessed},
                                            operation=LIST_STATUS)
     items = []
     for document in page.items:
@@ -112,7 +123,9 @@ def list_documents(context: RequestContextDep, s: ServicesDep, cursor: str | Non
         if facts is None:
             continue
         parent = (s.ingestion.control.facts(document.parent.document_id) if document.parent else None)
-        view = build_status_view(context, facts, parent, reprocess=s.ingestion.control.reprocess_status(facts))
+        view = build_status_view(context, facts, parent, reprocess=s.ingestion.control.reprocess_status(facts),
+                                 reading=s.ingestion.control.reading(
+                                     facts, stores.jobs.list_for_document(document.document_id)))
         if view is None:
             continue
         item: dict[str, Any] = {"status": view.model_dump(mode="json")}
@@ -285,7 +298,28 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
 def reprocess(context: RequestContextDep, s: ServicesDep, doc: UUID, body: ReprocessBody):
     return s.ingestion.control.reprocess(context, document_id(doc), reason=body.reason, region_ids=body.region_ids,
                                          requested_route=body.requested_route, from_step=body.from_step,
-                                         model_selection=body.model_selection, source_reading=body.source_reading)
+                                         model_selection=body.model_selection, source_reading=body.source_reading,
+                                         scope=body.scope)
+
+
+class ReprocessUnprocessedBody(Body):
+    document_ids: list[UUID] = Field(min_length=1, max_length=500)
+
+
+@router.post("/v1/documents/reprocess-unprocessed", status_code=202)
+def reprocess_unprocessed(context: RequestContextDep, s: ServicesDep, body: ReprocessUnprocessedBody):
+    """3.12 일괄 재처리: the operator picks the documents; each gets its own `ReprocessRequest` (`reason = operator`,
+    `scope = unprocessed`) as a manual action. A document that cannot be reprocessed says why and the others go on."""
+    require_permission(context, Permission.OTHER_DOCUMENT_ACCESS)
+    results = []
+    for doc in body.document_ids:
+        try:
+            outcome = s.ingestion.control.reprocess(context, document_id(doc), reason="operator", scope="unprocessed")
+            results.append({"document_id": str(doc), **outcome})
+        except IngestionError as error:
+            results.append({"document_id": str(doc), "accepted": False,
+                            "error": {"code": error.error.code, "message": error.error.message}})
+    return {"results": results}
 
 
 @router.put("/v1/documents/{doc}/tags")
