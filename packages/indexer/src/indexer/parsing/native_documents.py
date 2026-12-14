@@ -76,8 +76,19 @@ def image_for_analysis(data, suffix):
 
 
 def prepare_for_analysis(data, suffix):
-    """What the OCR is given for a picture, or None when it cannot be given one: the conversion of `image_for_analysis`
-    and the size of what results. The one place that decides it, for whoever asks beforehand and whoever sends."""
+    """What the OCR is given for a picture, or None when no request can be made of it. The one decision for every
+    format and every route (a picture of a page, of an Office or HWP document): the payload is within the size of one
+    picture, of a format the OCR takes or that converts to one, decodes (a truncated or damaged payload is no input
+    whatever its name says), has one frame and a reasonable number of pixels, and what results is within the size too."""
+    if len(data) > MAX_IMAGE_BYTES or suffix not in IMAGE_FORMATS | CONVERTIBLE_IMAGE_FORMATS:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.width * image.height > 40_000_000 or getattr(image, 'n_frames', 1) != 1:
+                return None
+            image.load()
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
     prepared = image_for_analysis(data, suffix)
     return None if prepared is None or len(prepared[0]) > MAX_IMAGE_BYTES else prepared
 
@@ -91,6 +102,7 @@ class NativeExtractor:
         self.wanted = wanted  # digests whose bytes are kept (None: any, within the limits)
         self.placeholders = False  # the package is the structural view: each picture's data says who it stands for
         self.assets, self.assets_bytes = {}, 0
+        self.oversize = set()  # digests of wanted pictures over the size of one picture: known, never kept
         self.checkpoint, self.persist, self.progress = checkpoint or {}, persist, progress
         self.save_image = save_image
         self.elements, self.warnings, self.limitations, self.visuals = [], [], [], []
@@ -170,7 +182,10 @@ class NativeExtractor:
     def retain(self, asset_id, size, data, suffix):
         """Keep the bytes of a picture for analysis when it is one to read now (`wanted`) and within the limits of one
         picture, of their number and of their total size."""
-        if (asset_id not in self.assets and size <= MAX_IMAGE_BYTES and (self.wanted is None or asset_id in self.wanted)
+        if size > MAX_IMAGE_BYTES:
+            self.oversize.add(asset_id)
+            return
+        if (asset_id not in self.assets and (self.wanted is None or asset_id in self.wanted)
                 and len(self.assets) < MAX_IMAGES and self.assets_bytes + size <= MAX_IMAGES_BYTES):
             self.assets[asset_id] = (data, suffix)
             self.assets_bytes += size
@@ -183,7 +198,7 @@ class NativeExtractor:
         suffix = suffix.lower().lstrip('.')
         index = self.visual_count
         self.visual_count += 1
-        asset_id, size, readable = None, None, None
+        asset_id, size = None, None
         if self.keep_images and not preview:  # a preview is drawn by this system: not a picture of the source
             data = data() if callable(data) else data
             if data is not None:  # None: not kept (over a limit), so the picture is not identified
@@ -191,8 +206,7 @@ class NativeExtractor:
                 asset_id, size = hashlib.sha256(data).hexdigest(), len(data)
                 if ref is None:
                     ref = f'sha256:{asset_id}'
-            readable = data is not None and size <= MAX_IMAGE_BYTES and prepare_for_analysis(data, suffix) is not None
-            if readable:  # what cannot be given to the OCR takes no place among what is kept to read
+            if data is not None:
                 self.retain(asset_id, size, data, suffix)
         elif self.placeholders and not preview and ref is None:
             from indexer.parsing.office_text_package import placeholder_identity
@@ -210,7 +224,7 @@ class NativeExtractor:
             if self.save_image:
                 self.save_image(asset_id, data)
             self.visuals.append((data, suffix, location))
-        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size, 'ref': ref, 'readable': readable,
+        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size, 'ref': ref,
                               'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
                               '_image_is_preview': preview})
 
@@ -314,8 +328,7 @@ class NativeExtractor:
                            '_layout': element['_layout'], '_container': element['_container'],
                            '_image_is_preview': element.get('_image_is_preview', False),
                            **({'_image_bytes': element['size']} if element.get('size') is not None else {}),
-                           **({'_source_ref': element['ref']} if element.get('ref') else {}),
-                           **({'_readable': element['readable']} if element.get('readable') is not None else {})})
+                           **({'_source_ref': element['ref']} if element.get('ref') else {})})
             for item in analyzed.get(index, []):
                 item['_layout'], item['_container'] = element['_layout'], element['_container']
                 output.append(item)
@@ -594,7 +607,7 @@ class NativeExtractor:
                         for chart_index, chart in enumerate(sheet._charts):
                             anchor = getattr(chart.anchor, '_from', None)
                             address = f'{get_column_letter(anchor.col + 1)}{anchor.row + 1}' if anchor else None
-                            location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address} if address else None
+                            location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address}
                             layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title, 'start_row': anchor.row + 1,
                                        'start_column': anchor.col + 1} if anchor else None)
                             chart_record = sheet_data['charts'][chart_index]
@@ -614,7 +627,7 @@ class NativeExtractor:
                         anchor = getattr(image.anchor, '_from', None)
                         end = getattr(image.anchor, 'to', None)
                         address = f'{get_column_letter(anchor.col + 1)}{anchor.row + 1}' if anchor else None
-                        location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address} if address else None
+                        location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address}  # the sheet is known whatever the anchor
                         layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title,
                                    'start_row': anchor.row + 1, 'start_column': anchor.col + 1,
                                    **({'end_row': end.row + 1, 'end_column': end.col + 1} if end else {})} if anchor else None)

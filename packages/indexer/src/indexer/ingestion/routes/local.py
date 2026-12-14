@@ -268,8 +268,8 @@ def _streamed_picture(picture, index: int) -> dict[str, Any]:
     """The picture element of a streamed sheet's drawing: the shape of the extractor's (`NativeExtractor`), identified
     by the digest of its payload, placed at the cell it is anchored at."""
     return {"id": f"image-{index}", "page": None, "category": "image", "content": {"text": "", "html": ""},
-            "source_location": ({"kind": "xlsx_cell", "sheet": picture.sheet, "cell": picture.cell}
-                                if picture.cell else None),
+            "source_location": {"kind": "xlsx_cell", "sheet": picture.sheet, "cell": picture.cell},  # the sheet
+            # is known whatever is known of the anchor (a picture may be placed by position alone)
             "_origin": "native_image", "_asset_id": picture.digest, "_visual_id": f"image-{index}",
             "_image_format": picture.suffix, "_layout": None, "_container": None, "_image_is_preview": False,
             "_image_bytes": picture.size, "_source_ref": f"sha256:{picture.digest}"}

@@ -171,6 +171,15 @@ def is_unidentified(unit: LayoutUnit) -> bool:
     return unit.image is not None and unit.image.startswith(UNIDENTIFIED)
 
 
+class InputUnreadable(IndexerError):
+    """The unit's payload cannot be given to the OCR, whoever asks and whenever: a property of the source's bytes, which
+    the plan records as such (`unreadable`) — apart from a failure to get the payload now (a condition of the attempt)
+    and from a failure of the model to read what it was given."""
+
+    def __init__(self, message: str):
+        super().__init__("PARSER_INPUT_UNSUPPORTED", message, 422)
+
+
 def _native_units(content: LocalContent, images: NativeImages) -> list[LayoutUnit]:
     """One unit per distinct picture of an Office or HWP document (by the digest of its bytes), in the order they first
     appear: a picture used many times is read once. A picture the source could not identify (not paired, or over a
@@ -228,11 +237,11 @@ def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit,
     a picture of an Office or HWP document that was not kept (over the limits of one image or of all, or not found)."""
     if document_format in NATIVE_FORMATS:
         held = images.data.get(unit.image) if images is not None else None
-        if held is None:
-            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석 한도를 넘었거나 원본에서 꺼내지 못한 그림입니다.", 422)
+        if held is None:  # the bytes were not obtained (a condition of this attempt): tried again, never "unreadable"
+            raise IndexerError("PICTURE_BYTES_UNAVAILABLE", "원본에서 그림을 꺼내지 못했습니다.", 503, retryable=True)
         prepared = prepare_for_analysis(*held)
         if prepared is None:
-            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석할 수 없는 형식이거나 너무 큰 그림입니다.", 422)
+            raise InputUnreadable("분석할 수 없는 형식이거나 손상됐거나 너무 큰 그림입니다.")
         return prepared
     if document_format in IMAGE_FORMATS:
         return path.read_bytes(), IMAGE_FORMATS[document_format]
@@ -251,7 +260,7 @@ def unit_input(path: Path, document_format: DocumentFormat, unit: LayoutUnit,
     except PAGE_ERRORS as error:
         raise IndexerError("PARSER_INPUT_UNSUPPORTED", "원본에서 이 부분을 꺼내지 못했습니다.", 422) from error
     if prepared is None:
-        raise IndexerError("PARSER_INPUT_UNSUPPORTED", "분석할 수 없는 형식이거나 너무 큰 그림입니다.", 422)
+        raise InputUnreadable("분석할 수 없는 형식이거나 손상됐거나 너무 큰 그림입니다.")
     return prepared
 
 

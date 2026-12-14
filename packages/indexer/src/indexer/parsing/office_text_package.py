@@ -48,7 +48,7 @@ def placeholder_identity(data):
         return None, None
 
 
-def _image_parts(archive):
+def image_parts(archive):
     types = ET.fromstring(archive.read('[Content_Types].xml'))
     defaults = {node.get('Extension', '').lower(): node.get('ContentType', '')
                 for node in types if node.tag.endswith('}Default')}
@@ -80,7 +80,7 @@ def office_text_package(path):
                 or '..' in PurePosixPath(info.filename).parts for info in entries
             ):
                 raise ValueError('invalid Office package structure')
-            images = _image_parts(source)
+            images = image_parts(source)
             for info in entries:
                 with source.open(info) as incoming:
                     if info.filename in images:

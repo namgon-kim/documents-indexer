@@ -252,7 +252,7 @@ def test_the_readings_of_a_picture_follow_it_at_its_place_and_its_title_is_a_par
     body = {"id": 0, "page": None, "category": "paragraph", "content": {"text": "본문", "html": ""},
             "source_location": location, "_origin": "native_extraction"}
     content = LocalContent("native_pptx", [body, picture], True)
-    images = NativeImages([NativeImage(0, "d" * 64, "png", 10, True)])
+    images = NativeImages([NativeImage(0, "d" * 64, "png", 10)])
     unit = LayoutUnit("image-dddddddddddddddd", (), "d" * 64)
     done = {unit.unit_id: _reading(unit.unit_id, "Quarterly results", "heading")}
     result = assemble_native(content, [unit], done, [], images)
@@ -307,20 +307,21 @@ def test_a_table_read_in_a_picture_is_a_reading_never_the_sources_own_table():
 HWP = "tests/fixtures/hwp/document-with-tables-images.hwp"
 
 
-def test_every_picture_of_a_real_hwp_is_paired_with_the_local_reading_and_kept():
+def test_every_picture_of_a_real_hwp_is_identified_and_its_bytes_are_fetched_apart():
     from indexer.contract.documents import DocumentFormat
     from indexer.ingestion.routes.local import read_local
-    from indexer.ingestion.routes.native_images import distinct, local_images, read_native_images
+    from indexer.ingestion.routes.native_images import fetch, identify, local_images
 
     path = Path(HWP)
     content = read_local(path, DocumentFormat.HWP)
-    found = read_native_images(path, DocumentFormat.HWP, content)
+    images = identify(path, DocumentFormat.HWP, content)
     assert local_images(content), "the fixture holds pictures"
-    assert [image.index for image in found.images] == [int(element["_visual_id"].removeprefix("image-"))
-                                                      for element in local_images(content)]
-    assert all(image.digest in found.data for image in found.images)  # every one's bytes are at hand
-    assert {image.digest for image in found.images} == set(found.data)
-    assert len(distinct(found.images)) == len(found.data)
+    assert [image.index for image in images] == [int(element["_visual_id"].removeprefix("image-"))
+                                                for element in local_images(content)]
+    digests = {image.digest for image in images}
+    data, oversize = fetch(path, DocumentFormat.HWP, digests)
+    assert set(data) == digests and not oversize  # identified first, bytes obtained for the ones asked for
+    assert not fetch(path, DocumentFormat.HWP, set())[0]
 
 
 def test_a_real_hwp_is_read_by_its_pictures_alone(world):
@@ -573,10 +574,10 @@ def test_a_stored_plan_without_its_list_of_lost_pages_is_read_from_its_answers()
                        {"unit_id": "pages-5-9", "pages": [5, 6, 7, 8, 9], "image": None},
                        {"unit_id": "image-x0", "pages": [], "image": "unidentified-0"},
                        {"unit_id": "image-ab", "pages": [], "image": "ab"}],
-             "results": {"pages-1-4": "a", "pages-9-9": "b"}}
+             "results": {"pages-1-4": "a", "pages-9-9": "b"}, "unreadable": {"image-x0": "unidentified"}}
     assert lost_pages(state, Objects()) == [2]  # page 4 failed in one answer and was confirmed by another
     unread, readable = unread_ranges(state, Objects())
-    assert (unread, readable) == (5 + 1 + 1 + 1, 5 + 1 + 1)  # pages 5-9, two pictures, page 2; not the unidentified
+    assert (unread, readable) == (5 + 1 + 1 + 1, 5 + 1 + 1)  # pages 5-9, two pictures, page 2; not the one recorded unreadable
 
 
 def test_a_deck_of_pictures_alone_is_not_made_content_by_the_slide_labels_the_system_writes(world):
@@ -617,21 +618,38 @@ def test_pictures_the_source_cannot_give_are_unread_and_not_reprocessable_and_th
     assert reading.unprocessed > 0 and reading.reprocessable == 0 and "꺼낼 수 없는" in reading.reprocess_unavailable
 
 
-def test_the_identification_of_hwp_pictures_does_not_depend_on_which_are_kept(monkeypatch):
+def test_the_identification_of_hwp_pictures_does_not_depend_on_what_is_fetched(monkeypatch):
     from indexer.contract.documents import DocumentFormat
     from indexer.ingestion.routes.local import read_local
-    from indexer.ingestion.routes.native_images import local_images, read_native_images
+    from indexer.ingestion.routes.native_images import fetch, identify
 
     path = Path(HWP)
     content = read_local(path, DocumentFormat.HWP)
-    everything = read_native_images(path, DocumentFormat.HWP, content)
-    assert len(everything.images) == len(local_images(content)) and everything.data
-    nothing_wanted = read_native_images(path, DocumentFormat.HWP, content, wanted=set())
-    assert nothing_wanted.images == everything.images and not nothing_wanted.data  # chosen apart from identified
-    one = next(iter(everything.data))
-    assert set(read_native_images(path, DocumentFormat.HWP, content, wanted={one}).data) == {one}
-    monkeypatch.setattr("indexer.parsing.native_documents.MAX_IMAGES_BYTES", 1)  # the total limit is for what is kept
-    assert read_native_images(path, DocumentFormat.HWP, content).images == everything.images
+    everything = identify(path, DocumentFormat.HWP, content)
+    one = everything[0].digest
+    assert set(fetch(path, DocumentFormat.HWP, {one})[0]) == {one}
+    monkeypatch.setattr("indexer.parsing.native_documents.MAX_IMAGES_BYTES", 1)  # a total limit is for what is held
+    assert identify(path, DocumentFormat.HWP, content) == everything
+    assert not fetch(path, DocumentFormat.HWP, {one})[0]
+
+
+def test_a_source_that_cannot_be_read_now_is_not_a_picture_that_cannot_be_read(monkeypatch):
+    from indexer.contract.documents import DocumentFormat
+    from indexer.contracts import IndexerError
+    from indexer.ingestion.routes.local import read_local
+    from indexer.ingestion.routes.native_images import PicturesUnavailable, fetch, identify
+
+    path = Path(HWP)
+    content = read_local(path, DocumentFormat.HWP)
+
+    def timeout(self, source, kind):
+        raise IndexerError("NATIVE_EXTRACTION_FAILED", "timed out", 422)
+
+    monkeypatch.setattr("indexer.parsing.native_documents.NativeExtractor.extract", timeout)
+    with pytest.raises(PicturesUnavailable):
+        identify(path, DocumentFormat.HWP, content)  # not "no pictures identified"
+    with pytest.raises(PicturesUnavailable):
+        fetch(path, DocumentFormat.HWP, {"x"})
 
 
 def test_a_failed_page_is_read_again_even_when_a_picture_drawn_on_it_is_still_unread(world):
@@ -688,18 +706,15 @@ def test_a_bmp_in_a_workbook_is_identified_by_its_own_bytes_and_converted_only_f
     assert "invoice total" in {element.text for element in _elements(world, document_id)}
 
 
-def test_what_is_identified_is_not_thereby_readable():
+def test_what_the_plan_recorded_unreadable_is_unread_and_not_reprocessable():
     from indexer.ingestion.workers.layout_run import unread_ranges
 
     def unit(name, digest):
         return {"unit_id": name, "pages": [], "image": digest}
 
-    native = [{"index": 0, "digest": "a", "suffix": "png", "size": 10, "readable": True},
-              {"index": 1, "digest": "b", "suffix": "emf", "size": 10, "readable": False},
-              {"index": 2, "digest": "c", "suffix": "png", "size": 30 * 1024 * 1024, "readable": False}]
     state = {"units": [unit("image-a", "a"), unit("image-b", "b"), unit("image-c", "c")], "results": {},
-             "native": native}
-    assert unread_ranges(state) == (3, 1)  # all three unread, only the first is one the OCR can be given
+             "unreadable": {"image-b": "형식", "image-c": "손상"}}
+    assert unread_ranges(state) == (3, 1)  # all three unread, only the first is something a reprocess can read
 
 
 # --- readable is what the common preparation says, the limit applies to what can be read, streamed sheets draw too ---
@@ -766,3 +781,133 @@ def test_a_workbook_of_pictures_alone_is_not_made_content_by_its_sheet_names(wor
     document_id = world.upload(buffer.getvalue(), name="p.xlsx").document_id
     world.run()
     assert world.phase(document_id) == "held_for_review"  # a sheet's name says where, not what
+
+
+# --- one flow: identify -> select -> obtain -> prepare -> read; each step decides only its own -------------------
+
+
+def _two_sheets(big_first: bool) -> bytes:
+    """A streamed (large) sheet with two pictures and a normal sheet with two pictures, in the given order."""
+    book = Workbook()
+    normal = book.active
+    normal.title = "Small"
+    normal["A1"] = "항목"
+    big = book.create_sheet("Big", 0 if big_first else None)
+    big.append(["id", "value", "label"])
+    for row in range(1, 6001):
+        big.append([row, row * 2, f"r{row}"])
+    for sheet, shades in ((big, (10, 20)), (normal, (30, 40))):
+        for offset, shade in enumerate(shades):
+            sheet.add_image(XlsxImage(io.BytesIO(_png(shade))), f"E{2 + offset * 20}")
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def test_the_pictures_obtained_are_the_ones_the_plan_reads_whatever_sheet_draws_them(world, monkeypatch):
+    for module in ("indexer.ingestion.workers.layout_run", "indexer.parsing.native_documents"):
+        monkeypatch.setattr(f"{module}.MAX_IMAGES", 2)  # two calls an extraction
+    world.parser.figures = {10: "a", 20: "b", 30: "c", 40: "d"}
+    document_id = world.upload(_two_sheets(big_first=True), name="p.xlsx").document_id
+    world.run()
+    assert _sent(world) == [10, 20]  # the plan's first two, the streamed sheet's: obtained for the reading itself
+    assert {"a", "b"} <= {element.text for element in _elements(world, document_id)}
+
+
+def test_a_picture_placed_by_position_alone_keeps_its_sheet(world):
+    from zipfile import ZIP_DEFLATED
+
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import read_local
+    from indexer.ingestion.routes.native_images import local_images
+
+    for big in (False, True):
+        data = _two_sheets(big_first=big)
+        out = io.BytesIO()
+        with ZipFile(io.BytesIO(data)) as source, ZipFile(out, "w", ZIP_DEFLATED) as target:
+            for info in source.infolist():
+                raw = source.read(info)
+                if info.filename.startswith("xl/drawings/drawing"):
+                    import re
+
+                    text = raw.decode()
+                    text = re.sub(r"<xdr:from>.*?</xdr:from>", '<xdr:pos x="0" y="0"/>', text, flags=re.DOTALL)
+                    text = text.replace("oneCellAnchor", "absoluteAnchor").replace("twoCellAnchor", "absoluteAnchor")
+                    raw = text.encode()
+                target.writestr(info, raw)
+        path = Path(f"/tmp/absolute-{big}.xlsx")
+        path.write_bytes(out.getvalue())
+        sheets = {element["source_location"]["sheet"] for element in local_images(read_local(path, DocumentFormat.XLSX))}
+        assert sheets == {"Big", "Small"}  # what is known of the place is kept, whatever is not
+
+
+def _corrupt_png() -> bytes:
+    return _png(LOGO)[:40] + b"damaged"  # a PNG by its signature, no picture by its content
+
+
+def test_a_damaged_picture_is_unreadable_on_its_bytes_and_takes_no_place_among_the_calls(world, monkeypatch):
+    from tests.support.ingestion import USER, context
+
+    for module in ("indexer.ingestion.workers.layout_run", "indexer.parsing.native_documents"):
+        monkeypatch.setattr(f"{module}.MAX_IMAGES", 1)
+    world.parser.figures = {INVOICE: "invoice total"}
+    from zipfile import ZIP_DEFLATED
+
+    good = _docx_with(_png(LOGO), _png(INVOICE))  # the first picture's payload is damaged in the package
+    out = io.BytesIO()
+    with ZipFile(io.BytesIO(good)) as source, ZipFile(out, "w", ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            data = source.read(info)
+            target.writestr(info, _corrupt_png() if data == _png(LOGO) else data)
+    document_id = world.upload(out.getvalue(), name="p.docx").document_id
+    world.run()
+    assert _sent(world) == [INVOICE]  # the damaged one did not use the one place there is
+    reading = world.ingestion.control.status(context(USER), document_id).reading
+    assert reading.unprocessed == 1 and reading.reprocessable == 0
+
+
+def test_a_source_that_cannot_be_read_just_now_is_tried_again_and_never_recorded_unreadable(world, monkeypatch):
+    from indexer.ingestion.routes import native_images
+    from indexer.ingestion.workers import layout_run
+
+    from tests.support.ingestion import USER, context
+
+    real, calls = native_images.fetch, []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise native_images.PicturesUnavailable("TimeoutError")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(layout_run, "fetch", flaky)
+    world.parser.figures = {INVOICE: "invoice total"}
+    document_id = world.upload(_docx(INVOICE), name="p.docx").document_id
+    world.run()
+    world.clock.advance(minutes=1)
+    world.run()
+    assert world.phase(document_id) == "basic_published" and "invoice total" in {
+        element.text for element in _elements(world, document_id)}
+    reading = world.ingestion.control.status(context(USER), document_id).reading
+    assert reading.unprocessed == 0 and len(calls) == 2
+
+
+def test_a_source_that_cannot_be_identified_just_now_is_not_a_document_without_pictures(world, monkeypatch):
+    from indexer.ingestion.routes import native_images
+    from indexer.ingestion.workers import layout_run
+
+    real, calls = native_images.identify, []
+
+    def flaky(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            raise native_images.PicturesUnavailable("TimeoutError")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(layout_run, "identify", flaky)
+    document_id = world.upload(Path(HWP).read_bytes(), name="p.hwp").document_id
+    world.run()
+    assert world.phase(document_id) != "basic_published"  # not planned as having no pictures: the job waits
+    world.clock.advance(minutes=1)
+    world.run()
+    assert world.phase(document_id) == "basic_published" and world.parser.requests

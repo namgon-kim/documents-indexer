@@ -61,7 +61,7 @@ ALLOWED = {
     # reading of a parsed image).
     "ingestion": ("indexer.contract", "indexer.element_types", "indexer.store", "indexer.security",
                   "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
-                  "indexer.parsing.native_documents", "indexer.parsing.xlsx_stream", "indexer.parsing.xlsx_pictures",
+                  "indexer.parsing.native_documents", "indexer.parsing.xlsx_stream", "indexer.parsing.xlsx_pictures", "indexer.parsing.office_text_package",
                   "indexer.parsing.contracts",
                   "indexer.parsing.text_encoding", "indexer.parsing.delimited", "indexer.parsing.tiff_pages",
                   "indexer.parsing.visual",

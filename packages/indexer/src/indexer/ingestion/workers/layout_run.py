@@ -52,16 +52,24 @@ from indexer.ingestion.parser_output import UnitSpec
 from indexer.ingestion.routes.layout import (
     NO_PARSER_CODES,
     Assembly,
+    InputUnreadable,
     LayoutUnit,
     assemble,
     error_code,
+    is_unidentified,
     plan_units,
     read_unit,
     split,
     unit_input,
 )
 from indexer.ingestion.routes.local import LocalContent
-from indexer.ingestion.routes.native_images import NativeImage, NativeImages, read_native_images
+from indexer.ingestion.routes.native_images import (
+    NativeImage,
+    NativeImages,
+    PicturesUnavailable,
+    fetch,
+    identify,
+)
 from indexer.ingestion.runtime import document_prefix
 from indexer.ingestion.workers.context import ExternalCall, JobContext
 from indexer.parsing.native_documents import MAX_IMAGES, MAX_IMAGES_BYTES
@@ -73,6 +81,7 @@ LOG = logging.getLogger("indexer.ingestion.layout")
 PROGRESS_KEY = "layout"
 EVENT = "document.extraction"
 _KEPT_LEFT_BEHIND = 10
+_BATCH = 20  # pictures whose bytes are obtained at a time
 
 
 class _NoParser(Exception):
@@ -150,17 +159,6 @@ class Basis(NamedTuple):
     state: dict[str, Any]
 
 
-def unsendable(units: Sequence[Mapping[str, Any]], native: Sequence[Mapping[str, Any]] | None) -> list[str]:
-    """The pictures of a plan no call can carry: one the source could not identify (no bytes to give), and — for an
-    Office or HWP document (`native` is its pictures' identification) — one identified that the OCR cannot be given
-    (`NativeImage.readable`). Who a picture is, whether it can be read and whether it was read are three things; the
-    limit on how many are sent applies to the ones that can be read, after these are told apart."""
-    readable = {item["digest"] for item in native or () if item.get("readable")}
-    return [unit["unit_id"] for unit in units if unit.get("image") is not None
-            and (str(unit["image"]).startswith("unidentified-")
-                 or (native is not None and unit["image"] not in readable))]
-
-
 def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source: str) -> Basis | str:
     """The extraction that made the active generation and its stored plan and results (what a reprocess of the
     unprocessed ranges reuses: not the latest job's), or why there is none (`str`, shown to the requester). The source
@@ -194,17 +192,17 @@ def lost_pages(state: Mapping[str, Any], objects=None) -> list[int]:
 
 def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
     """(source units the plan left unread, the part of them a reprocess can read). A unit is a page or a picture,
-    counted as such (a range of 100 pages unread is 100); the pages an answer reported failed count too. A picture the
-    source could not identify has no bytes to send: unread, but nothing a reprocess can read."""
-    results = state.get("results", {})
-    cannot = set(unsendable(state["units"], state.get("native")))  # identified is not readable
+    counted as such (a range of 100 pages unread is 100); the pages an answer reported failed count too. What the
+    plan recorded as unreadable — a picture the source does not identify, or whose bytes the OCR cannot be given —
+    is unread and not something a reprocess can read; a unit that failed, or was only not tried, is both."""
+    results, unreadable = state.get("results", {}), state.get("unreadable", {})
     unread = readable = 0
     for unit in state["units"]:
         if unit["unit_id"] in results:
             continue
         count = len(unit["pages"]) if unit.get("image") is None else 1
         unread += count
-        if unit["unit_id"] not in cannot:
+        if unit["unit_id"] not in unreadable:
             readable += count
     lost = len(lost_pages(state, objects))
     return unread + lost, readable + lost
@@ -225,7 +223,8 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
 
     def counts(units: list[dict[str, Any]]) -> dict[str, int]:
         ids = {unit["unit_id"] for unit in units}
-        done, failed = len(ids & set(state.get("results", {}))), len(ids & set(state.get("failed", ())))
+        done = len(ids & set(state.get("results", {})))
+        failed = len(ids & (set(state.get("failed", ())) | set(state.get("unreadable", {}))))
         return {"units": len(ids), "done": done, "failed": failed, "waiting": len(ids) - done - failed}
     lost = len(lost_pages(state, objects))  # pages an answer reported failed: unread, with no unit of their own
     unprocessed, readable = unread_ranges(state, objects)
@@ -238,7 +237,7 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
 def summary(state: dict[str, Any]) -> dict[str, Any]:
     """Counts of a layout progress (`DocumentStatusView.extraction`, the `document.extraction` event)."""
     units = len(state.get("units", ()))
-    done, failed = len(state.get("results", {})), len(state.get("failed", ()))
+    done, failed = len(state.get("results", {})), len(state.get("failed", ())) + len(state.get("unreadable", {}))
     running = state.get("running") or {}
     return {"units": units, "done": done, "failed": failed, "waiting": units - done - failed,
             "calling_since": running.get("sent_at"), "last_progress_at": state.get("last_progress_at"),
@@ -264,20 +263,49 @@ class LayoutRun:
         elif (ctx.payload.get("reprocess") or {}).get("scope") == "unprocessed":
             self.state = self._take_over(source)
         else:
-            if self.images is not None:
-                with ctx.source_file(record) as path:
-                    self.images = read_native_images(path, record.document.format, content)
-                self._pictures_taken = True
-            units = plan_units(record.document.format, specs, content, self.settings.layout_range_pages, self.images)
-            native = [image.to_json() for image in self.images.images] if self.images is not None else None
-            unread = unsendable([unit.to_json() for unit in units], native)
-            beyond = [unit.unit_id for unit in units if unit.image is not None
-                      and unit.unit_id not in unread][MAX_IMAGES:]  # not sent alone
+            units, identified, unidentified = self._identify(plan_units)
             self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
-                          "failures": {}, "failed": unread + beyond, "running": None, "last_progress_at": None,
-                          "last_error": None, "left_behind": [], "sent_pages": [], "resent_pages": 0,
-                          "image_bytes": 0,
-                          **({"native": native} if native is not None else {})}
+                          "failures": {}, "failed": [] if identified else unidentified, "running": None,
+                          "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
+                          "resent_pages": 0, "image_bytes": 0, "images_sent": 0,
+                          "unreadable": {unit_id: "unidentified" for unit_id in unidentified} if identified else {},
+                          **({"native": [image.to_json() for image in self.images.images]}
+                             if self.images is not None else {})}
+
+    def _last_attempt(self) -> bool:
+        return self.settings.retry.next_available_at(self.ctx.record.job.attempt_count,
+                                                     self.ctx.runtime.clock()) is None
+
+    def _identify(self, plan) -> tuple[list[LayoutUnit], bool, list[str]]:
+        """The plan's units, with the pictures of an Office or HWP document identified (`routes.native_images`):
+        (units, whether the identification was made, ids of the units whose picture the source did not identify).
+        When the source cannot be read now the identification is not made — not made negative: the attempt is tried
+        again, and only the job's last attempt plans the pictures not identified as failed (a reprocess identifies them
+        again), never as unreadable."""
+        record, content = self.record, self.content
+        identified = True
+        if self.images is not None:
+            try:
+                with self.ctx.source_file(record) as path:
+                    self.images = NativeImages(identify(path, record.document.format, content))
+            except PicturesUnavailable as error:
+                if not self._last_attempt():
+                    raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "원본에서 그림을 확인하지 못했습니다.",
+                                                category=ErrorCategory.UNAVAILABLE)) from error
+                identified = False
+                self.images = NativeImages(self._sha_identified(content))
+        units = plan(record.document.format, self.specs, content, self.settings.layout_range_pages, self.images)
+        return units, identified, [unit.unit_id for unit in units if is_unidentified(unit)]
+
+    @staticmethod
+    def _sha_identified(content: LocalContent) -> list[NativeImage]:
+        """What the local reading alone identifies: the pictures it names by their content."""
+        from indexer.ingestion.routes.native_images import image_index, local_images
+
+        return [NativeImage(image_index(item), str(item["_source_ref"]).removeprefix("sha256:"),
+                            item.get("_image_format") or "", item["_image_bytes"])
+                for item in local_images(content)
+                if str(item.get("_source_ref") or "").startswith("sha256:") and item.get("_image_bytes") is not None]
 
     def _take_over(self, source: str) -> dict[str, Any]:
         """The plan of a reprocess of the unprocessed ranges (3.12 `scope = unprocessed`): the plan and the stored
@@ -319,17 +347,51 @@ class LayoutRun:
                 unit_id = f"pages-{page}-{page}-{number}"
             known.add(unit_id)
             units.append(LayoutUnit(unit_id, (page,), ocr=covering["ocr"] if covering else "auto").to_json())
+        native = old.get("native")
+        unreadable = dict(old.get("unreadable", {}))  # of the source's own bytes: not a failure to carry or to drop
         if self.images is not None:
-            self.images.images = [NativeImage.from_json(item) for item in old.get("native", ())]
-        cannot = unsendable(units, old.get("native"))
-        failed = [unit_id for unit_id in cannot if unit_id not in results]
-        waiting = [unit for unit in units if unit["unit_id"] not in results and unit.get("image") is not None]
-        failed += [unit["unit_id"] for unit in waiting if unit["unit_id"] not in failed][MAX_IMAGES:]
+            self.images.images = [NativeImage.from_json(item) for item in native or ()]
+            again = [unit for unit in units if str(unit.get("image") or "").startswith("unidentified-")
+                     and unit["unit_id"] not in unreadable and unit["unit_id"] not in results]
+            if again:  # the attempt that made them could not read the source: they are identified now
+                units, native = self._reidentify(units, again, results, unreadable)
+        failed = [unit["unit_id"] for unit in units if unit["unit_id"] not in results
+                  and str(unit.get("image") or "").startswith("unidentified-") and unit["unit_id"] not in unreadable]
         return {"source": source, "units": units, "results": results, "failures": {}, "failed": failed,
                 "running": None, "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
-                "resent_pages": 0, "image_bytes": 0, "lost_pages": [], "reused": sorted(results),
-                "basis": {"job_id": basis.job_id, "generation": basis.generation},
-                **({"native": old["native"]} if "native" in old else {})}
+                "resent_pages": 0, "image_bytes": 0, "images_sent": 0, "lost_pages": [], "reused": sorted(results),
+                "unreadable": unreadable, "basis": {"job_id": basis.job_id, "generation": basis.generation},
+                **({"native": native} if native is not None else {})}
+
+    def _reidentify(self, units, again, results, unreadable):
+        """Identify, in a reprocess, the pictures an earlier attempt could not identify because it could not read the
+        source: the source is asked again (`PicturesUnavailable` is this attempt's, tried again), and a picture it still
+        says nothing of is recorded as unreadable for good."""
+        record = self.record
+        try:
+            with self.ctx.source_file(record) as path:
+                found = identify(path, record.document.format, self.content)
+        except PicturesUnavailable as error:
+            raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "원본에서 그림을 확인하지 못했습니다.",
+                                        category=ErrorCategory.UNAVAILABLE)) from error
+        by_index = {image.index: image for image in found}
+        known = {unit["image"] for unit in units}
+        drop = set()
+        for unit in again:
+            index = int(unit["unit_id"].removeprefix("image-x"))
+            image = by_index.get(index)
+            if image is None:
+                unreadable[unit["unit_id"]] = "unidentified"
+            else:
+                drop.add(unit["unit_id"])
+                if image.digest not in known:
+                    known.add(image.digest)
+                    units.append(LayoutUnit(f"image-{image.digest[:16]}", (), image.digest).to_json())
+        units = [unit for unit in units if unit["unit_id"] not in drop]
+        merged = {image.index: image for image in [*self.images.images, *found]}
+        native = [merged[index].to_json() for index in sorted(merged)]
+        self.images.images = [NativeImage.from_json(item) for item in native]
+        return units, native
 
     @property
     def fresh(self) -> int:
@@ -359,23 +421,42 @@ class LayoutRun:
 
     # --- one unit ---
 
-    def _pictures(self, path) -> NativeImages | None:
-        """The bytes of the pictures of an Office or HWP document: kept from the plan's reading, or taken from the
-        source again when the plan was restored. Pictures that were identified are the plan's, never new ones."""
-        if self.images is not None and not self._pictures_taken:
-            # the bytes of the pictures still to be read now: the limits apply to these, not to the ones read before
-            cannot = set(unsendable([unit.to_json() for unit in self._units()],
-                                    [image.to_json() for image in self.images.images]))
-            pending = [unit.image for unit in self._units() if unit.image is not None and not self._settled(unit)
-                       and unit.unit_id not in cannot][:MAX_IMAGES]
-            self.images.data = read_native_images(path, self.record.document.format, self.content, pending).data
-            self._pictures_taken = True
-        return self.images
+    def _picture_input(self, unit: LayoutUnit, path) -> None:
+        """Obtain the bytes of the picture of an Office or HWP document that is about to be read, from the source as it
+        is: this one and the next ones in the plan's order that are still to be read (a few at a time, within the
+        limits on what is held). The order is the plan's, so what is held is what is read. A source that cannot be read
+        now is `PICTURE_BYTES_UNAVAILABLE`: the attempt's, tried again."""
+        if self.images is None or unit.image in self.images.data or unit.image in self.images.oversize:
+            return
+        batch = [item.image for item in self._units() if item.image is not None and not self._settled(item)
+                 and not is_unidentified(item)][:_BATCH]
+        if unit.image not in batch:
+            batch.insert(0, unit.image)
+        try:
+            self.images.data, self.images.oversize = fetch(path, self.record.document.format, batch)
+        except PicturesUnavailable as error:
+            raise IndexerError("PICTURE_BYTES_UNAVAILABLE", "원본에서 그림을 꺼내지 못했습니다.", 503,
+                               retryable=True) from error
 
     def _read(self, unit: LayoutUnit, path) -> None:
         """Send the unit and keep its result (raises `_UnitFailed`, `_ProviderDown`, `_NoParser`, `JobStopped`)."""
+        if unit.image is not None and self.state["images_sent"] >= MAX_IMAGES:
+            # the limit is on the pictures sent, after the ones that cannot be sent were told apart on their bytes
+            raise _UnitFailed(make_error("PARSER_IMAGE_LIMIT", "한 번에 읽을 수 있는 그림 수를 넘었습니다.",
+                                         category=ErrorCategory.LIMIT_EXCEEDED), final=True)
         try:
-            data, suffix = unit_input(path, self.record.document.format, unit, self._pictures(path))
+            if unit.image is not None and self.images is not None:
+                self._picture_input(unit, path)
+                if unit.image in self.images.oversize:  # the source gave it; it is over the size of one picture
+                    raise InputUnreadable("한 장의 크기 한도를 넘는 그림입니다.")
+            data, suffix = unit_input(path, self.record.document.format, unit, self.images)
+        except InputUnreadable as error:  # a property of the source's bytes: recorded as such, no call, no failure
+            self.state["unreadable"][unit.unit_id] = error.message
+            self.state["running"] = None
+            LOG.info("document %s: layout unit %s cannot be given to the OCR: %s", self.ctx.document_id,
+                     unit.unit_id, error.message)
+            self._save()
+            return
         except IndexerError as error:  # the source part cannot be taken out or sent
             classified = _classify(error)
             if classified is None:
@@ -483,6 +564,7 @@ class LayoutRun:
         says it never reached the parser)."""
         if unit.image is not None:
             self.state["image_bytes"] += len(data)
+            self.state["images_sent"] = self.state.get("images_sent", 0) + 1
             return
         sent = set(self.state["sent_pages"])
         self.state["resent_pages"] += len(set(unit.pages) & sent)
@@ -508,7 +590,8 @@ class LayoutRun:
     # --- the run ---
 
     def _settled(self, unit: LayoutUnit) -> bool:
-        return unit.unit_id in self.state["results"] or unit.unit_id in self.state["failed"]
+        return (unit.unit_id in self.state["results"] or unit.unit_id in self.state["failed"]
+                or unit.unit_id in self.state.get("unreadable", {}))
 
     def run(self) -> tuple[Assembly, str | None]:
         """The assembled reading of the document, and the cause when no parser could be used."""
@@ -521,8 +604,7 @@ class LayoutRun:
         tried: set[str] = set()
         last_failure: Error | None = None
         # The job's last attempt builds from what was read: what is left is recorded as failed, whatever the cause.
-        last = self.settings.retry.next_available_at(self.ctx.record.job.attempt_count,
-                                                     self.ctx.runtime.clock()) is None
+        last = self._last_attempt()
         if running := self.state["running"]:  # an earlier attempt ended inside a call (a lost lease, a crash)
             if running.get("sent"):  # the parser may still be running it: not sent again
                 self.state["failed"].append(running["unit_id"])
@@ -563,4 +645,5 @@ class LayoutRun:
         for unit_id, key in self.state["results"].items():
             with self.ctx.runtime.stores.objects.get(key) as stream:
                 done[unit_id] = json.loads(stream.read())
-        return assemble(self.content, self.specs, self._units(), done, self.state["failed"], self.images), no_parser
+        return assemble(self.content, self.specs, self._units(), done,
+                        [*self.state["failed"], *self.state.get("unreadable", {})], self.images), no_parser
