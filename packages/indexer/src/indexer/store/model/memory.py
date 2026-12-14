@@ -44,6 +44,7 @@ ELEMENTS = "model.elements"
 RELATIONS = "model.relations"
 COVERAGE = "model.coverage"
 LINEAGE = "model.lineage"
+OVERVIEW_ANALYSES = "model.overview_analyses"
 _UNIT_ORDER = list(SourceUnitKind)
 
 
@@ -212,6 +213,20 @@ class MemoryModelStore:
             for key in sorted(key for key in self._db.table(COVERAGE) if key[:2] == (document_id, generation)):
                 result.setdefault(key[2], []).append(self._db.table(COVERAGE)[key])
             return {unit_id: sorted(items, key=coverage_order) for unit_id, items in result.items()}
+
+    def put_overview_analysis(self, document_id: DocumentId, representation_version: str, language: str | None,
+                              semantic_type: str | None) -> None:
+        with self._db.transaction():
+            self._live_document(document_id)
+            self._db.table(OVERVIEW_ANALYSES).setdefault((document_id, representation_version),
+                                                         (language, semantic_type))
+
+    def get_overview_analyses(self, document_id: DocumentId, representation_versions: Sequence[str]
+                              ) -> dict[str, tuple[str | None, str | None]]:
+        with self._db.transaction():
+            table = self._db.table(OVERVIEW_ANALYSES)
+            return {version: table[(document_id, version)] for version in representation_versions
+                    if (document_id, version) in table}
 
     def complete_overview(self, document_id: DocumentId, generation: Generation, semantic_type: str | None) -> None:
         with self._db.transaction():

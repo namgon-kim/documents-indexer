@@ -186,6 +186,17 @@ class ModelStore(Protocol):
 
     def get_overview(self, document_id: DocumentId, generation: Generation) -> DocumentOverview | None: ...
 
+    def put_overview_analysis(self, document_id: DocumentId, representation_version: str, language: str | None,
+                              semantic_type: str | None) -> None:
+        """What the overview call told of the document (null kept as None), under the reuse key of the overview it
+        came with. The first answer for a key stands (the same input), recording it again is a no-op."""
+        ...
+
+    def get_overview_analyses(self, document_id: DocumentId, representation_versions: Sequence[str]
+                              ) -> dict[str, tuple[str | None, str | None]]:
+        """`{representation_version: (language, semantic_type)}` of the keys that have an analysis."""
+        ...
+
     def complete_overview(self, document_id: DocumentId, generation: Generation, semantic_type: str | None) -> None:
         """Set `semantic_type` of the generation's overview (2.10): what the overview call of its publication said of
         the document, known only after the generation was sealed. Written once, before the generation is published,

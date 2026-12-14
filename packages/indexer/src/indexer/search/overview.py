@@ -35,7 +35,7 @@ the document, or recorded in this one by a retried job, is reused instead of a c
 import json
 import logging
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 from indexer.contract.base import canonical_hash
@@ -112,6 +112,7 @@ class Summary:
     text: str
     parts: frozenset[str]
     version: str | None = None
+    analysis: "OverviewAnalysis | None" = None  # what an overview call told of the document (`OverviewAnalysis`)
 
 
 def covered(parts: frozenset[str], content: Sequence[Element]) -> list[Element]:
@@ -348,8 +349,6 @@ def _split(text: str, budget: int) -> list[str]:
     return [piece for piece in pieces if piece.strip()]
 
 
-_LANGUAGE_LINE = re.compile(r"^\s*언어\s*[:：]\s*(.*?)\s*$")
-_TYPE_LINE = re.compile(r"^\s*유형\s*[:：]\s*(.*?)\s*$")
 # The shape of a BCP 47 language tag (RFC 5646): a language subtag, then subtags of 2–8 letters or digits. Which
 # language the document is written in is the model's judgment; only what is not a tag at all is not a value.
 _TAG = re.compile(r"^[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$")
@@ -400,46 +399,23 @@ def _json_object(text: str) -> dict | None:
     return value if isinstance(value, dict) else None
 
 
-def read_reply(text: str) -> tuple[str, OverviewAnalysis]:
-    """The overview and what the call told of the document, from its reply (`OVERVIEW_SYSTEM`: one JSON object). A
-    reply that is not that object is taken as the overview itself and tells nothing of the document."""
+def read_reply(text: str) -> tuple[str | None, OverviewAnalysis]:
+    """The overview and what the call told of the document, from its reply (`OVERVIEW_SYSTEM`: one JSON object).
+    A reply that is not a JSON object is the overview itself and tells nothing of the document. A JSON object whose
+    `summary` is not a text is a failed answer: no overview (None), not the object indexed as one."""
     payload = _json_object(text)
-    summary = payload.get("summary") if payload is not None else None
-    if not isinstance(summary, str) or not summary.strip():
+    if payload is None:
         return text.strip(), OverviewAnalysis()
+    summary = payload.get("summary")
+    if not isinstance(summary, str) or not summary.strip():
+        return None, OverviewAnalysis()
     return summary.strip(), OverviewAnalysis(_language(payload.get("language")), _kind(payload.get("type")))
 
 
-def split_analysis(text: str) -> tuple[str, OverviewAnalysis]:
-    """A kept overview text (`with_analysis`) as its summary and the analysis lines it ends with."""
-    lines = text.rstrip().split("\n")
-    language = kind = None
-    while lines:
-        if match := _LANGUAGE_LINE.match(lines[-1]):
-            language = language or _language(match[1])
-        elif match := _TYPE_LINE.match(lines[-1]):
-            kind = kind or _kind(match[1])
-        else:
-            break
-        lines.pop()
-    return "\n".join(lines).rstrip(), OverviewAnalysis(language, kind)
-
-
-def with_analysis(body: str, analysis: OverviewAnalysis) -> str:
-    """The overview text as it is kept: the summary, then the validated analysis lines."""
-    lines = [body]
-    if analysis.language:
-        lines.append(f"언어: {analysis.language}")
-    if analysis.semantic_type:
-        lines.append(f"유형: {analysis.semantic_type}")
-    return "\n".join(lines)
-
-
-def overview_analysis(overviews: Sequence[Representation]) -> OverviewAnalysis:
-    """The analysis of the document's overview representations (a publication holds one, or more when a retry made
-    another): what they all tell, and nothing for what they tell differently — no overview is the one the document is
-    to take its values from, so a value only some of them tell and others tell otherwise is not a value."""
-    found = {split_analysis(item.text)[1] for item in overviews if item.kind == RepresentationKind.DOCUMENT_OVERVIEW}
+def agreed(analyses: Iterable[OverviewAnalysis]) -> OverviewAnalysis:
+    """What the analyses of a publication's overviews (one, or more when a retry made another) all tell, and nothing
+    for what they tell differently: no overview is the one the document is to take its values from."""
+    found = list(analyses)
     languages = {item.language for item in found if item.language}
     types = {item.semantic_type for item in found if item.semantic_type}
     return OverviewAnalysis(next(iter(languages)) if len(languages) == 1 else None,
@@ -469,6 +445,9 @@ class OverviewWriter:
     record: Callable[[Representation], None] | None = None
     # the text a model reads of some elements (a table's header and first rows, `with_texts`), by element id
     texts: Mapping[str, str] | None = None
+    # the analyses told with the overviews already made, by their reuse key; and where one just told is kept
+    analyses: Callable[[list[str]], Mapping[str, "OverviewAnalysis"]] | None = None
+    record_analysis: Callable[[str, "OverviewAnalysis"], None] | None = None
     failures: int = 0
     calls: int = 0
     _context: dict = field(default_factory=dict)
@@ -492,6 +471,7 @@ class OverviewWriter:
         self._context = {"decision": decision, "call": call, "document_id": document.document_id,
                          "model": [decision.model.model_id, decision.model.model_version],
                          "known": {item.representation_version: item for item in self.previous()}}
+        self._context["analyses"] = (self.analyses(list(self._context["known"])) if self.analyses is not None else {})
         elements = document_order(with_texts(elements, self.texts))  # the structure is read once, then shared
         chains = _chains(elements)
         sections = sections_of(elements, chains)
@@ -650,10 +630,12 @@ class OverviewWriter:
                         document.document_id, len(content) - len(found))
         # what the call tells of the whole document rests on the whole document: an overview that leaves content out
         # (a failed summary, the call budget) is kept, but tells nothing of the document
-        body, analysis = split_analysis(result.text)
-        text = with_analysis(body, analysis if len(found) == len(content) else OverviewAnalysis())
+        analysis = result.analysis
+        if (self.record_analysis is not None and analysis is not None and (analysis.language or analysis.semantic_type)
+                and len(found) == len(content)):
+            self.record_analysis(result.version, analysis)
         return representation(self._context["document_id"], RepresentationKind.DOCUMENT_OVERVIEW,
-                              [item.element_id for item in found], text,
+                              [item.element_id for item in found], result.text,
                               ElementType.SECTION if top else found[0].element_type, None, _pages(found), True,
                               version=result.version)
 
@@ -683,7 +665,7 @@ class OverviewWriter:
         reused = self._context["known"].get(version)
         if reused is not None:
             found = reused.text[len(prefix):] if prefix and reused.text.startswith(prefix) else reused.text
-            return Summary(found, parts, version)
+            return Summary(found, parts, version, self._context.get("analyses", {}).get(version))
         if self.failures >= MAX_FAILURES or self.calls >= MAX_CALLS:
             return None
         if self.checkpoint is not None:
@@ -709,7 +691,6 @@ class OverviewWriter:
             body, analysis = read_reply(text)
             if not body:
                 return None
-            text = with_analysis(_clip(body), analysis)
-        else:
-            text = _clip(text)
+            return Summary(_clip(body), parts, version, analysis)
+        text = _clip(text)
         return Summary(text, parts, version) if text else None

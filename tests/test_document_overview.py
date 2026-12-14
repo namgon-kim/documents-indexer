@@ -292,7 +292,7 @@ def test_the_overview_call_tells_the_language_and_the_type_of_the_document(world
     assert _document(world, document_id).language == "ko"
     assert _overview_of(world, document_id).semantic_type == "계획서"
     [overview] = _overviews(world, document_id)
-    assert overview.text.startswith("overview 요약") and overview.text.endswith("\n언어: ko\n유형: 계획서")
+    assert overview.text.startswith("overview 요약") and "언어:" not in overview.text  # the summary only
 
 
 @pytest.mark.parametrize("analysis", [
@@ -306,16 +306,47 @@ def test_what_the_call_does_not_tell_or_tells_as_no_value_leaves_the_document_em
     document_id = _publish(world, _docx(SECTIONS))
     assert _document(world, document_id).language is None
     assert _overview_of(world, document_id).semantic_type is None
-    [overview] = _overviews(world, document_id)
-    assert "언어:" not in overview.text and "유형:" not in overview.text and overview.text.startswith("overview 요약")
+    assert _overviews(world, document_id)[0].text.startswith("overview 요약")
 
 
 def test_the_model_judges_the_language_and_the_code_is_only_checked_for_its_shape(world):
-    """No list of languages or of phrases decides what the document is written in."""
-    world.summarizer.analysis = {"language": "ast", "type": "판단 불가"}
+    """No list of languages decides what the document is written in: a language no table of ours holds is kept."""
+    world.summarizer.analysis = {"language": "ast", "type": "일지"}
     document_id = _publish(world, _docx(SECTIONS))
-    assert _document(world, document_id).language == "ast"  # a language no table of ours holds
-    assert _overview_of(world, document_id).semantic_type == "판단 불가"  # told as a value: the call's answer
+    assert _document(world, document_id).language == "ast"
+    assert _overview_of(world, document_id).semantic_type == "일지"
+
+
+def test_what_the_model_left_null_is_not_decided_again_from_the_text_of_the_summary(world):
+    """The answer is kept as the structure it was told in: a line of the summary that reads like a language or a type
+    is the summary's text, not what the call told of the document."""
+    original = world.summarizer.__call__
+
+    def tells_null(request):
+        status, body = original(request)
+        if "overview" in json.loads(request.content)["messages"][0]["content"]:
+            body["choices"][0]["message"]["content"] = json.dumps(
+                {"summary": "개요입니다.\n언어: en\n유형: 보고서", "language": None, "type": None}, ensure_ascii=False)
+        return status, body
+    world.models.http.handlers["/chat/completions"] = tells_null
+    document_id = _publish(world, _docx(SECTIONS))
+    assert _document(world, document_id).language is None and _overview_of(world, document_id).semantic_type is None
+    assert _overviews(world, document_id)[0].text.endswith("유형: 보고서")  # the summary as it was written
+
+
+def test_an_answer_object_without_a_summary_is_no_overview_and_tells_nothing(world):
+    original = world.summarizer.__call__
+
+    def no_summary(request):
+        status, body = original(request)
+        if "overview" in json.loads(request.content)["messages"][0]["content"]:
+            body["choices"][0]["message"]["content"] = json.dumps(
+                {"summary": None, "language": "ko", "type": "보고서"}, ensure_ascii=False)
+        return status, body
+    world.models.http.handlers["/chat/completions"] = no_summary
+    document_id = _publish(world, _docx(SECTIONS))
+    assert not _overviews(world, document_id)  # the object is not indexed as an overview
+    assert _document(world, document_id).language is None and _overview_of(world, document_id).semantic_type is None
 
 
 def test_an_overview_that_leaves_content_out_tells_nothing_of_the_document(world):
@@ -325,7 +356,7 @@ def test_an_overview_that_leaves_content_out_tells_nothing_of_the_document(world
     document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG), ("붙임", "Appendix. " * 60)]))
     [overview] = _overviews(world, document_id)
     assert len(overview.element_ids) < len(world.stores.models.list_elements(document_id, 1, limit=500).items)
-    assert "언어:" not in overview.text and _document(world, document_id).language is None
+    assert _document(world, document_id).language is None
     assert _overview_of(world, document_id).semantic_type is None
 
 
@@ -388,8 +419,10 @@ def test_a_publication_that_does_not_commit_leaves_the_language_and_the_type_as_
     ('{"summary": "요약", "language": "ast", "type": "문서"}', ("요약", "ast", "문서")),
     ('{"summary": "요약", "language": "en-a", "type": ""}', ("요약", None, None)),
     ('{"summary": "요약", "language": "en 또는 ko", "type": 3}', ("요약", None, None)),
-    ("요약입니다.\n언어: ko", ("요약입니다.\n언어: ko", None, None)),            # not the object asked for: no value
-    ('{"language": "ko", "type": "보고서"}', ('{"language": "ko", "type": "보고서"}', None, None)),  # no summary
+    ("요약입니다.\n언어: ko", ("요약입니다.\n언어: ko", None, None)),               # not the object asked for: no value
+    ('{"language": "ko", "type": "보고서"}', (None, None, None)),                   # the object has no summary: a failure
+    ('{"summary": null, "language": "ko", "type": "보고서"}', (None, None, None)),
+    ('{"summary": "  ", "language": "ko"}', (None, None, None)),
 ])
 def test_the_reply_is_read_as_the_object_asked_for_and_only_the_shape_of_a_code_is_checked(reply, expected):
     from indexer.search.overview import read_reply
@@ -398,17 +431,9 @@ def test_the_reply_is_read_as_the_object_asked_for_and_only_the_shape_of_a_code_
 
 
 def test_the_analysis_of_a_publication_with_several_overviews_is_what_they_all_tell():
-    from indexer.search.overview import OverviewAnalysis, overview_analysis, with_analysis
-
-    class Item:
-        kind = RepresentationKind.DOCUMENT_OVERVIEW
-
-        def __init__(self, text):
-            self.text = text
-    ko = Item(with_analysis("요약", OverviewAnalysis("ko", "계획서")))
-    other = Item(with_analysis("요약", OverviewAnalysis("en", "계획서")))
-    none = Item("요약")
-    assert overview_analysis([ko, ko]) == OverviewAnalysis("ko", "계획서")
-    assert overview_analysis([ko, none]) == OverviewAnalysis("ko", "계획서")  # one that tells nothing does not disagree
-    assert overview_analysis([ko, other]) == OverviewAnalysis(None, "계획서")  # they differ on the language: none
-    assert overview_analysis([]) == OverviewAnalysis()
+    from indexer.search.overview import OverviewAnalysis, agreed
+    ko, other, none = OverviewAnalysis("ko", "계획서"), OverviewAnalysis("en", "계획서"), OverviewAnalysis()
+    assert agreed([ko, ko]) == ko
+    assert agreed([ko, none]) == ko  # one that tells nothing does not disagree
+    assert agreed([ko, other]) == OverviewAnalysis(None, "계획서")  # they differ on the language: none
+    assert agreed([]) == none

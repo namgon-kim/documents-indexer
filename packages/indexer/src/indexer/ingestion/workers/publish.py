@@ -25,7 +25,7 @@ from indexer.ingestion.failures import JobStopped, RetryLater
 from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.workers.context import JobContext
 from indexer.search.indexing import IndexWriter
-from indexer.search.overview import GENERATED_KINDS, overview_analysis
+from indexer.search.overview import GENERATED_KINDS, OverviewAnalysis, agreed
 from indexer.security import NOT_COMPLETED
 from indexer.security.elements import generated_text_item
 from indexer.store.errors import StoreError
@@ -69,8 +69,10 @@ def run(ctx: JobContext) -> None:
                                                   ctx.payload.get("assessment_id"))
             # what the overview call of this publication said of the document is the generation's and the document's
             # in the publication's transaction (a reprocess that is not published changes neither)
-            analysis = overview_analysis(stores.publication.representations_of_kinds(
-                manifest.publication_id, [RepresentationKind.DOCUMENT_OVERVIEW.value]))
+            overviews = stores.publication.representations_of_kinds(
+                manifest.publication_id, [RepresentationKind.DOCUMENT_OVERVIEW.value])
+            analysis = agreed(OverviewAnalysis(*pair) for pair in stores.models.get_overview_analyses(
+                ctx.document_id, [item.representation_version for item in overviews]).values())
             stores.models.complete_overview(ctx.document_id, generation, analysis.semantic_type)
             stores.documents.set_language(ctx.document_id, analysis.language)
             if "source_reading" in ctx.payload:  # the reading this reprocess read the source with becomes the document's

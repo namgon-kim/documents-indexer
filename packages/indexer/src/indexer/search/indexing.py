@@ -38,7 +38,7 @@ from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
 from indexer.search.embedding import embedding_parts, length_error, record_hash, smaller_limit, space_limit
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
-from indexer.search.overview import GENERATED_KINDS, OverviewWriter
+from indexer.search.overview import GENERATED_KINDS, OverviewAnalysis, OverviewWriter
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
 from indexer.store.errors import store_error
 from indexer.store.jobs.interface import JobFence
@@ -125,8 +125,13 @@ class IndexWriter:
         overview = self.models.get_overview(manifest.document_id, manifest.generation)
         representations = represent_elements(elements, registry.get)
         texts = self.table_texts(elements) if self.table_texts is not None else None
-        representations += OverviewWriter(self.gateway, lambda: self._generated(manifest), self.checkpoint,
-                                          record, texts).write(document, elements, overview.title if overview else None)
+        representations += OverviewWriter(
+            self.gateway, lambda: self._generated(manifest), self.checkpoint, record, texts,
+            analyses=lambda versions: {version: OverviewAnalysis(*pair) for version, pair in
+                                       self.models.get_overview_analyses(document.document_id, versions).items()},
+            record_analysis=lambda version, analysis: self.models.put_overview_analysis(
+                document.document_id, version, analysis.language, analysis.semantic_type),
+        ).write(document, elements, overview.title if overview else None)
         memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
