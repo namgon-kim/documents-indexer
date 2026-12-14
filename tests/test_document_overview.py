@@ -455,21 +455,31 @@ def test_the_analysis_of_a_publication_with_several_overviews_is_what_they_all_t
     assert agreed([]) == none
 
 
-def test_a_representation_and_its_analysis_are_one_choice_from_the_publication_they_are_taken_from():
-    """The same representation id in two publications keeps the membership of the one it is taken from: a later
-    publication that told nothing is not overwritten by an earlier one that did, and the reverse."""
+def test_a_representation_and_its_analysis_are_one_choice_from_the_first_publication_in_the_order_of_preference():
+    """The order is this publication, then the latest earlier ones: the first one that holds the representation gives
+    both the overview and its analysis, null included, whatever an older publication holds."""
     from types import SimpleNamespace
 
-    from indexer.search.indexing import IndexWriter
+    from indexer.search.indexing import IndexWriter, _first_told
     from indexer.search.overview import OverviewAnalysis
     item = SimpleNamespace(representation_id="r1")
-    members = {"p1": [SimpleNamespace(representation_id="r1", language="ko", semantic_type="계획서")],
-               "p2": [SimpleNamespace(representation_id="r1", language=None, semantic_type=None)]}
+    members = {"latest": [SimpleNamespace(representation_id="r1", language="ko", semantic_type="계획서")],
+               "older": [SimpleNamespace(representation_id="r1", language=None, semantic_type=None)]}
     store = SimpleNamespace(list_memberships=lambda publication_id: members[publication_id],
                             representations_of_kinds=lambda publication_id, kinds: [item])
-    fake = SimpleNamespace(publication=store, _earlier=lambda manifest: [SimpleNamespace(publication_id="p1"),
-                                                                         SimpleNamespace(publication_id="p2")])
-    pairs = IndexWriter._earlier_generated(fake, None)
-    assert [told for _, told in pairs] == [OverviewAnalysis("ko", "계획서"), OverviewAnalysis()]
-    taken = {rep.representation_id: told for rep, told in pairs}  # what the writer reads: the last one wins, null too
-    assert taken["r1"] == OverviewAnalysis()
+
+    def pairs(order):
+        fake = SimpleNamespace(publication=store, _earlier=lambda manifest: [SimpleNamespace(publication_id=name)
+                                                                             for name in order])
+        return IndexWriter._earlier_generated(fake, None)
+    assert _first_told(pairs(["latest", "older"])) == {"r1": OverviewAnalysis("ko", "계획서")}
+    assert _first_told(pairs(["older", "latest"])) == {"r1": OverviewAnalysis()}  # null of the first one found stands
+
+
+def test_the_overview_reused_for_an_input_is_the_first_found_not_the_oldest():
+    from types import SimpleNamespace
+
+    from indexer.search.overview import first_by_version
+    newer = SimpleNamespace(representation_version="v", text="newer")
+    older = SimpleNamespace(representation_version="v", text="older")
+    assert first_by_version([newer, older])["v"] is newer

@@ -46,6 +46,15 @@ from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
 
 
+def _first_told(pairs: Sequence[tuple[Representation, OverviewAnalysis]]) -> dict[str, OverviewAnalysis]:
+    """The analysis of each representation id in the order of preference (`IndexWriter._earlier`: this publication,
+    then the latest earlier ones): the first found stands, as for the overview that is reused with it."""
+    told: dict[str, OverviewAnalysis] = {}
+    for item, analysis in pairs:
+        told.setdefault(item.representation_id, analysis)
+    return told
+
+
 @dataclass
 class SearchIndexes:
     lexical: LexicalIndex
@@ -136,7 +145,7 @@ class IndexWriter:
                 earlier.extend(self._earlier_generated(manifest))
             return earlier
         writer = OverviewWriter(self.gateway, lambda: [item for item, _ in made_before()], self.checkpoint, record,
-                                texts, analyses=lambda: {item.representation_id: told for item, told in made_before()})
+                                texts, analyses=lambda: _first_told(made_before()))
         representations += writer.write(document, elements, overview.title if overview else None)
         memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
@@ -156,9 +165,10 @@ class IndexWriter:
         """The generated representations already made for the document — by a retried job in this publication, or in
         its earlier publications (reused by their input digest, `search.overview`) — each with the analysis its own
         membership in that publication holds. The representation and its analysis are one choice: the same
-        representation id in two publications has the membership of the publication it is taken from, null included."""
+        representation id in two publications has the membership of the first publication it is found in (the
+        order of `_earlier`), null included."""
         found: list[tuple[Representation, OverviewAnalysis]] = []
-        for publication in self._earlier(manifest):
+        for publication in self._earlier(manifest):  # in the order of preference
             members = {member.representation_id: member
                        for member in self.publication.list_memberships(publication.publication_id)}
             for item in self.publication.representations_of_kinds(publication.publication_id,
