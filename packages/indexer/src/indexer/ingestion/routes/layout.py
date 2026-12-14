@@ -418,8 +418,9 @@ class _Drawn:
             return [{**_unread(self.element, failed=failed), **mark}]
         readings = figure_reading(self.result["elements"], visual_id=self.visual_id,
                                   asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item))
+        reader = {"_reader": self.result["provider"]}  # what a reading says is the provider's, whoever read the rest
         return [{**self.element, "_visual_id": self.visual_id, **mark},
-                *[{**item, **mark} for item in readings if not any(_same_element(item, element)
+                *[{**item, **mark, **reader} for item in readings if not any(_same_element(item, element)
                                                                    for element in parsed)]]
 
 
@@ -603,7 +604,8 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
         here, drawn = local.get(page, []), drawn_on(page, processed=result is not None)
         text = [element for element in here if element.get("category") == "paragraph"]
         if result is not None:
-            parsed = [item for item in result["elements"] if item["page"] == page]
+            parsed = [{**item, "_reader": result["provider"]} for item in result["elements"]
+                      if item["page"] == page]
             shown = [element for element in text if not element.get("_ocr_layer")]  # the page's digital text
             kept, hit, total = _source_lines(shown, parsed)
             elements += _parsed_page(parsed, drawn, kept)

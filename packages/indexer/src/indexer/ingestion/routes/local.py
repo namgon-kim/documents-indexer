@@ -49,7 +49,7 @@ from indexer.parsing.native_documents import NativeExtractor
 from indexer.parsing.text_encoding import UndetectableEncoding, read_text
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "6"  # part of the stored key: content of another version is read again
+LOCAL_CONTENT_VERSION = "7"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 

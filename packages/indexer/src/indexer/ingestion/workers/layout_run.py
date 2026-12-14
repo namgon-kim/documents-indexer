@@ -167,16 +167,39 @@ def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source:
     return Basis(made.job_id, generation, state)
 
 
-def unprocessed_count(state: Mapping[str, Any]) -> int:
-    """What a stored plan left unread and a reprocess can read: its units without a result (failed, or never read) and
-    the pages an answer reported failed. A picture the source could not identify has no bytes to send and is not
-    counted."""
-    unread = [unit for unit in state["units"] if unit["unit_id"] not in state.get("results", {})
-              and not str(unit.get("image") or "").startswith("unidentified-")]
-    return len(unread) + len(state.get("lost_pages", ()))
+def lost_pages(state: Mapping[str, Any], objects=None) -> list[int]:
+    """Pages an answer reported failed and no answer confirmed: the stored answers are the truth, the plan's own list
+    is a copy of what they say (`_read`). A plan stored without it is read from its answers (`objects`)."""
+    if "lost_pages" in state or objects is None:
+        return list(state.get("lost_pages", ()))
+    confirmed: set[int] = set()
+    failed: set[int] = set()
+    for key in state.get("results", {}).values():
+        with objects.get(key) as stream:
+            result = json.loads(stream.read())
+        confirmed |= set(result.get("confirmed_pages", ()))
+        failed |= set(result.get("failed_pages", ()))
+    return sorted(failed - confirmed)
 
 
-def reading_summary(jobs: Sequence[JobRecord], generation: int | None) -> ReadingSummary | None:
+def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
+    """(source units the plan left unread, the part of them a reprocess can read). A unit is a page or a picture,
+    counted as such (a range of 100 pages unread is 100); the pages an answer reported failed count too. A picture the
+    source could not identify has no bytes to send: unread, but nothing a reprocess can read."""
+    results = state.get("results", {})
+    unread = readable = 0
+    for unit in state["units"]:
+        if unit["unit_id"] in results:
+            continue
+        count = len(unit["pages"]) if unit.get("image") is None else 1
+        unread += count
+        if not str(unit.get("image") or "").startswith("unidentified-"):
+            readable += count
+    lost = len(lost_pages(state, objects))
+    return unread + lost, readable + lost
+
+
+def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=None) -> ReadingSummary | None:
     """`DocumentStatusView.reading`: the calls of the extraction that made the active generation (not the latest one:
     a later reprocess that was not published says nothing of what is searched), as counts. None when that extraction
     called no parser."""
@@ -193,11 +216,12 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None) -> Readin
         ids = {unit["unit_id"] for unit in units}
         done, failed = len(ids & set(state.get("results", {}))), len(ids & set(state.get("failed", ())))
         return {"units": len(ids), "done": done, "failed": failed, "waiting": len(ids) - done - failed}
-    lost = len(state.get("lost_pages", ()))  # pages an answer reported failed: unread, with no unit of their own
+    lost = len(lost_pages(state, objects))  # pages an answer reported failed: unread, with no unit of their own
+    unprocessed, readable = unread_ranges(state, objects)
     pages = counts(state["units"])
     pages |= {"units": pages["units"] + lost, "failed": pages["failed"] + lost}
     return ReadingSummary.model_validate({"units": pages, "images": counts(images),
-                                          "unprocessed": unprocessed_count(state)})
+                                          "unprocessed": unprocessed, "reprocessable": readable})
 
 
 def summary(state: dict[str, Any]) -> dict[str, Any]:
@@ -259,15 +283,20 @@ class LayoutRun:
             raise IndexerError("CAPABILITY_UNAVAILABLE", basis, 422)
         old = basis.state
         results = {}
+        confirmed: set[int] = set()
+        failed_pages: set[int] = set()
         for unit_id, key in old.get("results", {}).items():
             with stores.objects.get(key) as stream:
                 data = stream.read()
+            answer = json.loads(data)
+            confirmed |= set(answer.get("confirmed_pages", ()))
+            failed_pages |= set(answer.get("failed_pages", ()))
             results[unit_id] = ctx.put_object(
                 f"{document_prefix(ctx.document_id)}/raw/{ctx.record.job_id}/attempt-{ctx.fence.fencing_token}/"
                 f"{unit_id}.json", BytesIO(data))
         units = copy.deepcopy(old["units"])
         known = {unit["unit_id"] for unit in units}
-        for page in old.get("lost_pages", ()):
+        for page in sorted(failed_pages - confirmed):  # from the answers themselves
             if any(unit["unit_id"] not in results and page in unit["pages"] for unit in units):
                 continue  # a unit still to read holds it
             covering = next((unit for unit in units if page in unit["pages"] and unit.get("image") is None), None)
@@ -320,7 +349,10 @@ class LayoutRun:
         """The bytes of the pictures of an Office or HWP document: kept from the plan's reading, or taken from the
         source again when the plan was restored. Pictures that were identified are the plan's, never new ones."""
         if self.images is not None and not self._pictures_taken:
-            self.images.data = read_native_images(path, self.record.document.format, self.content).data
+            # the bytes of the pictures still to be read now: the limits apply to these, not to the ones read before
+            pending = [unit.image for unit in self._units() if unit.image is not None and not self._settled(unit)
+                       and not is_unidentified(unit)][:MAX_IMAGES]
+            self.images.data = read_native_images(path, self.record.document.format, self.content, pending).data
             self._pictures_taken = True
         return self.images
 

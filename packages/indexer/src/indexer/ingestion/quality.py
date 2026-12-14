@@ -57,9 +57,10 @@ def _missing(build: ModelBuild) -> int:
 
 
 def _has_content(build: ModelBuild) -> bool:
-    """Whether anything valid was extracted that is not a picture's own reading: text or a table. A document with
-    none (made of pictures alone) is judged by the whole gate, its pictures included."""
-    pictures = build.picture_regions
+    """Whether anything valid was extracted that is neither a picture's own reading nor a label the system made for
+    the structure (a slide's number): text or a table the source holds. A document with none (made of pictures alone)
+    is judged by the whole gate, its pictures included."""
+    pictures = build.picture_regions | build.generated_regions
     by_id = {region.region_id: region for region in build.regions}
     return any(((element.text or "").strip() or element.element_type == ElementType.TABLE)
                and not any(by_id[ref].region_id in pictures for ref in element.region_ids if ref in by_id)

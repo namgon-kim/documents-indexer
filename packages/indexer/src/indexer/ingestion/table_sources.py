@@ -50,7 +50,8 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
                                                   header_confirmed=region_confirmed(region))
         else:
             make = partial(grid_from_element, extension, origin=origin, route="native" if origin == "source" else "layout",
-                           provider=output.provider if origin == "source" else output.parser_provider or output.provider,
+                           provider=build.readers.get(element.element_id) or (
+                               output.provider if origin == "source" else output.parser_provider or output.provider),
                            page=location.page_number if location else None)
             sources[element.element_id] = _headerless_unless_marked(make) if output.format in TABULAR_TEXT_FORMATS \
                 else make

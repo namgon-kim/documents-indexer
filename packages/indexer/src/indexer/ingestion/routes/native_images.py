@@ -1,21 +1,23 @@
 """The images of an Office or HWP document, identified and kept for OCR (issue #55; contract 3.6 `native_extraction`).
 
-The local reading of these formats (`routes.local`) is made from a view of the package whose image data is replaced by
-a placeholder, so it never knows an image. The images are identified here, from the source as it is: a second read
-by the same extractor (`NativeExtractor` with `keep_images`) that tells each image by the digest of its bytes. An
-image of the local reading is the image of this one at the same place, in the same order: the two readings come from
-one structure and differ only where a reader cannot decode an image the placeholder hides (an XLSX picture the
-spreadsheet reader drops). An image this reading does not find at its place is not paired: it is not read, and the
-gap says so, rather than another picture being read in its stead.
+A picture is identified by what the source itself says of it, never by where two readings of the source happen to
+put it. The local reading (`routes.local`) is made from a view of the package whose image data is replaced by a
+placeholder that carries the digest and size of the payload it replaced, so each picture of an Office package is known
+by its content (`_source_ref = sha256:<digest>`). An HWP or HWPX picture is known by the entry of the source that holds
+it (`hwp:`, `hwpx:`), which a second read of the same source names the same way. That second read
+(`NativeExtractor` with `keep_images`) reads the source as it is and gives the digest, format and — for the pictures
+wanted — the bytes. A picture whose source cannot be read again is identified all the same where its content says
+who it is, and is then simply not readable.
 
-What is read is bounded as the images of a PDF are: one image over `MAX_IMAGE_BYTES`, or beyond the count or the
-total size `MAX_IMAGES`/`MAX_IMAGES_BYTES` allow, is kept as its size only. It is an image left unprocessed, never a
-failed document.
+What is read is bounded as the pictures of a PDF are, on the pictures to be read now: one over `MAX_IMAGE_BYTES`, or
+beyond the count or total size `MAX_IMAGES`/`MAX_IMAGES_BYTES` allow, is kept as its size only. It is a picture left
+unprocessed, never a failed document. Identifying every picture and choosing the ones to read are separate: a later
+reprocess chooses among the pictures not read yet.
 """
 import logging
 import tempfile
 import zipfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -40,27 +42,21 @@ def image_index(element: Mapping[str, Any]) -> int:
     return int(str(element["_visual_id"]).removeprefix("image-"))
 
 
-def _key(element: Mapping[str, Any]) -> tuple:
-    return (repr(element.get("source_location")), element.get("_container"))
-
-
 @dataclass(frozen=True)
 class NativeImage:
-    """A picture paired with the one of the local reading: its digest, size, format, and `readable` — whether its
-    bytes are kept for analysis (within the limits)."""
+    """A picture of the local reading and who it is: its digest, format and size. Whether its bytes are at hand is
+    `NativeImages.data`'s to say, and whether it is read is the plan's."""
     index: int
     digest: str
     suffix: str
     size: int
-    readable: bool
 
     def to_json(self) -> dict[str, Any]:
-        return {"index": self.index, "digest": self.digest, "suffix": self.suffix, "size": self.size,
-                "readable": self.readable}
+        return {"index": self.index, "digest": self.digest, "suffix": self.suffix, "size": self.size}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "NativeImage":
-        return cls(data["index"], data["digest"], data["suffix"], data["size"], data["readable"])
+        return cls(data["index"], data["digest"], data["suffix"], data["size"])
 
 
 @dataclass
@@ -99,33 +95,40 @@ def _as_read_locally(path: Path, document_format: DocumentFormat) -> Iterator[Pa
         yield rest
 
 
-def read_native_images(path: Path, document_format: DocumentFormat, content: LocalContent) -> NativeImages:
-    """Identify and keep the pictures of the source, paired with the ones of `content` (module doc). A source this
-    reading cannot open pairs nothing: every picture is then left unread, none is guessed."""
+def read_native_images(path: Path, document_format: DocumentFormat, content: LocalContent,
+                       wanted: Collection[str] | None = None) -> NativeImages:
+    """Identify the pictures of `content` and keep the bytes of the `wanted` ones (every one within the limits when
+    None). A picture is paired with the source's by the reference both readings give it (module doc); one the source
+    cannot be asked about again is identified by its content where that is known, and has no bytes. A source this
+    reading cannot open identifies what its content identifies and nothing else: no picture is guessed."""
+    found: dict[str, Mapping[str, Any]] = {}
+    extractor = NativeExtractor(None, "native_text", keep_images=True, wanted=None if wanted is None else set(wanted))
     try:
-        extractor = NativeExtractor(None, "native_text", keep_images=True)
         with _as_read_locally(path, document_format) as readable:
             elements = extractor.extract(readable, document_format.value).elements
+        for element in elements:
+            if is_image(element) and element.get("_source_ref") and element.get("_asset_id"):
+                found.setdefault(element["_source_ref"], element)
     except IndexerError as error:
-        LOG.warning("images of a %s source were not identified: %s", document_format.value, error.code)
-        return NativeImages()
+        LOG.warning("images of a %s source were not read again: %s", document_format.value, error.code)
     except (zipfile.BadZipFile, KeyError, ValueError, IndexError, ElementTree.ParseError) as error:
-        LOG.warning("images of a %s source were not identified: %s", document_format.value, type(error).__name__)
-        return NativeImages()
-    found = [element for element in elements if is_image(element)]
+        LOG.warning("images of a %s source were not read again: %s", document_format.value, type(error).__name__)
     paired: list[NativeImage] = []
-    position = 0
     for local in local_images(content):
-        # the next picture of this reading at the local one's place (one the source reader drops is passed over)
-        at = next((index for index in range(position, len(found)) if _key(found[index]) == _key(local)), None)
-        if at is None:
+        reference = local.get("_source_ref")
+        if not reference:
+            continue  # the source says nothing of who this picture is
+        again = found.get(reference)
+        if reference.startswith("sha256:"):
+            digest = reference.removeprefix("sha256:")
+            size = (again or local).get("_image_bytes")
+            suffix = (again or local).get("_image_format") or ""
+        elif again is not None:
+            digest, size, suffix = again["_asset_id"], again["_image_bytes"], again["_image_format"]
+        else:
             continue
-        position = at + 1
-        element = found[at]
-        digest = element["_asset_id"]
-        if digest is not None:  # a picture whose bytes were not kept (over a limit) is not identified
-            paired.append(NativeImage(image_index(local), digest, element["_image_format"], element["_image_bytes"],
-                                      digest in extractor.assets))
+        if size is not None:
+            paired.append(NativeImage(image_index(local), digest, suffix, size))
     return NativeImages(paired, dict(extractor.assets))
 
 

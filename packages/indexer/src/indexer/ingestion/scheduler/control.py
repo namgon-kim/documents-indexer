@@ -69,7 +69,7 @@ from indexer.ingestion.workers.layout_run import (
     extraction_progress,
     reading_summary,
     unprocessed_basis,
-    unprocessed_count,
+    unread_ranges,
 )
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
@@ -124,8 +124,11 @@ class IngestionControl:
         basis = unprocessed_basis(jobs, facts.active_generation, facts.document.file.sha256)
         if not isinstance(basis, Basis):
             return basis
-        if unprocessed_count(basis.state) == 0:
+        unread, readable = unread_ranges(basis.state, self.runtime.stores.objects)
+        if unread == 0:
             return "읽지 못했거나 읽지 않은 범위가 없습니다."
+        if readable == 0:
+            return "남은 범위는 원본에서 꺼낼 수 없는 그림뿐이라 다시 읽을 수 없습니다."
         document = facts.document
         if requested is not None:
             document = document.model_copy(update={"data_policy": combined_policy(document.data_policy, requested)})
@@ -135,7 +138,7 @@ class IngestionControl:
 
     def reading(self, facts: DocumentFacts, jobs):
         """`DocumentStatusView.reading` with whether the unprocessed ranges can be reprocessed (and why not)."""
-        summary = reading_summary(jobs, facts.active_generation)
+        summary = reading_summary(jobs, facts.active_generation, self.runtime.stores.objects)
         if summary is None or facts.active_generation is None:
             return summary
         return summary.model_copy(update={"reprocess_unavailable": self.unprocessed_unavailable(facts, jobs)}

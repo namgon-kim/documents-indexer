@@ -107,7 +107,7 @@ class HwpStructure:
             layout = {'space': 'hwp_object', 'origin': 'source', 'status': 'unverified', **attrs}
             if clip is not None:
                 layout['clip'] = dict(clip.attrib)
-        self.extractor.image(asset[0], asset[1], location, layout, container)
+        self.extractor.image(asset[0], asset[1], location, layout, container, ref=f'hwp:{key}')
 
     def table(self, control, location, container):
         body = control.find('TableBody')
@@ -247,5 +247,5 @@ class HwpStructure:
                     self.extractor.unlocated_attachments = True
                     self.extractor.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
                     continue
-                self.extractor.image(asset[0], asset[1], None)
+                self.extractor.image(asset[0], asset[1], None, ref=f'hwp:{key}')
                 self.extractor.warning('본문과의 위치를 확인하지 못한 HWP 이미지가 있습니다.')

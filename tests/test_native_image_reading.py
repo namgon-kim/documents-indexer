@@ -110,7 +110,7 @@ PLACE = {"docx": lambda location: location.source_unit_id is not None,
 
 def _elements(w, document_id):
     generation = w.stores.publication.generation_state(document_id).active_generation
-    return w.stores.models.list_elements(document_id, generation).items
+    return w.stores.models.list_elements(document_id, generation, limit=1000).items
 
 
 def _sent(w) -> list[int]:
@@ -250,7 +250,7 @@ def test_the_readings_of_a_picture_follow_it_at_its_place_and_its_title_is_a_par
     body = {"id": 0, "page": None, "category": "paragraph", "content": {"text": "본문", "html": ""},
             "source_location": location, "_origin": "native_extraction"}
     content = LocalContent("native_pptx", [body, picture], True)
-    images = NativeImages([NativeImage(0, "d" * 64, "png", 10, True)])
+    images = NativeImages([NativeImage(0, "d" * 64, "png", 10)])
     unit = LayoutUnit("image-dddddddddddddddd", (), "d" * 64)
     done = {unit.unit_id: _reading(unit.unit_id, "Quarterly results", "heading")}
     result = assemble_native(content, [unit], done, [], images)
@@ -286,7 +286,7 @@ def test_a_table_read_in_a_picture_is_a_reading_never_the_sources_own_table():
                     "source_location": {"kind": "docx_block", "block": 1}, "_origin": "native_extraction"}
     read_table = {"page": None, "category": "table", "content": {"text": "", "html": table},
                   "source_location": {"kind": "docx_block", "block": 2}, "_origin": "visual_analysis",
-                  "_asset_id": "d" * 64, "_visual_id": "image-0"}
+                  "_asset_id": "d" * 64, "_visual_id": "image-0", "_reader": "upstage"}
     output = ParserOutput(DocumentId("d1"), DocumentFormat.DOCX, "native_docx", [source_table, read_table],
                           parser_provider="paddle_vl")
     build = build_model(output, BuildOptions(generation=Generation(0), attempt_id=AttemptId("a1")))
@@ -296,7 +296,7 @@ def test_a_table_read_in_a_picture_is_a_reading_never_the_sources_own_table():
     assert by_origin == {Origin.SOURCE: "source", Origin.MODEL_GENERATED: "parser"}
     provider = {element.provenance.origin: sources[element.element_id]().provider
                 for element in build.elements if element.element_id in sources}
-    assert provider == {Origin.SOURCE: "native_docx", Origin.MODEL_GENERATED: "paddle_vl"}
+    assert provider == {Origin.SOURCE: "native_docx", Origin.MODEL_GENERATED: "upstage"}  # the table's own reader
 
 
 # --- HWP (binary): a real document with tables and pictures -----------------------------------------------------
@@ -316,7 +316,7 @@ def test_every_picture_of_a_real_hwp_is_paired_with_the_local_reading_and_kept()
     assert local_images(content), "the fixture holds pictures"
     assert [image.index for image in found.images] == [int(element["_visual_id"].removeprefix("image-"))
                                                       for element in local_images(content)]
-    assert all(image.readable and image.digest in found.data for image in found.images)
+    assert all(image.digest in found.data for image in found.images)  # every one's bytes are at hand
     assert {image.digest for image in found.images} == set(found.data)
     assert len(distinct(found.images)) == len(found.data)
 
@@ -472,7 +472,7 @@ def test_a_picture_the_source_could_not_identify_is_counted_as_one_left_unread()
     assert [(unit.unit_id, unit.image) for unit in units] == [("image-x3", "unidentified-3")]
 
 
-def test_tables_read_by_two_parsers_name_both_and_stand_for_neither():
+def test_the_provider_label_of_a_document_read_by_two_parsers_names_both():
     from indexer.ingestion.routes.layout import reader_of
 
     assert reader_of({"a": {"provider": "upstage"}, "b": {"provider": "paddle_vl"}, "c": {"provider": "upstage"}}) \
@@ -506,3 +506,80 @@ def test_a_scanned_pages_own_image_is_the_page_not_a_picture_for_the_quality_gat
     build = build_model(ParserOutput(DocumentId("d1"), DocumentFormat.PDF, "pdf", elements, page_count=4),
                         BuildOptions(generation=Generation(0), attempt_id=AttemptId("a1")))
     assert evaluate(build, QualityPolicy(0.6, 0.3, "hold_for_review")).failed_region_ratio == 0.0
+
+
+# --- identity by what the source says, the limits on what is read now, and the gate's content ----------------
+
+
+def _xlsx_two_pictures_at_one_anchor_first_undecodable() -> bytes:
+    from zipfile import ZIP_DEFLATED
+
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Scan"
+    sheet["A1"] = "항목"
+    for shade in (LOGO, INVOICE):
+        sheet.add_image(XlsxImage(io.BytesIO(_png(shade))), "C3")  # the same anchor, one after the other
+    buffer = io.BytesIO()
+    book.save(buffer)
+    out = io.BytesIO()
+    with ZipFile(io.BytesIO(buffer.getvalue())) as source, ZipFile(out, "w", ZIP_DEFLATED) as target:
+        for info in source.infolist():
+            data = source.read(info)
+            target.writestr(info, b"not a picture at all" if info.filename.endswith("image1.png") else data)
+    return out.getvalue()
+
+
+def test_a_picture_the_spreadsheet_reader_drops_never_lends_its_place_to_another(world):
+    world.parser.figures = {LOGO: "company logo", INVOICE: "invoice total"}
+    document_id = world.upload(_xlsx_two_pictures_at_one_anchor_first_undecodable(), name="p.xlsx").document_id
+    world.run()
+    texts = [element.text for element in _elements(world, document_id)]
+    assert _sent(world) == [INVOICE] and texts.count("invoice total") == 1 and "company logo" not in texts
+    assert CoverageGapReason.FAILED in _gap_reasons(world, document_id)  # the first stays an unread picture
+
+
+def test_the_limits_choose_among_the_pictures_still_to_read_so_a_reprocess_reaches_the_101st(world):
+    from tests.support.ingestion import USER, context
+
+    shades = list(range(1, 102))  # 101 distinct pictures: the first extraction reads 100
+    world.parser.figures = {shade: f"text {shade}" for shade in shades}
+    document_id = world.upload(_docx(*shades), name="p.docx").document_id
+    world.run()
+    assert len(_sent(world)) == 100 and "text 101" not in {element.text for element in _elements(world, document_id)}
+    sent = len(world.parser.sent)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
+    world.run()
+    assert [held for kind, held in world.parser.sent[sent:] if kind == "png"] == [101]
+    assert "text 101" in {element.text for element in _elements(world, document_id)}
+
+
+def test_a_stored_plan_without_its_list_of_lost_pages_is_read_from_its_answers():
+    import json
+    from contextlib import contextmanager
+
+    from indexer.ingestion.workers.layout_run import lost_pages, unread_ranges
+
+    answers = {"a": {"confirmed_pages": [1, 3], "failed_pages": [2, 4]}, "b": {"confirmed_pages": [4]}}
+
+    class Objects:
+        @contextmanager
+        def get(self, key):
+            yield io.BytesIO(json.dumps(answers[key]).encode())
+
+    state = {"units": [{"unit_id": "pages-1-4", "pages": [1, 2, 3, 4], "image": None},
+                       {"unit_id": "pages-5-9", "pages": [5, 6, 7, 8, 9], "image": None},
+                       {"unit_id": "image-x0", "pages": [], "image": "unidentified-0"},
+                       {"unit_id": "image-ab", "pages": [], "image": "ab"}],
+             "results": {"pages-1-4": "a", "pages-9-9": "b"}}
+    assert lost_pages(state, Objects()) == [2]  # page 4 failed in one answer and was confirmed by another
+    unread, readable = unread_ranges(state, Objects())
+    assert (unread, readable) == (5 + 1 + 1 + 1, 5 + 1 + 1)  # pages 5-9, two pictures, page 2; not the unidentified
+
+
+def test_a_deck_of_pictures_alone_is_not_made_content_by_the_slide_labels_the_system_writes(world):
+    _hold_policy(world)
+    _failing_parser(world)
+    document_id = world.upload(_pptx(LOGO, INVOICE, 10), name="p.pptx").document_id
+    world.run()
+    assert world.phase(document_id) == "held_for_review"  # "슬라이드 1" is a label, not something the source holds

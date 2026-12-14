@@ -76,11 +76,13 @@ def image_for_analysis(data, suffix):
 
 
 class NativeExtractor:
-    def __init__(self, parser, mode, checkpoint=None, persist=None, progress=None, save_image=None, *, xlsx_analyzer=None, xlsx_review=None, keep_images=False):
+    def __init__(self, parser, mode, checkpoint=None, persist=None, progress=None, save_image=None, *, xlsx_analyzer=None, xlsx_review=None, keep_images=False, wanted=None):
         self.parser, self.mode = parser, mode
         # `keep_images`: the source is read as it is (no substituted image data) and each image is identified by the
         # digest of its bytes, which are kept for analysis within the per-image and total limits (`routes.native_images`)
         self.keep_images = keep_images
+        self.wanted = wanted  # digests whose bytes are kept (None: any, within the limits)
+        self.placeholders = False  # the package is the structural view: each picture's data says who it stands for
         self.assets, self.assets_bytes = {}, 0
         self.checkpoint, self.persist, self.progress = checkpoint or {}, persist, progress
         self.save_image = save_image
@@ -158,7 +160,11 @@ class NativeExtractor:
             style = style.base_style
         return False
 
-    def image(self, data, suffix, location, layout=None, container=None, *, preview=False):
+    def image(self, data, suffix, location, layout=None, container=None, *, preview=False, ref=None):
+        """`ref`: what the source calls the picture where the content itself does not tell (an HWP or HWPX entry);
+        it is the picture's identity for whoever pairs two readings of the same source. A picture of an Office package
+        is identified by its content: the structural view stands each one in by a placeholder that carries the digest
+        and size of the payload it replaced (`office_text_package`)."""
         suffix = suffix.lower().lstrip('.')
         index = self.visual_count
         self.visual_count += 1
@@ -168,10 +174,19 @@ class NativeExtractor:
             if data is not None:  # None: not kept (over a limit), so the picture is not identified
                 suffix = sniffed_format(data) or suffix
                 asset_id, size = hashlib.sha256(data).hexdigest(), len(data)
-            if (data is not None and asset_id not in self.assets and size <= MAX_IMAGE_BYTES and len(self.assets) < MAX_IMAGES
+                if ref is None:
+                    ref = f'sha256:{asset_id}'
+            if (data is not None and asset_id not in self.assets and size <= MAX_IMAGE_BYTES
+                    and (self.wanted is None or asset_id in self.wanted) and len(self.assets) < MAX_IMAGES
                     and self.assets_bytes + size <= MAX_IMAGES_BYTES):
                 self.assets[asset_id] = (data, suffix)
                 self.assets_bytes += size
+        elif self.placeholders and not preview and ref is None:
+            from indexer.parsing.office_text_package import placeholder_identity
+
+            asset_id, size = placeholder_identity(data() if callable(data) else data)
+            if asset_id is not None:
+                ref = f'sha256:{asset_id}'
         elif self.mode == 'native_visual':
             if len(self.visuals) >= MAX_IMAGES:
                 raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
@@ -182,7 +197,7 @@ class NativeExtractor:
             if self.save_image:
                 self.save_image(asset_id, data)
             self.visuals.append((data, suffix, location))
-        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size,
+        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size, 'ref': ref,
                               'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
                               '_image_is_preview': preview})
 
@@ -192,6 +207,7 @@ class NativeExtractor:
 
             try:
                 with office_text_package(path) as structural_path:
+                    self.placeholders = True
                     return self._extract(structural_path, kind)
             except IndexerError:
                 raise
@@ -284,7 +300,8 @@ class NativeExtractor:
                            '_visual_id': f'image-{index}', '_image_format': element['suffix'],
                            '_layout': element['_layout'], '_container': element['_container'],
                            '_image_is_preview': element.get('_image_is_preview', False),
-                           **({'_image_bytes': element['size']} if element.get('size') is not None else {})})
+                           **({'_image_bytes': element['size']} if element.get('size') is not None else {}),
+                           **({'_source_ref': element['ref']} if element.get('ref') else {})})
             for item in analyzed.get(index, []):
                 item['_layout'], item['_container'] = element['_layout'], element['_container']
                 output.append(item)
@@ -343,6 +360,7 @@ class NativeExtractor:
             for slide_number, slide in enumerate(deck.slides, 1):
                 location = {'kind': 'pptx_slide', 'slide': slide_number}
                 self.add('heading', f'슬라이드 {slide_number}', f'<h1>슬라이드 {slide_number}</h1>', location)
+                self.elements[-1]['_generated'] = True  # a label this system makes, not text the source holds
 
                 def shapes(items, location=location, grouped=False):
                     for shape in items:
@@ -789,7 +807,8 @@ class NativeExtractor:
                     if not name:
                         self.warning('원본을 찾을 수 없는 이미지가 있습니다.')
                     else:
-                        self.image(lambda name=name: archive.read(name), Path(name).suffix, location, container=container)
+                        self.image(lambda name=name: archive.read(name), Path(name).suffix, location, container=container,
+                                   ref=f'hwpx:{name}')
                 if not refs:
                     self.warning('참조를 확인할 수 없는 이미지가 있습니다.')
                 return

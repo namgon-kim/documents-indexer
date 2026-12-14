@@ -73,7 +73,8 @@ class ReadingSummary(ContractModel):
     images: ReadingCounts
     # What a reprocess of the unprocessed ranges (3.12 `scope = unprocessed`) would read now, and why it cannot be
     # asked for (None: it can) — no result to reuse, or no parser the document's data policy lets it use.
-    unprocessed: int = 0
+    unprocessed: int = 0  # source units (pages and pictures) the extraction left unread
+    reprocessable: int = 0  # of them, what a reprocess can read (not a picture the source could not give)
     reprocess_unavailable: str | None = None
 
 
