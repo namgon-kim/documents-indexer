@@ -383,6 +383,7 @@ def run(ctx: JobContext) -> None:
     content = load_local_content(ctx, record)
     if "source_encoding" in content.notes:  # how the bytes of a text source were read (the source is unchanged)
         result["source_encoding"] = content.notes["source_encoding"]
+        result["source_encoding_basis"] = content.notes.get("source_encoding_basis")  # what told it (a fact or a guess)
     if by_content:
         coverage = assess_generation(ctx, record, output, build, checks, generation, content)
         state = None

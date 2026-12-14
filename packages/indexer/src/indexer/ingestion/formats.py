@@ -5,7 +5,7 @@ as the PoC upload did (`apps/api/main.py`, `documents.SUPPORTED_FORMATS`). Packa
 the PoC archive limits (entries, expanded size, encrypted or unsafe member names) before anything opens them.
 `PROCESSABLE` is what this ingestion path extracts; other detectable formats are refused at upload with
 `INVALID_FORMAT` so nothing is stored for them. Text files (TXT, Markdown, CSV, TSV) must be in an encoding that
-`text_encoding` can tell for certain; TIFF is read page by page as page images.
+`parsing.text_encoding` reads all of (checked on the whole file); TIFF is read page by page as page images.
 """
 import zipfile
 from dataclasses import dataclass
@@ -13,11 +13,10 @@ from pathlib import Path, PurePosixPath
 
 from indexer.contract.documents import DocumentFormat
 from indexer.ingestion.errors import IngestionError, ingestion_error
-from indexer.ingestion.text_encoding import UndetectableEncoding, detect_encoding
+from indexer.parsing.text_encoding import UndetectableEncoding, detect_file
 
 MAX_ARCHIVE_ENTRIES = 10_000
 MAX_ARCHIVE_EXPANDED_BYTES = 500 * 1024 * 1024
-TEXT_PROBE_BYTES = 1024 * 1024
 
 OLE = bytes.fromhex("D0CF11E0A1B11AE1")
 _EXTENSIONS: dict[str, DocumentFormat] = {
@@ -88,12 +87,10 @@ def _check_package(path: Path, document_format: DocumentFormat) -> None:
 
 
 def _check_text(path: Path) -> None:
-    """The file is text in an encoding that can be told for certain (`text_encoding`); otherwise it is refused
-    with what to do, never stored to be read as garbled letters."""
-    with path.open("rb") as stream:
-        probe = stream.read(TEXT_PROBE_BYTES + 1)
+    """The whole file is text in a supported encoding (`parsing.text_encoding`, read as a stream); otherwise it is
+    refused with what to do, never stored to be read as garbled letters."""
     try:
-        detect_encoding(probe[:TEXT_PROBE_BYTES], complete=len(probe) <= TEXT_PROBE_BYTES)
+        detect_file(path)
     except UndetectableEncoding as error:
         raise _invalid(error.reason) from error
 

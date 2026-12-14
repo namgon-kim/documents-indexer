@@ -64,25 +64,52 @@ def test_korean_text_in_any_of_its_encodings_is_published_and_searched_without_g
     assert response.hits.items and response.hits.items[0].element_ref.document_id == document_id
 
 
-def test_text_whose_encoding_is_not_certain_is_refused_with_what_to_do_and_nothing_is_stored(world):
-    for data in ("テキスト 文書\n".encode("shift_jis"), "caf\xe9 cr\xe8me\n".encode("latin-1"), b"\x00\x01\x02 bin"):
+def test_text_that_no_supported_encoding_reads_is_refused_with_what_to_do_and_nothing_is_stored(world):
+    for data in ("caf\xe9 cr\xe8me\n".encode("latin-1"), b"\x00\x01\x02 bin", bytes(range(128, 256))):
         for name in ("a.txt", "a.md", "a.csv", "a.tsv"):
             with pytest.raises(IngestionError) as error:
                 world.upload(data, name=name)
             assert error.value.code == "INVALID_FORMAT"
     with pytest.raises(IngestionError) as error:
-        world.upload("テキスト 文書\n".encode("shift_jis"), name="a.txt")
+        world.upload("caf\xe9 cr\xe8me\n".encode("latin-1"), name="a.txt")
     assert "UTF-8" in error.value.error.message  # the action
     assert world.stores.objects.list_keys("documents") == []
 
 
-def test_a_text_that_breaks_after_the_probe_fails_the_document_instead_of_storing_garbled_letters(world):
-    data = ("가나다라 " * 300_000).encode("utf-8") + b"\xff\xfe\xfd broken"  # the break is beyond the 1 MiB probe
-    document_id = world.upload(data, name="late.txt").document_id
+def test_a_text_that_breaks_late_is_refused_at_upload_because_the_whole_file_is_checked(world):
+    data = ("가나다라 " * 300_000).encode("utf-8") + b"\xff\xfe\xfd broken"  # far beyond any probe
+    with pytest.raises(IngestionError) as error:
+        world.upload(data, name="late.txt")
+    assert error.value.code == "INVALID_FORMAT" and "UTF-8" in error.value.error.message
+    assert world.stores.objects.list_keys("documents") == []
+
+
+def test_an_encoding_that_is_a_guess_is_said_to_be_one_in_the_processing_record(world, tmp_path: Path):
+    path = tmp_path / "x.txt"
+    path.write_bytes("똠양꿍 레시피\n".encode("cp949"))  # CP949 extension syllables: no other supported encoding reads it
+    content = read_local(path, DocumentFormat.TXT)
+    assert content.notes["source_encoding_basis"] == "cp949_extension"
+    assert any("확정하지는 못했습니다" in item for item in content.notes["limitations"])
+    certain = tmp_path / "y.txt"
+    certain.write_bytes("대한민국\n".encode("cp949"))
+    assert read_local(certain, DocumentFormat.TXT).notes["source_encoding_basis"] == "ks_x_1001"
+    assert "limitations" not in read_local(certain, DocumentFormat.TXT).notes
+    document_id = world.upload(path.read_bytes(), name="x.txt").document_id
     world.run()
-    state = world.stores.documents.get_processing_state(document_id)
-    assert state.phase == "failed" and state.failure.error.code == "INVALID_FORMAT"
-    assert "UTF-8" in state.failure.error.message
+    assert extract_result(world, document_id)["source_encoding_basis"] == "cp949_extension"
+
+
+def test_a_large_csv_whose_hangul_starts_after_the_first_megabyte_is_read_in_cp949(world):
+    body = "12345678,90123456\n" * 70_000  # > 1 MiB of ASCII
+    data = b"a,b\n" + body.encode() + "가나다,라마바\n".encode("cp949")
+    assert len(data) > 1024 * 1024
+    document_id = world.upload(data, name="late.csv").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    table = dataset_table(world, document_id)
+    dataset = world.stores.table_datasets.get(table.extension.data["dataset_id"])
+    assert dataset.row_count == 70_001
+    assert extract_result(world, document_id)["source_encoding"] == "CP949(EUC-KR)"
 
 
 # --- CSV and TSV ------------------------------------------------------------------------------------------------
@@ -162,14 +189,67 @@ def test_a_csv_without_a_header_or_with_uneven_rows_still_becomes_a_table_and_sa
     assert world.phase(document_id) == "basic_published"
 
 
-def test_a_header_is_found_only_when_the_first_row_reads_as_one(tmp_path: Path):
+def test_only_a_header_that_is_known_to_be_one_is_marked_and_no_row_is_ever_dropped_for_it(tmp_path: Path):
     path = tmp_path / "h.csv"
-    path.write_bytes(delimited([["부서", "금액"], ["영업", "10"]]))
-    assert "<th scope=\"col\">부서</th>" in read_local(path, DocumentFormat.CSV).elements[0]["content"]["html"]
-    path.write_bytes(delimited([["2026", "10"], ["2027", "20"]]))
-    assert "<th" not in read_local(path, DocumentFormat.CSV).elements[0]["content"]["html"]
-    path.write_bytes(delimited([["a", "a"], ["1", "2"]]))  # a repeated name is not a header
-    assert "<th" not in read_local(path, DocumentFormat.CSV).elements[0]["content"]["html"]
+
+    def html(rows):
+        path.write_bytes(delimited(rows))
+        return read_local(path, DocumentFormat.CSV).elements[0]["content"]["html"]
+    confirmed = html([["부서", "금액"], ["영업", "10"], ["개발", "20"]])  # values below names: a header
+    assert confirmed.count("<th") == 2 and confirmed.count("<tr>") == 3
+    text_only = html([["서울", "강남"], ["부산", "해운대"]])  # names or data? not known: the first row stays data
+    assert "<th" not in text_only and text_only.count("<tr>") == 2 and "서울" in text_only
+    assert "<th" not in html([["2026", "10"], ["2027", "20"]])  # a value: it cannot be a header
+    assert "<th" not in html([["a", "a"], ["1", "2"]])  # a repeated name cannot be one
+    assert "<th" not in html([["a", ""], ["1", "2"]])  # an empty one neither
+
+
+def test_a_comma_file_whose_fields_hold_semicolons_stays_a_comma_file(world, tmp_path: Path):
+    rows = [["id", "tag;group;type"], ["1", "a;b;c"], ["2", "d;e;f"]]
+    path = tmp_path / "s.csv"
+    path.write_bytes(delimited(rows))
+    content = read_local(path, DocumentFormat.CSV)
+    assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (",", "extension")
+    assert content.elements[0]["content"]["html"].count("<td>") == 4 and "limitations" not in content.notes
+    document_id = world.upload(path.read_bytes(), name="s.csv").document_id
+    world.run()
+    dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
+    assert [column.name for column in dataset.columns] == ["id", "tag;group;type"] and dataset.row_count == 2
+
+
+def test_another_delimiter_is_taken_only_when_the_extensions_does_not_split_the_records(tmp_path: Path):
+    rows = [["부서", "품목", "금액"], ["영업", "장비", "100"], ["개발", "교육", "300"]]
+    path = tmp_path / "x.csv"
+    path.write_bytes(delimited(rows, ";"))  # a semicolon file named .csv
+    content = read_local(path, DocumentFormat.CSV)
+    assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (";", "structure")
+    assert any("파일 구조" in item for item in content.notes["limitations"])
+    assert content.elements[0]["content"]["html"].count("<td>") == 6  # three columns, not one
+    both = tmp_path / "y.csv"  # no delimiter of the file's own, but two others fit: the extension's stays
+    both.write_bytes(b"a;b|c\nd;e|f\n")
+    content = read_local(both, DocumentFormat.CSV)
+    assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (",", "undetermined")
+    assert any("확정하지 못했습니다" in item for item in content.notes["limitations"])
+
+
+def test_a_large_csv_whose_header_is_not_known_is_refused_not_loaded_with_a_row_lost(world, small_limits):
+    for name, rows, reason in (("text.csv", [["서울", "강남"], ["부산", "해운대"]] * 150, "모두 글자"),
+                               ("numbers.csv", [[str(index + 1), str(index * 3 + 7)] for index in range(300)], "값이")):
+        document_id = world.upload(delimited(rows), name=name).document_id
+        world.run()
+        state = world.stores.documents.get_processing_state(document_id)
+        assert state.phase == "failed" and state.failure.error.code == "NATIVE_TABLE_LIMIT"
+        assert reason in state.failure.error.message and "잃거나" in state.failure.error.message
+
+
+def test_a_small_csv_of_text_keeps_every_row_in_its_table(world):
+    document_id = world.upload(delimited([["서울", "강남"], ["부산", "해운대"]]), name="c.csv").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    table = dataset_table(world, document_id)
+    datasets = world.agent.deps.datasets
+    cells = datasets.cells(element_ref(table), table, datasets.dataset(table))
+    assert [cells[key] for key in sorted(cells)] == ["서울", "강남", "부산", "해운대"]  # the first row is data
 
 
 def large_csv(rows: int, *, uneven: bool = False) -> bytes:
@@ -293,6 +373,67 @@ def test_a_page_that_cannot_be_rendered_fails_that_page_not_the_document(scans, 
     pages = {element.source_locations[0].page_number for element in scans.stores.models.list_elements(
         document_id, 1).items if element.text}
     assert pages == {1, 3}  # page 2 stays unread and visible as such
+
+
+def unsupported_second_page(shades=(10, 200, 90)) -> bytes:
+    """A multi-page TIFF whose second page declares a compression nothing here decodes (JPEG 2000 in TIFF)."""
+    import struct
+    data = bytearray(tiff(shades))
+    order = "<" if data[:2] == b"II" else ">"
+    offset = struct.unpack(order + "I", data[4:8])[0]
+    for _ in range(1):  # the second directory
+        count = struct.unpack(order + "H", data[offset:offset + 2])[0]
+        offset = struct.unpack(order + "I", data[offset + 2 + 12 * count:offset + 6 + 12 * count])[0]
+    count = struct.unpack(order + "H", data[offset:offset + 2])[0]
+    for index in range(count):
+        entry = offset + 2 + 12 * index
+        if struct.unpack(order + "H", data[entry:entry + 2])[0] == 259:  # Compression
+            data[entry + 8:entry + 10] = struct.pack(order + "H", 34712)
+    return bytes(data)
+
+
+def test_listing_the_pages_never_decodes_one_so_a_bad_page_does_not_hide_the_others(tmp_path):
+    from indexer.parsing.tiff_pages import TiffPageError, page_count, page_png
+    path = tmp_path / "s.tif"
+    path.write_bytes(unsupported_second_page())
+    assert page_count(path) == 3  # the directories are counted, no page is set up
+    for page in (1, 3):
+        with Image.open(io.BytesIO(page_png(path, page))) as image:
+            assert image.format == "PNG"
+    with pytest.raises(TiffPageError):  # a decoder's KeyError is that page's error, not a crash
+        page_png(path, 2)
+
+
+def test_a_tiff_with_one_undecodable_page_is_published_with_the_others_read(scans):
+    scans.parser.figures = {(10, 10, 10): "첫째", (90, 90, 90): "셋째"}
+    document_id = scans.upload(unsupported_second_page(), name="mixed.tif").document_id
+    scans.run()
+    assert scans.phase(document_id) != "failed"
+    assert [unit.ordinal for unit in scans.stores.documents.list_source_units(document_id)] == [1, 2, 3]
+    pages = {element.source_locations[0].page_number for element in scans.stores.models.list_elements(
+        document_id, 1).items if element.text}
+    assert pages == {1, 3}
+
+
+def test_the_page_list_is_read_from_the_directory_chain_of_classic_and_big_tiff_and_a_broken_chain_is_refused(tmp_path):
+    from indexer.parsing.tiff_pages import TiffError, page_count
+    pages = [Image.new("L", (8, 8), shade) for shade in (10, 200, 90, 40)]
+    for big in (False, True):
+        buffer = io.BytesIO()
+        pages[0].save(buffer, format="TIFF", save_all=True, append_images=pages[1:], big_tiff=big)
+        path = tmp_path / f"{big}.tif"
+        path.write_bytes(buffer.getvalue())
+        assert page_count(path) == 4
+        data = buffer.getvalue()
+        path.write_bytes(data[:-3])  # the tail of the file is cut, the directory chain is whole: so is the list
+        assert page_count(path) == 4
+        path.write_bytes(data[:len(data) // 2])  # directories are cut: the list itself is broken
+        with pytest.raises(TiffError):
+            page_count(path)
+    broken = tmp_path / "loop.tif"
+    broken.write_bytes(b"II*\x00\x08\x00\x00\x00" + b"\x00\x00" + b"\x08\x00\x00\x00")  # a directory that points to itself
+    with pytest.raises(TiffError):
+        page_count(broken)
 
 
 def test_a_file_that_is_not_a_tiff_is_refused_and_a_broken_one_fails_inspection(scans):

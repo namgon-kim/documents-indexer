@@ -10,8 +10,8 @@
   `NativeExtractor` (on a copy of the package without the streamed sheets). A large sheet that is not a uniform
   data sheet fails the document as `extraction_limit_exceeded`, naming why.
 - TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings. The text is read in the
-  encoding detected from its bytes (`ingestion.text_encoding`: UTF-8, UTF-8 BOM, UTF-16, CP949/EUC-KR), recorded in
-  `notes.source_encoding`; the source file is not changed.
+  encoding detected from its bytes (`parsing.text_encoding`: UTF-8, UTF-8 BOM, UTF-16, CP949/EUC-KR; the whole file is checked), recorded in
+  `notes.source_encoding` with its basis; the source file is not changed.
 - CSV/TSV: one table (`parsing.delimited`: encoding, delimiter and header row told from the file). A table within
   the direct-extraction limits is one table element of all its cells; a larger one is read as a stream like a
   streamed XLSX sheet: a table element that holds the header and a sample of rows with the scan in
@@ -44,8 +44,8 @@ from indexer.contracts import IndexerError
 from indexer.ingestion.failures import DocumentFailed
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS, TABULAR_TEXT_FORMATS, TEXT_FORMATS
 from indexer.ingestion.routes.pdf_pages import read_pdf
-from indexer.ingestion.text_encoding import UndetectableEncoding, read_text
 from indexer.parsing.native_documents import NativeExtractor
+from indexer.parsing.text_encoding import UndetectableEncoding, read_text
 
 LOG = logging.getLogger("indexer.ingestion.local")
 LOCAL_CONTENT_VERSION = "6"  # part of the stored key: content of another version is read again
@@ -141,6 +141,18 @@ def _encoding_failure(error: UndetectableEncoding) -> DocumentFailed:
                           UserAction.CONVERT_FORMAT)
 
 
+_INFERRED_ENCODING = ("인코딩을 {label}로 읽었지만 확정하지는 못했습니다: 바이트가 CP949의 확장 영역을 쓰고, Shift_JIS 같은 다른 2바이트 "
+                      "인코딩의 바이트와 겹쳐 구분되지 않습니다. 글자가 깨져 보이면 파일을 UTF-8로 저장해 다시 올려 주세요.")
+
+
+def _encoding_notes(notes: dict[str, Any], encoding) -> None:
+    """What the bytes were read as, and by what it was told (`parsing.text_encoding`); a reading that is a guess
+    is said to be one."""
+    notes["source_encoding"], notes["source_encoding_basis"] = encoding.label, encoding.basis
+    if encoding.inferred:
+        notes.setdefault("limitations", []).append(_INFERRED_ENCODING.format(label=encoding.label))
+
+
 def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
     try:
         text, encoding = read_text(path.read_bytes())
@@ -165,8 +177,9 @@ def _plain(path: Path, document_format: DocumentFormat) -> LocalContent:
         else:
             elements.append({"category": "paragraph", "content": {"text": block, "html": ""},
                              "_origin": "native_extraction"})
-    return LocalContent(f"plain_{document_format.value}", elements, True,
-                        {"absent_kinds": absent_kinds(path, document_format), "source_encoding": encoding.label})
+    notes: dict[str, Any] = {"absent_kinds": absent_kinds(path, document_format)}
+    _encoding_notes(notes, encoding)
+    return LocalContent(f"plain_{document_format.value}", elements, True, notes)
 
 
 def _pdf(path: Path) -> LocalContent:
@@ -206,6 +219,10 @@ def _streamed_sheets(book) -> list:
     return large
 
 
+_DELIMITER_NOTES = {
+    "structure": "확장자의 구분자로는 레코드가 일정한 열 수로 나뉘지 않고 {delimiter} 구분자로 나뉘어, 파일 구조에 따라 {delimiter}로 읽었습니다.",
+    "undetermined": "확장자의 구분자로 나뉘지 않고 구분자 후보가 여럿이어서 확정하지 못했습니다. 확장자의 구분자({delimiter})로 읽었습니다.",
+}
 _PARTIAL_LIMITATION = ("직접 추출 한도를 넘는 데이터 표는 데이터셋으로 적재했습니다. 업로드 보안 판별은 머리글과 앞부분 "
                        "표본 행으로 했고, 나머지 행은 판별하지 않은 범위로 남습니다.")
 
@@ -314,14 +331,25 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
     from indexer.ingestion.datasets import profiler
     from indexer.office_inspection import MAX_XML_BYTES
     from indexer.office_inspection import NATIVE_SHEET_LIMITS as limits
-    from indexer.parsing.delimited import DelimitedFile, looks_like_header, scan_data_table
+    from indexer.parsing.delimited import (
+        CONFIRMED,
+        EXTENSION,
+        HEADER_SAMPLE,
+        DelimitedFile,
+        header_state,
+        scan_data_table,
+    )
     from indexer.parsing.xlsx_stream import NotUniform
 
     nominal = "\t" if document_format == DocumentFormat.TSV else ","
     notes: dict[str, Any] = {"absent_kinds": absent_kinds(path, document_format)}
     try:
         file = DelimitedFile(path, nominal)
-        notes["source_encoding"] = file.encoding.label
+        _encoding_notes(notes, file.encoding)
+        notes["delimiter"], notes["delimiter_basis"] = file.delimiter, file.delimiter_basis
+        if file.delimiter_basis != EXTENSION:  # the extension's delimiter was not the one taken, or could not be
+            notes.setdefault("limitations", []).append(_DELIMITER_NOTES[file.delimiter_basis].format(
+                delimiter=repr(file.delimiter)))
         # beyond the direct-extraction limits by cells, or by bytes (a few huge fields): read as a stream
         oversize = path.stat().st_size > MAX_XML_BYTES
         measure = file.measure(limits.exceeds)
@@ -336,7 +364,7 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
                      document_format.value, sheet.row_count, len(sheet.headers))
             element = _sheet_elements(sheet, profiles, kind="csv_range")[-1]
             element["_xlsx_region"]["stream"]["format"] = "csv"
-            notes["limitations"] = [_PARTIAL_LIMITATION]
+            notes.setdefault("limitations", []).append(_PARTIAL_LIMITATION)
             notes["partial_whole_file"] = True
             elements = [element]
         else:
@@ -346,10 +374,12 @@ def _delimited(path: Path, document_format: DocumentFormat) -> LocalContent:
             if not records:
                 return LocalContent(f"native_{document_format.value}", [], True, notes)
             columns = max(len(record) for record in records)
-            header = looks_like_header(records[0])
+            state, _ = header_state(records[0], records[1:1 + HEADER_SAMPLE])
+            header = state == CONFIRMED  # a first row that may be data stays data: only a known header is marked
             uneven = sum(len(record) != columns for record in records if any(field.strip() for field in record))
             if uneven:
-                notes["limitations"] = [f"열 수가 가장 넓은 행({columns}개)과 다른 행이 {uneven}개 있어 빈 값으로 채웠습니다."]
+                notes.setdefault("limitations", []).append(
+                    f"열 수가 가장 넓은 행({columns}개)과 다른 행이 {uneven}개 있어 빈 값으로 채웠습니다.")
             end = f"{get_column_letter(columns)}{len(records)}"
             text = "\n".join(" | ".join(record) for record in records)
             elements = [{"page": None, "category": "table",

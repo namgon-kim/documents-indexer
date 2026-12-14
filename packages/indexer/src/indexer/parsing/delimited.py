@@ -1,21 +1,29 @@
 """CSV and TSV files as one table, read as a stream (issue #56; design table-datasets: every table is a dataset).
 
-What is decided from the file, never from its extension alone:
-- the encoding (`ingestion.text_encoding`), from the first bytes; a part of the file that does not decode under it
-  stops the reading (`UndetectableEncoding`), nothing is replaced;
-- the delimiter: a comma, a tab, a semicolon or a pipe — the one under which the records of the file have the same
-  number of fields most consistently (quoted fields, doubled quotes and line breaks inside quotes are the CSV
-  rules of `csv`); the extension's own delimiter wins a tie;
-- the header row: the first row when it reads as one — every field a distinct, non-empty text that is not a
-  value (a number, a date); otherwise there is none and the table analysis reads the table as it is.
+What is told from the file, and what is only a guess — the data is read the same either way, and what is a guess is
+recorded as one and never settles the structure of the data:
+- the encoding (`parsing.text_encoding`): told from the bytes of the whole file, with its basis; a part that does not
+  decode under it stops the reading, nothing is replaced;
+- the delimiter: the extension's own (a comma for CSV, a tab for TSV) when the records of the file have a steady
+  number of fields under it. Another delimiter (a comma, a tab, a semicolon or a pipe) is taken only when the
+  extension's does not split the file into steady records and exactly one other does — a wider table under another
+  delimiter is no evidence that it is the right one (a comma file whose fields hold semicolons stays a comma
+  file). When several others fit, the extension's stays and the basis says `undetermined`;
+- the header row, which is a state of knowledge about the first record (`header_state`): `confirmed` when its fields
+  are distinct texts and the rows below hold values (numbers, dates) where it holds names; `denied` when it cannot
+  be a header (an empty or repeated field, a value); `uncertain` when it could be either (a table of text only:
+  `서울,강남` / `부산,해운대`). Only `confirmed` marks header cells. The first record is a row of data until then:
+  nothing is dropped for a header that is not known to be one.
 
 A row with fewer fields than the table's widest is padded with empty fields (a CSV omits trailing empty fields);
 the count of such rows is reported, as an uneven file is something to know about.
 
 A table too large for direct extraction (`office_inspection.NATIVE_SHEET_LIMITS`, as an XLSX sheet) is scanned as
-a stream like a streamed sheet (`xlsx_stream`): it must be a uniform data table (a header row, every row of the
-header's width) and then yields a `DataSheet` (with `source = csv`) and the data rows as cell records of the
-sheet's own shape, whose values are read from their shown text (`tables.sources.SOURCE_TEXT`).
+a stream like a streamed sheet (`xlsx_stream`): it must be a uniform data table (a confirmed header row, every row of
+the header's width) and then yields a `DataSheet` (with `source = csv`) and the data rows as cell records of the
+sheet's own shape, whose values are read from their shown text (`tables.sources.SOURCE_TEXT`). A large table whose
+header is not confirmed is not loaded: it would need the first record taken for a header, or invented column names,
+and a data row lost or a name made up is worse than a refusal that says why.
 
 Rows and columns count from 1 as in a sheet: the cell of row 3, column 2 is `B3`, whatever the delimiter.
 """
@@ -24,19 +32,25 @@ import io
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from itertools import chain, islice
 from pathlib import Path
 
 from openpyxl.utils import get_column_letter
 
-from indexer.ingestion.text_encoding import TextEncoding, UndetectableEncoding, detect_encoding
+from indexer.parsing.text_encoding import ACTION, TextEncoding, UndetectableEncoding, detect_file
 from indexer.parsing.xlsx_stream import SAMPLE_ROWS, DataSheet, NotUniform
 from indexer.tables.sources import SOURCE_TEXT
 from indexer.tables.values import parse_text
 
-PROBE_BYTES = 1024 * 1024
-DIALECT_RECORDS = 200  # records read to tell the delimiter
 CANDIDATES = (",", "\t", ";", "|")
 csv.field_size_limit(10 * 1024 * 1024)
+
+SAMPLE_CHARS = 1024 * 1024  # of decoded text read to tell the delimiter
+DELIMITER_RECORDS = 200  # records of it that are looked at
+CONSISTENT = 0.9  # the share of records with the modal number of fields that makes a delimiter steady
+HEADER_SAMPLE = 200  # data records read before the header is judged
+EXTENSION, STRUCTURE, UNDETERMINED = "extension", "structure", "undetermined"
+CONFIRMED, DENIED, UNCERTAIN = "confirmed", "denied", "uncertain"
 
 
 @dataclass(frozen=True)
@@ -46,68 +60,67 @@ class Measure:
     uneven_rows: int  # rows whose field count differs from the widest
 
 
-def _fields(text: str, delimiter: str) -> list[list[str]]:
-    return list(csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=False))
-
-
-def detect_delimiter(text: str, nominal: str) -> str:
-    """The delimiter under which the records of `text` have the same number of fields most consistently."""
-    best, best_score = nominal, (0.0, 0)
-    for delimiter in (nominal, *(item for item in CANDIDATES if item != nominal)):
-        try:
-            records = _fields(text, delimiter)[:DIALECT_RECORDS]
-        except csv.Error:
-            continue
-        records = [record for record in records if record]
-        if not records:
-            continue
-        counts = Counter(len(record) for record in records)
-        width, rows = counts.most_common(1)[0]
-        if width < 2:
-            continue
-        score = (rows / len(records), width)
-        if score > best_score:
-            best, best_score = delimiter, score
-    return best
-
-
-def _is_value(text: str) -> bool:
-    return parse_text(text).kind not in ("text",)
-
-
-def looks_like_header(first: list[str]) -> bool:
-    """The first record is a header: every field a distinct, non-empty text that is not a value (a number, a date,
-    a yes/no). A table of text only takes its first row for the header too; the table analysis reads the table
-    without a header (as it does for any table) when this is not true."""
-    if not first or any(not cell.strip() or _is_value(cell) for cell in first):
+def _steady(text: str, delimiter: str) -> bool:
+    """The records of `text` split by `delimiter` have the same number of fields (two or more) in nearly all."""
+    try:
+        records = [record for record in csv.reader(io.StringIO(text, newline=""), delimiter=delimiter, strict=False)
+                   if record][:DELIMITER_RECORDS]
+    except csv.Error:
         return False
-    return len({cell.strip() for cell in first}) == len(first)
+    if not records:
+        return False
+    width, rows = Counter(len(record) for record in records).most_common(1)[0]
+    return width >= 2 and rows / len(records) >= CONSISTENT
+
+
+def detect_delimiter(text: str, nominal: str) -> tuple[str, str]:
+    """(delimiter, basis): the extension's own when it splits the records steadily, else the one other that does."""
+    if _steady(text, nominal):
+        return nominal, EXTENSION
+    others = [item for item in CANDIDATES if item != nominal and _steady(text, item)]
+    if len(others) == 1:
+        return others[0], STRUCTURE
+    return nominal, UNDETERMINED if others else EXTENSION
+
+
+def _kind(text: str) -> str:
+    return parse_text(text).kind
+
+
+def header_state(first: list[str], below: list[list[str]]) -> tuple[str, str]:
+    """(state, why) of the first record as a header (module doc). `below`: the records after it."""
+    if not first or any(not cell.strip() for cell in first):
+        return DENIED, "머리글에 빈 칸이 있습니다"
+    if len({cell.strip() for cell in first}) != len(first):
+        return DENIED, "머리글에 같은 이름이 있습니다"
+    if any(_kind(cell) != "text" for cell in first):
+        return DENIED, "첫 행에 숫자·날짜 같은 값이 있습니다"
+    for index in range(len(first)):
+        column = [row[index] for row in below if index < len(row) and _kind(row[index]) != "empty"]
+        if column and 2 * sum(_kind(cell) != "text" for cell in column) >= len(column):
+            return CONFIRMED, ""  # the rows below hold values where the first row holds a name
+    return UNCERTAIN, "첫 행이 머리글인지 데이터인지 값의 종류로 가려지지 않습니다(모두 글자)"
 
 
 class DelimitedFile:
-    """One CSV or TSV file: encoding and delimiter are told from its first bytes."""
+    """One CSV or TSV file: its encoding is told from all its bytes, its delimiter from its records."""
 
     def __init__(self, path: Path, nominal_delimiter: str):
         self.path = path
-        with path.open("rb") as stream:
-            probe = stream.read(PROBE_BYTES + 1)
-        self.encoding: TextEncoding = detect_encoding(probe[:PROBE_BYTES], complete=len(probe) <= PROBE_BYTES)
-        sample = probe[:PROBE_BYTES]
-        self.delimiter = detect_delimiter(self._sample_text(sample), nominal_delimiter)
+        self.encoding: TextEncoding = detect_file(path)
+        self.delimiter, self.delimiter_basis = detect_delimiter(self._sample(), nominal_delimiter)
 
-    def _sample_text(self, sample: bytes) -> str:
-        """The decoded probe, up to the last complete line (a probe may end inside a character or a record)."""
-        for cut in range(len(sample), max(len(sample) - 8, self.encoding.bom), -1):
-            try:
-                text = self.encoding.decode(sample[:cut])
-            except UnicodeDecodeError:
-                continue
-            return text.rsplit("\n", 1)[0] if "\n" in text and len(sample) >= PROBE_BYTES else text
-        raise UndetectableEncoding("파일의 앞부분을 읽을 수 없습니다. 파일을 UTF-8로 저장해 다시 올려 주세요.")
+    def _sample(self) -> str:
+        """The first decoded characters of the file, up to the last complete line."""
+        with self.path.open("rb") as raw:
+            raw.seek(self.encoding.bom)
+            text = io.TextIOWrapper(raw, encoding=self.encoding.codec, errors="strict", newline="").read(SAMPLE_CHARS)
+        return text.rsplit("\n", 1)[0] if len(text) >= SAMPLE_CHARS and "\n" in text else text
 
     def records(self) -> Iterator[list[str]]:
-        """Every record, in order; a part that does not decode under the detected encoding ends the read with
-        `UndetectableEncoding`. Records are lists of fields as written (a field keeps its spaces)."""
+        """Every record, in order. Records are lists of fields as written (a field keeps its spaces). The whole file
+        was checked to decode under the encoding, so a failure here is the file changing, or a field over the
+        size bound of `csv`, and is reported, never replaced by anything."""
         with self.path.open("rb") as raw:
             raw.seek(self.encoding.bom)
             text = io.TextIOWrapper(raw, encoding=self.encoding.codec, errors="strict", newline="")
@@ -116,8 +129,7 @@ class DelimitedFile:
                 yield from reader
             except UnicodeDecodeError as error:
                 raise UndetectableEncoding(
-                    f"파일의 일부를 {self.encoding.label} 텍스트로 읽을 수 없습니다. 파일을 UTF-8로 저장해 다시 올려 주세요."
-                ) from error
+                    f"파일의 일부를 {self.encoding.label} 텍스트로 읽을 수 없습니다. {ACTION}") from error
             except csv.Error as error:
                 raise UndetectableEncoding(f"CSV 구조를 읽을 수 없습니다({error}). 파일을 확인해 다시 올려 주세요.") from error
 
@@ -155,20 +167,22 @@ def cell_record(row: int, column: int, text: str) -> dict:
 def scan_data_table(file: DelimitedFile, observe: Callable[[list[dict]], Callable[[int, dict], None]] | None = None
                     ) -> DataSheet:
     """Check a table as a uniform data table and collect what its dataset needs before any row is loaded, as
-    `WorkbookStream.scan_data_sheet`: the first record is a header of distinct texts, every later record has the
-    header's width."""
-    header: list[dict] | None = None
-    header_row = count = last_row = 0
+    `WorkbookStream.scan_data_sheet`: the first record is a confirmed header (judged on the records below it, so the
+    first records are held until then), every later record has the header's width."""
+    pending = file.rows()
+    first = next(pending, None)
+    if first is None:
+        raise NotUniform("머리글 다음에 데이터 행이 없습니다")
+    held = list(islice(pending, HEADER_SAMPLE))
+    state, why = header_state(first[1], [fields for _, fields in held])
+    if state != CONFIRMED:
+        raise NotUniform(f"{why}. 첫 행을 데이터로 잃거나 머리글을 지어내지 않도록 적재하지 않습니다")
+    header_row = first[0]
+    header = [cell_record(header_row, column, text) for column, text in enumerate(first[1], 1)]
+    add = observe(header) if observe is not None else (lambda _index, _cell: None)
+    count = last_row = 0
     sample: list[tuple[int, dict[int, dict]]] = []
-    add: Callable[[int, dict], None] = lambda _index, _cell: None
-    for row, fields in file.rows():
-        if header is None:
-            if not looks_like_header(fields):
-                raise NotUniform("첫 행이 모든 열에 서로 다른 글자 머리글을 가진 한 줄 머리글이 아닙니다")
-            header, header_row = [cell_record(row, column, text) for column, text in enumerate(fields, 1)], row
-            if observe is not None:
-                add = observe(header)
-            continue
+    for row, fields in chain(held, pending):
         if len(fields) != len(header):
             raise NotUniform(f"{row}행의 열 수({len(fields)})가 머리글({len(header)})과 다릅니다")
         cells = {column: cell_record(row, column, text) for column, text in enumerate(fields, 1) if text.strip()}
@@ -178,7 +192,7 @@ def scan_data_table(file: DelimitedFile, observe: Callable[[list[dict]], Callabl
         last_row = row
         if len(sample) < SAMPLE_ROWS:
             sample.append((row, cells))
-    if header is None or count == 0:
+    if count == 0:
         raise NotUniform("머리글 다음에 데이터 행이 없습니다")
     return DataSheet(None, "csv", header_row, 1, len(header), last_row, count, 0, header, sample)
 

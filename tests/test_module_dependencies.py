@@ -62,6 +62,7 @@ ALLOWED = {
     "ingestion": ("indexer.contract", "indexer.element_types", "indexer.store", "indexer.security",
                   "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
                   "indexer.parsing.native_documents", "indexer.parsing.xlsx_stream", "indexer.parsing.contracts",
+                  "indexer.parsing.text_encoding", "indexer.parsing.delimited", "indexer.parsing.tiff_pages",
                   "indexer.parsing.visual",
                   "indexer.contracts",
                   "indexer.search", "indexer.xlsx_structure", "indexer.datasets", "indexer.tables"),
