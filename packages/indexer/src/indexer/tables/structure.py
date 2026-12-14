@@ -191,7 +191,9 @@ def _header_band(grid, anchors, values, kinds, start, numeric_cols) -> tuple[lis
     content = [r for r in range(start, grid.rows) if kinds[r] == "data"]
     declared = grid.signals.header_rows
     if declared is not None:  # the source says how many header rows it has — none (0) included: nothing is inferred
-        band = content[:min(declared, MAX_HEADER_ROWS, max(0, len(content) - 1))]
+        # the declared rows are the first rows of the grid: whether they hold values or any row follows them does not
+        # change what the source said they are
+        band = list(range(min(declared, MAX_HEADER_ROWS, grid.rows)))
         return band, "source" if band else "none"
     marked = []
     for r in content[:MAX_HEADER_ROWS]:

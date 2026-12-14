@@ -220,3 +220,18 @@ def test_a_column_of_a_csv_is_kept_with_or_without_a_declared_header(world, head
     world.run()
     dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
     assert len(dataset.columns) == 3 and dataset.row_count == (2 if header else 3)
+
+
+@pytest.mark.parametrize("rows,records", [
+    ([["부서", "금액"]], 0),                                   # a header and nothing else: no record
+    ([["", ""], ["영업", "10"], ["관리", "20"]], 2),           # a header whose values are all empty
+])
+def test_a_declared_header_is_the_first_row_whether_it_has_values_or_data_follows(rows, records):
+    from dataclasses import replace
+
+    from indexer.tables.grid import grid_from_rows
+    from indexer.tables.structure import analyze
+    grid = grid_from_rows(rows, header_rows=1)
+    grid = replace(grid, signals=replace(grid.signals, source_columns=True))
+    structure = analyze(grid)
+    assert structure.header_rows == (0,) and sum(kind == "data" for kind in structure.row_kinds) == records
