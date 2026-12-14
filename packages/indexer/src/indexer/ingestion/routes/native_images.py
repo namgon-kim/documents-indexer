@@ -13,14 +13,18 @@ total size `MAX_IMAGES`/`MAX_IMAGES_BYTES` allow, is kept as its size only. It i
 failed document.
 """
 import logging
-from collections.abc import Mapping, Sequence
+import tempfile
+import zipfile
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from xml.etree import ElementTree
 
 from indexer.contract.documents import DocumentFormat
 from indexer.contracts import IndexerError
-from indexer.ingestion.routes.local import LocalContent
+from indexer.ingestion.routes.local import LocalContent, streamed_sheets
 from indexer.parsing.native_documents import NativeExtractor
 
 LOG = logging.getLogger("indexer.ingestion.native_images")
@@ -74,14 +78,39 @@ def local_images(content: LocalContent) -> list[Mapping[str, Any]]:
     return [element for element in content.elements if is_image(element)]
 
 
+@contextmanager
+def _as_read_locally(path: Path, document_format: DocumentFormat) -> Iterator[Path]:
+    """The file the local reading gave the extractor: the source itself, except an XLSX whose sheets beyond the
+    direct-extraction limits were read as streams, which the extractor was given without (`routes.local._xlsx`) — their
+    pictures are not among the ones the local reading placed."""
+    if document_format != DocumentFormat.XLSX:
+        yield path
+        return
+    from indexer.parsing.xlsx_stream import WorkbookStream, write_without_sheets
+
+    with WorkbookStream(path) as book:
+        large = streamed_sheets(book)
+    if not large:
+        yield path
+        return
+    with tempfile.TemporaryDirectory() as folder:
+        rest = Path(folder) / "rest.xlsx"
+        write_without_sheets(path, {part.target for part in large}, rest)
+        yield rest
+
+
 def read_native_images(path: Path, document_format: DocumentFormat, content: LocalContent) -> NativeImages:
     """Identify and keep the pictures of the source, paired with the ones of `content` (module doc). A source this
     reading cannot open pairs nothing: every picture is then left unread, none is guessed."""
     try:
         extractor = NativeExtractor(None, "native_text", keep_images=True)
-        elements = extractor.extract(path, document_format.value).elements
+        with _as_read_locally(path, document_format) as readable:
+            elements = extractor.extract(readable, document_format.value).elements
     except IndexerError as error:
         LOG.warning("images of a %s source were not identified: %s", document_format.value, error.code)
+        return NativeImages()
+    except (zipfile.BadZipFile, KeyError, ValueError, IndexError, ElementTree.ParseError) as error:
+        LOG.warning("images of a %s source were not identified: %s", document_format.value, type(error).__name__)
         return NativeImages()
     found = [element for element in elements if is_image(element)]
     paired: list[NativeImage] = []

@@ -327,3 +327,40 @@ def test_a_real_hwp_is_read_by_its_pictures_alone(world):
     assert world.phase(document_id) == "basic_published"
     assert world.parser.requests and all(request.format in ("png", "jpg") for request in world.parser.requests)
     assert not [request for request in world.parser.requests if request.format == "hwp"]  # never the document
+
+
+# --- XLSX read in parts: the identifying read sees what the local reading saw ----------------------------------
+
+
+def _big_xlsx(shade: int) -> bytes:
+    """A sheet with a picture, and a data sheet beyond the direct-extraction limits (read as a stream)."""
+    book = Workbook()
+    pictured = book.active
+    pictured.title = "Pic"
+    pictured["A1"] = "항목"
+    pictured.add_image(XlsxImage(io.BytesIO(_png(shade))), "C3")
+    big = book.create_sheet("Big")
+    big.append(["id", "value", "label"])
+    for row in range(1, 6001):
+        big.append([row, row * 2, f"r{row}"])
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def test_a_workbook_with_a_streamed_sheet_still_reads_its_pictures(world):
+    world.parser.figures = {INVOICE: "invoice total"}
+    document_id = world.upload(_big_xlsx(INVOICE), name="p.xlsx").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert _sent(world) == [INVOICE]
+    assert "invoice total" in {element.text for element in _elements(world, document_id)}
+
+
+def test_chart_previews_drawn_by_the_system_take_no_picture_slot_and_are_not_rendered_again(monkeypatch):
+    from indexer.parsing.native_documents import NativeExtractor
+
+    extractor = NativeExtractor(None, "native_text", keep_images=True)
+    extractor.image(lambda: _png(LOGO), "png", None, preview=True)
+    extractor.image(lambda: _png(INVOICE), "png", None)
+    assert len(extractor.assets) == 1  # the preview is not a picture of the source

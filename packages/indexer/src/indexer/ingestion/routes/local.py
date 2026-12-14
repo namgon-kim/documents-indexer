@@ -199,7 +199,7 @@ def _limit_failure(code: str, message: str) -> DocumentFailed:
                           make_error(code, message, category=ErrorCategory.LIMIT_EXCEEDED), UserAction.CONVERT_FORMAT)
 
 
-def _streamed_sheets(book) -> list:
+def streamed_sheets(book) -> list:
     """The sheet parts beyond the direct-extraction limits (measured as a stream; a part over the XML size bound
     is not parsed for that)."""
     from indexer.office_inspection import MAX_XML_BYTES
@@ -270,7 +270,7 @@ def _xlsx(path: Path) -> LocalContent:
 
     try:
         with WorkbookStream(path) as book:
-            large = _streamed_sheets(book)
+            large = streamed_sheets(book)
             if not large:
                 return _native(path, DocumentFormat.XLSX)
             order = [part.name for part in book.sheets]

@@ -163,7 +163,7 @@ class NativeExtractor:
         index = self.visual_count
         self.visual_count += 1
         asset_id, size = None, None
-        if self.keep_images:
+        if self.keep_images and not preview:  # a preview is drawn by this system: not a picture of the source
             data = data() if callable(data) else data
             if data is not None:  # None: not kept (over a limit), so the picture is not identified
                 suffix = sniffed_format(data) or suffix
@@ -567,11 +567,12 @@ class NativeExtractor:
                             chart_record = sheet_data['charts'][chart_index]
                             if chart_record['title']:
                                 self.add('chart', chart_record['title'], location=location, layout=layout)
-                            preview = chart_preview(path, sheet.title, chart_index)
+                            # the identifying read looks at the source's own pictures: no preview is drawn for it
+                            preview = None if self.keep_images else chart_preview(path, sheet.title, chart_index)
                             if preview:
                                 self.image(preview, 'png', location, layout, preview=True)
                                 self.limitation('Excel 차트는 원본 시트에서 생성한 대략적인 미리보기로, 실제 표시와 다를 수 있습니다.')
-                            else:
+                            elif not self.keep_images:
                                 office, rasterizer = renderer_status()
                                 missing = ', '.join(name for name, command in [('LibreOffice', office), ('Poppler(pdftoppm)', rasterizer)] if not command)
                                 reason = f'서버에 {missing} 설치 또는 실행 경로 설정이 필요합니다.' if missing else '서버 로그에서 렌더링 실패 원인을 확인해 주세요.'
