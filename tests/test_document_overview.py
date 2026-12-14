@@ -24,7 +24,8 @@ class FakeSummarizer:
 
     def __init__(self):
         self.inputs: list[str] = []
-        self.analysis = ""  # what the overview reply ends with (`언어: …` / `유형: …` lines)
+        self.analysis = None  # the "language" and "type" the overview reply tells (a dict), or None: a plain reply
+        self.fail_on = None   # a section whose text holds this fails
 
     def __call__(self, request):
         data = json.loads(request.content)
@@ -32,7 +33,11 @@ class FakeSummarizer:
         self.inputs.append(user)
         first = user.splitlines()[0]
         kind = "overview" if "overview" in data["messages"][0]["content"] else "section"
-        reply = f"{kind} 요약: {first}" + (self.analysis if kind == "overview" else "")
+        if self.fail_on and kind == "section" and self.fail_on in user:
+            return 400, {"error": {"message": "no"}}
+        reply = f"{kind} 요약: {first}"
+        if kind == "overview" and self.analysis is not None:
+            reply = json.dumps({"summary": reply, **self.analysis}, ensure_ascii=False)
         return 200, {"choices": [{"message": {"content": reply}, "finish_reason": "stop"}],
                      "usage": {"total_tokens": 10}}
 
@@ -274,24 +279,54 @@ def _overview_of(w, document_id):
     return w.stores.models.get_overview(document_id, w.stores.models.generation_state(document_id).active_generation)
 
 
-def test_the_overview_call_names_the_language_and_the_type_of_the_document(world):
-    world.summarizer.analysis = "\n언어: ko\n유형: 계획서"
-    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+def _overviews(w, document_id):
+    return [item for item in _generated(w, document_id) if item.kind == RepresentationKind.DOCUMENT_OVERVIEW]
+
+
+SECTIONS = [("추진 배경", LONG), ("세부 과제", LONG)]
+
+
+def test_the_overview_call_tells_the_language_and_the_type_of_the_document(world):
+    world.summarizer.analysis = {"language": "ko", "type": "계획서"}
+    document_id = _publish(world, _docx(SECTIONS))
     assert _document(world, document_id).language == "ko"
     assert _overview_of(world, document_id).semantic_type == "계획서"
-    [overview] = [item for item in _generated(world, document_id) if item.kind == RepresentationKind.DOCUMENT_OVERVIEW]
-    assert overview.text.endswith("\n언어: ko\n유형: 계획서")  # kept with the overview it came from
+    [overview] = _overviews(world, document_id)
+    assert overview.text.startswith("overview 요약") and overview.text.endswith("\n언어: ko\n유형: 계획서")
 
 
-@pytest.mark.parametrize("analysis", ["", "\n언어: 한국어\n유형: 모름", "\n언어: 모름\n유형: " + "가" * 40,
-                                      "\n언어: ko-KR-extra-parts-too-long-for-a-tag!\n유형:"])
-def test_what_the_call_does_not_tell_or_tells_as_a_non_value_is_left_empty(world, analysis):
+@pytest.mark.parametrize("analysis", [
+    None,                                                          # a plain reply: the overview, nothing told
+    {"language": None, "type": None},                              # the call could not tell
+    {"language": "한국어", "type": None}, {"language": "en or ko", "type": None}, {"language": "en-a", "type": ""},
+    {"language": 3, "type": ["보고서"]},                              # not strings
+])
+def test_what_the_call_does_not_tell_or_tells_as_no_value_leaves_the_document_empty(world, analysis):
     world.summarizer.analysis = analysis
-    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    document_id = _publish(world, _docx(SECTIONS))
     assert _document(world, document_id).language is None
     assert _overview_of(world, document_id).semantic_type is None
-    [overview] = [item for item in _generated(world, document_id) if item.kind == RepresentationKind.DOCUMENT_OVERVIEW]
-    assert "언어:" not in overview.text and "유형:" not in overview.text  # a rejected line is not kept
+    [overview] = _overviews(world, document_id)
+    assert "언어:" not in overview.text and "유형:" not in overview.text and overview.text.startswith("overview 요약")
+
+
+def test_the_model_judges_the_language_and_the_code_is_only_checked_for_its_shape(world):
+    """No list of languages or of phrases decides what the document is written in."""
+    world.summarizer.analysis = {"language": "ast", "type": "판단 불가"}
+    document_id = _publish(world, _docx(SECTIONS))
+    assert _document(world, document_id).language == "ast"  # a language no table of ours holds
+    assert _overview_of(world, document_id).semantic_type == "판단 불가"  # told as a value: the call's answer
+
+
+def test_an_overview_that_leaves_content_out_tells_nothing_of_the_document(world):
+    """The Korean sections failed and only an English appendix was summarized: that is not the document's language."""
+    world.summarizer.analysis = {"language": "en", "type": "appendix"}
+    world.summarizer.fail_on = "추진 배경"
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG), ("붙임", "Appendix. " * 60)]))
+    [overview] = _overviews(world, document_id)
+    assert len(overview.element_ids) < len(world.stores.models.list_elements(document_id, 1, limit=500).items)
+    assert "언어:" not in overview.text and _document(world, document_id).language is None
+    assert _overview_of(world, document_id).semantic_type is None
 
 
 def test_a_document_without_a_summarization_model_has_neither(plain):
@@ -299,86 +334,21 @@ def test_a_document_without_a_summarization_model_has_neither(plain):
     assert _document(plain, document_id).language is None and _overview_of(plain, document_id).semantic_type is None
 
 
-def test_a_reprocess_publishes_its_own_analysis_and_a_reused_overview_keeps_it(world):
-    world.summarizer.analysis = "\n언어: ko\n유형: 계획서"
-    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+def test_a_reprocess_keeps_the_analysis_of_a_reused_overview(world):
+    world.summarizer.analysis = {"language": "ko", "type": "계획서"}
+    document_id = _publish(world, _docx(SECTIONS))
     calls = len(world.summarizer.inputs)
     world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
     world.run()
     assert len(world.summarizer.inputs) == calls  # the same input: reused, no call
-    assert _document(world, document_id).language == "ko"  # the analysis came with the reused overview
-    assert _overview_of(world, document_id).semantic_type == "계획서"
-
-
-def test_the_analysis_of_a_reprocess_that_is_not_published_changes_nothing(world, monkeypatch, tmp_path):
-    from indexer.contract.jobs import JobKind, JobStatus
-    from indexer.ingestion.failures import JobStopped
-    from indexer.ingestion.routes import local
-    from indexer.ingestion.scheduler import runner
-    from indexer.ingestion.workers import assess
-    world.summarizer.analysis = "\n언어: ko\n유형: 계획서"
-    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
-    other = tmp_path / "other.docx"
-    other.write_bytes(_docx([("다른 배경", LONG * 2), ("다른 과제", LONG)]))
-    world.summarizer.analysis = "\n언어: en\n유형: 보고서"
-    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(other, fmt))
-
-    def stopped(ctx):
-        raise JobStopped(JobStatus.PAUSED)  # the publication does not happen
-    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, stopped)
-    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
-    world.run()
     assert _document(world, document_id).language == "ko"
     assert _overview_of(world, document_id).semantic_type == "계획서"
 
 
-def test_the_closing_lines_survive_the_clipping_of_a_long_overview(world):
-    from indexer.search.overview import OUTPUT_CHARS, OverviewAnalysis, split_analysis, with_analysis
-    text = with_analysis("가나다라. " * OUTPUT_CHARS, OverviewAnalysis("ko", "계획서"))
-    body, analysis = split_analysis(text)
-    assert analysis == OverviewAnalysis("ko", "계획서") and body.startswith("가나다라.")
-
-
-@pytest.mark.parametrize("text,expected", [
-    ("요약입니다.\n언어: ko\n유형: 계약서", ("요약입니다.", "ko", "계약서")),
-    ("요약입니다.\n\n유형: 보고서\n언어: en-US\n\n", ("요약입니다.", "en-US", "보고서")),
-    ("요약입니다.\n언어：ja", ("요약입니다.", "ja", None)),
-    ("요약입니다.", ("요약입니다.", None, None)),
-    ("요약입니다.\n언어: ko (한국어)", ("요약입니다.", "ko", None)),                  # an annotation does not keep the line
-    ("요약입니다.\n언어: zh-hant-tw\n유형: 규정", ("요약입니다.", "zh-Hant-TW", "규정")),  # the canonical case
-    ("요약입니다.\n언어: fr_ca", ("요약입니다.", "fr-CA", None)),
-    ("요약입니다.\n언어: 모름\n유형: unknown", ("요약입니다.", None, None)),
-    ("요약입니다.\n언어: Korean\n유형: 규정", ("요약입니다.", None, "규정")),
-    ("요약입니다.\n언어: the\n유형: 이 문서는 계약서입니다", ("요약입니다.", None, None)),   # not a language, a sentence
-    ("요약입니다.\n언어: xyz\n유형: 가 나 다 라 마 바", ("요약입니다.", None, None)),
-    ("요약입니다.\n언어: und", ("요약입니다.", None, None)),                         # "not determined" is not told
-    ("요약입니다.\n언어: mul\n유형: 계약서.", ("요약입니다.", None, None)),
-    ("언어: ko\n유형: 보고서", ("", "ko", "보고서")),                                 # nothing but the closing lines
-])
-def test_the_closing_lines_of_an_overview_are_read_and_validated(text, expected):
-    from indexer.search.overview import split_analysis
-    body, analysis = split_analysis(text)
-    assert (body, analysis.language, analysis.semantic_type) == expected
-
-
-def test_a_reply_of_only_the_closing_lines_is_no_overview(world):
-    original = world.summarizer.__call__
-
-    def only_lines(request):
-        status, body = original(request)
-        if "overview" in json.loads(request.content)["messages"][0]["content"]:
-            body["choices"][0]["message"]["content"] = "언어: ko\n유형: 보고서"
-        return status, body
-    world.models.http.handlers["/chat/completions"] = only_lines
-    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
-    assert not [item for item in _generated(world, document_id) if item.kind == RepresentationKind.DOCUMENT_OVERVIEW]
-    assert _document(world, document_id).language is None and _overview_of(world, document_id).semantic_type is None
-
-
 def test_a_published_generation_is_not_completed_again(world):
     from indexer.store.errors import StoreError
-    world.summarizer.analysis = "\n언어: ko\n유형: 계획서"
-    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    world.summarizer.analysis = {"language": "ko", "type": "계획서"}
+    document_id = _publish(world, _docx(SECTIONS))
     generation = world.stores.models.generation_state(document_id).active_generation
     world.stores.models.complete_overview(document_id, generation, "계획서")  # the same value: nothing
     with pytest.raises(StoreError) as caught:
@@ -393,11 +363,11 @@ def test_a_publication_that_does_not_commit_leaves_the_language_and_the_type_as_
     from indexer.ingestion.routes import local
     from indexer.ingestion.workers import assess
     from indexer.store.errors import StoreError
-    world.summarizer.analysis = "\n언어: ko\n유형: 계획서"
-    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    world.summarizer.analysis = {"language": "ko", "type": "계획서"}
+    document_id = _publish(world, _docx(SECTIONS))
     other = tmp_path / "other.docx"
     other.write_bytes(_docx([("다른 배경", LONG * 2), ("다른 과제", LONG)]))
-    world.summarizer.analysis = "\n언어: en\n유형: 보고서"
+    world.summarizer.analysis = {"language": "en", "type": "보고서"}
     monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(other, fmt))
 
     def refused(*args, **kwargs):
@@ -409,3 +379,36 @@ def test_a_publication_that_does_not_commit_leaves_the_language_and_the_type_as_
     assert _overview_of(world, document_id).semantic_type == "계획서"
     latest = world.stores.models.generation_state(document_id).latest_generation
     assert world.stores.models.get_overview(document_id, latest).semantic_type is None  # taken back with it
+
+
+@pytest.mark.parametrize("reply,expected", [
+    ('{"summary": "요약입니다.", "language": "ko", "type": "계약서"}', ("요약입니다.", "ko", "계약서")),
+    ('```json\n{"summary": "요약", "language": "zh-hant-tw", "type": null}\n```', ("요약", "zh-Hant-TW", None)),
+    ('{"summary": "요약", "language": "fr_ca"}', ("요약", None, None)),             # a tag has hyphens
+    ('{"summary": "요약", "language": "ast", "type": "문서"}', ("요약", "ast", "문서")),
+    ('{"summary": "요약", "language": "en-a", "type": ""}', ("요약", None, None)),
+    ('{"summary": "요약", "language": "en 또는 ko", "type": 3}', ("요약", None, None)),
+    ("요약입니다.\n언어: ko", ("요약입니다.\n언어: ko", None, None)),            # not the object asked for: no value
+    ('{"language": "ko", "type": "보고서"}', ('{"language": "ko", "type": "보고서"}', None, None)),  # no summary
+])
+def test_the_reply_is_read_as_the_object_asked_for_and_only_the_shape_of_a_code_is_checked(reply, expected):
+    from indexer.search.overview import read_reply
+    body, analysis = read_reply(reply)
+    assert (body, analysis.language, analysis.semantic_type) == expected
+
+
+def test_the_analysis_of_a_publication_with_several_overviews_is_what_they_all_tell():
+    from indexer.search.overview import OverviewAnalysis, overview_analysis, with_analysis
+
+    class Item:
+        kind = RepresentationKind.DOCUMENT_OVERVIEW
+
+        def __init__(self, text):
+            self.text = text
+    ko = Item(with_analysis("요약", OverviewAnalysis("ko", "계획서")))
+    other = Item(with_analysis("요약", OverviewAnalysis("en", "계획서")))
+    none = Item("요약")
+    assert overview_analysis([ko, ko]) == OverviewAnalysis("ko", "계획서")
+    assert overview_analysis([ko, none]) == OverviewAnalysis("ko", "계획서")  # one that tells nothing does not disagree
+    assert overview_analysis([ko, other]) == OverviewAnalysis(None, "계획서")  # they differ on the language: none
+    assert overview_analysis([]) == OverviewAnalysis()
