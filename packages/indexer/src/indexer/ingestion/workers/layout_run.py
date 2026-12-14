@@ -47,6 +47,7 @@ from indexer.contract.jobs import JobKind
 from indexer.contracts import IndexerError
 from indexer.ingestion.errors import refused_error
 from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, RetryLater
+from indexer.ingestion.formats import NATIVE_FORMATS
 from indexer.ingestion.parser_output import UnitSpec
 from indexer.ingestion.routes.layout import (
     NO_PARSER_CODES,
@@ -60,6 +61,7 @@ from indexer.ingestion.routes.layout import (
     unit_input,
 )
 from indexer.ingestion.routes.local import LocalContent
+from indexer.ingestion.routes.native_images import NativeImage, NativeImages, read_native_images
 from indexer.ingestion.runtime import document_prefix
 from indexer.ingestion.workers.context import ExternalCall, JobContext
 from indexer.parsing.native_documents import MAX_IMAGES, MAX_IMAGES_BYTES
@@ -158,15 +160,27 @@ class LayoutRun:
         self.specs = specs
         source = record.document.file.sha256
         found = (ctx.record.progress or {}).get(PROGRESS_KEY)
+        # an Office or HWP document is read by its pictures alone: how they are identified is part of the plan, kept
+        # with it (their bytes are not: they are taken from the source again when a picture is sent)
+        self.images: NativeImages | None = NativeImages() if record.document.format in NATIVE_FORMATS else None
+        self._pictures_taken = False
         if found and found.get("source") == source:
             self.state = copy.deepcopy(found)  # changed here, stored only by `_save`
+            if self.images is not None:
+                self.images.images = [NativeImage.from_json(item) for item in self.state.get("native", ())]
         else:
-            units = plan_units(record.document.format, specs, content, self.settings.layout_range_pages)
+            if self.images is not None:
+                with ctx.source_file(record) as path:
+                    self.images = read_native_images(path, record.document.format, content)
+                self._pictures_taken = True
+            units = plan_units(record.document.format, specs, content, self.settings.layout_range_pages, self.images)
             beyond = [unit.unit_id for unit in units if unit.image is not None][MAX_IMAGES:]  # not sent alone
             self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
                           "failures": {}, "failed": beyond, "running": None, "last_progress_at": None,
                           "last_error": None, "left_behind": [], "sent_pages": [], "resent_pages": 0,
-                          "image_bytes": 0}
+                          "image_bytes": 0,
+                          **({"native": [image.to_json() for image in self.images.images]}
+                             if self.images is not None else {})}
 
     # --- state ---
 
@@ -191,10 +205,18 @@ class LayoutRun:
 
     # --- one unit ---
 
+    def _pictures(self, path) -> NativeImages | None:
+        """The bytes of the pictures of an Office or HWP document: kept from the plan's reading, or taken from the
+        source again when the plan was restored. Pictures that were identified are the plan's, never new ones."""
+        if self.images is not None and not self._pictures_taken:
+            self.images.data = read_native_images(path, self.record.document.format, self.content).data
+            self._pictures_taken = True
+        return self.images
+
     def _read(self, unit: LayoutUnit, path) -> None:
         """Send the unit and keep its result (raises `_UnitFailed`, `_ProviderDown`, `_NoParser`, `JobStopped`)."""
         try:
-            data, suffix = unit_input(path, self.record.document.format, unit)
+            data, suffix = unit_input(path, self.record.document.format, unit, self._pictures(path))
         except IndexerError as error:  # the source part cannot be taken out or sent
             classified = _classify(error)
             if classified is None:
@@ -371,4 +393,4 @@ class LayoutRun:
         for unit_id, key in self.state["results"].items():
             with self.ctx.runtime.stores.objects.get(key) as stream:
                 done[unit_id] = json.loads(stream.read())
-        return assemble(self.content, self.specs, self._units(), done, self.state["failed"]), no_parser
+        return assemble(self.content, self.specs, self._units(), done, self.state["failed"], self.images), no_parser

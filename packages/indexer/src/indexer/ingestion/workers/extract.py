@@ -1,7 +1,9 @@
 """`extract` job: first-pass extraction, model construction and the quality gate (contract 3.1 `extracting`;
 group 1 I-09 minimal gate, plan P-02 model build).
 
-- Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`). Page formats
+- Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`); the pictures an
+  Office or HWP document places are each sent alone for OCR through the same route (`routes.layout`, units = pictures)
+  and their text follows them as elements of the structure the source gave. Page formats
   go through the layout route (`routes.layout`): the parser reads the pages in ranges, and each image a page draws
   (located by that local reading) is sent alone for OCR; a page the parser could not read keeps the local reading.
   The units
@@ -35,6 +37,7 @@ group 1 I-09 minimal gate, plan P-02 model build).
 import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
@@ -48,11 +51,12 @@ from indexer.contract.values import Completeness, CoverageGapReason, ElementRang
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import RetryLater
-from indexer.ingestion.formats import LOCAL_FORMATS
+from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
+from indexer.ingestion.routes.native_images import local_images
 from indexer.ingestion.scheduler.pipeline import publish_after
 from indexer.ingestion.source_reading import effective, fingerprint
 from indexer.ingestion.table_preview import table_previews
@@ -93,7 +97,12 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     specs = specs_of(units)
     content = load_local_content(ctx, record)
     if document.format in LOCAL_FORMATS:
-        return local_output(ctx.document_id, document.format, content, units), None
+        output = local_output(ctx.document_id, document.format, content, units)
+        if document.format not in NATIVE_FORMATS or not local_images(content):
+            return output, None
+        # the structure is read from the source as before; each picture alone is sent for OCR (`routes.layout`)
+        assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
+        return replace(output, elements=assembly.elements, parser_provider=assembly.provider), no_parser
     assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),

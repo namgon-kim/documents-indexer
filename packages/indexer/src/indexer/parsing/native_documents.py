@@ -66,8 +66,12 @@ def image_for_analysis(data, suffix):
 
 
 class NativeExtractor:
-    def __init__(self, parser, mode, checkpoint=None, persist=None, progress=None, save_image=None, *, xlsx_analyzer=None, xlsx_review=None):
+    def __init__(self, parser, mode, checkpoint=None, persist=None, progress=None, save_image=None, *, xlsx_analyzer=None, xlsx_review=None, keep_images=False):
         self.parser, self.mode = parser, mode
+        # `keep_images`: the source is read as it is (no substituted image data) and each image is identified by the
+        # digest of its bytes, which are kept for analysis within the per-image and total limits (`routes.native_images`)
+        self.keep_images = keep_images
+        self.assets, self.assets_bytes = {}, 0
         self.checkpoint, self.persist, self.progress = checkpoint or {}, persist, progress
         self.save_image = save_image
         self.elements, self.warnings, self.limitations, self.visuals = [], [], [], []
@@ -148,8 +152,15 @@ class NativeExtractor:
         suffix = suffix.lower().lstrip('.')
         index = self.visual_count
         self.visual_count += 1
-        asset_id = None
-        if self.mode == 'native_visual':
+        asset_id, size = None, None
+        if self.keep_images:
+            data = data() if callable(data) else data
+            asset_id, size = hashlib.sha256(data).hexdigest(), len(data)
+            if (asset_id not in self.assets and size <= MAX_IMAGE_BYTES and len(self.assets) < MAX_IMAGES
+                    and self.assets_bytes + size <= MAX_IMAGES_BYTES):
+                self.assets[asset_id] = (data, suffix)
+                self.assets_bytes += size
+        elif self.mode == 'native_visual':
             if len(self.visuals) >= MAX_IMAGES:
                 raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
             data = data() if callable(data) else data
@@ -159,12 +170,12 @@ class NativeExtractor:
             if self.save_image:
                 self.save_image(asset_id, data)
             self.visuals.append((data, suffix, location))
-        self.elements.append({'_native_image_index': index, 'asset_id': asset_id,
+        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size,
                               'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
                               '_image_is_preview': preview})
 
     def extract(self, path, kind):
-        if self.mode == 'native_text' and kind in {'docx', 'pptx', 'xlsx'}:
+        if self.mode == 'native_text' and not self.keep_images and kind in {'docx', 'pptx', 'xlsx'}:
             from indexer.parsing.office_text_package import office_text_package
 
             try:
@@ -260,7 +271,8 @@ class NativeExtractor:
                            '_origin': 'native_image', '_asset_id': element['asset_id'],
                            '_visual_id': f'image-{index}', '_image_format': element['suffix'],
                            '_layout': element['_layout'], '_container': element['_container'],
-                           '_image_is_preview': element.get('_image_is_preview', False)})
+                           '_image_is_preview': element.get('_image_is_preview', False),
+                           **({'_image_bytes': element['size']} if element.get('size') is not None else {})})
             for item in analyzed.get(index, []):
                 item['_layout'], item['_container'] = element['_layout'], element['_container']
                 output.append(item)
@@ -551,7 +563,7 @@ class NativeExtractor:
                                    **({'end_row': end.row + 1, 'end_column': end.col + 1} if end else {})} if anchor else None)
                         # The structural package uses placeholder pixels; its
                         # decoded image format is not evidence about the source.
-                        suffix = '' if self.mode == 'native_text' else image.format
+                        suffix = '' if self.mode == 'native_text' and not self.keep_images else image.format
                         self.image(image._data, suffix, location, layout)
                 relations, complete = row_candidates(self.xlsx_sheets)
                 self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,

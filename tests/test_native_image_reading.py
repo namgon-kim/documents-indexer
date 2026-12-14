@@ -1,0 +1,298 @@
+"""The text of the pictures in an Office or HWP document (issue #55): the structure is read from the source as before
+and each picture alone is sent for OCR (`routes.layout`, `routes.native_images`) — the rules of the pictures a PDF
+draws: one reading per distinct picture, results kept per attempt, a failed picture is a gap and not a failed
+document, and nothing leaves a document whose policy denies external transfer."""
+import io
+from zipfile import ZipFile
+
+import pytest
+from indexer.contract.jobs import JobKind, JobStatus
+from indexer.contract.model_refs import TaskType
+from indexer.contract.values import CoverageGapReason
+from indexer.contracts import IndexerError
+from indexer.ingestion.routes.layout import LayoutUnit, assemble_native
+from indexer.ingestion.routes.local import LocalContent
+from indexer.ingestion.routes.native_images import NativeImage, NativeImages
+from openpyxl import Workbook
+from openpyxl.drawing.image import Image as XlsxImage
+from PIL import Image
+from pptx import Presentation
+
+from tests.support.contract_suite import implementations
+from tests.support.ingestion import (
+    ADMIN,
+    memory_world,
+    postgres_world,
+    registry_worlds,
+)
+from tests.support.models import model, provider
+
+world = implementations(memory=memory_world, postgres=postgres_world)
+BAD = IndexerError("PARSE_RESPONSE_INVALID", "bad result", 502)  # the parser answered, with an error
+LOGO, INVOICE = 90, 200  # the gray shade of a picture: what the fake parser tells pictures apart by
+
+
+def _external_parser_only(models):
+    models.service.put_provider(provider("up", provider_kind="upstage", base_url="https://parser.example/v1"),
+                                credential="sk-test")
+    models.service.put_model(model("parser-1", "up", model_type="document_parser"))
+    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
+
+
+external_parser = implementations(**dict(zip(("memory", "postgres"), registry_worlds(_external_parser_only),
+                                             strict=True)))
+
+
+# --- sources with pictures ----------------------------------------------------------------------------------
+
+
+def _png(shade: int) -> bytes:
+    buffer = io.BytesIO()
+    Image.new("L", (32, 32), shade).save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+def _docx(*shades: int) -> bytes:
+    from docx import Document
+
+    document = Document()
+    document.add_paragraph("본문")
+    for shade in shades:
+        document.add_picture(io.BytesIO(_png(shade)))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+def _pptx(*shades: int) -> bytes:
+    deck = Presentation()
+    deck.slides.add_slide(deck.slide_layouts[6])  # a slide without a picture
+    slide = deck.slides.add_slide(deck.slide_layouts[6])
+    for shade in shades:
+        slide.shapes.add_picture(io.BytesIO(_png(shade)), 0, 0)
+    buffer = io.BytesIO()
+    deck.save(buffer)
+    return buffer.getvalue()
+
+
+def _xlsx(*shades: int) -> bytes:
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "Scan"
+    sheet["A1"] = "항목"
+    for row, shade in enumerate(shades, 3):
+        sheet.add_image(XlsxImage(io.BytesIO(_png(shade))), f"C{row}")
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+def _hwpx(*shades: int) -> bytes:
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        items = "".join(f'<item id="img{index}" href="BinData/image{index}.png"/>' for index, _ in enumerate(shades))
+        archive.writestr("Contents/content.hpf", f"<package>{items}</package>")
+        pictures = "".join(f'<pic><img binaryItemIDRef="img{index}"/></pic>' for index, _ in enumerate(shades))
+        archive.writestr("Contents/section0.xml", f"<section><p><run><t>본문</t>{pictures}</run></p></section>")
+        for index, shade in enumerate(shades):
+            archive.writestr(f"BinData/image{index}.png", _png(shade))
+    return buffer.getvalue()
+
+
+SOURCES = {"docx": _docx, "pptx": _pptx, "xlsx": _xlsx, "hwpx": _hwpx}
+# where the source places the picture: what the text read in it must be placed at
+PLACE = {"docx": lambda location: location.source_unit_id is not None,
+         "pptx": lambda location: location.slide_number == 2,
+         "xlsx": lambda location: location.sheet_name == "Scan",
+         "hwpx": lambda location: location.source_unit_id is not None}
+
+
+def _elements(w, document_id):
+    generation = w.stores.publication.generation_state(document_id).active_generation
+    return w.stores.models.list_elements(document_id, generation).items
+
+
+def _sent(w) -> list[int]:
+    return [held for kind, held in w.parser.sent if kind == "png"]
+
+
+def _extract(w, document_id):
+    return next(job for job in w.stores.jobs.list_for_document(document_id) if job.job.job_kind == JobKind.EXTRACT)
+
+
+def _gap_reasons(w, document_id) -> set:
+    units = w.stores.models.list_source_units(document_id, 1)
+    return {reason for unit in units for coverage in unit.evidence_coverage for reason in coverage.extracted.reasons}
+
+
+# --- every format: found, placed where the source places the picture ----------------------------------------------
+
+
+@pytest.mark.parametrize("kind", SOURCES)
+def test_text_in_a_picture_is_read_and_placed_where_the_source_places_the_picture(world, kind):
+    world.parser.figures = {INVOICE: "invoice total 4,200"}
+    document_id = world.upload(SOURCES[kind](INVOICE), name=f"p.{kind}").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert _sent(world) == [INVOICE]
+    found = [element for element in _elements(world, document_id) if element.text == "invoice total 4,200"]
+    assert len(found) == 1 and PLACE[kind](found[0].source_locations[0])
+    assert found[0].provenance.origin.value != "source"  # a reading by a model, not the source's own text
+
+
+@pytest.mark.parametrize("kind", SOURCES)
+def test_a_picture_used_twice_is_read_once_and_a_second_picture_is_read_too(world, kind):
+    world.parser.figures = {LOGO: "company logo", INVOICE: "invoice total"}
+    document_id = world.upload(SOURCES[kind](LOGO, INVOICE, LOGO), name=f"p.{kind}").document_id
+    world.run()
+    assert _sent(world) == [LOGO, INVOICE]  # one call for each distinct picture
+    texts = [element.text for element in _elements(world, document_id) if element.text in
+             ("company logo", "invoice total")]
+    assert sorted(texts) == ["company logo", "company logo", "invoice total"]  # placed at every use
+
+
+@pytest.mark.parametrize("kind", SOURCES)
+def test_a_document_without_a_picture_is_read_as_before_and_calls_no_parser(world, kind):
+    document_id = world.upload(SOURCES[kind](), name=f"p.{kind}").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert world.parser.calls == [] and world.parser.sent == []
+    assert "parser_unavailable_text_and_tables_only" not in world.stores.documents.get_processing_state(
+        document_id).quality_warnings
+
+
+# --- recovery and partial failure ---------------------------------------------------------------------------------
+
+
+def test_a_failed_picture_is_read_again_without_reading_the_pictures_already_read(world):
+    world.parser.figures = {LOGO: "company logo", INVOICE: "invoice total"}
+    calls = []
+    original = world.parser.invoke
+
+    def invoke(call, operation):
+        calls.append(call)
+        if len(calls) == 2:
+            raise BAD
+        return original(call, operation)
+
+    world.parser.invoke = invoke
+    document_id = world.upload(_docx(LOGO, INVOICE), name="p.docx").document_id
+    world.run()
+    assert _extract(world, document_id).status == JobStatus.RETRY_WAIT
+    world.clock.advance(minutes=1)
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert _sent(world) == [LOGO, INVOICE]  # the logo was not sent again by the second attempt
+    assert {"company logo", "invoice total"} <= {element.text for element in _elements(world, document_id)}
+
+
+def test_a_picture_that_keeps_failing_is_a_gap_and_the_others_are_published(world):
+    from dataclasses import replace
+
+    world.ingestion.runtime.settings = replace(world.ingestion.runtime.settings, layout_unit_attempts=1)
+    world.parser.figures = {LOGO: "company logo", INVOICE: "invoice total"}
+    original = world.parser._parse
+
+    def parse(request):
+        if world.parser.held(request)[1] == INVOICE:
+            raise BAD
+        return original(request)
+
+    world.parser._parse = parse
+    document_id = world.upload(_docx(LOGO, INVOICE), name="p.docx").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    texts = {element.text for element in _elements(world, document_id)}
+    assert "company logo" in texts and "invoice total" not in texts and "본문" in texts
+    assert CoverageGapReason.FAILED in _gap_reasons(world, document_id)  # the picture left unread is told
+
+
+def test_a_picture_over_the_size_limit_is_a_gap_not_a_failed_document(world, monkeypatch):
+    monkeypatch.setattr("indexer.parsing.native_documents.MAX_IMAGE_BYTES", 10)
+    world.parser.figures = {LOGO: "company logo"}
+    document_id = world.upload(_docx(LOGO), name="p.docx").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert world.parser.sent == []  # nothing over the limit is sent
+    assert "본문" in {element.text for element in _elements(world, document_id)}
+    assert CoverageGapReason.FAILED in _gap_reasons(world, document_id)
+
+
+# --- the document's policy -----------------------------------------------------------------------------------------
+
+
+def test_a_document_that_denies_external_transfer_sends_no_picture(external_parser):
+    w = external_parser
+    document_id = w.upload(_docx(INVOICE), name="p.docx", document_external_transfer="denied").document_id
+    w.run()
+    assert w.phase(document_id) == "basic_published"
+    assert w.models.http.requests == []  # nothing was sent to the external parser
+    assert "parser_unavailable_text_and_tables_only" in w.stores.documents.get_processing_state(
+        document_id).quality_warnings
+    assert CoverageGapReason.DEFERRED in _gap_reasons(w, document_id)
+
+
+# --- placement of what is read -------------------------------------------------------------------------------------
+
+
+def _reading(unit: str, text: str, category: str = "paragraph") -> dict:
+    return {"unit": {"unit_id": unit}, "provider": "paddle_vl", "model": {}, "confirmed_pages": [],
+            "elements": [{"page": 1, "category": category, "content": {"text": text, "html": f"<h1>{text}</h1>"
+                          if category == "heading" else f"<p>{text}</p>"}}]}
+
+
+def test_the_readings_of_a_picture_follow_it_at_its_place_and_its_title_is_a_paragraph():
+    location = {"kind": "pptx_slide", "slide": 3}
+    picture = {"id": "image-0", "page": None, "category": "image", "content": {"text": "", "html": ""},
+               "source_location": location, "_origin": "native_image", "_asset_id": None, "_visual_id": "image-0",
+               "_container": "shape-4", "_layout": {"space": "pptx_emu"}}
+    body = {"id": 0, "page": None, "category": "paragraph", "content": {"text": "본문", "html": ""},
+            "source_location": location, "_origin": "native_extraction"}
+    content = LocalContent("native_pptx", [body, picture], True)
+    images = NativeImages([NativeImage(0, "d" * 64, "png", 10, True)])
+    unit = LayoutUnit("image-dddddddddddddddd", (), "d" * 64)
+    done = {unit.unit_id: _reading(unit.unit_id, "Quarterly results", "heading")}
+    result = assemble_native(content, [unit], done, [], images)
+    assert [item["category"] for item in result.elements] == ["paragraph", "image", "paragraph"]
+    assert result.elements[0] is body  # the source's own elements are unchanged
+    reading = result.elements[2]
+    assert reading["content"]["text"] == "Quarterly results" and not reading["content"]["html"]  # not a section title
+    assert reading["source_location"] == location and reading["page"] is None
+    assert reading["_asset_id"] == "d" * 64 and reading["_visual_id"] == "image-0"
+    assert result.provider == "paddle_vl"
+
+
+def test_a_picture_not_identified_in_the_source_is_never_given_another_pictures_reading():
+    picture = {"id": "image-0", "page": None, "category": "image", "content": {"text": "", "html": ""},
+               "source_location": None, "_origin": "native_image", "_asset_id": None, "_visual_id": "image-0"}
+    content = LocalContent("native_docx", [picture], True)
+    unit = LayoutUnit("image-dddddddddddddddd", (), "d" * 64)
+    result = assemble_native(content, [unit], {unit.unit_id: _reading(unit.unit_id, "someone else's")}, [],
+                             NativeImages([]))
+    assert [item.get("_failed") for item in result.elements] == ["image"]
+
+
+def test_a_table_read_in_a_picture_is_a_reading_never_the_sources_own_table():
+    from indexer.contract.common import AttemptId, DocumentId, Generation
+    from indexer.contract.documents import DocumentFormat
+    from indexer.contract.values import Origin
+    from indexer.ingestion.model_build import BuildOptions, build_model
+    from indexer.ingestion.parser_output import ParserOutput
+    from indexer.ingestion.table_sources import table_sources
+
+    table = "<table><tr><th>품목</th><th>금액</th></tr><tr><td>복사지</td><td>4200</td></tr></table>"
+    source_table = {"page": None, "category": "table", "content": {"text": "", "html": table},
+                    "source_location": {"kind": "docx_block", "block": 1}, "_origin": "native_extraction"}
+    read_table = {"page": None, "category": "table", "content": {"text": "", "html": table},
+                  "source_location": {"kind": "docx_block", "block": 2}, "_origin": "visual_analysis",
+                  "_asset_id": "d" * 64, "_visual_id": "image-0"}
+    output = ParserOutput(DocumentId("d1"), DocumentFormat.DOCX, "native_docx", [source_table, read_table],
+                          parser_provider="paddle_vl")
+    build = build_model(output, BuildOptions(generation=Generation(0), attempt_id=AttemptId("a1")))
+    sources = table_sources(output, build)
+    by_origin = {element.provenance.origin: sources[element.element_id]().origin
+                 for element in build.elements if element.element_id in sources}
+    assert by_origin == {Origin.SOURCE: "source", Origin.MODEL_GENERATED: "parser"}
+    provider = {element.provenance.origin: sources[element.element_id]().provider
+                for element in build.elements if element.element_id in sources}
+    assert provider == {Origin.SOURCE: "native_docx", Origin.MODEL_GENERATED: "paddle_vl"}

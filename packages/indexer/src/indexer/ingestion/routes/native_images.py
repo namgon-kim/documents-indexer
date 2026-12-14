@@ -1,0 +1,104 @@
+"""The images of an Office or HWP document, identified and kept for OCR (issue #55; contract 3.6 `native_extraction`).
+
+The local reading of these formats (`routes.local`) is made from a view of the package whose image data is replaced by
+a placeholder, so it never knows an image. The images are identified here, from the source as it is: a second read
+by the same extractor (`NativeExtractor` with `keep_images`) that tells each image by the digest of its bytes. An
+image of the local reading is the image of this one at the same place, in the same order: the two readings come from
+one structure and differ only where a reader cannot decode an image the placeholder hides (an XLSX picture the
+spreadsheet reader drops). An image this reading does not find at its place is not paired: it is not read, and the
+gap says so, rather than another picture being read in its stead.
+
+What is read is bounded as the images of a PDF are: one image over `MAX_IMAGE_BYTES`, or beyond the count or the
+total size `MAX_IMAGES`/`MAX_IMAGES_BYTES` allow, is kept as its size only. It is an image left unprocessed, never a
+failed document.
+"""
+import logging
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from indexer.contract.documents import DocumentFormat
+from indexer.contracts import IndexerError
+from indexer.ingestion.routes.local import LocalContent
+from indexer.parsing.native_documents import NativeExtractor
+
+LOG = logging.getLogger("indexer.ingestion.native_images")
+
+
+def is_image(element: Mapping[str, Any]) -> bool:
+    """A picture of the source (an XLSX chart preview is drawn by this system, not a picture of the source)."""
+    return element.get("_origin") == "native_image" and not element.get("_image_is_preview")
+
+
+def image_index(element: Mapping[str, Any]) -> int:
+    """The picture's order among the images of the reading (`NativeExtractor`: `image-N`)."""
+    return int(str(element["_visual_id"]).removeprefix("image-"))
+
+
+def _key(element: Mapping[str, Any]) -> tuple:
+    return (repr(element.get("source_location")), element.get("_container"))
+
+
+@dataclass(frozen=True)
+class NativeImage:
+    """A picture paired with the one of the local reading: its digest, size, format, and `readable` — whether its
+    bytes are kept for analysis (within the limits)."""
+    index: int
+    digest: str
+    suffix: str
+    size: int
+    readable: bool
+
+    def to_json(self) -> dict[str, Any]:
+        return {"index": self.index, "digest": self.digest, "suffix": self.suffix, "size": self.size,
+                "readable": self.readable}
+
+    @classmethod
+    def from_json(cls, data: Mapping[str, Any]) -> "NativeImage":
+        return cls(data["index"], data["digest"], data["suffix"], data["size"], data["readable"])
+
+
+@dataclass
+class NativeImages:
+    """The pairing of a document's pictures with their identity, and the bytes of the readable ones (by digest;
+    empty when only the pairing was restored)."""
+    images: list[NativeImage] = field(default_factory=list)
+    data: dict[str, tuple[bytes, str]] = field(default_factory=dict)
+
+    def by_index(self) -> dict[int, NativeImage]:
+        return {image.index: image for image in self.images}
+
+
+def local_images(content: LocalContent) -> list[Mapping[str, Any]]:
+    return [element for element in content.elements if is_image(element)]
+
+
+def read_native_images(path: Path, document_format: DocumentFormat, content: LocalContent) -> NativeImages:
+    """Identify and keep the pictures of the source, paired with the ones of `content` (module doc). A source this
+    reading cannot open pairs nothing: every picture is then left unread, none is guessed."""
+    try:
+        extractor = NativeExtractor(None, "native_text", keep_images=True)
+        elements = extractor.extract(path, document_format.value).elements
+    except IndexerError as error:
+        LOG.warning("images of a %s source were not identified: %s", document_format.value, error.code)
+        return NativeImages()
+    found = [element for element in elements if is_image(element)]
+    paired: list[NativeImage] = []
+    position = 0
+    for local in local_images(content):
+        if position < len(found) and _key(found[position]) == _key(local):
+            element = found[position]
+            digest = element["_asset_id"]
+            paired.append(NativeImage(image_index(local), digest, element["_image_format"], element["_image_bytes"],
+                                      digest in extractor.assets))
+            position += 1
+    return NativeImages(paired, dict(extractor.assets))
+
+
+def distinct(images: Sequence[NativeImage]) -> list[NativeImage]:
+    """One picture per digest, in the order they first appear."""
+    seen: dict[str, NativeImage] = {}
+    for image in images:
+        seen.setdefault(image.digest, image)
+    return list(seen.values())

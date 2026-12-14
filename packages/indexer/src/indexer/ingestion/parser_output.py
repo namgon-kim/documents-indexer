@@ -84,6 +84,9 @@ class ParserOutput:
     # Pages a parser processed whose answer does not hold all of their text layer: read, but not completely. Their
     # evidence is never complete (a table the answer does not show may still be there).
     incomplete_pages: frozenset[int] = frozenset()
+    # The parser that read parts of a document read from its source (the pictures of an Office or HWP document):
+    # what it read is its reading, not the source's own statement (`ingestion.table_sources`). None when none did.
+    parser_provider: str | None = None
 
 
 @dataclass

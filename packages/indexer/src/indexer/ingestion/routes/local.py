@@ -1,7 +1,8 @@
 """Content read locally from the source, without any model (contract 3.6 `native_extraction`, 3.13 판별용 내용).
 
 - DOCX/PPTX/XLSX/HWP/HWPX: the PoC `NativeExtractor` in `native_text` mode (no image analysis, no XLSX structure
-  model). The same elements are the first-pass model input, so `extract` reuses them (I-03 구현 결정).
+  model). The same elements are the first-pass model input, so `extract` reuses them (I-03 구현 결정); the pictures
+  they place are read for their text by `extract` (`routes.native_images`, `routes.layout`).
 - XLSX sheets beyond the direct-extraction limits (`office_inspection.SheetLimits`; design T4 "대용량") are not
   given to `NativeExtractor`: a uniform data sheet is read as a stream (`parsing.xlsx_stream`) into a heading,
   and a table element that holds the header and a sample of rows with the scan in `_xlsx_region.stream`; its rows
