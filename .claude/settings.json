@@ -21,7 +21,11 @@
       "Bash(git push * :*)",
       "Bash(git reset --hard*)",
       "Bash(git branch -D*)",
-      "Bash(git clean *)"
+      "Bash(git clean *)",
+      "Read(./.env*)",
+      "Read(./**/secrets/**)",
+      "Bash(git commit * --no-verify*)",
+      "Bash(git push * --no-verify*)"
     ]
   }
 }

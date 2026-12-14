@@ -1,0 +1,17 @@
+#!/bin/bash
+# Before anything leaves the machine: lint, the fast structural checks CI also runs, and the tests of the test
+# files this push changes (the rest is CI's).
+set -e
+cd "$(git rev-parse --show-toplevel)"
+base=""
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "0000000000000000000000000000000000000000" ] && continue
+  if [ "$remote_sha" = "0000000000000000000000000000000000000000" ]; then
+    base=$(git merge-base "$local_sha" origin/main 2>/dev/null || git merge-base "$local_sha" origin/develop 2>/dev/null || true)
+  else
+    base="$remote_sha"
+  fi
+  [ -n "$base" ] && changed="$changed $(git diff --name-only "$base" "$local_sha" -- tests | grep -E '^tests/test_.*\.py$' || true)"
+done
+uv run --locked ruff check .
+uv run --locked pytest -q -p no:cacheprovider tests/test_module_dependencies.py tests/test_contract_types.py $(echo $changed | tr ' ' '\n' | sort -u | while read -r f; do [ -f "$f" ] && echo "$f"; done)
