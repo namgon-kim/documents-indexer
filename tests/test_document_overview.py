@@ -295,6 +295,19 @@ def test_the_overview_call_tells_the_language_and_the_type_of_the_document(world
     assert overview.text.startswith("overview 요약") and "언어:" not in overview.text  # the summary only
 
 
+def test_the_analysis_is_recorded_with_the_overview_it_came_with_and_with_no_other_representation(world):
+    world.summarizer.analysis = {"language": "ko", "type": "계획서"}
+    document_id = _publish(world, _docx(SECTIONS))
+    manifest = next(item for item in world.stores.publication.list_for_document(document_id)
+                    if item.status == PublicationStatus.ACTIVE)
+    told = {member.representation_id: (member.language, member.semantic_type)
+            for member in world.stores.publication.list_memberships(manifest.publication_id)}
+    [overview] = _overviews(world, document_id)
+    assert told[overview.representation_id] == ("ko", "계획서")
+    assert [value for key, value in told.items() if key != overview.representation_id
+            and value != (None, None)] == []  # not on the sections' summaries or the elements
+
+
 @pytest.mark.parametrize("analysis", [
     None,                                                          # a plain reply: the overview, nothing told
     {"language": None, "type": None},                              # the call could not tell

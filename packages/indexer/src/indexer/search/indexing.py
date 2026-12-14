@@ -117,7 +117,11 @@ class IndexWriter:
                 publication_id=manifest.publication_id, representation_id=item.representation_id,
                 element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
                 quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
-                effective_date=document.effective_date, semantic_type=None)
+                effective_date=document.effective_date, semantic_type=told(item).semantic_type,
+                language=told(item).language)
+
+        def told(item: Representation) -> OverviewAnalysis:  # what was told with this overview (nothing otherwise)
+            return writer.analysis_of.get(item.representation_id, OverviewAnalysis())
 
         def record(item: Representation) -> None:  # a generated one, kept at once (recording again is a no-op)
             self.publication.record_representations(manifest.publication_id, [item], [membership(item)], fence)
@@ -125,13 +129,9 @@ class IndexWriter:
         overview = self.models.get_overview(manifest.document_id, manifest.generation)
         representations = represent_elements(elements, registry.get)
         texts = self.table_texts(elements) if self.table_texts is not None else None
-        representations += OverviewWriter(
-            self.gateway, lambda: self._generated(manifest), self.checkpoint, record, texts,
-            analyses=lambda versions: {version: OverviewAnalysis(*pair) for version, pair in
-                                       self.models.get_overview_analyses(document.document_id, versions).items()},
-            record_analysis=lambda version, analysis: self.models.put_overview_analysis(
-                document.document_id, version, analysis.language, analysis.semantic_type),
-        ).write(document, elements, overview.title if overview else None)
+        writer = OverviewWriter(self.gateway, lambda: self._generated(manifest), self.checkpoint, record, texts,
+                                analyses=lambda: self._told(manifest))
+        representations += writer.write(document, elements, overview.title if overview else None)
         memberships = [membership(item) for item in representations]
         for start in range(0, max(len(representations), 1), 500):
             self.publication.record_representations(manifest.publication_id, representations[start:start + 500],
@@ -146,14 +146,28 @@ class IndexWriter:
             representations += list(self.publication.get_representations(kept).values())
         return representations
 
+    def _told(self, manifest: PublicationManifest) -> dict[str, OverviewAnalysis]:
+        """What was told with the overviews already made, from their memberships in the same publications as
+        `_generated`: the analysis belongs to the representation it was recorded with, not to the input it came from."""
+        told: dict[str, OverviewAnalysis] = {}
+        for publication in self._earlier(manifest):
+            for member in self.publication.list_memberships(publication.publication_id):
+                if member.language or member.semantic_type:
+                    told[member.representation_id] = OverviewAnalysis(member.language, member.semantic_type)
+        return told
+
+    def _earlier(self, manifest: PublicationManifest) -> list[PublicationManifest]:
+        """The publications whose generated representations may be reused: this one (a retried job), then the
+        latest earlier ones."""
+        listed = self.publication.list_for_document(manifest.document_id)  # in generation order
+        return ([item for item in listed if item.publication_id == manifest.publication_id]
+                + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
+
     def _generated(self, manifest: PublicationManifest) -> list[Representation]:
         """Generated representations already made for the document: by a retried job in this publication, or in
         its earlier publications (reused by their input digest, `search.overview`)."""
         found: list[Representation] = []
-        listed = self.publication.list_for_document(manifest.document_id)  # in generation order
-        publications = ([item for item in listed if item.publication_id == manifest.publication_id]
-                        + [item for item in reversed(listed) if item.publication_id != manifest.publication_id])[:4]
-        for publication in publications:
+        for publication in self._earlier(manifest):
             found += self.publication.representations_of_kinds(publication.publication_id,
                                                                [kind.value for kind in GENERATED_KINDS])
         return found

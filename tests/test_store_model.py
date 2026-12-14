@@ -108,17 +108,6 @@ def test_2_10_the_type_of_a_sealed_generation_is_completed_once(stores):
     assert stores.models.get_overview("d1", generation).semantic_type == "계약서"
 
 
-def test_2_10_an_overview_analysis_is_kept_as_the_structure_it_was_told_in(stores):
-    prepared(stores)
-    stores.models.put_overview_analysis("d1", "overview-2+a", "ko", "계획서")
-    stores.models.put_overview_analysis("d1", "overview-2+a", "en", "보고서")  # the same input: the first stands
-    stores.models.put_overview_analysis("d1", "overview-2+b", None, "규정")  # null stays null
-    assert stores.models.get_overview_analyses("d1", ["overview-2+a", "overview-2+b", "overview-2+c"]) == {
-        "overview-2+a": ("ko", "계획서"), "overview-2+b": (None, "규정")}
-    assert stores.models.get_overview_analyses("d1", []) == {}
-    assert stores.models.get_overview_analyses("d2", ["overview-2+a"]) == {}
-
-
 def test_4_5_split_loading_is_idempotent_and_conflicts_are_rejected(stores):
     build = model()
     generation, token = prepared(stores)

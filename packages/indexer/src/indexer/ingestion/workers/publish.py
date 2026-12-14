@@ -69,10 +69,11 @@ def run(ctx: JobContext) -> None:
                                                   ctx.payload.get("assessment_id"))
             # what the overview call of this publication said of the document is the generation's and the document's
             # in the publication's transaction (a reprocess that is not published changes neither)
-            overviews = stores.publication.representations_of_kinds(
-                manifest.publication_id, [RepresentationKind.DOCUMENT_OVERVIEW.value])
-            analysis = agreed(OverviewAnalysis(*pair) for pair in stores.models.get_overview_analyses(
-                ctx.document_id, [item.representation_version for item in overviews]).values())
+            overviews = {item.representation_id for item in stores.publication.representations_of_kinds(
+                manifest.publication_id, [RepresentationKind.DOCUMENT_OVERVIEW.value])}
+            analysis = agreed(OverviewAnalysis(member.language, member.semantic_type)
+                              for member in stores.publication.list_memberships(manifest.publication_id)
+                              if member.representation_id in overviews)
             stores.models.complete_overview(ctx.document_id, generation, analysis.semantic_type)
             stores.documents.set_language(ctx.document_id, analysis.language)
             if "source_reading" in ctx.payload:  # the reading this reprocess read the source with becomes the document's

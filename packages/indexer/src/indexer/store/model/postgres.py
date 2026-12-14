@@ -309,24 +309,6 @@ class PostgresModelStore:
             result.setdefault(row["source_unit_id"], []).append(EvidenceCoverage.model_validate(row["record"]))
         return {unit_id: sorted(items, key=coverage_order) for unit_id, items in result.items()}
 
-    def put_overview_analysis(self, document_id: DocumentId, representation_version: str, language: str | None,
-                              semantic_type: str | None) -> None:
-        with self._db.transaction() as conn:
-            self._live_document(conn, document_id)
-            self._db.run(conn, """INSERT INTO {model}.overview_analyses (document_id, representation_version, language,
-                semantic_type) VALUES (%s, %s, %s, %s) ON CONFLICT DO NOTHING""",
-                         (document_id, representation_version, language, semantic_type))
-
-    def get_overview_analyses(self, document_id: DocumentId, representation_versions: Sequence[str]
-                              ) -> dict[str, tuple[str | None, str | None]]:
-        if not representation_versions:
-            return {}
-        with self._db.transaction() as conn:
-            rows = self._db.all(conn, """SELECT representation_version, language, semantic_type
-                FROM {model}.overview_analyses WHERE document_id = %s AND representation_version = ANY(%s)""",
-                                (document_id, list(representation_versions)))
-        return {row["representation_version"]: (row["language"], row["semantic_type"]) for row in rows}
-
     def complete_overview(self, document_id: DocumentId, generation: Generation, semantic_type: str | None) -> None:
         with self._db.transaction() as conn:
             self._live_document(conn, document_id)

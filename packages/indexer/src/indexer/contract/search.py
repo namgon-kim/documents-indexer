@@ -60,6 +60,9 @@ class RepresentationMembership(ContractModel):
     validity: Validity
     effective_date: date | None
     semantic_type: str | None
+    # the main language of the document, told with the overview this membership holds (#58); None for every other
+    # representation and when the overview call did not tell it
+    language: str | None = None
 
 
 class EmbeddingRecord(ContractModel):

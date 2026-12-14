@@ -445,9 +445,11 @@ class OverviewWriter:
     record: Callable[[Representation], None] | None = None
     # the text a model reads of some elements (a table's header and first rows, `with_texts`), by element id
     texts: Mapping[str, str] | None = None
-    # the analyses told with the overviews already made, by their reuse key; and where one just told is kept
-    analyses: Callable[[list[str]], Mapping[str, "OverviewAnalysis"]] | None = None
-    record_analysis: Callable[[str, "OverviewAnalysis"], None] | None = None
+    # the analyses told with the overviews already made (their memberships), by representation id
+    analyses: Callable[[], Mapping[str, "OverviewAnalysis"]] | None = None
+    # the analysis told with each overview this writer made or reused (a whole-document analysis only), by
+    # representation id: the publication records it in the membership of that very representation
+    analysis_of: dict = field(default_factory=dict)
     failures: int = 0
     calls: int = 0
     _context: dict = field(default_factory=dict)
@@ -471,7 +473,7 @@ class OverviewWriter:
         self._context = {"decision": decision, "call": call, "document_id": document.document_id,
                          "model": [decision.model.model_id, decision.model.model_version],
                          "known": {item.representation_version: item for item in self.previous()}}
-        self._context["analyses"] = (self.analyses(list(self._context["known"])) if self.analyses is not None else {})
+        self._context["analyses"] = self.analyses() if self.analyses is not None else {}
         elements = document_order(with_texts(elements, self.texts))  # the structure is read once, then shared
         chains = _chains(elements)
         sections = sections_of(elements, chains)
@@ -630,14 +632,14 @@ class OverviewWriter:
                         document.document_id, len(content) - len(found))
         # what the call tells of the whole document rests on the whole document: an overview that leaves content out
         # (a failed summary, the call budget) is kept, but tells nothing of the document
-        analysis = result.analysis
-        if (self.record_analysis is not None and analysis is not None and (analysis.language or analysis.semantic_type)
-                and len(found) == len(content)):
-            self.record_analysis(result.version, analysis)
-        return representation(self._context["document_id"], RepresentationKind.DOCUMENT_OVERVIEW,
+        item = representation(self._context["document_id"], RepresentationKind.DOCUMENT_OVERVIEW,
                               [item.element_id for item in found], result.text,
                               ElementType.SECTION if top else found[0].element_type, None, _pages(found), True,
                               version=result.version)
+        analysis = result.analysis
+        if analysis is not None and (analysis.language or analysis.semantic_type) and len(found) == len(content):
+            self.analysis_of[item.representation_id] = analysis  # what the call tells of the whole document rests on
+        return item                                              # the whole document: a partial overview tells nothing
 
     # --- calls ----------------------------------------------------------------------------------------------
 
@@ -665,7 +667,7 @@ class OverviewWriter:
         reused = self._context["known"].get(version)
         if reused is not None:
             found = reused.text[len(prefix):] if prefix and reused.text.startswith(prefix) else reused.text
-            return Summary(found, parts, version, self._context.get("analyses", {}).get(version))
+            return Summary(found, parts, version, self._context.get("analyses", {}).get(reused.representation_id))
         if self.failures >= MAX_FAILURES or self.calls >= MAX_CALLS:
             return None
         if self.checkpoint is not None:
