@@ -107,7 +107,7 @@ def detect_format(path: Path, file_name: str, reading=None) -> DetectedFormat:
     if not signature:
         raise _invalid("빈 파일입니다.")
     expected = {DocumentFormat.PDF: (b"%PDF-",), DocumentFormat.PNG: (b"\x89PNG\r\n\x1a\n",),
-                DocumentFormat.JPEG: (b"\xff\xd8\xff",), DocumentFormat.TIFF: (b"II*\x00", b"MM\x00*"),
+                DocumentFormat.JPEG: (b"\xff\xd8\xff",), DocumentFormat.TIFF: (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"),
                 DocumentFormat.HWP: (OLE,), DocumentFormat.DOC: (OLE,), DocumentFormat.XLS: (OLE,),
                 DocumentFormat.PPT: (OLE,), DocumentFormat.MSG: (OLE,)}
     if document_format in PACKAGE_MARKERS:

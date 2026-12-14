@@ -144,3 +144,37 @@ def test_effective_reading_is_the_jobs_when_it_has_one_else_the_documents(world)
     assert effective(record.document, {}) == SourceReading(header="first_row")
     assert effective(record.document, {"source_reading": {"delimiter": ";"}}) == SourceReading(delimiter=";")
     assert effective(record.document, {"source_reading": {}}) is None
+
+
+def test_a_csv_is_records_whatever_its_first_rows_look_like(world):
+    """Title, repeated-header and totals inference belongs to document tables: a CSV row is a record."""
+    rows = [["서울", "", ""], ["부산", "영업", "100"], ["대구", "관리", "200"], ["합계", "", "300"], ["부서", "영업", "5"]]
+    document_id = world.upload(delimited(rows), name="r.csv").document_id
+    world.run()
+    assert record_count(world, document_id) == len(rows)
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("id;부서;금액\n1\n2;개발;200\n", (";", "structure")),   # one ragged row does not make the comma the delimiter
+    ("a;b|c\nd;e|f\n", (",", "undetermined")),               # two candidates split equally: not decided
+    ("id,tag;g\n1,a;b\n", (",", "extension")),                # the extension's own splits as many: it stays
+    ("x\ny\n", (",", "extension")),                            # nothing splits: one column
+    ("a;b\n1,5;2,5\n3,5;4,5\n", (";", "structure")),        # decimal commas in a semicolon file
+])
+def test_the_delimiter_is_the_one_that_splits_most_records_and_a_tie_is_not_decided(text, expected):
+    from indexer.parsing.delimited import detect_delimiter
+    assert detect_delimiter(text, ",") == expected
+
+
+@pytest.mark.parametrize("big", [False, True])
+def test_a_bigtiff_is_accepted_at_upload(tmp_path, big):
+    import io
+
+    from indexer.ingestion.formats import detect_format
+    from PIL import Image
+    pages = [Image.new("L", (8, 8), shade) for shade in (10, 200)]
+    buffer = io.BytesIO()
+    pages[0].save(buffer, format="TIFF", save_all=True, append_images=pages[1:], big_tiff=big)
+    path = tmp_path / "s.tif"
+    path.write_bytes(buffer.getvalue())
+    assert detect_format(path, "s.tif").format.value == "tiff"

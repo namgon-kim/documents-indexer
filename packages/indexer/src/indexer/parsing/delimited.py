@@ -51,7 +51,6 @@ csv.field_size_limit(10 * 1024 * 1024)
 
 SAMPLE_CHARS = 1024 * 1024  # of decoded text read to tell the delimiter
 DELIMITER_RECORDS = 200  # records of it that are looked at
-PRESENT = 0.9  # the share of records a delimiter splits into several fields to be the file's
 EXTENSION, STRUCTURE, UNDETERMINED, DECLARED = "extension", "structure", "undetermined", "declared"
 
 
@@ -82,14 +81,19 @@ def _split_share(text: str, delimiter: str) -> float:
 
 
 def detect_delimiter(text: str, nominal: str) -> tuple[str, str]:
-    """(delimiter, basis): the extension's own when it splits the records, else the one other that does; nothing is
-    decided by the number of fields (module doc)."""
-    if _split_share(text, nominal) >= PRESENT:
+    """(delimiter, basis), decided by comparing how many records each candidate splits, never by a threshold:
+    the extension's own is kept unless another candidate splits strictly more records; that one is taken when it is
+    the only one with the most (`structure`, said in the processing record). Several candidates splitting equally
+    more than the extension's own is not decided (`undetermined`): the uploader declares it."""
+    shares = {item: _split_share(text, item) for item in CANDIDATES}
+    shares.setdefault(nominal, _split_share(text, nominal))
+    best = max(shares.values())
+    if shares[nominal] >= best:
         return nominal, EXTENSION
-    others = [item for item in CANDIDATES if item != nominal and _split_share(text, item) >= PRESENT]
-    if len(others) == 1:
-        return others[0], STRUCTURE
-    return nominal, UNDETERMINED if others else EXTENSION
+    leaders = [item for item, share in shares.items() if share == best]
+    if len(leaders) == 1:
+        return leaders[0], STRUCTURE
+    return nominal, UNDETERMINED
 
 
 class DelimitedFile:

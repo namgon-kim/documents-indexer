@@ -53,6 +53,9 @@ class GridSignals:
     header_rows: int | None = None          # header rows the source declares (Excel table, repeated DOCX rows); 0:
     #                                       the source declares none (a CSV nobody said has a header); None: not told
     totals_rows: int = 0                    # totals rows the source declares at the bottom (Excel table)
+    # the source is a record format (CSV, TSV): every row that is not blank is a record. What a document table
+    # allows itself to infer from how a row looks — a title row, a repeated header, a totals row — is not applied
+    records: bool = False
     hidden_rows: frozenset[int] = frozenset()
     hidden_cols: frozenset[int] = frozenset()
 

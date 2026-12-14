@@ -383,6 +383,12 @@ def run(ctx: JobContext) -> None:
     ctx.checkpoint(approval_gate=False)
     # From the dataset build on no approval-gated checkpoint: an assessment result that needs approval leaves the
     # decision to the `publish` job, which waits for it.
+    if report.held and ctx.payload.get("reprocess") is not None:
+        # A reprocess does not take a published document back to review: the new generation is not published
+        # and the active one stays (the job result records why). It is decided before the generation is assessed:
+        # what is never published does not change the security state the published generation is under.
+        ctx.finish(result | {"held_for_review": True})
+        return
     content = load_local_content(ctx, record)
     if "source_reading" in content.notes:  # how a text source was read, and by what each was decided (unchanged source)
         result["source_reading"] = content.notes["source_reading"]
@@ -392,11 +398,6 @@ def run(ctx: JobContext) -> None:
     else:
         coverage, state = classify_document(ctx, record, output, build, checks, generation, content)
     result["assessment_coverage"] = coverage.state
-    if report.held and ctx.payload.get("reprocess") is not None:
-        # A reprocess does not take a published document back to review: the new generation is not published
-        # and the active one stays (the job result records why).
-        ctx.finish(result | {"held_for_review": True})
-        return
     if report.held:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)

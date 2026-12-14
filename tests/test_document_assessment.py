@@ -149,6 +149,40 @@ def test_the_judgment_of_one_reading_of_a_text_source_is_not_reused_for_another_
     assert second.target.source_sha256.startswith(first.target.source_sha256.split("+")[0] + "+")
 
 
+def test_returning_to_an_earlier_reading_is_judged_again_so_the_state_follows_the_reading_in_force(world):
+    """A → B → A: the record of the first A is not the state's basis (B's record is the latest): reusing it would
+    answer with B's state."""
+    data = "부서;금액\r\n영업;10\r\n".encode()
+    document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
+    world.run()
+    for change in ({"header": "first_row"}, {"header": "auto"}):
+        world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", source_reading=change)
+        world.run()
+    records = _records(world, document_id)
+    assert len(records) == 3 and len(world.assessor.calls) == 3
+    assert records[0].target.source_sha256 == records[2].target.source_sha256 != records[1].target.source_sha256
+    assert world.stores.security.get_state(document_id).latest_assessment_id == records[2].assessment_id
+
+
+def test_a_reprocess_the_quality_gate_does_not_publish_is_not_assessed(world, monkeypatch):
+    """What is never published does not change the security state the published generation is under."""
+    import dataclasses
+
+    from indexer.ingestion.workers import extract
+    document_id = world.upload("부서;금액\r\n영업;10\r\n".encode(), name="d.csv",
+                               source_reading={"delimiter": ";"}).document_id
+    world.run()
+    real, calls = extract.evaluate, len(world.assessor.calls)
+    monkeypatch.setattr(extract, "evaluate", lambda *args: dataclasses.replace(real(*args), held=True))
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                      source_reading={"header": "first_row"})
+    world.run()
+    assert len(world.assessor.calls) == calls and len(_records(world, document_id)) == 1
+    assert world.stores.publication.generation_state(document_id).active_generation == 1
+    from indexer.contract.documents import SourceReading
+    assert world.stores.documents.get_document(document_id).document.source_reading == SourceReading(delimiter=";")
+
+
 def test_an_explicit_reassessment_judges_the_same_source_again(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.run()

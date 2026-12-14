@@ -802,13 +802,17 @@ class SecurityService:
 
     def _reusable(self, document_id: DocumentId, source: str, reassessment_id: str | None
                   ) -> SecurityAssessment | None:
-        """The document record a judgment of this source file reuses: the explicit re-assessment's own record, else
-        the latest final `document` record of the same source file."""
+        """The document record a judgment of this source reuses: the explicit re-assessment's own record, else the
+        latest final `document` record when it is of the same source. Only the latest: the document's state is
+        derived from the records up to it, so an earlier record of the same source (the source read one way, then
+        another, then the first way again) is not the state's basis, and reusing it would answer with the state of
+        the other reading; the source is judged again and that record becomes the latest."""
         if reassessment_id is not None:
             return self._security.get_assessment(reassessment_record_id(reassessment_id, document_id, "document"))
-        return next((item for item in reversed(self._security.list_assessments(document_id))
-                     if item.mode == SecurityAssessmentMode.DOCUMENT and item.target.source_sha256 == source
-                     and item.execution_status in ("succeeded", "failed")), None)
+        latest = next((item for item in reversed(self._security.list_assessments(document_id))
+                       if item.mode == SecurityAssessmentMode.DOCUMENT
+                       and item.execution_status in ("succeeded", "failed")), None)
+        return latest if latest is not None and latest.target.source_sha256 == source else None
 
     def _skipped(self, document: Document, trigger: Trigger, requested_by: Actor, generation: Generation,
                  source: str) -> SecurityAssessment:

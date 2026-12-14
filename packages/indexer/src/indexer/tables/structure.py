@@ -105,7 +105,8 @@ def analyze(grid: TableGrid) -> TableStructure:
             kinds[r] = "blank"
     caption = grid.caption
     start = _first_content_row(kinds)
-    if start is not None and _is_title(anchors, start, grid) and _next_content_row(kinds, start) is not None:
+    records = grid.signals.records
+    if start is not None and not records and _is_title(anchors, start, grid) and _next_content_row(kinds, start) is not None:
         kinds[start] = "title"
         caption = caption or label(anchors[start][0].text)
         start = _next_content_row(kinds, start)
@@ -118,7 +119,7 @@ def analyze(grid: TableGrid) -> TableStructure:
     paths = _paths(anchors, band, grid.cols)
     leaves = [path[-1].casefold() if path else "" for path in paths]
     for r in range(grid.rows):
-        if kinds[r] == "data" and band and _repeats_header(anchors[r], leaves):
+        if kinds[r] == "data" and band and not records and _repeats_header(anchors[r], leaves):
             kinds[r] = "repeated_header"
     row_headers = _row_header_columns(grid, anchors, values, kinds, numeric_cols)
     names = _unique_names(paths)
@@ -126,7 +127,8 @@ def analyze(grid: TableGrid) -> TableStructure:
                       unit=_column_unit(anchors, band, c), row_header=c in row_headers) for c in range(grid.cols)]
     row_units = {r: unit for r in range(grid.rows) if kinds[r] == "data"
                  for unit in [_row_unit(anchors[r], row_headers)] if unit}
-    _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reasons)
+    if not records:
+        _mark_totals(grid, anchors, values, kinds, row_headers, numeric_cols, reasons)
     shape = _shape(grid, anchors, values, kinds, band, columns, row_headers, numeric_cols, row_units)
     if band:
         columns = _total_columns(columns, values, kinds, numeric_cols, band)
