@@ -186,6 +186,8 @@ class PostgresDocumentStore:
             if row is None:
                 raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
             ensure_not_deleted(row["deleted_at"])
+            if row["language"] == language:
+                return self._record(conn, row)
             self._db.run(conn, "UPDATE {documents}.documents SET language = %s, meta_version = meta_version + 1 "
                                "WHERE document_id = %s", (language, document_id))
             return self._record(conn, self._row(conn, document_id))

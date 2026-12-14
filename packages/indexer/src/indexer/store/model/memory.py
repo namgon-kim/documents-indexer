@@ -222,8 +222,9 @@ class MemoryModelStore:
             current = row.overview.semantic_type
             if current == semantic_type:
                 return
-            if current is not None:
-                raise store_error("GENERATION_NOT_PREPARING", "the overview was completed with another value")
+            active = self._db.table(ACTIVE).get(document_id)
+            if current is not None or (active is not None and generation <= active.generation):
+                raise store_error("GENERATION_NOT_PREPARING", "the generation is published or already completed")
             self._db.table(GENERATIONS)[(document_id, generation)] = replace(
                 row, overview=row.overview.model_copy(update={"semantic_type": semantic_type}))
 

@@ -341,14 +341,71 @@ def test_the_closing_lines_survive_the_clipping_of_a_long_overview(world):
 
 @pytest.mark.parametrize("text,expected", [
     ("요약입니다.\n언어: ko\n유형: 계약서", ("요약입니다.", "ko", "계약서")),
-    ("요약입니다.\n\n유형: 보고서\n언어: en-US\n\n", ("요약입니다.", "en-us", "보고서")),
+    ("요약입니다.\n\n유형: 보고서\n언어: en-US\n\n", ("요약입니다.", "en-US", "보고서")),
     ("요약입니다.\n언어：ja", ("요약입니다.", "ja", None)),
     ("요약입니다.", ("요약입니다.", None, None)),
-    ("언어: ko 로 쓰인 요약입니다.", ("언어: ko 로 쓰인 요약입니다.", None, None)),   # not a closing line of its own
+    ("요약입니다.\n언어: ko (한국어)", ("요약입니다.", "ko", None)),                  # an annotation does not keep the line
+    ("요약입니다.\n언어: zh-hant-tw\n유형: 규정", ("요약입니다.", "zh-Hant-TW", "규정")),  # the canonical case
+    ("요약입니다.\n언어: fr_ca", ("요약입니다.", "fr-CA", None)),
     ("요약입니다.\n언어: 모름\n유형: unknown", ("요약입니다.", None, None)),
     ("요약입니다.\n언어: Korean\n유형: 규정", ("요약입니다.", None, "규정")),
+    ("요약입니다.\n언어: the\n유형: 이 문서는 계약서입니다", ("요약입니다.", None, None)),   # not a language, a sentence
+    ("요약입니다.\n언어: xyz\n유형: 가 나 다 라 마 바", ("요약입니다.", None, None)),
+    ("요약입니다.\n언어: und", ("요약입니다.", None, None)),                         # "not determined" is not told
+    ("요약입니다.\n언어: mul\n유형: 계약서.", ("요약입니다.", None, None)),
+    ("언어: ko\n유형: 보고서", ("", "ko", "보고서")),                                 # nothing but the closing lines
 ])
 def test_the_closing_lines_of_an_overview_are_read_and_validated(text, expected):
     from indexer.search.overview import split_analysis
     body, analysis = split_analysis(text)
     assert (body, analysis.language, analysis.semantic_type) == expected
+
+
+def test_a_reply_of_only_the_closing_lines_is_no_overview(world):
+    original = world.summarizer.__call__
+
+    def only_lines(request):
+        status, body = original(request)
+        if "overview" in json.loads(request.content)["messages"][0]["content"]:
+            body["choices"][0]["message"]["content"] = "언어: ko\n유형: 보고서"
+        return status, body
+    world.models.http.handlers["/chat/completions"] = only_lines
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    assert not [item for item in _generated(world, document_id) if item.kind == RepresentationKind.DOCUMENT_OVERVIEW]
+    assert _document(world, document_id).language is None and _overview_of(world, document_id).semantic_type is None
+
+
+def test_a_published_generation_is_not_completed_again(world):
+    from indexer.store.errors import StoreError
+    world.summarizer.analysis = "\n언어: ko\n유형: 계획서"
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    generation = world.stores.models.generation_state(document_id).active_generation
+    world.stores.models.complete_overview(document_id, generation, "계획서")  # the same value: nothing
+    with pytest.raises(StoreError) as caught:
+        world.stores.models.complete_overview(document_id, generation, "보고서")
+    assert caught.value.code == "GENERATION_NOT_PREPARING"
+    assert _overview_of(world, document_id).semantic_type == "계획서"
+
+
+def test_a_publication_that_does_not_commit_leaves_the_language_and_the_type_as_they_were(world, monkeypatch,
+                                                                                         tmp_path):
+    """The analysis is written in the publication's transaction: a commit that is refused takes it back."""
+    from indexer.ingestion.routes import local
+    from indexer.ingestion.workers import assess
+    from indexer.store.errors import StoreError
+    world.summarizer.analysis = "\n언어: ko\n유형: 계획서"
+    document_id = _publish(world, _docx([("추진 배경", LONG), ("세부 과제", LONG)]))
+    other = tmp_path / "other.docx"
+    other.write_bytes(_docx([("다른 배경", LONG * 2), ("다른 과제", LONG)]))
+    world.summarizer.analysis = "\n언어: en\n유형: 보고서"
+    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(other, fmt))
+
+    def refused(*args, **kwargs):
+        raise StoreError("DOCUMENT_PAUSED", "paused")
+    monkeypatch.setattr(world.stores.publication, "commit", refused)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.run()
+    assert _document(world, document_id).language == "ko"
+    assert _overview_of(world, document_id).semantic_type == "계획서"
+    latest = world.stores.models.generation_state(document_id).latest_generation
+    assert world.stores.models.get_overview(document_id, latest).semantic_type is None  # taken back with it

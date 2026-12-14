@@ -123,6 +123,9 @@ class MemoryDocumentStore:
         return self._change(document_id, tags=normalize_tags(tags))
 
     def set_language(self, document_id: DocumentId, language: str | None) -> DocumentRecord:
+        current = self.get_document(document_id)
+        if current is not None and current.deleted_at is None and current.document.language == language:
+            return current
         return self._change(document_id, language=language)
 
     def set_source_reading(self, document_id: DocumentId, reading) -> DocumentRecord:

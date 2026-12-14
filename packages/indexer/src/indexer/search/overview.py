@@ -346,11 +346,15 @@ def _split(text: str, budget: int) -> list[str]:
     return [piece for piece in pieces if piece.strip()]
 
 
-_LANGUAGE_LINE = re.compile(r"^\s*언어\s*[:：]\s*(\S*)\s*$")  # a code is one word: a sentence is not a closing line
+_LANGUAGE_LINE = re.compile(r"^\s*언어\s*[:：]\s*(.*?)\s*$")
 _TYPE_LINE = re.compile(r"^\s*유형\s*[:：]\s*(.*?)\s*$")
-_BCP47 = re.compile(r"^[a-z]{2,3}(?:-[A-Za-z0-9]{2,8}){0,3}$")
 _UNKNOWN = frozenset({"모름", "알 수 없음", "불명", "없음", "unknown", "n/a", "none", "-"})
+_SENTENCE_END = re.compile(r"(?:[.!?。,]|입니다|니다|이다|한다)$")
 MAX_TYPE_CHARS = 30
+MAX_TYPE_WORDS = 5
+# ISO 639-1 (two letters) and the few three-letter codes of languages that have no two-letter one: what the language
+# subtag of a tag may be. `und`, `mul`, `zxx` and the like say that the language is not told, so they are not here.
+LANGUAGES = frozenset(["aa", "ab", "ae", "af", "ak", "am", "an", "ar", "as", "av", "ay", "az", "ba", "be", "bg", "bh", "bi", "bm", "bn", "bo", "br", "bs", "ca", "ce", "ch", "co", "cr", "cs", "cu", "cv", "cy", "da", "de", "dv", "dz", "ee", "el", "en", "eo", "es", "et", "eu", "fa", "ff", "fi", "fj", "fo", "fr", "fy", "ga", "gd", "gl", "gn", "gu", "gv", "ha", "he", "hi", "ho", "hr", "ht", "hu", "hy", "hz", "ia", "id", "ie", "ig", "ii", "ik", "io", "is", "it", "iu", "ja", "jv", "ka", "kg", "ki", "kj", "kk", "kl", "km", "kn", "ko", "kr", "ks", "ku", "kv", "kw", "ky", "la", "lb", "lg", "li", "ln", "lo", "lt", "lu", "lv", "mg", "mh", "mi", "mk", "ml", "mn", "mr", "ms", "mt", "my", "na", "nb", "nd", "ne", "ng", "nl", "nn", "no", "nr", "nv", "ny", "oc", "oj", "om", "or", "os", "pa", "pi", "pl", "ps", "pt", "qu", "rm", "rn", "ro", "ru", "rw", "sa", "sc", "sd", "se", "sg", "si", "sk", "sl", "sm", "sn", "so", "sq", "sr", "ss", "st", "su", "sv", "sw", "ta", "te", "tg", "th", "ti", "tk", "tl", "tn", "to", "tr", "ts", "tt", "tw", "ty", "ug", "uk", "ur", "uz", "ve", "vi", "vo", "wa", "wo", "xh", "yi", "yo", "za", "zh", "zu", "fil", "yue", "ceb", "haw"])
 
 
 @dataclass(frozen=True)
@@ -362,18 +366,39 @@ class OverviewAnalysis:
 
 
 def _language(value: str) -> str | None:
-    value = value.strip().strip("\"'`").replace("_", "-")
-    return value.lower() if _BCP47.match(value.lower()) and value.casefold() not in _UNKNOWN else None
+    """The first word of `value` as a BCP 47 tag in its canonical case (`zh-Hant-TW`, `fr-CA`, `ko`), or None when
+    it is not a tag of a language the call told (an unknown, `und`, a word that is not a language code)."""
+    words = value.strip().strip("\"'`").split()
+    if not words:
+        return None
+    parts = words[0].replace("_", "-").split("-")
+    if (parts[0].lower() not in LANGUAGES or len(parts) > 4
+            or not all(part.isalnum() and part.isascii() for part in parts)):
+        return None
+    canonical = [parts[0].lower()]
+    for part in parts[1:]:
+        if len(part) == 4 and part.isalpha():
+            canonical.append(part.title())
+        elif (len(part) == 2 and part.isalpha()) or (len(part) == 3 and part.isdigit()):
+            canonical.append(part.upper())
+        else:
+            canonical.append(part.lower())
+    return "-".join(canonical)
 
 
 def _kind(value: str) -> str | None:
+    """The type as one short noun phrase: not an unknown, not long, not a sentence."""
     value = " ".join(value.strip().strip("\"'`").split())
-    return value if value and len(value) <= MAX_TYPE_CHARS and value.casefold() not in _UNKNOWN else None
+    if (not value or len(value) > MAX_TYPE_CHARS or len(value.split()) > MAX_TYPE_WORDS
+            or value.casefold() in _UNKNOWN or _SENTENCE_END.search(value)):
+        return None
+    return value
 
 
 def split_analysis(text: str) -> tuple[str, OverviewAnalysis]:
-    """The overview text without the two lines that end it (`OVERVIEW_SYSTEM`), and what they say, validated: a
-    language that is not a BCP 47 code, a type that is long or an `unknown` is no value, and the lines are not kept."""
+    """The overview text without the lines that end it (`OVERVIEW_SYSTEM`: a line beginning `언어:` or `유형:`), and
+    what they say, validated. A line that is no value (an unknown, a word that is no language code, a sentence) is
+    removed all the same, and is not kept."""
     lines = text.rstrip().split("\n")
     language = kind = None
     while lines:
@@ -662,6 +687,8 @@ class OverviewWriter:
         text = re.sub(r"\n{3,}", "\n\n", str(content or "").strip())
         if kind == RepresentationKind.DOCUMENT_OVERVIEW:  # the closing lines are kept apart from the clipping
             body, analysis = split_analysis(text)
+            if not body:  # the closing lines alone are no overview
+                return None
             text = with_analysis(_clip(body), analysis)
         else:
             text = _clip(text)

@@ -319,8 +319,11 @@ class PostgresModelStore:
             overview = DocumentOverview.model_validate(row["overview"])
             if overview.semantic_type == semantic_type:
                 return
-            if overview.semantic_type is not None:
-                raise store_error("GENERATION_NOT_PREPARING", "the overview was completed with another value")
+            active = self._db.one(conn, """SELECT active_generation FROM {publication}.document_state
+                WHERE document_id = %s""", (document_id,))
+            if overview.semantic_type is not None or (active and active["active_generation"] is not None
+                                                      and generation <= active["active_generation"]):
+                raise store_error("GENERATION_NOT_PREPARING", "the generation is published or already completed")
             self._db.run(conn, """UPDATE {model}.generations SET overview = %s WHERE document_id = %s
                 AND generation = %s""", (jsonb(overview.model_copy(update={"semantic_type": semantic_type})
                                                .to_contract()), document_id, generation))
