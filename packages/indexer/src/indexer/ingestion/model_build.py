@@ -134,6 +134,9 @@ class ModelBuild:
     evidence_coverage: dict[SourceUnitId, list[EvidenceCoverage]]
     overview: DocumentOverview
     model_version: ModelVersion
+    # Regions of individual pictures and of what was read in them (`Block.picture`): the quality gate's ratio leaves
+    # them out (`ingestion.quality`).
+    picture_regions: frozenset[RegionId] = frozenset()
 
 
 def _digest(value) -> str:
@@ -560,7 +563,8 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         element_type: version for element_type, version in registry.extension_versions().items()
         if element_type in present})
     return ModelBuild(units, region_list, [candidates[block.index] for block in built], elements, relations,
-                      coverage, overview, model_version)
+                      coverage, overview, model_version,
+                      frozenset(regions[block.index].region_id for block in blocks if block.picture))
 
 
 def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOptions, elements: list[Element],
@@ -570,7 +574,7 @@ def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOpti
     overview = build.overview.model_copy(update={"capabilities": _capabilities(
         output, options, elements, build.relations, build.source_units, registry)})
     return ModelBuild(build.source_units, build.regions, build.candidates, elements, build.relations,
-                      build.evidence_coverage, overview, build.model_version)
+                      build.evidence_coverage, overview, build.model_version, build.picture_regions)
 
 
 def _mark(text: str) -> str:

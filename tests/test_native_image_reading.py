@@ -411,3 +411,70 @@ def test_a_marking_read_in_a_picture_holds_the_document_for_approval(world, kind
     world.run()
     view = world.ingestion.control.status(context(USER), document_id)
     assert view.approval_state == "pending" and not view.searchable  # the text of the picture was judged too
+
+
+# --- the quality gate: a picture's reading is a supplement, not a share of the body's failures ---------------------
+
+
+def _hold_policy(world):
+    from dataclasses import replace
+
+    from indexer.ingestion.quality import QualityPolicy
+
+    world.ingestion.runtime.settings = replace(
+        world.ingestion.runtime.settings, layout_unit_attempts=1,
+        quality=QualityPolicy(0.5, 0.5, "hold_for_review"))
+
+
+def _failing_parser(world):
+    def parse(request):
+        raise BAD
+
+    world.parser._parse = parse
+
+
+def _pictures_only_docx(*shades: int) -> bytes:
+    from docx import Document
+
+    document = Document()
+    for shade in shades:
+        document.add_picture(io.BytesIO(_png(shade)))
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("pictures", [(LOGO,), (LOGO, INVOICE), (LOGO, INVOICE, 10, 20, 30)])
+def test_failed_pictures_never_hold_a_document_whose_body_was_read(world, pictures):
+    _hold_policy(world)
+    _failing_parser(world)
+    document_id = world.upload(_docx(*pictures), name="p.docx").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"  # however many pictures failed
+    assert CoverageGapReason.FAILED in _gap_reasons(world, document_id)  # the gaps stay in the coverage
+
+
+def test_a_document_of_pictures_alone_keeps_the_whole_gate(world):
+    _hold_policy(world)
+    _failing_parser(world)
+    document_id = world.upload(_pictures_only_docx(LOGO, INVOICE), name="p.docx").document_id
+    world.run()
+    assert world.phase(document_id) == "held_for_review"  # nothing valid was extracted
+
+
+def test_a_picture_the_source_could_not_identify_is_counted_as_one_left_unread():
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.layout import plan_units
+
+    picture = {"id": "image-3", "page": None, "category": "image", "content": {"text": "", "html": ""},
+               "source_location": None, "_origin": "native_image", "_asset_id": None, "_visual_id": "image-3"}
+    units = plan_units(DocumentFormat.HWP, [], LocalContent("native_hwp", [picture], True), 10, NativeImages([]))
+    assert [(unit.unit_id, unit.image) for unit in units] == [("image-x3", "unidentified-3")]
+
+
+def test_tables_read_by_two_parsers_name_both_and_stand_for_neither():
+    from indexer.ingestion.routes.layout import reader_of
+
+    assert reader_of({"a": {"provider": "upstage"}, "b": {"provider": "paddle_vl"}, "c": {"provider": "upstage"}}) \
+        == "paddle_vl+upstage"
+    assert reader_of({}) is None

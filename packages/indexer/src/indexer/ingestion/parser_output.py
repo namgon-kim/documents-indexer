@@ -117,6 +117,13 @@ class Block:
     input_hash: str = ""
 
     @property
+    def picture(self) -> bool:
+        """An individual picture of the document (a picture drawn on a page or placed by an Office or HWP source, read
+        or not) or what was read in it: the picture's own reading is a supplement to the document's content, not
+        part of it. A page read whole, and a document that is itself an image file, are not."""
+        return bool(self.asset_id) or "image" in (self.deferred, self.failed)
+
+    @property
     def unread(self) -> bool:
         """No element is built: excluded by the image policy, left for a parser, or failed by it."""
         return self.excluded or self.deferred is not None or self.failed is not None

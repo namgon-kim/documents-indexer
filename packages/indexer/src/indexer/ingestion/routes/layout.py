@@ -164,13 +164,25 @@ def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
         - rotated
 
 
+UNIDENTIFIED = "unidentified-"  # the `image` of a unit for a picture the source could not identify (never read)
+
+
+def is_unidentified(unit: LayoutUnit) -> bool:
+    return unit.image is not None and unit.image.startswith(UNIDENTIFIED)
+
+
 def _native_units(content: LocalContent, images: NativeImages) -> list[LayoutUnit]:
     """One unit per distinct picture of an Office or HWP document (by the digest of its bytes), in the order they first
-    appear: a picture used many times is read once. A picture not identified has no unit (`assemble_native`)."""
+    appear: a picture used many times is read once. A picture the source could not identify (not paired, or over a
+    limit before its bytes were kept) has a unit of its own that is never read (`is_unidentified`), so it is counted
+    with the others as a picture left unread."""
     paired = images.by_index()
-    return [LayoutUnit(f"image-{image.digest[:16]}", (), image.digest)
-            for image in distinct([paired[image_index(element)] for element in local_images(content)
-                                   if image_index(element) in paired])]
+    units = [LayoutUnit(f"image-{image.digest[:16]}", (), image.digest)
+             for image in distinct([paired[image_index(element)] for element in local_images(content)
+                                    if image_index(element) in paired])]
+    return units + [LayoutUnit(f"image-x{index}", (), f"{UNIDENTIFIED}{index}")
+                    for index in (image_index(element) for element in local_images(content))
+                    if index not in paired]
 
 
 def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], content: LocalContent,
@@ -484,6 +496,13 @@ def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, l
     return elements
 
 
+def reader_of(done: Mapping[str, Mapping]) -> str | None:
+    """The provider that read what `done` holds. When more than one did (the default parser changed between attempts),
+    all are named: one of them is not made to stand for the others."""
+    providers = sorted({result["provider"] for result in done.values()})
+    return "+".join(providers) if providers else None
+
+
 class Assembly(NamedTuple):
     elements: list[dict[str, Any]]
     failed_pages: set[int]
@@ -513,8 +532,7 @@ def assemble_native(content: LocalContent, units: Sequence[LayoutUnit], done: Ma
         picture = {**element, "_asset_id": found.digest} if found is not None else element
         elements += _Drawn(picture, element["_visual_id"], outcome,
                            done[unit.unit_id] if outcome == "read" else None).elements(page_lost=False)
-    providers = [result["provider"] for result in done.values()]
-    return Assembly(elements, set(), set(), providers[0] if providers else None, None)
+    return Assembly(elements, set(), set(), reader_of(done), None)
 
 
 def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[LayoutUnit],
@@ -603,6 +621,4 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             elements.append(_unread(whole, failed=False, scope="page"))
         elif requests and notes.get(page, {}).get("unplaced"):
             elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
-    providers = [result["provider"] for result in done.values()]
-    return Assembly(elements, failed_pages, incomplete, providers[0] if providers else None,
-                    found / words if words else None)
+    return Assembly(elements, failed_pages, incomplete, reader_of(done), found / words if words else None)

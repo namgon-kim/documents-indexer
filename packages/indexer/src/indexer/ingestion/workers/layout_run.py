@@ -55,6 +55,7 @@ from indexer.ingestion.routes.layout import (
     LayoutUnit,
     assemble,
     error_code,
+    is_unidentified,
     plan_units,
     read_unit,
     split,
@@ -194,9 +195,11 @@ class LayoutRun:
                     self.images = read_native_images(path, record.document.format, content)
                 self._pictures_taken = True
             units = plan_units(record.document.format, specs, content, self.settings.layout_range_pages, self.images)
-            beyond = [unit.unit_id for unit in units if unit.image is not None][MAX_IMAGES:]  # not sent alone
+            unread = [unit.unit_id for unit in units if is_unidentified(unit)]  # no bytes to send
+            beyond = [unit.unit_id for unit in units if unit.image is not None
+                      and not is_unidentified(unit)][MAX_IMAGES:]  # not sent alone
             self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
-                          "failures": {}, "failed": beyond, "running": None, "last_progress_at": None,
+                          "failures": {}, "failed": unread + beyond, "running": None, "last_progress_at": None,
                           "last_error": None, "left_behind": [], "sent_pages": [], "resent_pages": 0,
                           "image_bytes": 0,
                           **({"native": [image.to_json() for image in self.images.images]}
