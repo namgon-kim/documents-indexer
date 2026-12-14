@@ -27,6 +27,7 @@ from indexer.auth_store import AuthStore
 from indexer.config import Config
 from indexer.contract.base import CONTRACT_VERSION
 from indexer.contract.common import ConversationId, DocumentId, RunId, permissions_for
+from indexer.contract.documents import SourceReading, SourceReadingChange
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.contracts import IndexerError
@@ -57,6 +58,7 @@ from apps.api.routes import security as security_routes
 
 LOG = logging.getLogger(__name__)
 _MODEL_SELECTION = TypeAdapter(ModelSelection)
+_SOURCE_READING = TypeAdapter(SourceReading)
 _TAGS = TypeAdapter(list[Annotated[str, Field(min_length=1, max_length=128)]])
 # Multipart framing around the file (boundaries, headers, the context and option parts).
 _UPLOAD_FRAMING_BYTES = 65536
@@ -94,6 +96,12 @@ class ControlBody(BaseModel):
     model_config = ConfigDict(extra="forbid")
     context: dict[str, Any] | None = None
     reason: str | None = Field(default=None, max_length=1000)
+
+
+class RetryBody(ControlBody):
+    """10.2 retry: `{ context, reason?, source_reading? }`. `source_reading` (2.4): a change to how the source is
+    read before it is read again — a field left out keeps, `auto` takes a declaration back."""
+    source_reading: SourceReadingChange | None = None
 
 
 # Store codes that are internal signals (store.errors): never shown to API callers.
@@ -332,11 +340,13 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
                      tags: Annotated[str | None, Form()] = None,
                      model_selection: Annotated[str | None, Form()] = None,
                      document_policy: Annotated[str | None, Form()] = None,
+                     source_reading: Annotated[str | None, Form()] = None,
                      conversation_id: Annotated[str | None, Form(min_length=1, max_length=256)] = None,
                      allow_duplicate: Annotated[bool, Form()] = False):
         """Multipart: `file`, `context` (JSON), optional `collection_id` (omitted: the single allowed collection,
         D-10), `tags` (JSON array),
         `model_selection` (JSON object, 1.10), `document_policy` (JSON `{external_transfer?: "denied"}`),
+        `source_reading` (JSON `{text_encoding?, delimiter?, header?}`, 2.4: how a text source is read),
         `conversation_id`, `allow_duplicate` (10.4)."""
         policy = _parse_json_part(document_policy, _DOCUMENT_POLICY, "document_policy")
         request = UploadRequest(
@@ -344,6 +354,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
             tags=_parse_json_part(tags, _TAGS, "tags") or (),
             model_selection=_parse_json_part(model_selection, _MODEL_SELECTION, "model_selection"),
             document_external_transfer=policy.external_transfer if policy else None,
+            source_reading=_parse_json_part(source_reading, _SOURCE_READING, "source_reading"),
             conversation_id=conversation_id, allow_duplicate=allow_duplicate)
         result = await run_in_threadpool(ingestion.upload.register, request)
         view = await run_in_threadpool(ingestion.control.status, context, result.document_id)
@@ -368,8 +379,9 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         return ingestion.control.resume(context, DocumentId(str(document_id))).model_dump(mode="json")
 
     @app.post("/v1/documents/{document_id}/retry", dependencies=signed_in)
-    def retry(context: RequestContextDep, document_id: UUID, body: ControlBody):
-        return ingestion.control.retry(context, DocumentId(str(document_id))).model_dump(mode="json")
+    def retry(context: RequestContextDep, document_id: UUID, body: RetryBody):
+        return ingestion.control.retry(context, DocumentId(str(document_id)),
+                                       body.source_reading).model_dump(mode="json")
 
     @app.delete("/v1/ingest/{document_id}", status_code=202, dependencies=signed_in)
     def delete_document(context: RequestContextDep, document_id: UUID):

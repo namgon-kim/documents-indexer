@@ -86,16 +86,17 @@ def _check_package(path: Path, document_format: DocumentFormat) -> None:
         raise _invalid("문서 압축 형식이 올바르지 않습니다.") from error
 
 
-def _check_text(path: Path) -> None:
-    """The whole file is text in a supported encoding (`parsing.text_encoding`, read as a stream); otherwise it is
-    refused with what to do, never stored to be read as garbled letters."""
+def _check_text(path: Path, reading=None) -> None:
+    """The whole file is text in a supported encoding (`parsing.text_encoding`, read as a stream) — the one the
+    uploader declared, else the one told from the bytes; otherwise it is refused with what to do, never stored to
+    be read as garbled letters."""
     try:
-        detect_file(path)
+        detect_file(path, reading.text_encoding if reading else None)
     except UndetectableEncoding as error:
         raise _invalid(error.reason) from error
 
 
-def detect_format(path: Path, file_name: str) -> DetectedFormat:
+def detect_format(path: Path, file_name: str, reading=None) -> DetectedFormat:
     """`INVALID_FORMAT` for an unknown extension, content that does not match it or a format this path does not
     process; `ARCHIVE_LIMIT`/`ENCRYPTED_FILE` for packages over the limits or encrypted."""
     document_format = _EXTENSIONS.get(PurePosixPath(file_name).suffix.lower())
@@ -116,7 +117,7 @@ def detect_format(path: Path, file_name: str) -> DetectedFormat:
         if not signature.startswith(expected[document_format]):
             raise _invalid("파일 내용과 확장자가 일치하지 않습니다.")
     else:
-        _check_text(path)
+        _check_text(path, reading)
     if document_format not in PROCESSABLE:
         raise _invalid("이 문서 형식은 아직 처리하지 않습니다. 지원 형식으로 변환해 올려 주세요.")
     if document_format in PACKAGE_MARKERS:

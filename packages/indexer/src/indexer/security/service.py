@@ -713,9 +713,12 @@ class SecurityService:
                         requested_by: Actor, generation: Generation,
                         coverage: Callable[[Collection[int] | None], Completeness],
                         request_policy: DataPolicy | None = None, reassessment_id: str | None = None,
-                        defer_transient: bool = False) -> DocumentAssessment:
+                        defer_transient: bool = False, reading_key: str | None = None) -> DocumentAssessment:
         """The `document`- or `disabled`-mode assessment of one document version (contract 3.13 #51), by the mode in
-        force when it starts. `units`: the content units of the generation, each judged whole in one item.
+        force when it starts. `reading_key`: what the uploader's declared reading of a text source adds to the
+        identity of its content (`ingestion.source_reading.fingerprint`): the same file read another way (another
+        encoding, delimiter or header) is other content, and its judgment is never taken from the record of the
+        other reading. `units`: the content units of the generation, each judged whole in one item.
         `coverage(judged)`: the generation's `assessment_coverage` when the units at the indexes `judged` are the
         ones judged successfully (None: nothing of the document was ever judged) — computed from what was judged,
         never from what was extracted (3.13 판별 범위).
@@ -743,7 +746,7 @@ class SecurityService:
         mode = self.mode()
         if mode == SecurityAssessmentMode.CONTENT:
             raise ValueError("the content mode is not implemented")
-        source = record.document.file.sha256
+        source = record.document.file.sha256 + (f"+{reading_key}" if reading_key else "")
 
         def matching(found: SecurityAssessment | None) -> Collection[int] | None:
             if found is None:
@@ -773,12 +776,12 @@ class SecurityService:
                                               coverage(matching(found)))
             try:
                 if mode == SecurityAssessmentMode.DISABLED:
-                    assessment, judged = self._skipped(record.document, trigger, requested_by, generation), None
+                    assessment, judged = self._skipped(record.document, trigger, requested_by, generation, source), None
                 else:
                     made = self._judged(record.document, list(units), trigger=trigger,
                                         requested_by=requested_by, generation=generation,
                                         request_policy=request_policy, reassessment_id=reassessment_id,
-                                        defer_transient=defer_transient,
+                                        defer_transient=defer_transient, source=source,
                                         renew=lambda: self._security.assessment_leases.renew(
                                             key, lease.fencing_token, self._ttl))
                     if made is None:
@@ -807,12 +810,12 @@ class SecurityService:
                      if item.mode == SecurityAssessmentMode.DOCUMENT and item.target.source_sha256 == source
                      and item.execution_status in ("succeeded", "failed")), None)
 
-    def _skipped(self, document: Document, trigger: Trigger, requested_by: Actor, generation: Generation
-                 ) -> SecurityAssessment:
+    def _skipped(self, document: Document, trigger: Trigger, requested_by: Actor, generation: Generation,
+                 source: str) -> SecurityAssessment:
         criteria, _ = self.criteria()
         return SecurityAssessment(
             assessment_id=SecurityAssessmentId(new_uuid7()), document_id=document.document_id, trigger=trigger,
-            target=SecurityAssessmentTarget(generation=generation, items=[], source_sha256=document.file.sha256),
+            target=SecurityAssessmentTarget(generation=generation, items=[], source_sha256=source),
             execution_status="skipped", classification=None,
             provenance=Provenance(origin=Origin.MODEL_GENERATED, confidence=None),
             findings=[], criteria=criteria, model=None, requested_by=requested_by, assessed_at=self._clock(),
@@ -820,7 +823,8 @@ class SecurityService:
 
     def _judged(self, document: Document, units: list[AssessmentItem], *, trigger: Trigger, requested_by: Actor,
                 generation: Generation, request_policy: DataPolicy | None, reassessment_id: str | None,
-                defer_transient: bool, renew: Callable[[], Any]) -> tuple[SecurityAssessment, list[int]] | None:
+                defer_transient: bool, source: str, renew: Callable[[], Any]
+                ) -> tuple[SecurityAssessment, list[int]] | None:
         """The document's record from one assessor request over its units (`assess_document`) and the indexes of the
         units judged successfully — the record's target names those only (3.13 판별 범위); None: a request-only
         restriction."""
@@ -878,7 +882,7 @@ class SecurityService:
                               if reassessment_id is not None else SecurityAssessmentId(new_uuid7())),
             "document_id": document.document_id, "trigger": trigger,
             "target": SecurityAssessmentTarget(
-                generation=generation, source_sha256=document.file.sha256,
+                generation=generation, source_sha256=source,
                 items=[SecurityAssessmentTargetItem(source_range=units[index].source_range,
                                                     evidence_kind=units[index].evidence_kind,
                                                     content_hash=units[index].content_hash,

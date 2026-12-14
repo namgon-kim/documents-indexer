@@ -32,6 +32,7 @@ from indexer.access import (
 )
 from indexer.contract.access import DocumentStatusView, ReprocessStatus
 from indexer.contract.common import DataPolicy, DocumentId, RequestContext
+from indexer.contract.documents import SourceReading, SourceReadingChange
 from indexer.contract.errors import Error, make_error
 from indexer.contract.ingestion import (
     DocumentControlAction,
@@ -61,6 +62,7 @@ from indexer.ingestion.scheduler.pipeline import (
     retry_inspect,
 )
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
+from indexer.ingestion.source_reading import apply_change
 from indexer.ingestion.workers.layout_run import extraction_progress
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
@@ -202,21 +204,41 @@ class IngestionControl:
 
         return self._controlled(context, document_id, DocumentControlAction.RESUME, apply)
 
-    def retry(self, context: RequestContext, document_id: DocumentId) -> DocumentStatusView:
+    def retry(self, context: RequestContext, document_id: DocumentId,
+              source_reading: SourceReadingChange | dict | None = None) -> DocumentStatusView:
+        """Retry a failed document from its inspection. `source_reading` (contract 2.4): a change to how the source
+        is read — a field left out keeps, `auto` takes a declaration back — set before the retry, so a document that
+        failed because its encoding, delimiter or structure could not be decided can be read again as the person
+        says. A failed document has no published generation to keep: the declaration is the document's from here."""
         stores = self.runtime.stores
+        settled: list[SourceReading | None] = []
+
+        def rule(facts: DocumentFacts) -> Error | None:
+            refused = self._phase_rule(DocumentControlAction.RETRY, facts)
+            if refused is not None or source_reading is None:
+                return refused
+            try:
+                settled[:] = [apply_change(facts.document.source_reading, source_reading, facts.document.format)]
+            except IngestionError as error:
+                return error.error
+            return None
 
         def apply(facts: DocumentFacts, event_id: str) -> None:
+            if settled:
+                stores.documents.set_source_reading(document_id, settled[0])
             stores.documents.transition(document_id, ProcessingPhase.INSPECTING, expected={ProcessingPhase.FAILED},
                                         exact=True)
             stores.jobs.enqueue(retry_inspect(document_id, event_id))
 
-        return self._controlled(context, document_id, DocumentControlAction.RETRY, apply)
+        self._control(context, document_id, DocumentControlAction.RETRY, apply, rule)
+        return self.status(context, document_id)
 
     # --- reprocess (3.12) ---
 
     def reprocess(self, context: RequestContext, document_id: DocumentId, *, reason: str,
                   region_ids: Sequence[str] | None = None, requested_route: str | None = None,
-                  from_step: str | None = None, model_selection: dict | None = None) -> dict[str, Any]:
+                  from_step: str | None = None, model_selection: dict | None = None,
+                  source_reading: SourceReadingChange | dict | None = None) -> dict[str, Any]:
         """Accept a `ReprocessRequest` (3.12) as a new `extract` of the whole document into a new generation
         that the `publish` job publishes like the first pass; the active generation stays searchable meanwhile.
 
@@ -230,7 +252,8 @@ class IngestionControl:
         request = ReprocessRequest(document_id=document_id, region_ids=list(region_ids) if region_ids else None,
                                    reason=reason, requested_by=ReprocessRequester(actor=context.actor),
                                    data_policy=context.data_policy, requested_route=requested_route,
-                                   from_step=from_step, model_selection=model_selection or None)
+                                   from_step=from_step, model_selection=model_selection or None,
+                                   source_reading=source_reading or None)
         # `assess_security` (3.12): the document and disabled modes judge the document version again in the
         # extraction (3.13 #51); the content mode's step-wise rerun does not exist yet
         steps = (None, "extract") if self.runtime.security.mode() == SecurityAssessmentMode.CONTENT \
@@ -242,7 +265,8 @@ class IngestionControl:
         else:
             unsupported = None
         key = request.model_dump(mode="json", include={"region_ids", "reason", "requested_route", "model_selection",
-                                                       "from_step"})
+                                                       "from_step", "source_reading"}, exclude_none=True)
+        settled: list[SourceReading | None] = []  # the declaration the document has once this reprocess is published
         stores = self.runtime.stores
         merged: list[str] = []
 
@@ -251,6 +275,12 @@ class IngestionControl:
                 return unsupported
             if facts.processing.phase not in REPROCESSABLE:
                 return _not_allowed()
+            if request.source_reading is not None:
+                try:
+                    settled[:] = [apply_change(facts.document.source_reading, request.source_reading,
+                                               facts.document.format)]
+                except IngestionError as error:
+                    return error.error
             jobs = stores.jobs.list_for_document(document_id)
             waiting = [job for job in jobs if job.job.job_kind == JobKind.EXTRACT
                        and job.status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT)
@@ -277,8 +307,9 @@ class IngestionControl:
                 # new one (rule above), so the request is refused rather than run beside it.
                 if any(job.status in _WAITING for job in stores.jobs.list_for_document(document_id)):
                     raise store_error("PHASE_MISMATCH", "the waiting reprocess started meanwhile")
-            record = stores.jobs.enqueue(reprocess_extract(document_id, event_id, key, request.data_policy,
-                                                           context.actor.to_contract()))
+            record = stores.jobs.enqueue(reprocess_extract(
+                document_id, event_id, key, request.data_policy, context.actor.to_contract(),
+                source_reading=(settled[0].to_contract() if settled[0] else {}) if settled else None))
             return {"accepted": True, "job_ids": [record.job_id]}
 
         return self._control(context, document_id, "reprocess", apply, rule)

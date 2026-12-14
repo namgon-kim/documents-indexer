@@ -187,8 +187,9 @@ def _header_band(grid, anchors, values, kinds, start, numeric_cols) -> tuple[lis
         return [], "none"
     content = [r for r in range(start, grid.rows) if kinds[r] == "data"]
     declared = grid.signals.header_rows
-    if declared:
-        return content[:min(declared, MAX_HEADER_ROWS, max(0, len(content) - 1))], "source"
+    if declared is not None:  # the source says how many header rows it has — none (0) included: nothing is inferred
+        band = content[:min(declared, MAX_HEADER_ROWS, max(0, len(content) - 1))]
+        return band, "source" if band else "none"
     marked = []
     for r in content[:MAX_HEADER_ROWS]:
         cells = [cell for cell in _row_cells(anchors[r]) if cell.text.strip()]

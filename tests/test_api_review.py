@@ -59,7 +59,7 @@ def test_reprocess_assesses_changed_content_before_publishing(api, world, tmp_pa
     changed.write_bytes(docx_bytes("기밀 계약 조건"))  # an improved reader now finds this content
     calls = []
 
-    def reader(path, document_format):
+    def reader(path, document_format, reading=None):
         calls.append(path)
         return local.read_local(changed, document_format)
 
@@ -212,7 +212,7 @@ def test_a_rejected_reprocess_ends(api, world, tmp_path, monkeypatch):  # R10-1
     document_id = published(api, world)
     changed = tmp_path / "changed.docx"
     changed.write_bytes(docx_bytes("기밀 계약 조건"))
-    monkeypatch.setattr(assess, "read_local", lambda path, fmt: local.read_local(changed, fmt))
+    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(changed, fmt))
     world.ingestion.control.reprocess(context(), document_id, reason="operator")
     world.run()
     assert world.ingestion.control.status(context(), document_id).reprocess.state == "approval_required"
@@ -250,7 +250,7 @@ def test_a_reprocess_cancelled_for_another_reason_is_not_rejected(api, world, tm
     document_id = published(api, world)
     changed = tmp_path / "changed.docx"
     changed.write_bytes(docx_bytes("기밀 계약 조건"))
-    monkeypatch.setattr(assess, "read_local", lambda path, fmt: local.read_local(changed, fmt))
+    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(changed, fmt))
     world.ingestion.control.reprocess(context(), document_id, reason="operator")
     world.run()
     held = [item.job_id for item in world.stores.jobs.list_for_document(document_id)

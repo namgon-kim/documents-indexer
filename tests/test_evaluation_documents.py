@@ -103,7 +103,8 @@ def run(world, raw_cases, actor=None):
 
 
 def test_a_csv_is_evaluated_by_its_rows_and_columns_without_naming_a_place(world):
-    document_id = world.upload(delimited(CSV_ROWS, encoding="cp949"), name="b.csv").document_id
+    document_id = world.upload(delimited(CSV_ROWS, encoding="cp949"), name="b.csv",
+                           source_reading={"header": "first_row"}).document_id
     world.run()
     rows, report, _ = run(world, [
         case(document_id, "cell", row=2, column=2, contains_line=["장비"]),  # 영업 / 장비

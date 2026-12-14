@@ -29,6 +29,7 @@ from indexer.contract.documents import (
     DocumentParent,
     DocumentRetention,
     SourceFile,
+    SourceReading,
     Validity,
 )
 from indexer.contract.ingestion import (
@@ -72,6 +73,7 @@ class DocumentMeta(ContractModel):
     data_policy: DataPolicy
     owner: Actor
     model_selection: ModelSelection | None = None
+    source_reading: SourceReading | None = None
     created_at: datetime
     retention: DocumentRetention
     conversation_id: ConversationId | None = None
@@ -135,6 +137,11 @@ class DocumentStore(Protocol):
         `access_fingerprint`, plus any filter); the cursor is bound to it (`CURSOR_INVALID`, contract 1.9)."""
 
     def set_tags(self, document_id: DocumentId, tags: list[str], actor: Actor) -> DocumentRecord: ...
+
+    def set_source_reading(self, document_id: DocumentId, reading: SourceReading | None) -> DocumentRecord:
+        """Replace what the uploader declared about how the source is read (contract 2.4 `source_reading`; None: nothing
+        declared). It changes how the same file is read: the caller sets it only where the document is read again
+        (a retry of a failed document, the publication of a reprocess)."""
 
     def set_access_tags(self, document_id: DocumentId, access_tags: list[str], actor: Actor) -> DocumentRecord:
         """Stores the tags; whether the change is allowed (4.9, processing documents) is the caller's check."""

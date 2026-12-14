@@ -54,6 +54,7 @@ from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
 from indexer.ingestion.scheduler.pipeline import publish_after
+from indexer.ingestion.source_reading import effective, fingerprint
 from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.table_sources import continuation_chains, table_sources
 from indexer.ingestion.workers.assess import (
@@ -134,8 +135,9 @@ def _stream_source(ctx: JobContext, record: DocumentRecord, region: Mapping) -> 
             from indexer.parsing.delimited import DelimitedFile, iter_data_rows
 
             nominal = "\t" if record.document.format == DocumentFormat.TSV else ","
-            with ctx.source_file(record) as path:
-                yield iter_data_rows(DelimitedFile(path, nominal), data_sheet_from_json(sheet))
+            with ctx.source_file(record) as path:  # read as the assessment and the scan read it: the same reading
+                yield iter_data_rows(DelimitedFile(path, nominal, effective(record.document, ctx.payload)),
+                                     data_sheet_from_json(sheet))
             return
         with ctx.source_file(record) as path, WorkbookStream(path) as book:
             yield book.iter_data_rows(data_sheet_from_json(sheet))
@@ -280,7 +282,8 @@ def classify_document(ctx: JobContext, record: DocumentRecord, output: ParserOut
         ctx.document_id, judged, trigger=options["trigger"], requested_by=options["requested_by"],
         generation=generation, coverage=coverage, request_policy=options["request_policy"],
         reassessment_id=ctx.record.job_id if reprocess.get("from_step") == "assess_security" else None,
-        defer_transient=options["defer_transient"])
+        defer_transient=options["defer_transient"],
+        reading_key=fingerprint(effective(record.document, ctx.payload)))
     if outcome.status == "unavailable":  # the document was deleted or the write lost its lease
         ctx.document()
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "보안 판별 기록이 반영되지 않았습니다."))
@@ -381,9 +384,8 @@ def run(ctx: JobContext) -> None:
     # From the dataset build on no approval-gated checkpoint: an assessment result that needs approval leaves the
     # decision to the `publish` job, which waits for it.
     content = load_local_content(ctx, record)
-    if "source_encoding" in content.notes:  # how the bytes of a text source were read (the source is unchanged)
-        result["source_encoding"] = content.notes["source_encoding"]
-        result["source_encoding_basis"] = content.notes.get("source_encoding_basis")  # what told it (a fact or a guess)
+    if "source_reading" in content.notes:  # how a text source was read, and by what each was decided (unchanged source)
+        result["source_reading"] = content.notes["source_reading"]
     if by_content:
         coverage = assess_generation(ctx, record, output, build, checks, generation, content)
         state = None
@@ -399,7 +401,7 @@ def run(ctx: JobContext) -> None:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
         return
-    reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy") if key in ctx.payload}
+    reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy", "source_reading") if key in ctx.payload}
     publish = publish_after(ctx.document_id, ctx.record.job_id, generation, {
         "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
         "assessment_coverage": coverage.to_contract(), **reprocess}, priority=ctx.record.job.priority)

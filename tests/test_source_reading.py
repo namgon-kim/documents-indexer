@@ -1,0 +1,146 @@
+"""`source_reading` (contract 2.4, issue #56): what the uploader declared about how a text source is read, what was
+applied and by what, and how a reprocess or a retry changes it. Memory stores (the PostgreSQL store is covered by
+`tests/test_store_documents.py`)."""
+import pytest
+from indexer.contract.documents import SourceReading, SourceReadingChange
+from indexer.ingestion.errors import IngestionError
+from indexer.ingestion.source_reading import apply_change, effective, fingerprint
+
+from tests.support.agent import agent_world
+from tests.test_text_formats import applied, dataset_table, delimited, elements, run_query
+
+
+@pytest.fixture
+def world(request):
+    return agent_world(request, "memory")
+
+
+def record_count(world, document_id) -> int:
+    called = run_query(world, dataset_table(world, document_id), "select count(*) as n from t1")
+    return int(called.result.output["rows"][0][0]["raw"])
+
+
+@pytest.mark.parametrize("rows", [[["서울", "강남"], ["부산", "해운대"]],
+                                  [["서울", "미정"], ["부산", "100"], ["대구", "200"]]])
+def test_a_table_nobody_declared_a_header_for_keeps_every_record_in_sql(world, rows):
+    """The first row is data unless it was declared to be the header — in a small table as in a large one."""
+    document_id = world.upload(delimited(rows), name="t.csv").document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert record_count(world, document_id) == len(rows)
+    assert applied(world, document_id, "header")["value"] == "none"
+
+
+def test_a_file_with_an_uneven_row_is_read_with_its_own_delimiter_and_the_ragged_row_is_said(world, tmp_path):
+    from indexer.contract.documents import DocumentFormat
+    from indexer.ingestion.routes.local import read_local
+    path = tmp_path / "u.csv"
+    path.write_bytes("id;부서;금액\r\n1;영업\r\n2;개발;200\r\n".encode())
+    content = read_local(path, DocumentFormat.CSV)
+    assert tuple(content.notes["source_reading"]["delimiter"].values()) == (";", "structure")
+    assert any("열 수" in item for item in content.notes["limitations"])  # per-row widths are checked apart
+
+
+def test_an_unclosed_quote_stops_the_document_instead_of_merging_the_records_after_it(world):
+    data = '이름,비고\r\n김,"끝나지 않은 인용\r\n이,둘째\r\n박,셋째\r\n'.encode()
+    document_id = world.upload(data, name="q.csv").document_id
+    world.run()
+    state = world.stores.documents.get_processing_state(document_id)
+    assert state.phase == "failed" and not elements(world, document_id)
+
+
+def test_utf16_without_a_mark_is_refused_at_upload_and_read_when_declared(world):
+    data = "가나다라 마바사\n".encode("utf-16-le")
+    with pytest.raises(IngestionError) as error:
+        world.upload(data, name="u.txt")
+    assert error.value.code == "INVALID_FORMAT"
+    document_id = world.upload(data, name="u.txt", source_reading={"text_encoding": "utf-16-le"}).document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert applied(world, document_id) == {"value": "UTF-16LE", "basis": "declared"}
+    assert world.stores.documents.get_document(document_id).document.source_reading.text_encoding == "utf-16-le"
+
+
+def test_a_declaration_the_file_contradicts_is_refused_at_upload(world):
+    with pytest.raises(IngestionError):
+        world.upload("가나다 라마바\n".encode("cp949"), name="u.txt", source_reading={"text_encoding": "utf-8"})
+    with pytest.raises(IngestionError):  # a field the format does not have
+        world.upload(b"a b c\n", name="u.txt", source_reading={"delimiter": ";"})
+    with pytest.raises(IngestionError):
+        world.upload(b"a,b\n", name="u.csv", source_reading={"header": "maybe"})
+
+
+def test_the_declaration_changes_by_what_a_request_says():
+    current = SourceReading(text_encoding="cp949", delimiter=";")
+    fmt = __import__("indexer.contract.documents", fromlist=["DocumentFormat"]).DocumentFormat.CSV
+    assert apply_change(current, SourceReadingChange(header="first_row"), fmt) == SourceReading(
+        text_encoding="cp949", delimiter=";", header="first_row")  # what is left out is kept
+    assert apply_change(current, SourceReadingChange(delimiter="auto"), fmt) == SourceReading(text_encoding="cp949")
+    assert apply_change(current, SourceReadingChange(text_encoding="auto", delimiter="auto"), fmt) is None
+    assert fingerprint(None) is None and fingerprint(current) != fingerprint(SourceReading(text_encoding="cp949"))
+
+
+# --- retry and reprocess ----------------------------------------------------------------------------------------
+
+AMBIGUOUS = b"a;b|c\nd;e|f\n"  # no delimiter of its own: two others fit equally
+
+
+def declared_of(world, document_id):
+    return world.stores.documents.get_document(document_id).document.source_reading
+
+
+def test_a_failed_document_is_retried_with_a_declaration_and_then_published(world):
+    from tests.support.ingestion import context
+    document_id = world.upload(AMBIGUOUS, name="y.csv").document_id
+    world.run()
+    assert world.phase(document_id) == "failed" and declared_of(world, document_id) is None
+    with pytest.raises(IngestionError):  # a setting the format does not have is refused, nothing changes
+        world.ingestion.control.retry(context(), document_id, {"text_encoding": "nonsense"})
+    assert world.phase(document_id) == "failed"
+    world.ingestion.control.retry(context(), document_id, {"delimiter": ";"})
+    assert declared_of(world, document_id) == SourceReading(delimiter=";")
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert applied(world, document_id, "delimiter") == {"value": ";", "basis": "declared"}
+
+
+def reprocess(world, document_id, change=None):
+    from tests.support.ingestion import context
+    result = world.ingestion.control.reprocess(context(), document_id, reason="user_request", source_reading=change)
+    world.run()
+    return result
+
+
+def test_a_reprocess_keeps_the_declaration_changes_it_or_takes_it_back_and_it_is_the_documents_once_published(world):
+    document_id = world.upload(delimited([["부서", "금액"], ["영업", "10"]], ";"), name="d.csv",
+                               source_reading={"delimiter": ";"}).document_id
+    world.run()
+    assert declared_of(world, document_id) == SourceReading(delimiter=";")
+    reprocess(world, document_id)  # nothing said: what was declared stays
+    assert declared_of(world, document_id) == SourceReading(delimiter=";")
+    reprocess(world, document_id, {"header": "first_row"})  # one field changes, the others are kept
+    assert declared_of(world, document_id) == SourceReading(delimiter=";", header="first_row")
+    assert applied(world, document_id, "header") == {"value": "first_row", "basis": "declared"}
+    reprocess(world, document_id, {"delimiter": "auto", "header": "auto"})  # back to what is told from the file
+    assert declared_of(world, document_id) is None
+    assert applied(world, document_id, "delimiter")["basis"] == "structure"
+
+
+def test_a_reprocess_that_fails_keeps_the_published_generation_and_the_declaration(world):
+    from tests.test_text_formats import TEXT
+    document_id = world.upload(TEXT.encode("cp949"), name="d.txt").document_id
+    world.run()
+    before = [element.text for element in elements(world, document_id)]
+    result = reprocess(world, document_id, {"text_encoding": "utf-8"})  # the file does not decode as that
+    assert result["accepted"]
+    assert declared_of(world, document_id) is None  # not taken
+    assert [element.text for element in elements(world, document_id)] == before  # still the generation published
+    assert world.phase(document_id) == "basic_published"
+
+
+def test_effective_reading_is_the_jobs_when_it_has_one_else_the_documents(world):
+    document_id = world.upload(delimited([["a", "b"]]), name="d.csv", source_reading={"header": "first_row"}).document_id
+    record = world.stores.documents.get_document(document_id)
+    assert effective(record.document, {}) == SourceReading(header="first_row")
+    assert effective(record.document, {"source_reading": {"delimiter": ";"}}) == SourceReading(delimiter=";")
+    assert effective(record.document, {"source_reading": {}}) is None

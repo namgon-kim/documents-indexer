@@ -5,6 +5,7 @@ from typing import Literal
 
 from indexer.contract.base import ContractModel
 from indexer.contract.common import Actor, DataPolicy, DocumentId, Generation, JobId, RegionId, RunId
+from indexer.contract.documents import SourceReadingChange
 from indexer.contract.enums import RouteId
 from indexer.contract.errors import Error
 from indexer.contract.ingestion import DocumentControlAction, Lease
@@ -85,6 +86,7 @@ class ReprocessRequest(ContractModel):
     requested_route: RouteId | None = None
     from_step: Literal["assess_security", "extract", "build_model", "represent", "embed"] | None = None
     model_selection: ModelSelection | None = None
+    source_reading: SourceReadingChange | None = None
 
 
 # 3.14

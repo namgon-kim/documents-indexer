@@ -131,6 +131,24 @@ def test_a_sensitive_user_upload_waits_before_its_publication_and_the_approval_c
     assert world.stores.publication.generation_state(document_id).active_generation == 2
 
 
+def test_the_judgment_of_one_reading_of_a_text_source_is_not_reused_for_another_reading(world):
+    """The same bytes read another way are other content: a changed reading is judged again, an unchanged one is not."""
+    data = "부서;금액\r\n영업;10\r\n".encode()
+    document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
+    world.run()
+    calls = len(world.assessor.calls)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")  # nothing changes
+    world.run()
+    assert len(world.assessor.calls) == calls and len(_records(world, document_id)) == 1
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                      source_reading={"header": "first_row"})
+    world.run()
+    assert len(world.assessor.calls) == calls + 1
+    first, second = _records(world, document_id)
+    assert first.target.source_sha256 != second.target.source_sha256
+    assert second.target.source_sha256.startswith(first.target.source_sha256.split("+")[0] + "+")
+
+
 def test_an_explicit_reassessment_judges_the_same_source_again(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.run()

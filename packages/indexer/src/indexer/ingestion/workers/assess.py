@@ -32,7 +32,7 @@ from collections.abc import Collection, Sequence
 from io import BytesIO
 
 from indexer.contract.common import AttemptId, DocumentId, Generation
-from indexer.contract.documents import Document, DocumentFormat
+from indexer.contract.documents import Document, DocumentFormat, SourceReading
 from indexer.contract.enums import ElementType, RegionStatus, SourceLayer
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import ApprovalState, FailureReason, ProcessingPhase, UserAction
@@ -47,6 +47,7 @@ from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_a
 from indexer.ingestion.routes.local import LOCAL_CONTENT_VERSION, LocalContent, read_local
 from indexer.ingestion.runtime import IngestionRuntime, document_prefix
 from indexer.ingestion.scheduler.pipeline import extract_after
+from indexer.ingestion.source_reading import effective, fingerprint
 from indexer.ingestion.table_sources import table_sources
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
@@ -70,9 +71,12 @@ _HEADER = next(index for index, (name, _) in enumerate(CELL_COLUMNS) if name == 
 _FIGURES = {"figure", "chart", "image"}
 
 
-def local_content_key(document: Document) -> str:
-    """Immutable per source and reader version: content an earlier reader stored is not reused."""
-    return f"{document_prefix(document.document_id)}/extract/local-v{LOCAL_CONTENT_VERSION}-{document.file.sha256}.json"
+def local_content_key(document: Document, reading: SourceReading | None = None) -> str:
+    """Immutable per source, declared reading and reader version: content an earlier reader stored, or read
+    another way (`ingestion.source_reading`), is not reused."""
+    marker = fingerprint(reading)
+    return (f"{document_prefix(document.document_id)}/extract/local-v{LOCAL_CONTENT_VERSION}-{document.file.sha256}"
+            f"{f'-r{marker[-16:]}' if marker else ''}.json")
 
 
 _LOCAL_PROGRESS = "local_content_key"
@@ -87,7 +91,8 @@ def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
     of the layout parser result)."""
     if ctx.payload.get("reprocess") is not None:
         return _reprocess_local_content(ctx, record)
-    objects, key = ctx.runtime.stores.objects, local_content_key(record.document)
+    reading = effective(record.document, ctx.payload)
+    objects, key = ctx.runtime.stores.objects, local_content_key(record.document, reading)
     try:
         with objects.get(key) as stream:
             return LocalContent.from_json(json.loads(stream.read()))
@@ -95,7 +100,7 @@ def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
         if error.code != "RESOURCE_NOT_FOUND":
             raise
     with ctx.source_file(record) as path:
-        content = read_local(path, record.document.format)
+        content = read_local(path, record.document.format, reading)
     ctx.put_object(key, BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
     return content
 
@@ -106,7 +111,7 @@ def _reprocess_local_content(ctx: JobContext, record: DocumentRecord) -> LocalCo
         with objects.get(confirmed) as stream:
             return LocalContent.from_json(json.loads(stream.read()))
     with ctx.source_file(record) as path:
-        content = read_local(path, record.document.format)
+        content = read_local(path, record.document.format, effective(record.document, ctx.payload))
     key = ctx.put_object(f"{document_prefix(ctx.document_id)}/extract/local/{ctx.record.job_id}/"
                          f"attempt-{ctx.fence.fencing_token}.json",
                          BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))

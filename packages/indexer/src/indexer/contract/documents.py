@@ -1,8 +1,9 @@
 """Contract 2.4 documents."""
 from datetime import date, datetime
 from enum import StrEnum
+from typing import Literal
 
-from pydantic import field_validator
+from pydantic import ConfigDict, field_validator
 
 from indexer.contract.base import ContractModel
 from indexer.contract.common import Actor, CollectionId, ConversationId, DataPolicy, DocumentId
@@ -60,6 +61,40 @@ class DocumentRetention(ContractModel):
     legal_hold: bool
 
 
+TextEncodingName = Literal["utf-8", "cp949", "utf-16-le", "utf-16-be"]
+DelimiterChar = Literal[",", "\t", ";", "|"]
+HeaderReading = Literal["first_row", "none"]
+
+
+class SourceReading(ContractModel):
+    """Contract 2.4 `source_reading`: how the person who uploaded a text source (TXT, Markdown, CSV, TSV) says it is
+    to be read. Only what was declared is here; what was not declared is told from the file (detected) and is
+    recorded as such with the processing result, never here. A declared value is applied as it is — it is the
+    person's statement, not a finding about the bytes — unless the file contradicts it (a byte order mark of another
+    encoding, bytes that do not decode under it): that is an error, not a fallback.
+
+    - `text_encoding`: TXT, Markdown, CSV, TSV (`utf-8`, `cp949` — which holds EUC-KR —, `utf-16-le`, `utf-16-be`);
+    - `delimiter`: CSV, TSV;
+    - `header`: CSV, TSV. `first_row`: the first record names the columns. `none`: there is no header row. Not
+      declared is also read without a header: a header cannot be told from the values.
+    """
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text_encoding: TextEncodingName | None = None
+    delimiter: DelimiterChar | None = None
+    header: HeaderReading | None = None
+
+
+class SourceReadingChange(ContractModel):
+    """A request to change `source_reading` (upload excepted: it declares). A field left out keeps what the document
+    has; `auto` takes the declaration back, so the file is told again from its bytes."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    text_encoding: TextEncodingName | Literal["auto"] | None = None
+    delimiter: DelimiterChar | Literal["auto"] | None = None
+    header: HeaderReading | Literal["auto"] | None = None
+
+
 class Document(ContractModel):
     document_id: DocumentId
     collection_id: CollectionId
@@ -77,6 +112,7 @@ class Document(ContractModel):
     owner: Actor
     security: DocumentSecurityState
     model_selection: ModelSelection | None = None
+    source_reading: SourceReading | None = None
     created_at: datetime
     retention: DocumentRetention
     conversation_id: ConversationId | None = None

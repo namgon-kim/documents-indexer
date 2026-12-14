@@ -16,18 +16,24 @@ What decides, and how sure:
 
 | basis | what decided | certainty |
 |---|---|---|
-| `declared` | the encoding was named by the uploader or the operator, and the whole file decodes under it | certain |
+| `declared` | the encoding was named by the uploader or the operator, and the whole file decodes under it | the person's statement, applied as it is: not a finding about the bytes |
 | `signature` | a byte order mark names it, and the whole file decodes under it | certain |
 | `ascii` | every byte is ASCII and there is no NUL: the same text in every supported encoding | certain (nothing to decide) |
 | `valid_utf8` | non-ASCII bytes that form valid UTF-8 throughout (other encodings' text almost never is) | strong fact |
-| `detected` | exactly one encoding reads the sample cleanly, it is supported, and the whole file decodes under it | **detection**: recorded as such |
+| `ks_x_1001` | not UTF-8; the detector finds exactly one clean reading, CP949, **and** the whole file decodes as EUC-KR: every two-byte character in the KS X 1001 code area, which Shift_JIS, GBK and Big5 text does not stay inside | **detection**, corroborated by the bytes: recorded as such |
+
+A declaration and a byte order mark that name different encodings, or a declared encoding the file does not decode
+under, are errors: the file contradicts the person, and it is not read as something else.
 
 Everything else is not decided, and is not guessed: several encodings read the text equally cleanly (short Korean text
-in CP949 is also clean Big5, GBK, CP949...), the one that reads it is not supported here (GBK, Shift_JIS), or the
-supported one does not decode all of the file. The text is then *not read* (`UndetectableEncoding`, naming the candidates
+in CP949 is also clean Big5, GBK, CP949...), the one that reads it is not supported here (GBK, Shift_JIS), the
+detector's one reading is a CP949 that needs the extension area (Shift_JIS text also decodes there: `業務報告書` reads as
+`떾뼮뺪뜍룕`) or a UTF-16 without a mark (its byte order is not a fact of the bytes), or the supported one does not
+decode all of the file. A detector's score (`chaos == 0`, one candidate) is evidence, not proof: it is accepted only
+where the bytes themselves corroborate it. The text is then *not read* (`UndetectableEncoding`, naming the candidates
 and the action): a text decoded under the wrong encoding would be stored as garbled letters, which is worse than no
-document. BOM-less UTF-16 is only ever a detection (a Hangul syllable such as 가 is `00 AC`: NUL bytes do not tell
-the byte order); it is read when it is the one clean reading.
+document. BOM-less UTF-16 is never accepted on a detection (a Hangul syllable such as 가 is `00 AC`: NUL bytes do not
+tell the byte order, and the detector can be wrong): it needs a declaration.
 
 Accuracy of the detection and the handling of its uncertainty are different problems: a better detector narrows
 the cases that are not decided, and only a declaration (or a conversion of the file) decides the rest.
@@ -40,7 +46,7 @@ from charset_normalizer import from_bytes
 
 CHUNK_BYTES = 1024 * 1024
 SAMPLE_BYTES = 1024 * 1024  # of the text, from where it stops being ASCII, given to the detector
-DECLARED, SIGNATURE, ASCII, VALID_UTF8, DETECTED = "declared", "signature", "ascii", "valid_utf8", "detected"
+DECLARED, SIGNATURE, ASCII, VALID_UTF8, KS_X_1001 = "declared", "signature", "ascii", "valid_utf8", "ks_x_1001"
 
 # the encodings read here: Python codec → what is recorded
 SUPPORTED = {"utf-8": "UTF-8", "cp949": "CP949(EUC-KR)", "utf-16-le": "UTF-16LE", "utf-16-be": "UTF-16BE"}
@@ -69,8 +75,8 @@ class TextEncoding:
 
     @property
     def detected(self) -> bool:
-        """A finding of the detector, not a fact about the bytes or something the uploader said."""
-        return self.basis == DETECTED
+        """A finding of the detector, corroborated by the bytes: not a plain fact and not a declaration."""
+        return self.basis == KS_X_1001
 
     def decode(self, data: bytes) -> str:
         """The text of `data` (strict: bytes that do not decode are an error, never a replacement character)."""
@@ -93,8 +99,9 @@ class EncodingProbe:
     """The facts about the bytes of one file, collected as its chunks come (module doc)."""
 
     def __init__(self):
-        self._decoders = {name: codecs.getincrementaldecoder(name)("strict") for name in SUPPORTED}
-        self._alive = dict.fromkeys(SUPPORTED, True)
+        names = (*SUPPORTED, "euc-kr")  # EUC-KR: CP949 within the KS X 1001 code area, a corroboration of it
+        self._decoders = {name: codecs.getincrementaldecoder(name)("strict") for name in names}
+        self._alive = dict.fromkeys(names, True)
         self._head = b""
         self._offset = 0
         self._ascii = True
@@ -154,14 +161,25 @@ class EncodingProbe:
                 return TextEncoding("utf-8", SUPPORTED["utf-8"], VALID_UTF8)
         return self._detected()
 
+    @property
+    def _euc_kr(self) -> bool:
+        return self._alive["euc-kr"]
+
     def _named(self, codec: str, basis: str, why: str, bom: int = 0) -> TextEncoding:
         if not self._alive[codec]:
             raise UndetectableEncoding(f"{why} {ACTION}")
         return TextEncoding(codec, SUPPORTED[codec], basis, bom)
 
     def _declared(self, codec: str) -> TextEncoding:
+        """The person's statement is applied as it is — unless the file contradicts it."""
+        head = self._head
+        if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+            raise UndetectableEncoding("파일이 UTF-32 BOM으로 시작해 지정한 인코딩과 맞지 않습니다.")
+        for other, mark in _BOMS.items():
+            if head.startswith(mark) and other != codec:
+                raise UndetectableEncoding(f"파일의 BOM({SUPPORTED[other]})이 지정한 인코딩({SUPPORTED[codec]})과 다릅니다.")
         mark = _BOMS.get(codec, b"")
-        bom = len(mark) if mark and self._head.startswith(mark) else 0
+        bom = len(mark) if mark and head.startswith(mark) else 0
         return self._named(codec, DECLARED, f"지정한 인코딩({SUPPORTED[codec]})으로 파일 전체를 읽을 수 없습니다.", bom)
 
     def _detected(self) -> TextEncoding:
@@ -175,7 +193,13 @@ class EncodingProbe:
         codec = _LIBRARY.get(clean[0])
         if codec is None:
             raise UndetectableEncoding(f"{clean[0]} 인코딩으로 보이지만 지원하지 않습니다. {ACTION}", (clean[0],))
-        return self._named(codec, DETECTED, f"{SUPPORTED[codec]}로 보이지만 파일 전체가 그 인코딩으로 읽히지 않습니다.")
+        if codec != "cp949":  # UTF-16 without a mark: its byte order is not a fact of the bytes (module doc)
+            raise UndetectableEncoding(f"{SUPPORTED[codec]}로 보이지만 BOM이 없어 확정할 수 없습니다. 인코딩을 지정하거나 {ACTION}",
+                                       (clean[0],))
+        if not self._euc_kr:  # CP949 needs its extension area: other double-byte encodings decode there too
+            raise UndetectableEncoding(f"CP949로 보이지만 KS X 1001 밖의 글자가 있어 Shift_JIS 같은 다른 인코딩과 구분할 수 없습니다. "
+                                       f"인코딩을 지정하거나 {ACTION}", (clean[0],))
+        return self._named(codec, KS_X_1001, "CP949로 보이지만 파일 전체가 그 인코딩으로 읽히지 않습니다.")
 
 
 def detect_bytes(data: bytes, declared: str | None = None) -> TextEncoding:

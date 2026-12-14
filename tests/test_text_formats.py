@@ -31,8 +31,13 @@ def elements(world, document_id, element_type=None):
 
 
 def extract_result(world, document_id) -> dict:
-    job = next(job for job in world.stores.jobs.list_for_document(document_id) if job.job.job_kind.value == "extract")
-    return job.result or {}
+    jobs = [job for job in world.stores.jobs.list_for_document(document_id) if job.job.job_kind.value == "extract"]
+    return (jobs[-1].result if jobs else None) or {}  # the latest extraction: a retry or a reprocess reads again
+
+
+def applied(world, document_id, field="text_encoding") -> dict:
+    """The reading the extraction applied and by what it was decided (`{value, basis}`): in its result."""
+    return extract_result(world, document_id)["source_reading"][field]
 
 
 # --- text encodings -------------------------------------------------------------------------------------------
@@ -42,7 +47,7 @@ def extract_result(world, document_id) -> dict:
     ("a.txt", TEXT.encode("cp949"), "CP949(EUC-KR)"),
     ("b.md", TEXT.encode("euc-kr", errors="ignore"), "CP949(EUC-KR)"),
     ("c.txt", b"\xff\xfe" + TEXT.encode("utf-16-le"), "UTF-16LE"),
-    ("d.md", TEXT.encode("utf-16-be"), "UTF-16BE"),
+    ("d.md", b"\xfe\xff" + TEXT.encode("utf-16-be"), "UTF-16BE"),
     ("e.txt", b"\xef\xbb\xbf" + TEXT.encode("utf-8"), "UTF-8"),
     ("f.txt", TEXT.encode("utf-8"), "UTF-8"),
 ])
@@ -54,7 +59,7 @@ def test_korean_text_in_any_of_its_encodings_is_published_and_searched_without_g
     assert world.phase(document_id) == "basic_published"
     texts = [element.text for element in elements(world, document_id)]
     assert any("설비비는 1,200원이며" in text for text in texts) and not any("�" in text for text in texts)
-    assert extract_result(world, document_id)["source_encoding"] == label  # recorded; the source is unchanged
+    assert applied(world, document_id)["value"] == label  # recorded; the source is unchanged
     stored = world.stores.objects  # the original bytes are what was uploaded, whatever the encoding
     kept = [stored.local_path(key).read_bytes() for key in stored.list_keys("documents")
             if stored.local_path(key).is_file()]
@@ -88,17 +93,17 @@ def test_an_encoding_only_the_detector_found_is_said_to_be_a_detection_in_the_pr
     path = tmp_path / "x.txt"
     path.write_bytes(TEXT.encode("cp949"))
     content = read_local(path, DocumentFormat.TXT)
-    assert content.notes["source_encoding_basis"] == "detected"
+    assert content.notes["source_reading"]["text_encoding"]["basis"] == "ks_x_1001"
     assert any("자동 감지" in item for item in content.notes["limitations"])
     for data, basis in (("한글 문서\n".encode(), "valid_utf8"), (b"plain\n", "ascii"),
                         (b"\xff\xfe" + TEXT.encode("utf-16-le"), "signature")):
         path.write_bytes(data)
         content = read_local(path, DocumentFormat.TXT)
-        assert content.notes["source_encoding_basis"] == basis and "limitations" not in content.notes
+        assert content.notes["source_reading"]["text_encoding"]["basis"] == basis and "limitations" not in content.notes
     path.write_bytes(TEXT.encode("cp949"))
     document_id = world.upload(path.read_bytes(), name="x.txt").document_id
     world.run()
-    assert extract_result(world, document_id)["source_encoding_basis"] == "detected"
+    assert applied(world, document_id)["basis"] == "ks_x_1001"
 
 
 def test_short_cp949_text_is_not_published_as_a_guess(world):
@@ -119,7 +124,7 @@ def test_a_large_csv_whose_hangul_starts_after_the_first_megabyte_is_read_in_cp9
     assert world.phase(document_id) == "basic_published"
     dataset = world.stores.table_datasets.get(dataset_table(world, document_id).extension.data["dataset_id"])
     assert dataset.row_count == 70_000 + 1 + 30  # every record, the first line included
-    assert extract_result(world, document_id)["source_encoding"] == "CP949(EUC-KR)"
+    assert applied(world, document_id)["value"] == "CP949(EUC-KR)"
 
 
 # --- CSV and TSV ------------------------------------------------------------------------------------------------
@@ -157,7 +162,8 @@ def test_csv_and_tsv_become_a_dataset_whatever_their_delimiter_and_encoding(worl
     data = delimited(CSV_ROWS, delimiter, encoding)
     if encoding == "utf-16":
         data = b"\xff\xfe" + delimited(CSV_ROWS, delimiter, "utf-16-le")
-    document_id = world.upload(data, name=name).document_id
+    # nobody can tell from the values that the first row names the columns: the uploader says so
+    document_id = world.upload(data, name=name, source_reading={"header": "first_row"}).document_id
     world.run()
     assert world.phase(document_id) == "basic_published"
     table = dataset_table(world, document_id)
@@ -166,7 +172,8 @@ def test_csv_and_tsv_become_a_dataset_whatever_their_delimiter_and_encoding(worl
     assert [column.name for column in dataset.columns][:2] == ["부서", "품목"]
     total = run_query(world, table, 'select sum("금액(원)") as total from t1 where "부서" = \'영업\'')
     assert total.items[0].evidence.values[0].value == 1300  # "1,200" is a number as the other tables' are
-    assert extract_result(world, document_id)["source_encoding"]
+    assert applied(world, document_id)["value"]
+    assert applied(world, document_id, "header") == {"value": "first_row", "basis": "declared"}
     [location] = table.source_locations
     assert location.unit_kind.value == "whole_file" and location.a1_range == "A1:D4"  # rows and columns of the file
 
@@ -216,7 +223,7 @@ def test_a_comma_file_whose_fields_hold_semicolons_stays_a_comma_file(world, tmp
     path = tmp_path / "s.csv"
     path.write_bytes(delimited(rows))
     content = read_local(path, DocumentFormat.CSV)
-    assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (",", "extension")
+    assert tuple(content.notes["source_reading"]["delimiter"].values()) == (",", "extension")
     assert content.elements[0]["content"]["html"].count("<td>") == 6 and "limitations" not in content.notes
     document_id = world.upload(path.read_bytes(), name="s.csv").document_id
     world.run()
@@ -231,7 +238,7 @@ def test_another_delimiter_is_taken_only_when_the_extensions_does_not_split_the_
     path = tmp_path / "x.csv"
     path.write_bytes(delimited(rows, ";"))  # a semicolon file named .csv: exactly one other delimiter fits
     content = read_local(path, DocumentFormat.CSV)
-    assert (content.notes["delimiter"], content.notes["delimiter_basis"]) == (";", "structure")
+    assert tuple(content.notes["source_reading"]["delimiter"].values()) == (";", "structure")
     assert any("파일 구조" in item for item in content.notes["limitations"])
     assert content.elements[0]["content"]["html"].count("<td>") == 9  # three columns, not one
 
@@ -301,7 +308,7 @@ def test_a_large_csv_is_read_as_a_stream_into_a_dataset_with_a_sampled_assessmen
     [streamed] = content.elements
     assert streamed["_xlsx_region"]["stream"]["format"] == "csv" and streamed["content"]["html"].count("<tr>") == 20  # sample rows only: there is no header row
     assert streamed["source_location"] == {"kind": "csv_range", "sheet": None, "start": "A1", "end": "F301"}
-    assert content.notes["partial_whole_file"] and content.notes["source_encoding"] == "CP949(EUC-KR)"
+    assert content.notes["partial_whole_file"] and content.notes["source_reading"]["text_encoding"]["value"] == "CP949(EUC-KR)"
     document_id = world.upload(large_csv(300), name="big.csv").document_id
     world.run()
     assert world.phase(document_id) == "basic_published"
@@ -400,10 +407,10 @@ def test_a_page_that_cannot_be_rendered_fails_that_page_not_the_document(scans, 
     assert pages == {1, 3}  # page 2 stays unread and visible as such
 
 
-def unsupported_page(number: int, shades=(10, 200, 90)) -> bytes:
+def unsupported_page(number: int, shades=(10, 200, 90), data: bytes | None = None) -> bytes:
     """A multi-page TIFF whose page `number` declares a compression nothing here decodes (JPEG 2000 in TIFF)."""
     import struct
-    data = bytearray(tiff(shades))
+    data = bytearray(data if data is not None else tiff(shades))
     order = "<" if data[:2] == b"II" else ">"
     offset = struct.unpack(order + "I", data[4:8])[0]
     for _ in range(number - 1):  # follow the chain to that page's directory
@@ -432,6 +439,39 @@ def test_any_one_undecodable_page_fails_that_page_only_whichever_it_is(tmp_path,
             with Image.open(io.BytesIO(page_png(path, page))) as image:
                 assert image.format == "PNG"
                 assert image.getpixel((0, 0))[0] == {1: 10, 2: 200, 3: 90}[page]
+
+
+def patterned(mode: str, seed: int) -> Image.Image:
+    """An image whose every pixel differs from its neighbours', so a page decoded from another page's strips or with
+    another page's directory cannot match it by chance."""
+    image = Image.new(mode, (64, 48))
+    pixel = {"L": lambda x, y: (x * 7 + y * 13 + seed * 31) % 256,
+             "RGB": lambda x, y: ((x * 7 + seed * 31) % 256, (y * 13 + seed * 17) % 256, (x * y + seed) % 256),
+             "1": lambda x, y: (x // 3 + y // 2 + seed) % 2}[mode]
+    image.putdata([pixel(x, y) for y in range(48) for x in range(64)])
+    return image
+
+
+@pytest.mark.parametrize("compression,mode", [("tiff_lzw", "L"), ("packbits", "L"), ("tiff_adobe_deflate", "RGB"),
+                                              ("group4", "1"), ("raw", "RGB")])
+@pytest.mark.parametrize("bad", [1, 2])
+def test_the_later_compressed_pages_of_a_tiff_whose_other_page_is_undecodable_match_their_pixels(tmp_path, compression,
+                                                                                                 mode, bad):
+    """Not a stand-in: each readable page is the page itself, decoded from its own strips with its own compression —
+    also when it is the page after an undecodable first one."""
+    from indexer.parsing.tiff_pages import TiffPageError, page_png
+    originals = [patterned(mode, seed) for seed in (1, 2, 3)]
+    buffer = io.BytesIO()
+    originals[0].save(buffer, format="TIFF", save_all=True, append_images=originals[1:], compression=compression)
+    path = tmp_path / "s.tif"
+    path.write_bytes(unsupported_page(bad, data=buffer.getvalue()))
+    for number, original in enumerate(originals, start=1):
+        if number == bad:
+            with pytest.raises(TiffPageError):
+                page_png(path, number)
+            continue
+        with Image.open(io.BytesIO(page_png(path, number))) as image:
+            assert image.convert("RGB").tobytes() == original.convert("RGB").tobytes(), (number, compression)
 
 
 def test_each_page_is_the_page_asked_for_and_the_source_file_is_not_changed(tmp_path):
@@ -493,7 +533,7 @@ def test_the_formats_that_were_processed_before_are_unchanged(world):
     document_id = world.upload("# 제목\n\n첫 문단".encode(), name="note.md").document_id
     world.run()
     assert [element.text for element in elements(world, document_id)] == ["제목", "첫 문단"]
-    assert extract_result(world, document_id)["source_encoding"] == "UTF-8"
+    assert applied(world, document_id)["value"] == "UTF-8"
     assert ElementType.TABLE not in {element.element_type for element in elements(world, document_id)}
 
 
@@ -502,4 +542,4 @@ def test_text_with_private_use_or_control_characters_is_still_accepted_as_utf8(w
     document_id = world.upload(data, name="pua.txt").document_id
     world.run()
     assert world.phase(document_id) == "basic_published"
-    assert extract_result(world, document_id)["source_encoding"] == "UTF-8"
+    assert applied(world, document_id)["value"] == "UTF-8"
