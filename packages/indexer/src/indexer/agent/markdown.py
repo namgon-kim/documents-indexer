@@ -60,6 +60,7 @@ class Unit:
     atoms: list[Atom] = field(default_factory=list)
     cells: list[list[Atom]] = field(default_factory=list)
     header: tuple[str, ...] | None = None  # a table row: the column labels of its table
+    label_atoms: list[list[Atom]] = field(default_factory=list)  # and the same labels as the atoms they are made of
     level: int = 0
     newline: bool = False  # starts a line of its paragraph
     code: str = ""
@@ -74,8 +75,10 @@ class Unit:
 
     @property
     def code_spans(self) -> list[str]:
-        """The code spans written in the unit (their characters, the backticks aside)."""
-        return [atom.text.strip("`") for atom in self.every_atom() if atom.code]
+        """The code spans written in the unit, its table's column labels included (their characters, the backticks
+        aside)."""
+        atoms = [*self.every_atom(), *(atom for label in self.label_atoms for atom in label)]
+        return [atom.text.strip("`") for atom in atoms if atom.code]
 
     def _claim_parts(self) -> list[tuple[str, bool]]:
         """What the unit says, its citation markers aside, as (text, is code) pieces: a table row with its column
@@ -84,8 +87,8 @@ class Unit:
             return [(fenced(self.code), True)]
         if self.kind == "row":
             parts: list[tuple[str, bool]] = []
-            for index, (label, cell) in enumerate(zip(self.header or (), self.cells, strict=False)):
-                parts += [(", " if index else "", False), (f"{label}: ", False), *_trimmed(cell)]
+            for index, (label, cell) in enumerate(zip(self.label_atoms, self.cells, strict=False)):
+                parts += [(", " if index else "", False), *_trimmed(label), (": ", False), *_trimmed(cell)]
             return parts
         return _trimmed(self.atoms)
 
@@ -321,9 +324,13 @@ class _Reader:
                     if _said(atoms) or any(atom.cite for atom in atoms):
                         unit = self.unit("heading", atoms=_one_line(atoms), level=int(node.tag[1]))
                         found.append(Block("heading", [unit]))
-                elif atoms and not _said(atoms) and found and found[-1].kind in ("code", "heading"):
-                    found[-1].units[-1].atoms += _cites(atoms)  # citations on the line after are the block's
-                elif units := self.sentences(atoms):
+                    continue
+                lines = _lines(atoms)
+                if lines and not _said(lines[0]) and found and found[-1].kind in ("code", "heading"):
+                    # A line of citations right after a code block or a heading is the block's, whatever follows it
+                    # in the same paragraph.
+                    found[-1].units[-1].atoms += _cites(lines.pop(0))
+                if units := self.sentences(lines):
                     found.append(Block("paragraph", units))
             elif node.type in ("fence", "code_block"):
                 language = _LANGUAGE.match(node.info.strip()) if node.info else None
@@ -340,9 +347,9 @@ class _Reader:
                 found.append(Block("rule"))
         return found
 
-    def sentences(self, atoms: list[Atom]) -> list[Unit]:
+    def sentences(self, lines: list[list[Atom]]) -> list[Unit]:
         units: list[Unit] = []
-        for line in _lines(atoms):
+        for line in lines:
             if units and not _said(line):  # a line of citations alone cites the sentence before it
                 units[-1].atoms += _cites(line)
                 continue
@@ -381,7 +388,7 @@ class _Reader:
                 for inner in CITATION.findall(" ".join(extra)):
                     cells[-1] += [Atom(" ", " ", synthetic=True),
                                   Atom(f"[{inner}]", f"[{inner}]", cite=True, synthetic=True)]
-            units.append(self.unit("row", cells=cells, header=labels))
+            units.append(self.unit("row", cells=cells, header=labels, label_atoms=columns))
         return Block("table", units, align=aligns)
 
 
