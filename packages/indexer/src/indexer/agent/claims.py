@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from indexer.agent.binding import bind, evidence_statements, holds_verbatim, restates
+from indexer.agent.binding import bind, evidence_statements, holds_code_block, holds_code_span, restates
 from indexer.agent.citation_text import (
     Unit,
     citation_numbers,
@@ -124,10 +124,9 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         # What the value is, not what the claim means: no entailment judgment makes it a confirmed value.
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value is not confirmed"
         return base
-    # Code is confirmed only as written: a block is in a cited element exactly, and so is each code span of a sentence
-    # that restates one.
-    if binding.support is None and (holds_verbatim([unit.code], refs) if unit.kind == "code" else (
-            restates(unit.claim, refs) and holds_verbatim(list(unit.code_spans), refs))):
+    # Code is confirmed only as written (`binding.holds_code_block`, `holds_code_span`); what is less is for the model.
+    if binding.support is None and (holds_code_block(unit.code, refs) if unit.kind == "code" else (
+            restates(unit.claim, refs) and all(holds_code_span(span, refs) for span in unit.code_spans))):
         base.support = ClaimSupport.SUPPORTED
         return base
     base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True

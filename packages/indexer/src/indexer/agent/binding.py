@@ -292,14 +292,30 @@ def restates(text: str, refs: list[EvidenceRef]) -> bool:
     return all(sentence in units for sentence in claim)
 
 
-def holds_verbatim(pieces: list[str], refs: list[EvidenceRef]) -> bool:
-    """Code means what it is written as, so a piece of it is confirmed only as written: in the text of a cited element
-    exactly (indentation and case count; line ends and the spaces at a line's end do not)."""
-    def lines(text: str) -> str:
-        return "\n".join(line.rstrip() for line in text.replace("\r\n", "\n").split("\n"))
+def _lines(text: str) -> list[str]:
+    return [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
 
-    texts = [lines(ref.excerpt or "") for ref in refs if ref.kind == "element"]
-    return all(any(lines(piece) in text for text in texts) for piece in pieces)
+
+def holds_code_block(code: str, refs: list[EvidenceRef]) -> bool:
+    """Code means what it is written as. A block is confirmed by code only when its lines are whole lines of a cited
+    element, one after the other (indentation and case count; line ends and the spaces at a line's end do not). A part
+    of a line is a different statement (`active = True` in `inactive = True`), and what is less than that is a question
+    of meaning for the model."""
+    wanted = _lines(code)
+    for ref in refs:
+        have = _lines(ref.excerpt or "") if ref.kind == "element" else []
+        if any(have[start:start + len(wanted)] == wanted for start in range(len(have) - len(wanted) + 1)):
+            return True
+    return False
+
+
+def holds_code_span(span: str, refs: list[EvidenceRef]) -> bool:
+    """A code span is confirmed by code only when the element writes it as code itself (between backticks) or has it as
+    a whole line: the plain text of an element does not show where code starts and ends."""
+    for ref in refs:
+        if ref.kind == "element" and (f"`{span}`" in (ref.excerpt or "") or span in _lines(ref.excerpt or "")):
+            return True
+    return False
 
 
 def _plain(text: str) -> str:

@@ -112,6 +112,7 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
         if spans is None:
             return None
     units = units_of(document, answer.body, spans)
+    silent = {unit.index for unit in units if unit.formatting}  # says nothing, so is never written
 
     def of(claim: Claim) -> set[int]:
         return {unit.index for unit in units for span in claim.body_spans
@@ -127,6 +128,10 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
         removed |= orphaned_headings(units, claimed, removed)
         for claim in remaining:
             if of(claim) & removed:
+                removed |= of(claim)
+        written_now = document.write(removed)[1]  # a claim whose text the writer did not write goes too
+        for claim in remaining:
+            if any(index not in written_now and index not in removed and index not in silent for index in of(claim)):
                 removed |= of(claim)
         if len(removed) == before:
             break

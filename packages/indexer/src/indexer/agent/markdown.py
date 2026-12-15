@@ -77,29 +77,40 @@ class Unit:
         """The code spans written in the unit (their characters, the backticks aside)."""
         return [atom.text.strip("`") for atom in self.every_atom() if atom.code]
 
-    @property
-    def key(self) -> str:
-        """What makes two claims the same question for the model: their words, case, width and spacing aside, but
-        never the characters of code, which mean what they are written as."""
+    def _claim_parts(self) -> list[tuple[str, bool]]:
+        """What the unit says, its citation markers aside, as (text, is code) pieces: a table row with its column
+        labels, code as written. The claim the model is given and the key of its judgment are both made of these."""
         if self.kind == "code":
-            return f"code\n{self.code}"
-        parts = [atom.text if atom.code else _fold(atom.text) for atom in self.every_atom() if not atom.cite]
-        return "".join(parts).strip()
+            return [(fenced(self.code), True)]
+        if self.kind == "row":
+            parts: list[tuple[str, bool]] = []
+            for index, (label, cell) in enumerate(zip(self.header or (), self.cells, strict=False)):
+                parts += [(", " if index else "", False), (f"{label}: ", False), *_trimmed(cell)]
+            return parts
+        return _trimmed(self.atoms)
 
     @property
     def claim(self) -> str:
-        """What the unit says, its citation markers aside: a table row with its column labels."""
-        if self.kind == "code":
-            return fenced(self.code)
-        if self.kind == "row":
-            cells = [_said(cell) for cell in self.cells]
-            labels = self.header or ()
-            return ", ".join(f"{label}: {cell}" for label, cell in zip(labels, cells, strict=False))
-        return _said(self.atoms)
+        return "".join(text for text, _ in self._claim_parts())
+
+    @property
+    def key(self) -> str:
+        """What makes two claims the same question for the model: the claim, its case, width and spacing aside, but
+        never the characters of code, which mean what they are written as."""
+        return f"{self.kind}:" + "".join(text if code else _fold(text) for text, code in self._claim_parts()).strip()
 
 
 def _fold(text: str) -> str:
     return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text).casefold())
+
+
+def _trimmed(atoms: list[Atom]) -> list[tuple[str, bool]]:
+    parts = [(atom.text, atom.code) for atom in atoms if not atom.cite]
+    if parts and not parts[0][1]:
+        parts[0] = (parts[0][0].lstrip(), False)
+    if parts and not parts[-1][1]:
+        parts[-1] = (parts[-1][0].rstrip(), False)
+    return parts
 
 
 def _said(atoms: list[Atom]) -> str:

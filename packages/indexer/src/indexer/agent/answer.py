@@ -341,9 +341,18 @@ def build_body(draft: Draft) -> tuple[str, list[Claim], list[tuple[int, Evidence
     """The draft written again without the claims that did not pass; citations renumbered by appearance."""
     verified = {item.unit.index: item for item in draft.verified}
     document = markdown.parse(draft.body)
-    # What a removed heading or list item gave its subject to goes with it, and so does a heading left over nothing.
-    removed = document.dependents({index for index, item in verified.items() if item.support not in KEEP})
-    removed |= orphaned_headings(draft.units, set(verified), removed)
+    removed = {index for index, item in verified.items() if item.support not in KEEP}
+    while True:
+        # What a removed heading or list item gave its subject to goes with it, and so does a heading left over
+        # nothing. What is written is what the writer wrote: a claim it did not write is not kept, so that the claims
+        # and the body are never decided apart.
+        removed = document.dependents(removed)
+        removed |= orphaned_headings(draft.units, set(verified), removed)
+        written = document.write(removed)[1]
+        lost = {index for index in verified if index not in removed and index not in written}
+        if not lost:
+            break
+        removed |= lost
     kept = [verified[unit.index] for unit in draft.units if unit.index in verified and unit.index not in removed]
     if not kept:
         return "", [], []

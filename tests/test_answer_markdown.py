@@ -408,6 +408,11 @@ def markdown_stance():
     # as written: the code of a claim is in the evidence exactly, or it is a question of meaning for the model
     ("```\nfor x in xs:\n    print(x)\n```\n[1]", "for x in xs:\n    print(x)", ClaimSupport.SUPPORTED),
     ("```\nfor x in xs:\nprint(x)\n```\n[1]", "for x in xs:\n    print(x)", ClaimSupport.UNVERIFIABLE),
+    # a part of a line is another statement
+    ("```\nactive = True\n```\n[1]", "inactive = True", ClaimSupport.UNVERIFIABLE),
+    ("```\nenabled = True\n```\n[1]", "# enabled = True", ClaimSupport.UNVERIFIABLE),
+    ("```\nprint(result)\n```\n[1]", "    print(result)", ClaimSupport.UNVERIFIABLE),
+    ("`enabled = True` 이다.[1]", "# enabled = True 이다.", ClaimSupport.UNVERIFIABLE),
     ("`Items` 를 쓴다.[1]", "`items` 를 쓴다.", ClaimSupport.UNVERIFIABLE),
     ("`items` 를 쓴다.[1]", "`items` 를 쓴다.", ClaimSupport.SUPPORTED),
 ])
@@ -507,3 +512,28 @@ def test_an_answer_stored_before_is_given_again_without_a_restricted_claim(body)
     assert "[2]" not in view.body and view.body.count("[1]") == 1 and "첫째" not in view.body and "10~20명" not in view.body
     [span] = view.claims[0].body_spans
     assert view.body[span.start:span.end] == view.claims[0].text
+
+
+def test_table_rows_with_other_column_labels_are_other_questions_for_the_model():
+    from indexer.agent.answer import claim_key
+
+    def key(text):
+        [item] = [item for item in _verify_text(text, "x") if item.unit.kind == "row"]
+        return claim_key(item), item.unit.claim
+
+    first = key("| 외부 전송 | 허용 여부 |\n|---|---|\n| 가능 | 가능 [1] |")
+    second = key("| 외부 전송 | 금지 여부 |\n|---|---|\n| 가능 | 가능 [1] |")
+    assert first[0] != second[0] and "허용 여부" in first[1] and "금지 여부" in second[1]
+
+
+def test_a_list_item_whose_table_is_left_out_takes_its_nested_list_and_no_claim_is_kept_without_its_text():
+    text = "- 가가 항목[1]\n\n  | 구분 | 값 |\n  |---|---|\n  | 나나 | 하나 [1] |\n\n  - 다다 하위[1]"
+    draft = Draft({1: "E1"}, markdown.normalize(text))
+    draft.units = split_units(draft.body)
+    draft.verified = [Verified(unit, ClaimSupport.UNSUPPORTED if "나나" in unit.statement else ClaimSupport.SUPPORTED,
+                               "G1", [1], ["E1"]) for unit in draft.units if not unit.formatting]
+    body, claims, _ = build_body(draft)
+    for claim in claims:
+        [span] = claim.body_spans
+        assert body[span.start:span.end] == claim.text
+    assert "나나" not in body and all(claim.text in body for claim in claims)
