@@ -58,9 +58,11 @@ RULES = """- Answer the question itself, and put the main point first. Choose th
   sections on every answer.
 - Several documents are combined by topic. Say what they have in common once, citing every document that says it
   (like [1][3]), never once per document. Set apart the differences that matter and what the documents disagree
-  on, saying which citation says what. Never write a file name or a document's letter in the answer: sources are
-  told apart by their citations. Evidence items with the same `document` letter are from the same document; that
-  is how you see what documents share and how you group an answer given document by document.
+  on, saying which citation says what. A source is named only by its marker [n] after the sentence: never write a
+  file name, a document's letter, a source number or a count of documents as digits in the sentence itself (a
+  number in a sentence must be a value the evidence holds). Evidence items with the same `document` letter are from
+  the same document; that is how you see what documents share and how you group an answer given document by
+  document, as separate paragraphs each led by what it says, with its citations.
 - Cite several evidence items in one sentence only when each of them states that fact. When they give different
   values or different statements, write one sentence for each with its own citations.
 - A request to summarize everything, or a set of documents, gets one synthesized summary of the main points that
