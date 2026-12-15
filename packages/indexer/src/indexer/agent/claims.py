@@ -29,7 +29,7 @@ Dependencies (9.4): the documents and evidence the claim actually rests on — c
 derived results, the outputs of prerequisite goals it builds on and, for strict requirements, the documents of
 the checked range. Search candidates that do not support the claim are not dependencies.
 """
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -73,8 +73,11 @@ def top_goal(ledger: Ledger, goal_id: GoalId) -> GoalId:
 
 
 def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId],
-           content: Content = lambda evidence_id: None) -> Verified:
-    """`content`: the tool-result content of a cited `query`/`calculate` result (its value–target bindings)."""
+           content: Content = lambda evidence_id: None, names: Mapping[str, str | None] | None = None) -> Verified:
+    """`content`: the tool-result content of a cited `query`/`calculate` result (its value–target bindings).
+    `names`: document id → the name the answer model was given for it. A name says which source, not what the source
+    holds: it is left out of what is bound to the evidence (digits in a file name are no quantity of the claim), and
+    a sentence that names a document its citations are not from is `unsupported` (a source named is a source cited)."""
     numbers = citation_numbers(unit.text)
     first_goal = next(iter(ledger.top_goals()), None)
     base = Verified(unit, ClaimSupport.UNSUPPORTED, first_goal.goal_id if first_goal else None, numbers, [])
@@ -90,6 +93,14 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         base.reason = "cited evidence is no longer valid"
         return base
     refs = [ledger.evidence[evidence_id].evidence_ref for evidence_id in evidence_ids]
+    statement = unit.statement
+    cited = {document_id for ref in refs for document_id in ref.document_ids}
+    for document_id, name in sorted((names or {}).items(), key=lambda pair: -len(pair[1] or "")):
+        if name and name in statement:
+            if document_id not in cited:
+                base.reason = "names a document that its citations are not from"
+                return base
+            statement = statement.replace(name, " ")
     stances: dict[str, set[Stance]] = {}
     for evidence_id in evidence_ids:
         for entry in ledger.evidence[evidence_id].assessments:
@@ -103,7 +114,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         base.requirement_ids = list(deciding)
     statements = [statement for evidence_id, ref in zip(evidence_ids, refs, strict=True)
                   for statement in evidence_statements(ref, content(evidence_id))]
-    binding = bind(unit.statement, statements)  # a table row is read with its column labels
+    binding = bind(statement, statements)  # a table row is read with its column labels
     if binding.support == ClaimSupport.UNSUPPORTED:
         base.reason = binding.reason
         return base
@@ -124,7 +135,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         # What the value is, not what the claim means: no entailment judgment makes it a confirmed value.
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value is not confirmed"
         return base
-    if binding.support is None and restates(unit.statement, refs):
+    if binding.support is None and restates(statement, refs):
         base.support = ClaimSupport.SUPPORTED
         return base
     base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True

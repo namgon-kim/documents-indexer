@@ -51,3 +51,64 @@ def test_each_evidence_item_names_its_document_so_several_can_be_combined_or_tol
     payload = next(user for kind, user in world.llm.calls if kind == "answer_generation")
     documents = {item["document"] for item in payload["evidence"]}
     assert documents == {"예산안.docx", "결산서.docx"}
+
+
+# --- a document's name says which source, it is no claim about what the source holds ---------------------------------
+
+
+NAMES = ["2024_예산안.docx", "예산안_2024.docx", "예산안.docx", "2023결산 2024예산.docx"]
+HOLDS = "2024년 교육혁신 사업 예산은 1,200원이다."
+
+
+def _two_documents(world, name):
+    from indexer.contract.common import DocumentId  # noqa: F401
+
+    world.upload(docx_bytes(HOLDS), name=name)
+    world.run()
+    world.upload(docx_bytes("2024년 교육혁신 사업 결산은 1,150원이다."), name="결산서.docx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산과 결산", terms="교육혁신 사업")]}
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_a_sentence_naming_its_source_is_not_judged_by_the_digits_of_the_name(world, name):
+    from tests.support.agent import stored_answer
+
+    _two_documents(world, name)
+
+    def answer(user):
+        if "claims" in user:  # the entailment call of the same task
+            return "\n".join(f"{claim['id']}: entailed" for claim in user["claims"])
+        mine = next(item for item in user["evidence"] if item["document"] == name)
+        return f"{name}는 교육혁신 사업 예산이 1,200원이라고 한다.[{mine['n']}]"
+
+    world.llm.answer = answer
+    run = ask(world, "교육혁신 사업 예산을 알려 줘")
+    stored = stored_answer(world, run.run_id)
+    assert any(name in claim["text"] and claim["support"] == "supported" for claim in stored["claims"])
+
+
+@pytest.mark.parametrize("name", NAMES)
+def test_a_sentence_naming_a_document_it_does_not_cite_is_not_kept(world, name):
+    from tests.support.agent import stored_answer
+
+    _two_documents(world, name)
+
+    def answer(user):
+        if "claims" in user:
+            return "\n".join(f"{claim['id']}: entailed" for claim in user["claims"])
+        mine = next(item for item in user["evidence"] if item["document"] == name)
+        return f"결산서.docx는 교육혁신 사업 예산이 1,200원이라고 한다.[{mine['n']}]"  # named B, cited A
+
+    world.llm.answer = answer
+    run = ask(world, "교육혁신 사업 예산을 알려 줘")
+    stored = stored_answer(world, run.run_id)
+    assert not [claim for claim in stored["claims"] if "결산서.docx" in claim["text"]]
+
+
+def test_the_entailment_judge_is_told_which_document_each_evidence_is_from(world):
+    _two_documents(world, "예산안.docx")
+    ask(world, "교육혁신 사업 예산을 알려 줘")
+    claims_calls = [user for kind, user in world.llm.calls if kind == "answer_generation" and "claims" in user]
+    for call in claims_calls:
+        assert all(item.get("document") for item in call["evidence"])
