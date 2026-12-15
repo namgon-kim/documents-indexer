@@ -172,3 +172,19 @@ def test_each_evidence_item_says_which_requirement_of_the_question_it_was_judged
     payload = next(user for kind, user in world.llm.calls if kind == "answer_generation" and "evidence" in user
                    and "claims" not in user)
     assert all(item.get("for") for item in payload["evidence"])  # linked to the question's own targets
+
+
+def test_the_judge_reads_each_evidence_item_as_the_answer_was_written_from_it(world):
+    _policy_documents(world)
+    world.llm.analysis = {"goals": [
+        goal(statement, ref=ref, terms=statement) for ref, statement in (("g1", "전체 임직원"), ("g2", "계약직 제외"))]}
+    world.llm.answer = lambda user: _judge(NEEDS)(user) if "claims" in user else (
+        f"{CONCLUSION}[{_number_of(user, EVERYONE)}][{_number_of(user, EXCLUDED)}]")
+    ask(world, "전체 임직원 대상과 계약직 제외를 비교해 줘")
+    written = next(user for kind, user in world.llm.calls if kind == "answer_generation" and "claims" not in user)
+    judged = next(user for kind, user in world.llm.calls if kind == "answer_entailment")
+    own = {"n", "ref", "document"}  # the numbering and the letters are each call's own
+    read = {item["text"]: {key: value for key, value in item.items() if key not in own} for item in written["evidence"]}
+    assert len({str(item["for"]) for item in written["evidence"]}) > 1  # the items bear on different targets
+    for item in judged["evidence"]:
+        assert {key: value for key, value in item.items() if key not in own} == read[item["text"]]
