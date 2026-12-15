@@ -1599,7 +1599,7 @@ class RunExecution:
         if evidence_ids:
             payload, mapping, partial = assembly.prompt_input(
                 self.ledger, self.request.question, evidence_ids, settings.answer_budget_bytes,
-                self.request.answer_options.output_format, self._content_of)
+                self.request.answer_options.output_format, self._content_of, self._titles(evidence_ids))
             self.incomplete = assembly.incomplete_goals(self.ledger, partial)
             documents = sorted({doc for evidence_id in mapping.values()
                                 for doc in self.ledger.evidence[evidence_id].evidence_ref.document_ids})
