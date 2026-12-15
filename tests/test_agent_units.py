@@ -83,11 +83,11 @@ def test_citation_markers_keep_the_ported_rules():
 
 
 def test_answer_text_splits_into_claims_whose_spans_cover_every_fact():
-    text = "가 사업 예산은 1,000원이다.[1] 나 사업은 2024년에 시작했다.[2]\n- 목록 항목[1]\n|구분|값|\n|---|---|\n|가|1,000|[1]"
-    units = split_units(markdown.normalize(text))  # a table written right after a list item is set off
-    text = markdown.normalize(text)
+    text = "가 사업 예산은 1,000원이다.[1] 나 사업은 2024년에 시작했다.[2]\n- 목록 항목[1]\n\n|구분|값|\n|---|---|\n|가|1,000|[1]"
+    text = markdown.normalize(text)  # written as the writer writes it: the table in the cells' own form
+    units = split_units(text)
     assert [unit.text for unit in units] == ["가 사업 예산은 1,000원이다.[1]", "나 사업은 2024년에 시작했다.[2]",
-                                             "목록 항목[1]", "|구분|값|", "|---|---|", "|가|1,000 [1] |"]  # no list marker
+                                             "목록 항목[1]", "| 구분 | 값 |", "|---|---|", "| 가 | 1,000 [1] |"]
     assert [unit.formatting for unit in units] == [False, False, False, True, True, False]  # header = labels
     assert units[-1].statement == "구분: 가, 값: 1,000 [1]"  # the row is read with them
     for unit in units:

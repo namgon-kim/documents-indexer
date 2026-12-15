@@ -3,11 +3,12 @@ when a stored answer is given again — what stays keeps its structure, its cita
 left-out claim or a structure around nothing remains. Checked over every subset of the claims of each block and of
 every pair of blocks."""
 import itertools
+from random import Random
 
 import pytest
 from indexer.agent import markdown
 from indexer.agent.answer import Draft, build_body
-from indexer.agent.citation_text import citation_numbers, orphaned_headings, split_units, strip_citations
+from indexer.agent.citation_text import citation_numbers, orphaned_headings, split_units
 from indexer.agent.claims import Verified
 from indexer.agent.redaction import redact
 from indexer.contract.answer import Answer, ClaimSupport
@@ -185,20 +186,30 @@ def test_a_stored_answer_given_again_is_the_answer_without_the_restricted_claims
 @pytest.mark.parametrize("text,expected", [
     ("[공고](https://a.example/x) 참고.[1]", "공고 (https://a.example/x) 참고.[1]"),
     ("![그림 설명](https://a.example/p.png?q=1) 이다.[1]", "그림 설명 이다.[1]"),
-    ("결과다.[1](각주)", "결과다.[1] (각주)"),
+    ("결과다.[1](각주)", "결과다.[1]\\(각주)"),
     ("[공고](<예산 500억 원>) 참고.[1]", "공고 (예산 500억 원) 참고.[1]"),
     ("`[a](b)` 는 코드다.[1]", "`[a](b)` 는 코드다.[1]"),
     ("첫 줄\r\n둘째 줄[1]", "첫 줄\n둘째 줄[1]"),
+    # every form of link the parser knows: the label and the address are what is kept, a title is not
+    ("[지원 대상은 임직원이다.](https://example.test/hidden (추가 정보)) [1]",
+     "지원 대상은 임직원이다. (https://example.test/hidden) [1]"),
+    ('[가](https://a.example "숨은 말")[1]', "가 (https://a.example)[1]"),
+    ("이다.[1]\n\n[1]: https://a.example", "이다.[1]\n\n[1]\\: https://a.example"),
+    ("이다.[1]\n\n[a]: https://a.example '말'", "이다.[1]\n\n\\[a]: https://a.example '말'"),
+    ("<https://a.example/x> 참고.[1]", "https://a.example/x 참고.[1]"),
+    ("~~취소~~ <b>굵게</b>[1]", "\\~\\~취소\\~\\~ \\<b>굵게\\</b>[1]"),
     ("| 가 | 나 |\n|---|---|\n| 1 | 2 | [1] |", "| 가 | 나 |\n|---|---|\n| 1 | 2 [1] |"),
     ("| 가 | 나 |\n|---|---|\n| 1 | [1] |", "| 가 | 나 |\n|---|---|\n| 1 | [1] |"),
+    ("    x = 1\n\n[1]", "```\nx = 1\n```\n[1]"),
 ])
 def test_links_images_and_row_citations_are_written_so_that_what_is_shown_is_what_is_verified(text, expected):
     assert markdown.normalize(text) == expected
 
 
 def test_brackets_in_code_are_code_not_citations():
-    text = "`a[0]` 를 쓴다.[2]\n\n```\nx[1] = y[9]\n```\n[3]"
-    assert citation_numbers(text) == [2, 3] and strip_citations(text).count("[") == 3
+    units = split_units("`a[0]` 를 쓴다.[2]\n\n```\nx[1] = y[9]\n```\n[3]")
+    assert [citation_numbers(unit.marks) for unit in units] == [[2], [3]]
+    assert units[0].claim == "`a[0]` 를 쓴다." and "x[1] = y[9]" in units[1].claim
 
 
 @pytest.mark.parametrize("text", [
@@ -267,26 +278,12 @@ def test_nothing_the_screen_would_hide_is_in_a_body(text):
     assert build_body(draft)[0] == "지원 대상은 임직원이다.[1]"
 
 
-@pytest.mark.parametrize("text", [
-    "- ```bash\n      ls -al\n  ```\n  [1]",
-    "- ```\n  ls\n  ```\n  [1]\n\n- 다[1]\n    - 라[1]",
-    "1. ```yaml\n   a:\n       b: 1\n   ```\n   [1]",
-    "> ~~~\n>     x\n> ~~~",
-])
-def test_fenced_code_is_left_as_written_wherever_its_fence_opens(text):
-    assert markdown.normalize(text) == text
-
-
-def test_an_indented_block_on_a_marker_line_is_fenced_inside_its_item():
-    assert markdown.normalize("-     x = 1\n\n      y") == "- ```\n  x = 1\n\n  y\n  ```"
-
-
 def test_a_heading_goes_with_its_section_though_questions_follow():
     body = "## 개요[1]\n\n가가 내용이다.[1]\n\n## 나나 절[1]\n\n다다 내용이다.[1]\n\n추가로 확인이 필요합니다.\n\n- 어느 연도인가요?"
-    spans = [(body.index(text), body.index(text) + len(text))
-             for text in ("개요[1]", "가가 내용이다.[1]", "나나 절[1]", "다다 내용이다.[1]")]
-    found = orphaned_headings(body, spans, [spans[3]])
-    assert [unit.text for unit in found] == ["나나 절[1]"]
+    units = split_units(body)
+    claimed = {unit.index for unit in units[:4]}
+    found = orphaned_headings(units, claimed, {units[3].index})
+    assert [unit.text for unit in units if unit.index in found] == ["나나 절[1]"]
 
 
 @pytest.mark.parametrize("text", [
@@ -304,3 +301,51 @@ def test_a_citation_no_claim_holds_is_not_kept(text):
     assert numbered == [(1, "E1")] and citation_numbers(body) == [1], body
     [claim] = claims
     assert claim.citation_numbers == [1]
+
+
+# --- any Markdown --------------------------------------------------------------------------------------------
+
+_INLINE = ["가", "나 ", "다.", " ", " ", "[1]", "[2]", "**", "*", "_", "`", "~~", "#", "-", "+", "=", ">", "|",
+           "\\", "(", ")", "<", "&amp;", ":", "!", "[", "]", "2.", "1)", "http://a.b", "[x](u (t))", "![i](u)", "<b>",
+           "```", "~~~", "---", ". "]
+_STARTS = ["", "", "", "- ", "1. ", "3. ", "  ", "    ", "> ", "# ", "## ", "| ", "```", "- [ ] ", "   - ", "> - ",
+           "|---|---|", "[a]: ", "---", "===", ":--", "\t"]
+
+
+def _any_markdown(random):
+    lines = []
+    for _ in range(random.randint(1, 8)):
+        kind = random.random()
+        if kind < .2:
+            lines.append("")
+        elif kind < .32:
+            lines += ["| 가 | 나 |", "|---|---|"] + [f"| {random.choice(['다', '`a|b`', 'x\\|y'])} | 마 [1] |"
+                                                   for _ in range(random.randint(0, 2))]
+        elif kind < .4:
+            indent = random.choice(["", "  ", "> "])
+            lines += [indent + "```", indent + "  x[0] " + random.choice(_INLINE), indent + "```"]
+        else:
+            lines.append(random.choice(_STARTS) + "".join(random.choice(_INLINE)
+                                                          for _ in range(random.randint(0, 9))))
+    return "\n".join(lines)
+
+
+def _said(units):
+    return [(unit.kind, unit.claim, unit.marks) for unit in units if not unit.formatting]
+
+
+@pytest.mark.parametrize("start", range(0, 20_000, 2000))
+def test_leaving_units_out_never_changes_how_the_rest_is_read(start):
+    """The body is written from the tree: whatever the answer model wrote and whatever is left out, what stays is read
+    again as the same units with the same words and citations."""
+    for seed in range(start, start + 2000):
+        random = Random(seed)
+        source = _any_markdown(random)
+        body = markdown.normalize(source)
+        units = split_units(body)
+        claims = [unit for unit in units if not unit.formatting]
+        for _ in range(3):
+            removed = {unit.index for unit in claims if random.random() < .5}
+            written, _ = markdown.parse(body).write(removed)
+            assert _said(split_units(written)) == _said([unit for unit in units if unit.index not in removed]), (
+                source, removed, written)

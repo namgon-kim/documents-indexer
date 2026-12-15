@@ -21,7 +21,7 @@ and conversation history, event replay, cancel responses and the conversation co
 from collections.abc import Callable, Iterable
 
 from indexer.agent import markdown
-from indexer.agent.citation_text import citation_numbers, orphaned_headings, renumber, renumbered_span
+from indexer.agent.citation_text import citation_numbers, orphaned_headings, split_units
 from indexer.contract.answer import Answer, Claim
 from indexer.contract.common import DocumentId, EvidenceId
 from indexer.contract.values import CharSpan, ElementRef, EvidenceRef, SourceRange
@@ -78,13 +78,6 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
                 documents is not None and not allowed(documents)) or evidence_lookup is not None and not all(
                 passes(lookup(evidence_id)) for evidence_id in claim.dependency_evidence_ids or ()):
             dependent.append(claim)
-    if dependent:  # a heading that titled only what is left out goes with it
-        removed = [(span.start, span.end) for claim in dependent for span in claim.body_spans]
-        claimed = [(span.start, span.end) for claim in answer.claims for span in claim.body_spans]
-        orphans = {(unit.start, unit.end) for unit in orphaned_headings(answer.body, claimed, removed)}
-        dependent += [claim for claim in answer.claims if claim not in dependent and claim.body_spans
-                      and all(any(start <= span.start and span.end <= end for start, end in orphans)
-                              for span in claim.body_spans)]
     dependent_ids = {claim.claim_id for claim in dependent}
     remaining = [claim for claim in answer.claims if claim.claim_id not in dependent_ids]
     removed_goals = {claim.goal_id for claim in dependent}
@@ -110,28 +103,43 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
             _overlaps(claim.body_spans, other.body_spans) for claim in dependent for other in answer.claims
             if other.claim_id != claim.claim_id):
         return None
+    # The body is read into its tree and written again without the dependent claims. Spans are positions in the body
+    # as the writer writes it; a body it would write differently cannot be separated safely (9.5.5).
+    document = markdown.parse(answer.body)
+    units = split_units(answer.body)
+    if document.write()[0] != answer.body:
+        return None
+
+    def of(claim: Claim) -> set[int]:
+        return {unit.index for unit in units for span in claim.body_spans
+                if unit.start < span.end and span.start < unit.end}
+
+    removed = set().union(*(of(claim) for claim in dependent)) if dependent else set()
+    if any(not of(claim) for claim in dependent):
+        return None
+    claimed = set().union(*(of(claim) for claim in answer.claims)) if answer.claims else set()
+    orphans = orphaned_headings(units, claimed, removed)
+    removed |= orphans
+    dependent_ids |= {claim.claim_id for claim in remaining if of(claim) and of(claim) <= orphans}
+    remaining = [claim for claim in remaining if claim.claim_id not in dependent_ids]
     if not remaining:
         return None
-    body, moved = markdown.cut(answer.body,
-                               [(span.start, span.end) for claim in dependent for span in claim.body_spans])
     used = [number for claim in remaining for number in claim.citation_numbers if number not in failing]
     removed_numbers = {citation.number for citation in answer.citations} - set(used)
-    if set(citation_numbers(body)) & (removed_numbers | failing):
+    stays = [number for unit in units if unit.index not in removed and unit.index in claimed
+             for number in citation_numbers(unit.marks)]
+    if set(stays) & (removed_numbers | failing):
         return None
     order: dict[int, int] = {}
-    for number in citation_numbers(body):
-        if number not in removed_numbers and number not in order:
-            order[number] = len(order) + 1
-    new_body = renumber(body, order)
+    for number in stays:
+        order.setdefault(number, len(order) + 1)
+    new_body, written = document.write(removed, order)
     claims, citations = [], []
     for claim in remaining:
-        spans, texts = [], []
-        for span in claim.body_spans:
-            text, start, end = renumbered_span(body, moved(span.start), moved(span.end), order)
-            spans.append(CharSpan(start=start, end=end))
-            texts.append(text)
+        spans = [written[index] for index in sorted(of(claim)) if index in written]
         claims.append(claim.model_copy(update={
-            "text": " ".join(texts) if texts else renumber(claim.text, order), "body_spans": spans,
+            "text": " ".join(new_body[start:end] for start, end in spans),
+            "body_spans": [CharSpan(start=start, end=end) for start, end in spans],
             "citation_numbers": sorted({order[number] for number in claim.citation_numbers if number in order})}))
     for citation in answer.citations:
         if citation.number in order:

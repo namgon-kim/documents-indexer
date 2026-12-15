@@ -18,9 +18,9 @@
   so what a sentence could rest on is there to judge it by. `entailed` → supported (judged by the model), `contradicted` →
   unsupported (the revision rule applies), anything else → stays unverifiable. A claim with the same expression
   and cited evidence is judged once per run (`claim_key`).
-- The body is Markdown (9.1). It is the model's own text (`markdown.normalize`) with the claims that did not pass cut
-  out (`markdown.cut`), so what stays keeps its structure. A heading is a claim like any other; one left titling
-  nothing is removed with its content.
+- The body is Markdown (9.1). The model's text is read into a tree and written by the code (`markdown`): the claims
+  that did not pass are left out of the tree, so what stays keeps its structure. A heading is a claim like any other;
+  one left titling nothing is removed with its content.
 - Citations are renumbered from 1 in order of appearance; a claim keeps the spans it occupies in the final body.
 - Without anything to state (no satisfied goal and no judged evidence) no model is called: the body is a short
   status text written by code, which states no document fact.
@@ -37,10 +37,7 @@ from indexer.agent.citation_text import (
     Unit,
     citation_numbers,
     orphaned_headings,
-    renumber,
-    renumbered_span,
     split_units,
-    strip_citations,
 )
 from indexer.agent.claims import Content, Verified, top_goal, verify
 from indexer.agent.judgment import mentions, stances
@@ -279,7 +276,7 @@ def verify_text(text: str, mapping: dict[int, EvidenceId], ledger: Ledger, valid
 def claim_key(item: Verified) -> tuple[str, tuple[str, ...]]:
     """A claim's normalized expression (citation markers, case, width and spacing aside) and its cited evidence:
     the same key is the same entailment question."""
-    text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", strip_citations(item.unit.statement)).casefold()).strip()
+    text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", item.unit.claim).casefold()).strip()
     kind = item.unit.kind if item.unit.kind in JUDGED_KINDS else ""  # judged by a rule of its own
     return f"{kind}:{text}", tuple(sorted(item.evidence_ids))
 
@@ -312,7 +309,7 @@ def entailment_input(ledger: Ledger, claims: list[Verified], content: Content) -
                 with_result = {**head, **read_evidence(ledger, evidence_id, result, letters)}
                 view = fit(with_result, size(view) + RESULT_BYTES) or view
             evidence.append(view)
-        items.append({"id": index, "claim": strip_citations(item.unit.statement),
+        items.append({"id": index, "claim": item.unit.claim,
                       **({"kind": item.unit.kind} if item.unit.kind in JUDGED_KINDS else {}),
                       "evidence": [numbers[evidence_id] for evidence_id in item.evidence_ids],
                       "requirements": [judged_for(ledger, requirement_id)
@@ -340,34 +337,26 @@ JUDGED_KINDS = frozenset({"heading", "code"})
 
 
 def build_body(draft: Draft) -> tuple[str, list[Claim], list[tuple[int, EvidenceId]]]:
-    """The draft's text without the claims that did not pass; citations renumbered by appearance."""
-    verified = {id(item.unit): item for item in draft.verified}
-    kept = [unit for unit in draft.units if id(unit) in verified and verified[id(unit)].support in KEEP
-            and not unit.formatting]
-    removed = [(unit.start, unit.end) for unit in draft.units
-               if id(unit) in verified and verified[id(unit)].support not in KEEP]
-    claimed = [(item.unit.start, item.unit.end) for item in draft.verified]
-    orphans = orphaned_headings(draft.body, claimed, removed)
-    removed += [(unit.start, unit.end) for unit in orphans]
-    kept = [unit for unit in kept if (unit.start, unit.end) not in removed]
+    """The draft written again without the claims that did not pass; citations renumbered by appearance."""
+    verified = {item.unit.index: item for item in draft.verified}
+    removed = {index for index, item in verified.items() if item.support not in KEEP}
+    removed |= orphaned_headings(draft.units, set(verified), removed)
+    kept = [verified[unit.index] for unit in draft.units if unit.index in verified and unit.index not in removed]
     if not kept:
         return "", [], []
-    # A citation no kept claim holds (on a line of its own after a table, in a header cell) cites nothing: left in,
-    # it would list evidence no claim uses and keep a stored answer from being given again (9.5).
-    removed += [(at, at + len(mark)) for at, mark in markdown.marks(draft.body)
-                if not any(unit.start <= at < unit.end for unit in kept)
-                and not any(start <= at < end for start, end in removed)]
-    cut, moved = markdown.cut(draft.body, removed)
+    # Only a kept claim's citations are numbered: a marker no claim holds (in a header cell, on a line of its own
+    # after a table) cites nothing and is not written.
     renumbering: dict[int, int] = {}
-    for number in citation_numbers(cut):
-        if number in draft.mapping and number not in renumbering:
-            renumbering[number] = len(renumbering) + 1
+    for item in kept:
+        for number in citation_numbers(item.unit.marks):
+            if number in draft.mapping and number not in renumbering:
+                renumbering[number] = len(renumbering) + 1
+    body, spans = markdown.parse(draft.body).write(removed, renumbering)
     claims = []
-    for unit in kept:
-        item = verified[id(unit)]
-        text, start, end = renumbered_span(cut, moved(unit.start), moved(unit.end), renumbering)
+    for item in kept:
+        start, end = spans[item.unit.index]
         claims.append(Claim(
-            claim_id=ClaimId(f"K{len(claims) + 1}"), text=text, goal_id=item.goal_id,
+            claim_id=ClaimId(f"K{len(claims) + 1}"), text=body[start:end], goal_id=item.goal_id,
             citation_numbers=sorted({renumbering[n] for n in item.numbers if n in renumbering}),
             dependency_document_ids=item.dependency_documents,
             dependency_evidence_ids=item.dependency_evidence, support=item.support,
@@ -375,7 +364,7 @@ def build_body(draft: Draft) -> tuple[str, list[Claim], list[tuple[int, Evidence
                if item.derived_from else {}),
             body_spans=[{"start": start, "end": end}]))
     order = sorted(renumbering.items(), key=lambda pair: pair[1])
-    return renumber(cut, renumbering), claims, [(new, draft.mapping[old]) for old, new in order]
+    return body, claims, [(new, draft.mapping[old]) for old, new in order]
 
 
 def location_label(ref: EvidenceRef) -> str:
