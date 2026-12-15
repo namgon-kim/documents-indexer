@@ -83,21 +83,29 @@ class HwpStructure:
         if heading:
             item['_heading_explicit'] = True
 
+    def _absent(self, location, container):
+        """A picture the source places whose data it does not give: recorded as a picture nobody can identify or read,
+        so that what it might have held is a range left unread, never a range that was never there."""
+        self.extractor.image(None, '', location, None, container, absent=True)
+
     def image(self, picture, location, container, control=None):
         info = picture.find('.//PictureInfo')
         value = info.get('bindata-id', '') if info is not None else ''
         if not value.isdigit() or not 1 <= int(value) <= len(self.bindata):
             self.extractor.warning('HWP 그림의 원본 참조를 확인하지 못했습니다.')
+            self._absent(location, container)
             return
         entry = self.bindata[int(value) - 1].find('BinDataEmbedding')
         if entry is None:
             self.extractor.warning('HWP 그림이 외부 또는 지원하지 않는 원본을 참조합니다.')
+            self._absent(location, container)
             return
         storage_id, suffix = entry.get('storage-id', ''), entry.get('ext', '')
         key = (storage_id + '.' + suffix).casefold()
         asset = self.assets.get(key)
         if asset is None:
             self.extractor.warning('HWP 그림의 원본 파일을 찾지 못했습니다.')
+            self._absent(location, container)
             return
         self.used_assets.add(key)
         layout = None
@@ -107,7 +115,7 @@ class HwpStructure:
             layout = {'space': 'hwp_object', 'origin': 'source', 'status': 'unverified', **attrs}
             if clip is not None:
                 layout['clip'] = dict(clip.attrib)
-        self.extractor.image(asset[0], asset[1], location, layout, container)
+        self.extractor.image(asset[0], asset[1], location, layout, container, ref=f'hwp:{key}')
 
     def table(self, control, location, container):
         body = control.find('TableBody')
@@ -247,5 +255,5 @@ class HwpStructure:
                     self.extractor.unlocated_attachments = True
                     self.extractor.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
                     continue
-                self.extractor.image(asset[0], asset[1], None)
+                self.extractor.image(asset[0], asset[1], None, ref=f'hwp:{key}')
                 self.extractor.warning('본문과의 위치를 확인하지 못한 HWP 이미지가 있습니다.')

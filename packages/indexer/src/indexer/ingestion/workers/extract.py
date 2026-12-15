@@ -1,7 +1,9 @@
 """`extract` job: first-pass extraction, model construction and the quality gate (contract 3.1 `extracting`;
 group 1 I-09 minimal gate, plan P-02 model build).
 
-- Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`). Page formats
+- Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`); the pictures an
+  Office or HWP document places are each sent alone for OCR through the same route (`routes.layout`, units = pictures)
+  and their text follows them as elements of the structure the source gave. Page formats
   go through the layout route (`routes.layout`): the parser reads the pages in ranges, and each image a page draws
   (located by that local reading) is sent alone for OCR; a page the parser could not read keeps the local reading.
   The units
@@ -35,6 +37,7 @@ group 1 I-09 minimal gate, plan P-02 model build).
 import logging
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import replace
 
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
@@ -48,11 +51,12 @@ from indexer.contract.values import Completeness, CoverageGapReason, ElementRang
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
 from indexer.ingestion.failures import RetryLater
-from indexer.ingestion.formats import LOCAL_FORMATS
+from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
+from indexer.ingestion.routes.native_images import local_images
 from indexer.ingestion.scheduler.pipeline import publish_after
 from indexer.ingestion.source_reading import effective, fingerprint
 from indexer.ingestion.table_preview import table_previews
@@ -86,20 +90,33 @@ LOG = logging.getLogger("indexer.ingestion.extract")
 TABLE_DATASET_FAILED = "table_dataset_failed"  # quality warning: a table's dataset could not be built
 
 
-def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput, str | None]:
-    """The first-pass input, and the gateway's cause when it was read without a parser."""
+def _fresh(ctx: JobContext, run: LayoutRun) -> int | None:
+    return run.fresh if (ctx.payload.get("reprocess") or {}).get("scope") == "unprocessed" else None
+
+
+def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput, str | None, int | None]:
+    """The first-pass input, the gateway's cause when it was read without a parser, and — for a reprocess of the
+    unprocessed ranges only (3.12 `scope = unprocessed`) — how many units this job read itself."""
     document = record.document
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     specs = specs_of(units)
     content = load_local_content(ctx, record)
     if document.format in LOCAL_FORMATS:
-        return local_output(ctx.document_id, document.format, content, units), None
-    assembly, no_parser = LayoutRun(ctx, record, specs, content).run()
+        output = local_output(ctx.document_id, document.format, content, units)
+        if document.format not in NATIVE_FORMATS or not local_images(content):
+            return output, None, None
+        # the structure is read from the source as before; each picture alone is sent for OCR (`routes.layout`)
+        run = LayoutRun(ctx, record, specs, content)
+        assembly, no_parser = run.run()
+        return (replace(output, elements=assembly.elements, parser_provider=assembly.provider), no_parser,
+                _fresh(ctx, run))
+    run = LayoutRun(ctx, record, specs, content)
+    assembly, no_parser = run.run()
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
                         failed_pages=frozenset(assembly.failed_pages), units=specs,
                         source_text_recall=assembly.text_recall,
-                        incomplete_pages=frozenset(assembly.incomplete_pages)), no_parser
+                        incomplete_pages=frozenset(assembly.incomplete_pages)), no_parser, _fresh(ctx, run)
 
 
 def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build) -> dict:
@@ -338,8 +355,13 @@ def coverage_of_generation(document_id, build, units, covered: set[str], items, 
 
 def run(ctx: JobContext) -> None:
     record = ctx.checkpoint()
-    output, no_parser = parser_output(ctx, record)
+    output, no_parser, fresh = parser_output(ctx, record)
     ctx.checkpoint()
+    if fresh == 0:
+        # nothing new was read (the parser is still unusable, or every call failed): there is nothing to build, the
+        # active generation stays as it is, and what the job read or failed stays in its progress
+        ctx.finish({"unchanged": True, "no_parser": no_parser} if no_parser else {"unchanged": True})
+        return
     models = ctx.runtime.stores.models
     generation = models.issue_generation(ctx.document_id)
     lease = models.generation_leases.acquire((ctx.document_id, generation), ctx.owner,

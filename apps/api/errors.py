@@ -42,6 +42,8 @@ API_CODES: dict[str, ErrorCategory] = {
     "PARSER_FORMAT_UNSUPPORTED": ErrorCategory.UNSUPPORTED,
     "PARSER_INPUT_UNSUPPORTED": ErrorCategory.UNSUPPORTED,  # a part of the source no parser can take (an image)
     "PARSER_PAGE_LIMIT": ErrorCategory.LIMIT_EXCEEDED,
+    "PARSER_IMAGE_LIMIT": ErrorCategory.LIMIT_EXCEEDED,  # more pictures than one extraction sends
+    "PICTURE_BYTES_UNAVAILABLE": ErrorCategory.UNAVAILABLE,  # the source could not be read for a picture just now
     "PARSE_REQUEST_TERMINATED": ErrorCategory.UNAVAILABLE,
     "PARSE_RESPONSE_INVALID": ErrorCategory.UNAVAILABLE,
     "PARSE_RESULTS_UNAVAILABLE": ErrorCategory.UNAVAILABLE,

@@ -84,6 +84,9 @@ class ParserOutput:
     # Pages a parser processed whose answer does not hold all of their text layer: read, but not completely. Their
     # evidence is never complete (a table the answer does not show may still be there).
     incomplete_pages: frozenset[int] = frozenset()
+    # The parser that read parts of a document read from its source (the pictures of an Office or HWP document):
+    # what it read is its reading, not the source's own statement (`ingestion.table_sources`). None when none did.
+    parser_provider: str | None = None
 
 
 @dataclass
@@ -112,6 +115,15 @@ class Block:
     deferred: str | None = None  # `page` | `image`: content left for a parser that could not be used (3.5)
     failed: str | None = None  # `page` | `image`: content a parser was asked to read and could not (3.5 `failed`)
     input_hash: str = ""
+    # An individual picture sent alone for OCR (`_picture`), read or not, or what was read in it: a supplement to the
+    # document's content that the quality gate's ratio leaves out. A page read whole, a page's own scan image, and a
+    # document that is itself an image file are not.
+    picture: bool = False
+    # A label that names the source's structure (`_structural`: a slide's number, a sheet's name): it says where,
+    # not what, so it is neither a region of evidence nor extracted content.
+    structural: bool = False
+    # The provider that read this block (`_reader`), when a parser did; the one the document's own reading gives otherwise.
+    reader: str | None = None
 
     @property
     def unread(self) -> bool:
@@ -318,7 +330,9 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
                 raw.get("_source_label"), str) else None,
             asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")),
             deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None,
-            failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None)
+            failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None,
+            picture=bool(raw.get("_picture")), structural=bool(raw.get("_structural")),
+            reader=raw["_reader"] if isinstance(raw.get("_reader"), str) else None)
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",
                                            "asset": asset_id})
         blocks.append(block)

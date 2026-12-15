@@ -195,7 +195,9 @@ def test_the_last_attempt_records_unread_units_as_failed_instead_of_failing_the_
         world.run()
         world.clock.advance(minutes=1)
     assert len(sent) == 6  # the page and the image, once per job attempt
-    assert world.phase(document_id) == "held_for_review"  # built with its gaps (the quality gate holds it), not failed
+    # built with its gaps, not failed; the failed image is a supplement the quality gate's ratio leaves out, so
+    # the page's one failed region of two (not over the policy's half) does not hold it
+    assert world.phase(document_id) == "basic_published"
     state = _layout(world, document_id)
     assert state["failed"][0] == "pages-1-1" and state["failed"][1].startswith("image-")
     generation = _extract(world, document_id).result["generation"]

@@ -1,7 +1,8 @@
 """Content read locally from the source, without any model (contract 3.6 `native_extraction`, 3.13 판별용 내용).
 
 - DOCX/PPTX/XLSX/HWP/HWPX: the PoC `NativeExtractor` in `native_text` mode (no image analysis, no XLSX structure
-  model). The same elements are the first-pass model input, so `extract` reuses them (I-03 구현 결정).
+  model). The same elements are the first-pass model input, so `extract` reuses them (I-03 구현 결정); the pictures
+  they place are read for their text by `extract` (`routes.native_images`, `routes.layout`).
 - XLSX sheets beyond the direct-extraction limits (`office_inspection.SheetLimits`; design T4 "대용량") are not
   given to `NativeExtractor`: a uniform data sheet is read as a stream (`parsing.xlsx_stream`) into a heading,
   and a table element that holds the header and a sample of rows with the scan in `_xlsx_region.stream`; its rows
@@ -46,9 +47,10 @@ from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS, TABULA
 from indexer.ingestion.routes.pdf_pages import read_pdf
 from indexer.parsing.native_documents import NativeExtractor
 from indexer.parsing.text_encoding import UndetectableEncoding, read_text
+from indexer.parsing.xlsx_pictures import sheet_pictures
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "6"  # part of the stored key: content of another version is read again
+LOCAL_CONTENT_VERSION = "7"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
@@ -198,7 +200,7 @@ def _limit_failure(code: str, message: str) -> DocumentFailed:
                           make_error(code, message, category=ErrorCategory.LIMIT_EXCEEDED), UserAction.CONVERT_FORMAT)
 
 
-def _streamed_sheets(book) -> list:
+def streamed_sheets(book) -> list:
     """The sheet parts beyond the direct-extraction limits (measured as a stream; a part over the XML size bound
     is not parsed for that)."""
     from indexer.office_inspection import MAX_XML_BYTES
@@ -258,8 +260,19 @@ def _sheet_elements(sheet, profiles, kind: str = "xlsx_range") -> list[dict[str,
     return [
         {"page": None, "category": "heading", "content": {"text": sheet.name, "html": f"<h1>{escape(sheet.name)}</h1>"},
          "source_location": None, "_origin": "native_extraction", "_layout": None, "_container": None,
-         "_xlsx_sheet": sheet.name},
+         "_xlsx_sheet": sheet.name, "_structural": True},
         table]
+
+
+def _streamed_picture(picture, index: int) -> dict[str, Any]:
+    """The picture element of a streamed sheet's drawing: the shape of the extractor's (`NativeExtractor`), identified
+    by the digest of its payload, placed at the cell it is anchored at."""
+    return {"id": f"image-{index}", "page": None, "category": "image", "content": {"text": "", "html": ""},
+            "source_location": {"kind": "xlsx_cell", "sheet": picture.sheet, "cell": picture.cell},  # the sheet
+            # is known whatever is known of the anchor (a picture may be placed by position alone)
+            "_origin": "native_image", "_asset_id": picture.digest, "_visual_id": f"image-{index}",
+            "_image_format": picture.suffix, "_layout": None, "_container": None, "_image_is_preview": False,
+            "_image_bytes": picture.size, "_source_ref": f"sha256:{picture.digest}"}
 
 
 def _xlsx(path: Path) -> LocalContent:
@@ -269,10 +282,12 @@ def _xlsx(path: Path) -> LocalContent:
 
     try:
         with WorkbookStream(path) as book:
-            large = _streamed_sheets(book)
+            large = streamed_sheets(book)
             if not large:
                 return _native(path, DocumentFormat.XLSX)
             order = [part.name for part in book.sheets]
+            with zipfile.ZipFile(path) as archive:  # what a sheet draws is no matter of how its cells are read
+                drawn = {part.name: sheet_pictures(archive, part.name, part.target) for part in large}
             streamed: dict[str, list[dict[str, Any]]] = {}
             for part in large:
                 ordinal = order.index(part.name) + 1
@@ -311,8 +326,13 @@ def _xlsx(path: Path) -> LocalContent:
                                         category=ErrorCategory.INVALID_REQUEST),
                              UserAction.CONVERT_FORMAT) from error
     elements = list(leading)
+    index = 1 + max((int(str(item["_visual_id"]).removeprefix("image-")) for group in native_groups.values()
+                     for item in group if item.get("_origin") == "native_image"), default=-1)
     for name in order:
         elements += streamed.get(name) or native_groups.get(name, [])
+        for picture in drawn.get(name, ()):  # the pictures of a streamed sheet, after its table
+            elements.append(_streamed_picture(picture, index))
+            index += 1
     for index, element in enumerate(elements):
         element["id"] = index
     notes["limitations"] = [*notes.get("limitations", []), _PARTIAL_LIMITATION.replace("데이터 표", "데이터 시트")]

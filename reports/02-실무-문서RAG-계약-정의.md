@@ -1014,6 +1014,8 @@ deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단
 | `failed` | 1차 게시 전 문서 전체 실패(암호·손상·미지원 형식 등, `FailureReason`). `assessing_security`에서는 판별용 추출이 이런 이유로 실패할 때만 이 상태가 된다. 보안 판별의 실행 실패는 문서 실패가 아니며 승인 필요 판정(3.13)으로 처리한다. 게시 후의 실패는 영역 상태(3.5)로만 나타낸다 |
 | `deleting`, `deleted` | 삭제 진행·완료 |
 
+**품질 게이트의 영역 비율 (#55·#57):** 게이트는 처리하지 못한 영역(`failed`·`deferred`)의 비율로 `held_for_review`를 정한다. 문서나 쪽에 놓인 개별 이미지의 부가 판독(그 이미지 안 글자를 따로 읽는 것) 영역은 결과와 관계없이(정상 처리·실패·미처리 모두) 이 비율의 분자와 분모에서 모두 뺀다. 정상 처리된 이미지 수에 따라 본문의 실패율이 달라지지 않게 하고, 본문이 읽혔는데 그림의 부가 판독만으로 게시가 막히지 않게 하기 위함이다. 영역의 `failed`·`deferred` 상태, `assessment_coverage`, 추출 완전성인 `EvidenceCoverage`(3.4)와 처리 상태의 미처리 범위는 그대로 남는다. 개별 이미지의 부가 판독이 아닌 원본 단위 자체의 판독 실패(쪽 전체, 문서 자체가 이미지 파일인 경우의 그 이미지)와 유효한 추출 내용이 전혀 없는 경우(이미지로만 구성된 Office·HWP 문서 포함)는 기존 품질 게이트를 적용한다. 파일 형식별 예외는 두지 않는다.
+
 **`DocumentFailure`**: `{ reason: FailureReason, error: Error, user_action: UserAction, retry_scheduled_at?: timestamp }`.
 
 **`FailureReason`** 열거값(구조 방안 4.4): `encrypted`, `distribution_restricted`(HWP 배포용), `corrupted`, `unsupported_format`, `size_limit_exceeded`, `extraction_limit_exceeded`(압축 해제·항목 수·포함 깊이 상한), `provider_unavailable`, `internal`.
@@ -1377,9 +1379,18 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `from_step` | `assess_security` \| `extract` \| `build_model` \| `represent` \| `embed` | N | 다시 처리를 시작할 처리 단계(`JobKind`). 생략하면 `extract`. 앞 단계의 유효한 결과는 재사용한다. `assess_security`는 내용이 같아도 현재 판별 지침으로 다시 판별하며(3.13 판별 여부와 재사용의 예외), 결과는 "분류 결합과 승인 유지"를 따른다. `document` 방식에서는 같은 원본이어도 문서를 다시 판별한다 |
 | `model_selection` | `ModelSelection` (1.10) | N | 이 재처리에 쓸 모델. `embedding`을 고르면 그 모델의 임베딩 공간 색인을 추가하며 기존 공간을 지우지 않는다(구조 방안 5.1 신규 모델 추가) |
 | `source_reading` | `SourceReadingChange` | N | 텍스트 원본을 읽는 방식의 변경(2.4 `SourceReading`). 생략한 필드는 기존 지정을 유지하고 `"auto"`는 지정을 취소한다 |
+| `scope` | `all` \| `unprocessed` | N | 생략하면 `all`(문서 전체). `unprocessed`는 활성 세대를 만든 추출의 파싱 계획에서 읽지 못했거나(`failed`) 읽지 않은(`deferred`) 쪽·이미지만 파서로 다시 읽는다(아래 "미처리 범위 재처리"). `region_ids`·`requested_route`·`model_selection`·`from_step`과 함께 쓸 수 없다 |
 
 - 대상 영역·사유·`requested_route`·`model_selection`·`from_step`·`source_reading`이 모두 같은 대기 중 요청만 합친다. 응답은 `{ accepted: boolean, job_ids: JobId[], merged_into?: JobId }`다. 질문 경로는 결과를 기다리지 않는다.
 - 재처리 요청을 하나의 작업으로 합쳐 새 모델 호출을 수행할 때는 결합 정책을 만족하고 실제 처리 조건이 같아야 한다. 이미 적법하게 생성된 불변 결과는 새 외부 전송이 발생하지 않고 현재 접근·보존·처리 조건을 만족하면 기존 재사용 규칙으로 활용할 수 있다. 재사용으로 새로운 외부 전송 금지를 우회하지 않는다.
+- **미처리 범위 재처리 (`scope = unprocessed`, #57):** 파서 호출만 부분적으로 하고, 문서 모델 생성과 게시는 문서 전체 재처리와 같은 완전한 새 세대 방식이다. 임의의 영역 단위 재처리(`region_ids`)는 이 규칙에 들어 있지 않으며 계속 `CAPABILITY_UNAVAILABLE`이다.
+  - **기준 세대:** 요청을 받을 때의 활성 세대와 그 세대를 만든 추출이 기록한 파싱 계획·단위 결과다. 마지막으로 실행한 작업이 아니다. 작업은 이 기준 세대를 고정해 쓰며, 그 사이 활성 세대가 바뀌면 새 활성 세대 기준으로 다시 판단한다.
+  - **재사용:** 파서가 실제로 처리했다고 확인한 쪽·이미지의 결과만 재사용한다. 한 요청이 여러 쪽을 담았어도 확인된 쪽만 재사용하고 나머지는 다시 읽는다. 이전 작업의 실패 횟수·실패 확정 상태는 새 작업에 넘기지 않는다. 기존 성공 결과와 새로 성공한 결과는 이후 재처리에서도 함께 재사용된다. 같은 원본(`Document.file.sha256`)의 결과만 쓴다. 파서가 바뀐 것은 재사용을 막는 사유가 아니다. 전체 OCR 모드·DPI처럼 기존 판독 결과에 영향을 주는 조건을 바꾸는 요청은 `scope = all`로 받는다.
+  - **재사용할 수 없을 때:** 요청을 받을 때는 기준 세대를 만든 추출의 작업 기록, 그 기록이 남긴 파싱 계획, 같은 원본인지만 확인하고, 없거나 다르면 `CAPABILITY_UNAVAILABLE`로 거부하며 사유를 오류 메시지에 밝힌다. 계획이 가리키는 저장된 판독 결과의 실제 존재는 요청 때 읽어 확인하지 않는다(결과마다 저장소를 읽는 일이 되고, 읽은 뒤에도 실행 전에 사라질 수 있다). 결과를 이어받는 실행 단계에서 없거나 읽을 수 없으면 그 작업이 같은 `CAPABILITY_UNAVAILABLE`로 실패하고, 활성 세대는 그대로 남는다. 어느 쪽이든 문서 전체 재처리로 바꿔 실행하지 않는다.
+  - **대상 판정:** 미처리 범위가 남아 있고, 문서의 데이터 정책(1.7)을 만족하는 파서를 지금 쓸 수 있을 때만 대상이다. 외부 전송 거부 자체가 아니라 그 정책을 만족하는 파서의 유무로 정하며, 대상이 아니면 이유를 보인다.
+  - **게시:** 일부만 성공해도 기존 성공 결과를 유지해 새 세대를 만들고 품질 게이트와 3.13의 보안 판별·승인을 그대로 따른다. 새로 확인된 범위가 하나도 없으면 새 세대를 게시하지 않고 기존 활성 세대를 유지한다. 재처리가 실패해도 기존 활성 세대가 계속 검색된다.
+  - **병합·우선순위:** 기존 재처리와 같이 우선순위 100, 같은 요청 병합이며 병합 키에 `scope`가 들어간다.
+  - **조회·일괄:** 미처리 범위와 수는 현재 활성 세대의 파싱 결과를 기준으로 문서 상태(`DocumentStatusView.reading`)와 문서 목록 필터로 보인다. 일괄 재처리는 운영자가 대상 문서를 고르면 문서별 `ReprocessRequest`(`reason = operator`, `scope = unprocessed`)를 등록하는 수동 동작이며, 자동 실행은 이 계약에 없다.
 - 승인 상태가 `pending`·`rejected`인 문서의 재처리 요청은 `SECURITY_APPROVAL_REQUIRED`로 거부한다. 
 
 ### 3.13 보안 판별과 승인

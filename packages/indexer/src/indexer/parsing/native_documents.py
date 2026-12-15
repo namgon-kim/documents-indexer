@@ -26,6 +26,7 @@ from openpyxl.utils import get_column_letter
 from PIL import Image, UnidentifiedImageError
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
+from pptx.shapes.picture import Picture
 
 from indexer.contracts import IndexerError
 from indexer.parsing.contracts import ParseRequest, ParseResult
@@ -41,6 +42,16 @@ LOG = logging.getLogger(__name__)
 
 def _local(tag):
     return tag.rsplit('}', 1)[-1]
+
+
+def sniffed_format(value):
+    """The raster format a payload's own signature names, or None (what a name's extension claims is not evidence)."""
+    return ('png' if value.startswith(b'\x89PNG\r\n\x1a\n') else
+            'jpg' if value.startswith(b'\xff\xd8\xff') else
+            'gif' if value.startswith((b'GIF87a', b'GIF89a')) else
+            'bmp' if value.startswith(b'BM') else
+            'tiff' if value.startswith((b'II*\x00', b'MM\x00*')) else
+            'webp' if value.startswith(b'RIFF') and value[8:12] == b'WEBP' else None)
 
 
 def image_for_analysis(data, suffix):
@@ -65,9 +76,39 @@ def image_for_analysis(data, suffix):
         return None
 
 
+def prepare_for_analysis(data, suffix):
+    """What the OCR is given for a picture, or None when no request can be made of it. The one decision for every
+    format and every route (a picture of a page, of an Office or HWP document): the payload is within the size of one
+    picture, of a format the OCR takes or that converts to one, decodes (a truncated or damaged payload is no input
+    whatever its name says), has one frame and a reasonable number of pixels, and what results is within the size too."""
+    if len(data) > MAX_IMAGE_BYTES or suffix not in IMAGE_FORMATS | CONVERTIBLE_IMAGE_FORMATS:
+        return None
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            if image.width * image.height > 40_000_000 or getattr(image, 'n_frames', 1) != 1:
+                return None
+            image.load()
+    except (UnidentifiedImageError, OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        return None
+    prepared = image_for_analysis(data, suffix)
+    return None if prepared is None or len(prepared[0]) > MAX_IMAGE_BYTES else prepared
+
+
 class NativeExtractor:
-    def __init__(self, parser, mode, checkpoint=None, persist=None, progress=None, save_image=None, *, xlsx_analyzer=None, xlsx_review=None):
+    def __init__(self, parser, mode, checkpoint=None, persist=None, progress=None, save_image=None, *, xlsx_analyzer=None, xlsx_review=None, keep_images=False, wanted=None):
         self.parser, self.mode = parser, mode
+        # `keep_images`: the source is read as it is (no substituted image data) and each image is identified by the
+        # digest of its bytes, which are kept for analysis within the per-image and total limits (`routes.native_images`)
+        self.keep_images = keep_images
+        # `wanted`: the digests whose bytes are kept, in the order they are to be read (None: any, in the order met),
+        # within the limits; when the limits are reached it is the later ones that give way, whatever the order the
+        # source is walked in
+        self.rank = None if wanted is None else {digest: place for place, digest in enumerate(dict.fromkeys(wanted))}
+        self.wanted = None if self.rank is None else set(self.rank)
+        self.priority = {}
+        self.placeholders = False  # the package is the structural view: each picture's data says who it stands for
+        self.assets, self.assets_bytes = {}, 0
+        self.oversize = set()  # digests of wanted pictures over the size of one picture: known, never kept
         self.checkpoint, self.persist, self.progress = checkpoint or {}, persist, progress
         self.save_image = save_image
         self.elements, self.warnings, self.limitations, self.visuals = [], [], [], []
@@ -144,12 +185,58 @@ class NativeExtractor:
             style = style.base_style
         return False
 
-    def image(self, data, suffix, location, layout=None, container=None, *, preview=False):
+    def retain(self, asset_id, size, data, suffix):
+        """Keep the bytes of a picture for analysis when it is one to read now (`wanted`) and within the size of one
+        picture. Within the limits on how many are held and how much, a picture asked for earlier takes the place of
+        one asked for later that is already held: what is held does not depend on the order the source is walked in."""
+        if size > MAX_IMAGE_BYTES:
+            self.oversize.add(asset_id)
+            return
+        if asset_id in self.assets or (self.rank is not None and asset_id not in self.rank):
+            return
+        place = self.rank[asset_id] if self.rank is not None else len(self.priority)
+        self.priority.setdefault(asset_id, place)
+        while len(self.assets) >= MAX_IMAGES or self.assets_bytes + size > MAX_IMAGES_BYTES:
+            latest = max(self.assets, key=self.priority.get, default=None)
+            if latest is None or self.priority[latest] <= place:
+                return
+            self.assets_bytes -= len(self.assets.pop(latest)[0])
+        self.assets[asset_id] = (data, suffix)
+        self.assets_bytes += size
+
+    def image(self, data, suffix, location, layout=None, container=None, *, preview=False, ref=None, absent=False):
+        """`absent`: the source places a picture here and gives nothing to read (its reference is broken or the part it
+        names is missing). `ref`: what the source calls the picture where the content itself does not tell (an HWP or HWPX entry);
+        it is the picture's identity for whoever pairs two readings of the same source. A picture of an Office package
+        is identified by its content: the structural view stands each one in by a placeholder that carries the digest
+        and size of the payload it replaced (`office_text_package`)."""
         suffix = suffix.lower().lstrip('.')
         index = self.visual_count
         self.visual_count += 1
-        asset_id = None
-        if self.mode == 'native_visual':
+        asset_id, size = None, None
+        if absent:
+            # That a picture is there is established, and it is recorded as one nobody can identify or read (`data` is
+            # not the test: a text-only reading does not open the payloads either)
+            self.elements.append({'_native_image_index': index, 'asset_id': None, 'size': None, 'ref': None,
+                                  'suffix': suffix, 'source_location': location, '_layout': layout,
+                                  '_container': container, '_image_is_preview': preview})
+            return
+        if self.keep_images and not preview:  # a preview is drawn by this system: not a picture of the source
+            data = data() if callable(data) else data
+            if data is not None:  # None: not kept (over a limit), so the picture is not identified
+                suffix = sniffed_format(data) or suffix
+                asset_id, size = hashlib.sha256(data).hexdigest(), len(data)
+                if ref is None:
+                    ref = f'sha256:{asset_id}'
+            if data is not None:
+                self.retain(asset_id, size, data, suffix)
+        elif self.placeholders and not preview and ref is None:
+            from indexer.parsing.office_text_package import placeholder_identity
+
+            asset_id, size = placeholder_identity(data() if callable(data) else data)
+            if asset_id is not None:
+                ref = f'sha256:{asset_id}'
+        elif self.mode == 'native_visual':
             if len(self.visuals) >= MAX_IMAGES:
                 raise IndexerError('NATIVE_IMAGE_LIMIT', '이미지가 100개를 넘어 직접 분석할 수 없습니다.', 413)
             data = data() if callable(data) else data
@@ -159,16 +246,17 @@ class NativeExtractor:
             if self.save_image:
                 self.save_image(asset_id, data)
             self.visuals.append((data, suffix, location))
-        self.elements.append({'_native_image_index': index, 'asset_id': asset_id,
+        self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size, 'ref': ref,
                               'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
                               '_image_is_preview': preview})
 
     def extract(self, path, kind):
-        if self.mode == 'native_text' and kind in {'docx', 'pptx', 'xlsx'}:
+        if self.mode == 'native_text' and not self.keep_images and kind in {'docx', 'pptx', 'xlsx'}:
             from indexer.parsing.office_text_package import office_text_package
 
             try:
                 with office_text_package(path) as structural_path:
+                    self.placeholders = True
                     return self._extract(structural_path, kind)
             except IndexerError:
                 raise
@@ -260,7 +348,9 @@ class NativeExtractor:
                            '_origin': 'native_image', '_asset_id': element['asset_id'],
                            '_visual_id': f'image-{index}', '_image_format': element['suffix'],
                            '_layout': element['_layout'], '_container': element['_container'],
-                           '_image_is_preview': element.get('_image_is_preview', False)})
+                           '_image_is_preview': element.get('_image_is_preview', False),
+                           **({'_image_bytes': element['size']} if element.get('size') is not None else {}),
+                           **({'_source_ref': element['ref']} if element.get('ref') else {})})
             for item in analyzed.get(index, []):
                 item['_layout'], item['_container'] = element['_layout'], element['_container']
                 output.append(item)
@@ -305,6 +395,7 @@ class NativeExtractor:
                     part = document.part.related_parts.get(rel) if rel else None
                     if part is None or not part.content_type.startswith('image/'):
                         self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
+                        self.image(None, '', location, container=container, absent=True)  # the picture is there; its data is not
                         continue
                     self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, container=container)
         except (IndexerError, OSError):
@@ -319,6 +410,7 @@ class NativeExtractor:
             for slide_number, slide in enumerate(deck.slides, 1):
                 location = {'kind': 'pptx_slide', 'slide': slide_number}
                 self.add('heading', f'슬라이드 {slide_number}', f'<h1>슬라이드 {slide_number}</h1>', location)
+                self.elements[-1]['_structural'] = True  # a label for the structure, not evidence the source holds
 
                 def shapes(items, location=location, grouped=False):
                     for shape in items:
@@ -331,7 +423,8 @@ class NativeExtractor:
                                       'container_width': int(deck.slide_width), 'container_height': int(deck.slide_height)}
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                             shapes(shape.shapes, location, True)
-                        elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                        elif isinstance(shape, Picture):  # by what the object is, not its shape type: a picture put in a
+                            # placeholder (`PlaceholderPicture`) is typed as a placeholder
                             image_part = shape.part.related_part(shape._pic.blip_rId)
                             self.image(lambda image_part=image_part: image_part.blob, Path(str(image_part.partname)).suffix, location, layout)
                         elif shape.has_table:
@@ -365,6 +458,23 @@ class NativeExtractor:
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'PPTX 슬라이드를 읽을 수 없습니다.', 422) from error
 
+    @staticmethod
+    def _hwp_attachment(path, name):
+        """The bytes of an HWP attachment for analysis, as the other modes read them (a stored payload is raw or
+        raw-deflated), read when the picture that uses it asks: nothing of the other attachments is held meanwhile,
+        and no limit of all of them applies before the pictures to read now are chosen. None when this one is over the
+        limit of one attachment (it cannot be told who it is)."""
+        with olefile.OleFileIO(str(path)) as doc:
+            if doc.get_size(name) > MAX_IMAGE_BYTES:
+                return None
+            data = doc.openstream(name).read()
+        if not sniffed_format(data):
+            try:
+                data = zlib.decompressobj(-15).decompress(data, MAX_IMAGE_BYTES + 1)
+            except zlib.error:
+                pass
+        return data if len(data) <= MAX_IMAGE_BYTES else None
+
     def _hwp(self, path):
         from indexer.parsing.hwp_structure import HwpStructure
 
@@ -379,20 +489,14 @@ class NativeExtractor:
                         suffix = Path(name[-1]).suffix.lstrip('.').lower()
                         # A picture reference establishes the unassessed range even when
                         # its storage extension does not identify the embedded format.
-                        assets[name[-1].casefold()] = (None, suffix)
+                        data = (lambda name=name: self._hwp_attachment(path, name)) if self.keep_images else None
+                        assets[name[-1].casefold()] = (data, suffix)
                         continue
                     if doc.get_size(name) > 20 * 1024 * 1024:
                         self.warning('너무 큰 HWP 첨부 요소는 분석하지 않았습니다.')
                         continue
                     data = doc.openstream(name).read()
-                    def image_format(value):
-                        return ('png' if value.startswith(b'\x89PNG\r\n\x1a\n') else
-                                'jpg' if value.startswith(b'\xff\xd8\xff') else
-                                'gif' if value.startswith((b'GIF87a', b'GIF89a')) else
-                                'bmp' if value.startswith(b'BM') else
-                                'tiff' if value.startswith((b'II*\x00', b'MM\x00*')) else
-                                'webp' if value.startswith(b'RIFF') and value[8:12] == b'WEBP' else None)
-                    if not image_format(data):
+                    if not sniffed_format(data):
                         try:
                             data = zlib.decompressobj(-15).decompress(data, 20 * 1024 * 1024 + 1)
                         except zlib.error:
@@ -400,7 +504,7 @@ class NativeExtractor:
                     if len(data) > 20 * 1024 * 1024:
                         self.warning('너무 큰 HWP 첨부 요소는 분석하지 않았습니다.')
                         continue
-                    suffix = image_format(data)
+                    suffix = sniffed_format(data)
                     if suffix:
                         if len(assets) >= 100 or sum(len(asset[0]) for asset in assets.values()) + len(data) > 100 * 1024 * 1024:
                             raise IndexerError('NATIVE_IMAGE_LIMIT', 'HWP 이미지 수 또는 크기가 직접 처리 범위를 넘습니다.', 413)
@@ -520,23 +624,25 @@ class NativeExtractor:
                             self.warning(message)
                     self.add('heading', sheet.title, '<h1>' + escape(sheet.title) + '</h1>')
                     self.elements[-1]['_xlsx_sheet'] = sheet.title
+                    self.elements[-1]['_structural'] = True  # a sheet's name says where, not what
                     self._xlsx_regions(sheet_data)
                     if sheet._charts:
                         from indexer.parsing.xlsx_chart_preview import chart_preview, renderer_status
                         for chart_index, chart in enumerate(sheet._charts):
                             anchor = getattr(chart.anchor, '_from', None)
                             address = f'{get_column_letter(anchor.col + 1)}{anchor.row + 1}' if anchor else None
-                            location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address} if address else None
+                            location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address}
                             layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title, 'start_row': anchor.row + 1,
                                        'start_column': anchor.col + 1} if anchor else None)
                             chart_record = sheet_data['charts'][chart_index]
                             if chart_record['title']:
                                 self.add('chart', chart_record['title'], location=location, layout=layout)
-                            preview = chart_preview(path, sheet.title, chart_index)
+                            # the identifying read looks at the source's own pictures: no preview is drawn for it
+                            preview = None if self.keep_images else chart_preview(path, sheet.title, chart_index)
                             if preview:
                                 self.image(preview, 'png', location, layout, preview=True)
                                 self.limitation('Excel 차트는 원본 시트에서 생성한 대략적인 미리보기로, 실제 표시와 다를 수 있습니다.')
-                            else:
+                            elif not self.keep_images:
                                 office, rasterizer = renderer_status()
                                 missing = ', '.join(name for name, command in [('LibreOffice', office), ('Poppler(pdftoppm)', rasterizer)] if not command)
                                 reason = f'서버에 {missing} 설치 또는 실행 경로 설정이 필요합니다.' if missing else '서버 로그에서 렌더링 실패 원인을 확인해 주세요.'
@@ -545,14 +651,19 @@ class NativeExtractor:
                         anchor = getattr(image.anchor, '_from', None)
                         end = getattr(image.anchor, 'to', None)
                         address = f'{get_column_letter(anchor.col + 1)}{anchor.row + 1}' if anchor else None
-                        location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address} if address else None
+                        location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address}  # the sheet is known whatever the anchor
                         layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title,
                                    'start_row': anchor.row + 1, 'start_column': anchor.col + 1,
                                    **({'end_row': end.row + 1, 'end_column': end.col + 1} if end else {})} if anchor else None)
                         # The structural package uses placeholder pixels; its
                         # decoded image format is not evidence about the source.
-                        suffix = '' if self.mode == 'native_text' else image.format
-                        self.image(image._data, suffix, location, layout)
+                        suffix = '' if self.mode == 'native_text' and not self.keep_images else image.format
+                        # the picture is identified by the bytes the source holds, not by the PNG the sheet reader
+                        # converts them to for its own use (identifying and converting for OCR are apart)
+                        original = getattr(image, 'ref', None)
+                        data = (lambda original=original: original.getvalue()) \
+                            if self.keep_images and hasattr(original, 'getvalue') else image._data
+                        self.image(data, suffix, location, layout)
                 relations, complete = row_candidates(self.xlsx_sheets)
                 self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,
                                       'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),
@@ -752,10 +863,13 @@ class NativeExtractor:
                     name = next((n for n in names if n in archive.namelist()), None)
                     if not name:
                         self.warning('원본을 찾을 수 없는 이미지가 있습니다.')
+                        self.image(None, '', location, container=container, absent=True)  # the picture is there; its data is not
                     else:
-                        self.image(lambda name=name: archive.read(name), Path(name).suffix, location, container=container)
+                        self.image(lambda name=name: archive.read(name), Path(name).suffix, location, container=container,
+                                   ref=f'hwpx:{name}')
                 if not refs:
                     self.warning('참조를 확인할 수 없는 이미지가 있습니다.')
+                    self.image(None, '', location, container=container, absent=True)
                 return
             if tag in {'chart', 'rect', 'ellipse', 'line', 'polygon', 'container'}:
                 self.warning('도형 또는 차트의 관계는 직접 추출하지 않았습니다.')

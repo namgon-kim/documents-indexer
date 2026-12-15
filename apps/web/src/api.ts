@@ -35,6 +35,8 @@ export interface DocumentStatusView {
   updated_at: string;
   reprocess?: ReprocessStatus | null;
   extraction?: ExtractionProgress | null;
+  // What the extraction of the active generation read with a parser (pages and images, and the images alone).
+  reading?: ReadingSummary | null;
   // With `paused`: a running job still finishing its step, or nothing running any more.
   pause_state?: "stopping" | "stopped" | null;
 }
@@ -48,6 +50,13 @@ export interface ExtractionProgress {
   calling_since: string | null;
   last_progress_at: string | null;
   last_error: string | null;
+}
+
+export interface ReadingCounts { units: number; done: number; failed: number; waiting: number; }
+export interface ReadingSummary {
+  units: ReadingCounts; images: ReadingCounts;
+  // Ranges a reprocess of the unprocessed ranges would read, and why it cannot be asked for (null: it can).
+  unprocessed: number; reprocess_unavailable: string | null;
 }
 
 export interface DocumentAttributes {

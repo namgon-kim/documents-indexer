@@ -3,7 +3,11 @@
 
 Measured from the built model of the first pass:
 - missing source units: units whose content could not be extracted at all (failed pages);
-- failed regions: regions the route could not process, over the regions with content;
+- failed regions: regions the route could not process, over the regions with content. The regions of individual
+  pictures (`ModelBuild.picture_regions`) are left out of both counts when the document has other content: a
+  picture's reading adds to the document, so how many pictures were read must not change the body's failure rate;
+  their gaps stay in the coverage. A page read whole, a document that is an image file and a document with no
+  content but pictures keep the whole gate;
 - source text recall: how much of the digital text layer of the pages a parser read is in its answer
   (`ParserOutput.source_text_recall`); `None` when there is no such text to compare with, never 0 for that. It is
   reported, not gated.
@@ -13,7 +17,7 @@ so the runtime cannot be built without one.
 from dataclasses import dataclass
 from typing import Literal
 
-from indexer.contract.enums import RegionStatus
+from indexer.contract.enums import ElementType, RegionStatus
 from indexer.contract.values import CoverageGapReason
 from indexer.ingestion.model_build import ModelBuild
 
@@ -52,12 +56,28 @@ def _missing(build: ModelBuild) -> int:
     return missing
 
 
+def _has_content(build: ModelBuild) -> bool:
+    """Whether anything valid was extracted that is neither a picture's own reading nor a label the system made for
+    the structure (a slide's number): text or a table the source holds. A document with none (made of pictures alone)
+    is judged by the whole gate, its pictures included."""
+    pictures = build.picture_regions | build.structural_regions
+    by_id = {region.region_id: region for region in build.regions}
+    return any(((element.text or "").strip() or element.element_type == ElementType.TABLE)
+               and not any(by_id[ref].region_id in pictures for ref in element.region_ids if ref in by_id)
+               for element in build.elements)
+
+
 def evaluate(build: ModelBuild, policy: QualityPolicy, source_text_recall: float | None = None) -> QualityReport:
     """The gate over the built model. `source_text_recall` (`ParserOutput.source_text_recall`) is reported, not
     gated: the policy has no threshold for it."""
     units = len(build.source_units)
     missing = _missing(build)
-    regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED]
+    structural = {region.region_id for region in build.regions if region.region_id in build.structural_regions}
+    # a label the system made for the structure is no region of the source: neither a share of it nor content
+    regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED
+               and region.region_id not in build.structural_regions]
+    if _has_content(build):  # the pictures' readings are a supplement to content the document has (module doc)
+        regions = [region for region in regions if region.region_id not in build.picture_regions]
     failed = sum(region.status in (RegionStatus.FAILED, RegionStatus.DEFERRED) for region in regions)
     missing_ratio = missing / units if units else None
     failed_ratio = failed / len(regions) if regions else None
@@ -66,7 +86,7 @@ def evaluate(build: ModelBuild, policy: QualityPolicy, source_text_recall: float
         warnings.append(f"원본 단위 {units}개 중 {missing}개의 내용을 추출하지 못했습니다.")
     if failed_ratio is not None and failed_ratio > policy.max_failed_region_ratio:
         warnings.append(f"영역 {len(regions)}개 중 {failed}개를 처리하지 못했습니다.")
-    if not build.elements:
+    if not any(not any(ref in structural for ref in element.region_ids) for element in build.elements):
         warnings.append("추출한 내용이 없습니다.")
     passed = not warnings
     return QualityReport(missing_ratio, failed_ratio, source_text_recall, passed, tuple(warnings),

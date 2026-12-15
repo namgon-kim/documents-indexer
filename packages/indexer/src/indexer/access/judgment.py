@@ -279,8 +279,8 @@ def compute_excluded_document_ids(context: RequestContext, unsynced: Iterable[Do
 
 
 def build_status_view(context: RequestContext, document: DocumentFacts,
-                      parent: DocumentFacts | None = None, reprocess=None, extraction=None
-                      ) -> DocumentStatusView | None:
+                      parent: DocumentFacts | None = None, reprocess=None, extraction=None,
+                      reading=None) -> DocumentStatusView | None:
     """`DocumentStatusView` for the progress-status path, or None when that path does not allow it.
 
     Security fields are only for the owner and `document_approval`. Internal objects are not returned.
@@ -304,6 +304,8 @@ def build_status_view(context: RequestContext, document: DocumentFacts,
         view["reprocess"] = reprocess
     if extraction is not None:  # `ExtractionProgress` of the running extraction (the caller reads the jobs)
         view["extraction"] = extraction
+    if reading is not None:  # `ReadingSummary` of the extraction that made the active generation
+        view["reading"] = reading
     if processing.pause is not None:  # a leased job finishes its step before it parks
         view["pause_state"] = "stopping" if "leased" in document.job_statuses else "stopped"
     if _is_owner(context, document.document) or has_permission(context, Permission.DOCUMENT_APPROVAL):

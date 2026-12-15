@@ -3,7 +3,7 @@ import "./testBrowser";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ProcessProgress, describeProgress, elapsedLabel } from "./ProcessProgress";
+import { ProcessProgress, describeProgress, elapsedLabel, readingLabel } from "./ProcessProgress";
 import type { DocumentStatusView } from "./api";
 
 const status = (change: Partial<DocumentStatusView>): DocumentStatusView => ({
@@ -162,4 +162,12 @@ test("a pause still finishing its step is told apart from a stopped one", () => 
   assert.equal(stopping.waitingSince, undefined);
   const stopped = describeProgress(status({ phase: "extracting", paused: true, pause_state: "stopped" }));
   assert.equal(stopped.label, "일시 중단");
+});
+
+test("the pictures read, failed and left unread are told apart", () => {
+  assert.equal(readingLabel({ units: 4, done: 4, failed: 0, waiting: 0 }), "그림 4개 중 4개의 글자를 읽었어요.");
+  const text = readingLabel({ units: 5, done: 2, failed: 1, waiting: 2 });
+  assert.match(text, /5개 중 2개의 글자를 읽었어요/);
+  assert.match(text, /1개는 읽지 못했어요/);
+  assert.match(text, /2개는 쓸 수 있는 파서가 없어 읽지 않았어요/);
 });

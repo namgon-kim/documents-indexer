@@ -61,6 +61,15 @@ function extractionActivity(status: DocumentStatusView): { detail: string; activ
   return { detail: `파서 ${progress.done}/${progress.units}`, activity: parts.join(" ") };
 }
 
+// How many pictures of the document were read for their text, and how many were not (failed, or left unread
+// because no parser could be used): the document's searchable text leaves out what was not read.
+export function readingLabel(images: { units: number; done: number; failed: number; waiting: number }): string {
+  const parts = [`그림 ${images.units}개 중 ${images.done}개의 글자를 읽었어요.`];
+  if (images.failed) parts.push(`${images.failed}개는 읽지 못했어요.`);
+  if (images.waiting) parts.push(`${images.waiting}개는 쓸 수 있는 파서가 없어 읽지 않았어요.`);
+  return parts.join(" ");
+}
+
 export function describeProgress(status: DocumentStatusView): ProgressView {
   const steps: ProgressView["steps"] = STEPS.map(() => ({ state: "upcoming", detail: "" }));
   const doneBefore = (end: number) => { for (let index = 0; index < end; index++) steps[index] = { state: "done", detail: "완료" }; };

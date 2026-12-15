@@ -109,6 +109,8 @@ def reprocess_status(jobs: list[JobRecord], approval: ApprovalState) -> Reproces
             state = "completed"
         elif (extract.result or {}).get("held_for_review"):
             state = "held_for_review"
+        elif (extract.result or {}).get("unchanged"):
+            state = "completed"  # nothing new was read: the active generation stays, there is nothing to publish
         else:
             state = "publishing"  # the publish job is being enqueued with the extract's completion
     else:

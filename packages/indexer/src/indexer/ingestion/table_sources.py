@@ -15,6 +15,7 @@ from typing import Any
 
 from indexer.contract.enums import ElementType, RelationType
 from indexer.contract.model import TableExtension
+from indexer.contract.values import Origin
 from indexer.ingestion.formats import LOCAL_FORMATS, TABULAR_TEXT_FORMATS
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.tables.grid import TableGrid, merge_grids
@@ -29,7 +30,6 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
 
     regions = {(region.get("sheet"), f"{region.get('start')}:{region.get('end')}"): region
                for item in output.elements if isinstance(region := item.get("_xlsx_region"), Mapping)}
-    origin = "source" if output.format in LOCAL_FORMATS else "parser"
     sources: dict[str, GridSource | Mapping[str, Any]] = {}
     for element in build.elements:
         if element.element_type != ElementType.TABLE or element.extension is None:
@@ -38,6 +38,10 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
         if not extension.cells:
             continue
         location = element.source_locations[0] if element.source_locations else None
+        # a table the source itself holds is source; one a parser or OCR read — also inside an image of a local format
+        # (`routes.native_images`) — is a reading, never the source's own statement
+        origin = ("source" if output.format in LOCAL_FORMATS and element.provenance.origin == Origin.SOURCE
+                  else "parser")
         region = regions.get((location.sheet_name, location.a1_range)) if location is not None else None
         if region is not None and isinstance(region.get("stream"), Mapping):
             sources[element.element_id] = region
@@ -46,7 +50,9 @@ def table_sources(output: ParserOutput, build) -> dict[str, GridSource | Mapping
                                                   header_confirmed=region_confirmed(region))
         else:
             make = partial(grid_from_element, extension, origin=origin, route="native" if origin == "source" else "layout",
-                           provider=output.provider, page=location.page_number if location else None)
+                           provider=build.readers.get(element.element_id) or (
+                               output.provider if origin == "source" else output.parser_provider or output.provider),
+                           page=location.page_number if location else None)
             sources[element.element_id] = _headerless_unless_marked(make) if output.format in TABULAR_TEXT_FORMATS \
                 else make
     return _merge_continuations(build, sources)

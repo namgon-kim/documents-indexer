@@ -87,6 +87,7 @@ class ReprocessRequest(ContractModel):
     from_step: Literal["assess_security", "extract", "build_model", "represent", "embed"] | None = None
     model_selection: ModelSelection | None = None
     source_reading: SourceReadingChange | None = None
+    scope: Literal["all", "unprocessed"] | None = None
 
 
 # 3.14
