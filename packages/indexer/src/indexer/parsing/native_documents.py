@@ -26,6 +26,7 @@ from openpyxl.utils import get_column_letter
 from PIL import Image, UnidentifiedImageError
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
+from pptx.shapes.picture import Picture
 
 from indexer.contracts import IndexerError
 from indexer.parsing.contracts import ParseRequest, ParseResult
@@ -422,7 +423,8 @@ class NativeExtractor:
                                       'container_width': int(deck.slide_width), 'container_height': int(deck.slide_height)}
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                             shapes(shape.shapes, location, True)
-                        elif shape.shape_type == MSO_SHAPE_TYPE.PICTURE:
+                        elif isinstance(shape, Picture):  # by what the object is, not its shape type: a picture put in a
+                            # placeholder (`PlaceholderPicture`) is typed as a placeholder
                             image_part = shape.part.related_part(shape._pic.blip_rId)
                             self.image(lambda image_part=image_part: image_part.blob, Path(str(image_part.partname)).suffix, location, layout)
                         elif shape.has_table:
