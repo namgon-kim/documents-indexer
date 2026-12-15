@@ -80,7 +80,8 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
             dependent.append(claim)
     if dependent:  # a heading that titled only what is left out goes with it
         removed = [(span.start, span.end) for claim in dependent for span in claim.body_spans]
-        orphans = {(unit.start, unit.end) for unit in orphaned_headings(answer.body, removed)}
+        claimed = [(span.start, span.end) for claim in answer.claims for span in claim.body_spans]
+        orphans = {(unit.start, unit.end) for unit in orphaned_headings(answer.body, claimed, removed)}
         dependent += [claim for claim in answer.claims if claim not in dependent and claim.body_spans
                       and all(any(start <= span.start and span.end <= end for start, end in orphans)
                               for span in claim.body_spans)]

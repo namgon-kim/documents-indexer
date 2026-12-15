@@ -15,7 +15,17 @@ _PARSER = MarkdownIt("commonmark").enable("table")
 CITATION = re.compile(r'\[((?=[\d,\-\s]*\d)[\d,\-\s]+)\]')
 _MARKUP_ONLY = re.compile(r'^[\s|:\-*#>`_=~+.]*$')
 _LINE_MARKERS = re.compile(r"^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+(?:\[[ xX]\][ \t]+)?)?")
-_DEFINITION = re.compile(r"^(?:[ \t]*>)*[ \t]*\[[^\]]+\]:")
+_ITEM_MARKER = re.compile(r"^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)?")
+# A link or footnote definition, whose lines the screen shows nothing of. Its label may run over lines.
+_DEFINITION = re.compile(r"^(?:[ \t]*>)*[ \t]*(?:(?:[-*+]|\d{1,9}[.)])[ \t]+)*(?=\[(?:[^\[\]\\]|\\.)*\]:)",
+                         re.MULTILINE)
+# What starts a block at the start of a line: the text before it may be left out and put it there.
+_BLOCK_START = re.compile(r"(?:#{1,6}|[-+*]|\d{1,9}[.)])(?=[ \t]|$)|>|(?:=+|-+)[ \t]*$|```|~~~")
+_NUMBERING = re.compile(r"\d{1,3}\\?[.)]")
+SEPARATOR = re.compile(r'(?<=[.!?。])[ \t]+(?!\[)|(?<=\])[ \t]+(?=[가-힣A-Za-z\\*_`~#>+\-=\d])')
+# What a sentence is not split inside: the two halves would each hold half of the formatting.
+UNSPLIT = re.compile(r'(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|\*\*(?=\S).+?(?<=\S)\*\*|__(?=\S).+?(?<=\S)__|'
+                     r'~~(?=\S).+?(?<=\S)~~|(?<![*\w])\*(?=[^*\s]).+?(?<=[^*\s])\*(?!\*)')
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _LINK = re.compile(r'(!?)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?'
                    r'(?:\s+(?:"[^"]*"|\'[^\']*\'))?\s*\)')
@@ -34,6 +44,7 @@ class Block:
     level: int = 0  # heading level
     table: int = -1  # which table a header, rule or row belongs to
     content: str = ""  # a code block's code, its containers aside
+    fence: bool = False  # a code block written between fences
 
 
 @dataclass
@@ -89,19 +100,37 @@ def layout(body: str) -> Layout:
             for offset, line in enumerate(content[:last - first + 1]):
                 raw = text[first + offset].rstrip()
                 start = len(raw) - len(line.strip()) if raw.endswith(line.strip()) else 0
-                starts.append(max(start, _LINE_MARKERS.match(raw).end()))  # a task box is the item's marker
+                # A marker is the first line's (a task box too); "2." opening a later line is its text.
+                starts.append(start if offset else max(start, _LINE_MARKERS.match(raw).end()))
             result.blocks.append(Block("heading" if setext else "paragraph", first, last if setext else
                                        first + len(starts) - 1, tuple(starts),
                                        level=(1 if token.markup == "=" else 2) if setext else 0))
         elif token.type == "fence":
             result.blocks.append(Block("code", first, last, (max(text[first].find(token.markup), 0),),
-                                       content=token.content))
+                                       content=token.content, fence=True))
         elif token.type in ("code_block", "html_block"):
             kind = "code" if token.type == "code_block" else "html"
             result.blocks.append(Block(kind, first, last, (0,), content=token.content))
         elif token.type == "hr":
             result.blocks.append(Block("hr", first, first, (marker,)))
     return result
+
+
+def sentences(text: str) -> list[tuple[int, int]]:
+    """Where each sentence of a line's text starts and ends."""
+    whole = [match.span() for match in UNSPLIT.finditer(text)]
+    found, position = [], 0
+    for match in SEPARATOR.finditer(text):
+        if any(start < match.start() < end for start, end in whole):
+            continue
+        found.append((position, match.start()))
+        position = match.end()
+    found.append((position, len(text)))
+    pieces = [(start, end) for start, end in found if text[start:end].strip()]
+    for index in range(len(pieces) - 2, -1, -1):  # a number alone ("2.") numbers what follows, it says nothing
+        if _NUMBERING.fullmatch(text[slice(*pieces[index])].strip()):
+            pieces[index:index + 2] = [(pieces[index][0], pieces[index + 1][1])]
+    return pieces
 
 
 def code_ranges(text: str) -> list[tuple[int, int]]:
@@ -161,6 +190,10 @@ def marks(body: str) -> list[tuple[int, str]]:
 
 def normalize(text: str) -> str:
     """An answer model's text as the body it can be verified and shown as, without changing what it says:
+    - nothing is left that the screen would not show: a line that reads as a link or footnote definition is escaped,
+      so it is text and is verified like any;
+    - a sentence inside a paragraph that would start a block at the start of a line is escaped: it stays text when
+      what is before it is left out;
     - an indented code block is written fenced: indented lines would become part of a list above them when the
       text between is left out;
     - a link is written as its text and its address, an image as its description: what the reader could follow is
@@ -170,7 +203,9 @@ def normalize(text: str) -> str:
     - citations after the closing `|` of a table row (or in a cell beyond the header's) move into the last cell:
       the screen drops such a cell, and the citations with it."""
     text = _fence_indented(text.replace("\r\n", "\n").replace("\r", "\n"))
-    text = _set_off_tables(substitute(text, _LINK, _plain_link))
+    text = substitute(text, _LINK, _plain_link)
+    text = substitute(text, _DEFINITION, lambda match: match.group(0) + "\\")
+    text = _set_off_tables(_keep_as_text(text))
     shape = layout(text)
     lines = text.split("\n")
     widths = {block.table: len(cells(lines[block.first][block.starts[0]:]))
@@ -195,14 +230,15 @@ def _fence_indented(text: str) -> str:
         return text
     lines = text.split("\n")
     for block in reversed(layout(text).blocks):
-        if block.kind != "code" or lines[block.first].lstrip(" >\t").startswith(("```", "~~~")):
+        if block.kind != "code" or block.fence:
             continue
-        code = block.content.rstrip("\n").split("\n")
-        first = lines[block.first]
-        outer = first[:len(first) - len(code[0].lstrip())] if code[0].strip() else first
-        outer = outer[:len(outer) - len(code[0]) + len(code[0].lstrip())]
+        code = block.content.split("\n")[0]
+        outer = lines[block.first].removesuffix(code)  # its containers and the four columns of the code block
         outer = outer[:-4] if outer.endswith("    ") else outer.rstrip("\t")
-        lines[block.first:block.last + 1] = [outer + line for line in fenced(block.content).split("\n")]
+        continued = re.sub(r"[^> \t]", " ", outer)  # a list marker is written on the first line only
+        written = fenced(block.content).split("\n")
+        lines[block.first:block.last + 1] = [
+            outer + written[0], *(continued + line if line else continued.rstrip() for line in written[1:])]
     return "\n".join(lines)
 
 
@@ -231,6 +267,24 @@ def _set_off_tables(text: str) -> str:
     return "\n".join(result)
 
 
+def _keep_as_text(text: str) -> str:
+    shape = layout(text)
+    escapes: list[int] = []
+    for block in shape.blocks:
+        if block.kind != "paragraph":
+            continue
+        for offset, start in enumerate(block.starts):
+            line_start, line_end = shape.lines[block.first + offset]
+            for index, (begin, _) in enumerate(sentences(text[line_start + start:line_end])):
+                found = _BLOCK_START.match(text, line_start + start + begin, line_end)
+                if (offset or index) and found:
+                    digits = len(found.group(0)) - len(found.group(0).lstrip("0123456789"))
+                    escapes.append(found.start() + digits)  # `2\.` for a number, `\-` for a mark
+    for at in reversed(escapes):
+        text = text[:at] + "\\" + text[at:]
+    return text
+
+
 def _plain_link(match: re.Match) -> str:
     image, label, address = match.group(1), match.group(2), match.group(3)
     if image:
@@ -250,8 +304,8 @@ def cells(row: str) -> list[str]:
 
 def cut(body: str, spans: list[tuple[int, int]]) -> tuple[str, Callable[[int], int]]:
     """`body` without the spans and without what is left of the structure around them: an emptied line, list item,
-    quote or table (its header goes with its last row), a definition nothing shows, doubled blank lines. Returns the
-    new body and the map of a position of `body` into it."""
+    quote or table (its header goes with its last row), doubled blank lines. Returns the new body and the map of a
+    position of `body` into it."""
     shape = layout(body)
     gone = bytearray(len(body) + 1)
 
@@ -282,8 +336,18 @@ def cut(body: str, spans: list[tuple[int, int]]) -> tuple[str, Callable[[int], i
         return bool(_MARKUP_ONLY.match(CITATION.sub("", rest)))
 
     dropped = {index for index in range(len(shape.lines)) if emptied(index)}
-    dropped |= {index for index, (start, end) in enumerate(shape.lines)
-                if index not in block_of and _DEFINITION.match(body[start:end])}
+    for index, (start, end) in enumerate(shape.lines):  # the spaces between a left-out sentence and what stays
+        if index in dropped or not any(gone[start:end]):
+            continue
+        low = start + content.get(index, 0)  # never the indentation or a marker
+        for at in range(low + 1, end):
+            if gone[at - 1] and not gone[at] and body[at] in " \t":
+                gone[at] = 1
+        if gone[end - 1]:
+            at = end - 1
+            while at >= low and (gone[at] or body[at] in " \t"):
+                gone[at] = 1
+                at -= 1
     for table in {block.table for block in shape.blocks if block.kind == "header"}:
         parts = [block for block in shape.blocks if block.table == table]
         if all(block.first in dropped for block in parts if block.kind == "row"):
@@ -311,9 +375,10 @@ def cut(body: str, spans: list[tuple[int, int]]) -> tuple[str, Callable[[int], i
             dropped.discard(rest[0])
             continue
         start, end = shape.lines[first]
-        marker = _LINE_MARKERS.match(body[start:end]).group(0)
+        marker = _ITEM_MARKER.match(body[start:end]).group(0)
         indent = len(marker) - len(marker.lstrip(" \t>"))
-        width = len(marker) - indent
+        under = body[slice(*shape.lines[rest[0]])]
+        width = len(under) - len(under.lstrip(" \t>")) - indent  # how much deeper what stays is written
         for index in range(first + 1, last + 1):
             line_start, line_end = shape.lines[index]
             spaces = len(body[line_start:line_end]) - len(body[line_start:line_end].lstrip(" "))
@@ -330,17 +395,6 @@ def cut(body: str, spans: list[tuple[int, int]]) -> tuple[str, Callable[[int], i
                      and block_of.get(index - 1) is not block_of.get(index + 1))
         remove(start, end if separates else end + 1)
 
-    for index, (start, end) in enumerate(shape.lines):  # spaces left beside a removed part of a line
-        if index in dropped or not any(gone[start:end]):
-            continue
-        for at in range(start + 1, end):
-            if gone[at - 1] and not gone[at] and body[at] in " \t":
-                gone[at] = 1
-        if gone[end - 1]:
-            at = end - 1
-            while at >= start + content.get(index, 0) and (gone[at] or body[at] in " \t"):
-                gone[at] = 1
-                at -= 1
     _tidy(body, shape, block_of, gone, remove)
 
     before = [0] * (len(body) + 1)

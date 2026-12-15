@@ -7,7 +7,7 @@ import itertools
 import pytest
 from indexer.agent import markdown
 from indexer.agent.answer import Draft, build_body
-from indexer.agent.citation_text import citation_numbers, split_units, strip_citations
+from indexer.agent.citation_text import citation_numbers, orphaned_headings, split_units, strip_citations
 from indexer.agent.claims import Verified
 from indexer.agent.redaction import redact
 from indexer.contract.answer import Answer, ClaimSupport
@@ -39,6 +39,11 @@ BLOCKS = {
     "code": "```bash\n{a} run x[0] `y`\n```\n[1]\n\n{b} 설명이다.[1]",
     "code in a list": "- {a} 절차[1]\n\n  ```\n  {b} run\n\n  again\n  ```\n  [1]\n- {c} 항목[1]",
     "indented code": "{a} 설명이다.[1]\n\n    {b} run x[0]\n\n[1]",
+    "indented code in an item": "- {a} 절차[1]\n\n  ```python\n  def f():\n      return 1  # {b}\n  ```\n  [1]\n- {c} 항목[1]",
+    "code on the marker line": "- ```bash\n      {a} ls\n  ```\n  [1]\n\n- {b} 항목[1]\n    - {c} 하위[1]",
+    "task lists nested": "- [ ] {a} 상위[1]\n  - [ ] {b} 하위[1]\n    - [x] {c} 손자[1]",
+    "marks inside a line": "{a} 이다.[1] - {b} 이다.[1] # {c} 이다.[1]",
+    "number inside a paragraph": "{a} 이다.[1]\n2. {b} 이다.[1] --- {c} 이다.[1]",
     "rule between": "{a} 문장이다.[1]\n\n---\n\n{b} 문장이다.[1]",
 }
 WORDS = [("가가", "나나", "다다"), ("라라", "마마", "바바")]
@@ -67,15 +72,23 @@ def word_of(text):
 def shape(body):
     """What the screen shows each claim as: its kind, its statement and the containers it is in."""
     lines = body.split("\n")
-    containers = [token for token in _RENDER.parse(body) if token.type in ("list_item_open", "blockquote_open")]
+    tokens = _RENDER.parse(body)
     offsets = list(itertools.accumulate([0] + [len(line) + 1 for line in lines]))
+
+    def line_of(unit):
+        return next(index for index in range(len(lines)) if offsets[index] <= unit.start < offsets[index + 1])
+
+    units = [(unit, line_of(unit)) for unit in split_units(body) if not unit.formatting]
+    items = [token.map for token in tokens if token.type == "list_item_open"]
+    quotes = [token.map for token in tokens if token.type == "blockquote_open"]
     found = {}
-    for unit in split_units(body):
-        if unit.formatting:
-            continue
-        line = next(index for index in range(len(lines)) if offsets[index] <= unit.start < offsets[index + 1])
-        inside = [token.type for token in containers if token.map[0] <= line < token.map[1]]
-        found[word_of(unit.text)] = (unit.kind, unit.level, unit.statement, inside)
+    for unit, line in units:
+        # the claims of the list items it is nested under: those that own an item holding its line
+        above = {word_of(other.text) for other, first in units for start, end in items
+                 if start == first and start < line < end}
+        inside = sum(start <= line < end for start, end in quotes)
+        listed = any(start <= line < end for start, end in items)
+        found[word_of(unit.text)] = (unit.kind, unit.level, unit.statement, inside, listed, above)
     return found
 
 
@@ -124,11 +137,12 @@ def test_every_subset_of_claims_leaves_the_rest_as_it_was(first, second):
             after = shape(body)
             assert set(after) == said, body
             for word in said:
-                kind, level, statement, inside = after[word]
-                was = whole[word]
-                assert (kind, level, statement) == was[:3], body
-                # it stays in the lists and quotes it was in, an emptied outer item aside
-                assert inside == was[3] or set(inside) <= set(was[3]) and len(inside) < len(was[3]), body
+                *stays, listed, above = after[word]
+                *was, was_listed, was_above = whole[word]
+                assert stays == was, body  # kind, heading level, what it says (code and its indentation) and quotes
+                # under the same claims that are still there; in a list, unless every item above it was emptied
+                assert above == was_above & said, body
+                assert listed == was_listed or was_listed and not above, body
             for claim in claims:
                 [span] = claim.body_spans
                 assert body[span.start:span.end] == claim.text
@@ -229,3 +243,46 @@ def test_a_markdown_answer_is_verified_stored_and_shown_again_with_its_structure
         assert stored["body"][span["start"]:span["end"]] == claim["text"]
     judged = [claim for kind, user in world.llm.calls if kind == "answer_entailment" for claim in user["claims"]]
     assert [claim["claim"] for claim in judged if claim.get("kind") == "heading"] == ["지원 대상"]
+
+
+@pytest.mark.parametrize("text", [
+    "지원 대상은 임직원이다.[1]\n\n[a]: /u\n\"예산은 999억 원이다.\"",
+    "지원 대상은 임직원이다.[1]\n\n[a]:\n999억원예산확정",
+    "지원 대상은 임직원이다.[1]\n\n[a]: /u '\n예산은 999억 원이다.\n'",
+    "지원 대상은 임직원이다.[1]\n\n[a\nb]: /url-999",
+    "지원 대상은 임직원이다.[1]\n\n- [1]: https://a.example/999",
+    "지원 대상은 임직원이다.[1]\n\n> [^a]: 999억 원이다.[1]",
+    "지원 대상은 임직원이다.[1]\n[a]: /999",
+])
+def test_nothing_the_screen_would_hide_is_in_a_body(text):
+    body = markdown.normalize(text)
+    env = {}
+    _RENDER.parse(body, env)
+    assert not env.get("references"), body
+    draft = Draft({1: "E1"}, body)
+    draft.units = split_units(body)
+    draft.verified = [Verified(unit, ClaimSupport.SUPPORTED if "임직원" in unit.text else ClaimSupport.UNSUPPORTED,
+                               "G1", [1], ["E1"]) for unit in draft.units if not unit.formatting]
+    assert build_body(draft)[0] == "지원 대상은 임직원이다.[1]"
+
+
+@pytest.mark.parametrize("text", [
+    "- ```bash\n      ls -al\n  ```\n  [1]",
+    "- ```\n  ls\n  ```\n  [1]\n\n- 다[1]\n    - 라[1]",
+    "1. ```yaml\n   a:\n       b: 1\n   ```\n   [1]",
+    "> ~~~\n>     x\n> ~~~",
+])
+def test_fenced_code_is_left_as_written_wherever_its_fence_opens(text):
+    assert markdown.normalize(text) == text
+
+
+def test_an_indented_block_on_a_marker_line_is_fenced_inside_its_item():
+    assert markdown.normalize("-     x = 1\n\n      y") == "- ```\n  x = 1\n\n  y\n  ```"
+
+
+def test_a_heading_goes_with_its_section_though_questions_follow():
+    body = "## 개요[1]\n\n가가 내용이다.[1]\n\n## 나나 절[1]\n\n다다 내용이다.[1]\n\n추가로 확인이 필요합니다.\n\n- 어느 연도인가요?"
+    spans = [(body.index(text), body.index(text) + len(text))
+             for text in ("개요[1]", "가가 내용이다.[1]", "나나 절[1]", "다다 내용이다.[1]")]
+    found = orphaned_headings(body, spans, [spans[3]])
+    assert [unit.text for unit in found] == ["나나 절[1]"]

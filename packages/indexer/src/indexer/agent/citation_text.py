@@ -16,10 +16,6 @@ from indexer.agent.markdown import CITATION
 
 MAX_CITATIONS = 100
 UNVERIFIED = '[근거 확인 불가]'
-SEPARATOR = re.compile(r'(?<=[.!?。])[ \t]+(?!\[)|(?<=\])[ \t]+(?=[가-힣A-Za-z*_`~])')
-# What a sentence is not split inside: the two halves would each hold half of the formatting.
-UNSPLIT = re.compile(r'(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|\*\*(?=\S).+?(?<=\S)\*\*|__(?=\S).+?(?<=\S)__|'
-                     r'~~(?=\S).+?(?<=\S)~~|(?<![*\w])\*(?=[^*\s]).+?(?<=[^*\s])\*(?!\*)')
 FORMATTING = re.compile(r'^[\s|:\-*#>`_=~+.]*$')
 def parse_citation(value: str) -> list[int] | None:
     numbers: list[int] = []
@@ -115,18 +111,6 @@ class Unit:
         return markdown.visible(self.text)
 
 
-def _sentences(text: str) -> list[tuple[int, int]]:
-    whole = [match.span() for match in UNSPLIT.finditer(text)]
-    found, position = [], 0
-    for match in SEPARATOR.finditer(text):
-        if any(start < match.start() < end for start, end in whole):
-            continue
-        found.append((position, match.start()))
-        position = match.end()
-    found.append((position, len(text)))
-    return [(start, end) for start, end in found if text[start:end].strip()]
-
-
 def split_units(body: str) -> list[Unit]:
     """The units of a body with `\n` line ends (`markdown.normalize`)."""
     shape = markdown.layout(body)
@@ -168,19 +152,23 @@ def split_units(body: str) -> list[Unit]:
                     text = re.sub(r"[ \t]+#+[ \t]*$", "", text)
                     add(line_start + start, line_start + start + len(text), "heading", level=block.level)
                     continue
-                for begin, end in _sentences(text):
+                for begin, end in markdown.sentences(text):
                     add(line_start + start + begin, line_start + start + end, "paragraph")
     return [replace(unit, marks="".join(mark for at, mark in cited if unit.start <= at < unit.end))
             for unit in units]
 
 
-def orphaned_headings(body: str, removed: list[tuple[int, int]]) -> list[Unit]:
-    """The headings that title only removed content: what was written under them (up to the next heading of their
-    level) is all in `removed`."""
+def orphaned_headings(body: str, claimed: list[tuple[int, int]], removed: list[tuple[int, int]]) -> list[Unit]:
+    """The headings that title only removed content: the claims written under them (up to the next heading of their
+    level) are all in `removed`. `claimed`: the spans of every claim of the body; what is no claim (the questions
+    appended to an answer) is no content of a section."""
     units = split_units(body)
 
+    def within(unit: Unit, spans: list[tuple[int, int]]) -> bool:
+        return any(unit.start < end and start < unit.end for start, end in spans)
+
     def is_removed(unit: Unit) -> bool:
-        return any(unit.start < end and start < unit.end for start, end in removed)
+        return within(unit, removed)
 
     found = []
     for index, unit in enumerate(units):
@@ -190,7 +178,7 @@ def orphaned_headings(body: str, removed: list[tuple[int, int]]) -> list[Unit]:
         for other in units[index + 1:]:
             if other.kind == "heading" and other.level <= unit.level:
                 break
-            if other.kind != "heading" and not other.formatting:
+            if other.kind != "heading" and within(other, claimed):
                 under.append(other)
         if under and all(is_removed(other) for other in under):
             found.append(unit)

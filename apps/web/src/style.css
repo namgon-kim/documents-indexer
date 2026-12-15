@@ -249,6 +249,8 @@ label:has(> input[type="checkbox"]) { display: flex !important; align-items: cen
 .answer-markdown pre { overflow-x: auto; padding: 9px 12px; border-radius: 8px; background: var(--surface-sunken); font-size: .84em; line-height: 1.5; }
 .answer-markdown code { font-size: .92em; }
 .answer-table { overflow-x: auto; }
+/* A step's claim of one paragraph reads on into its citation numbers. */
+.chat-steps .answer-markdown:has(> p:only-child), .chat-steps .answer-markdown > p:only-child { display: inline; }
 .answer-table table { border-collapse: collapse; }
 .answer-table :is(th, td) { padding: 4px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
 .chat-row.user .chat-bubble { border-bottom-right-radius: 5px; background: var(--surface-sunken); color: var(--text-strong); }

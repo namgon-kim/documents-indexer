@@ -346,7 +346,8 @@ def build_body(draft: Draft) -> tuple[str, list[Claim], list[tuple[int, Evidence
             and not unit.formatting]
     removed = [(unit.start, unit.end) for unit in draft.units
                if id(unit) in verified and verified[id(unit)].support not in KEEP]
-    orphans = orphaned_headings(draft.body, removed)
+    claimed = [(item.unit.start, item.unit.end) for item in draft.verified]
+    orphans = orphaned_headings(draft.body, claimed, removed)
     removed += [(unit.start, unit.end) for unit in orphans]
     kept = [unit for unit in kept if (unit.start, unit.end) not in removed]
     if not kept:
