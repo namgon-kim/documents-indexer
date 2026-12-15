@@ -186,6 +186,7 @@ def test_a_stored_answer_given_again_is_the_answer_without_the_restricted_claims
     ("[공고](https://a.example/x) 참고.[1]", "공고 (https://a.example/x) 참고.[1]"),
     ("![그림 설명](https://a.example/p.png?q=1) 이다.[1]", "그림 설명 이다.[1]"),
     ("결과다.[1](각주)", "결과다.[1] (각주)"),
+    ("[공고](<예산 500억 원>) 참고.[1]", "공고 (예산 500억 원) 참고.[1]"),
     ("`[a](b)` 는 코드다.[1]", "`[a](b)` 는 코드다.[1]"),
     ("첫 줄\r\n둘째 줄[1]", "첫 줄\n둘째 줄[1]"),
     ("| 가 | 나 |\n|---|---|\n| 1 | 2 | [1] |", "| 가 | 나 |\n|---|---|\n| 1 | 2 [1] |"),
@@ -286,3 +287,20 @@ def test_a_heading_goes_with_its_section_though_questions_follow():
              for text in ("개요[1]", "가가 내용이다.[1]", "나나 절[1]", "다다 내용이다.[1]")]
     found = orphaned_headings(body, spans, [spans[3]])
     assert [unit.text for unit in found] == ["나나 절[1]"]
+
+
+@pytest.mark.parametrize("text", [
+    "| 항목 | 내용 |\n|---|---|\n| 다다 | 500원 |\n\n[2]\n\n가가 결론이다.[1]",
+    "| 구분 | 금액 [2] |\n|---|---|\n| 가가 | 500원 [1] |",
+    "가가 결론이다.[1]\n\n---\n\n| 가 |\n|---|\n| 나나 [1] |\n\n[2]",
+])
+def test_a_citation_no_claim_holds_is_not_kept(text):
+    draft = Draft({1: "E1", 2: "E2"}, markdown.normalize(text))
+    draft.units = split_units(draft.body)
+    draft.verified = [Verified(unit, ClaimSupport.SUPPORTED if "가가" in unit.statement else
+                               ClaimSupport.UNSUPPORTED, "G1", [1], ["E1"])
+                      for unit in draft.units if not unit.formatting]
+    body, claims, numbered = build_body(draft)
+    assert numbered == [(1, "E1")] and citation_numbers(body) == [1], body
+    [claim] = claims
+    assert claim.citation_numbers == [1]

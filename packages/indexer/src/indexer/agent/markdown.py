@@ -27,7 +27,8 @@ SEPARATOR = re.compile(r'(?<=[.!?。])[ \t]+(?!\[)|(?<=\])[ \t]+(?=[가-힣A-Za-
 UNSPLIT = re.compile(r'(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|\*\*(?=\S).+?(?<=\S)\*\*|__(?=\S).+?(?<=\S)__|'
                      r'~~(?=\S).+?(?<=\S)~~|(?<![*\w])\*(?=[^*\s]).+?(?<=[^*\s])\*(?!\*)')
 _CODE_SPAN = re.compile(r"(?<!`)(`+)(?!`)(.+?)(?<!`)\1(?!`)")
-_LINK = re.compile(r'(!?)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*<?([^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)>?'
+_LINK = re.compile(r'(!?)\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(\s*'
+                   r'(<[^<>\n]*>|[^()\s<>]*(?:\([^()\s]*\)[^()\s<>]*)*)'
                    r'(?:\s+(?:"[^"]*"|\'[^\']*\'))?\s*\)')
 _DELIMITER = re.compile(r"^[ \t>]*\|?[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*\|?[ \t]*$")
 CODE_KINDS = frozenset({"code"})
@@ -286,7 +287,7 @@ def _keep_as_text(text: str) -> str:
 
 
 def _plain_link(match: re.Match) -> str:
-    image, label, address = match.group(1), match.group(2), match.group(3)
+    image, label, address = match.group(1), match.group(2), match.group(3).strip("<>")
     if image:
         return label
     if re.fullmatch(r"[\d,\-\s]+", label):  # a citation followed by a parenthesis, not a link

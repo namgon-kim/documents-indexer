@@ -352,6 +352,11 @@ def build_body(draft: Draft) -> tuple[str, list[Claim], list[tuple[int, Evidence
     kept = [unit for unit in kept if (unit.start, unit.end) not in removed]
     if not kept:
         return "", [], []
+    # A citation no kept claim holds (on a line of its own after a table, in a header cell) cites nothing: left in,
+    # it would list evidence no claim uses and keep a stored answer from being given again (9.5).
+    removed += [(at, at + len(mark)) for at, mark in markdown.marks(draft.body)
+                if not any(unit.start <= at < unit.end for unit in kept)
+                and not any(start <= at < end for start, end in removed)]
     cut, moved = markdown.cut(draft.body, removed)
     renumbering: dict[int, int] = {}
     for number in citation_numbers(cut):
