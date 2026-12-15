@@ -18,10 +18,10 @@ and conversation history, event replay, cancel responses and the conversation co
    number still in the remaining body, or no claim left.
 6. Nothing tells what was removed or why. 7. `answer_status` and verdicts are the stored judgment.
 """
-import re
 from collections.abc import Callable, Iterable
 
-from indexer.agent.citation_text import citation_numbers, renumber
+from indexer.agent import markdown
+from indexer.agent.citation_text import citation_numbers, orphaned_headings, renumber, renumbered_span
 from indexer.contract.answer import Answer, Claim
 from indexer.contract.common import DocumentId, EvidenceId
 from indexer.contract.values import CharSpan, ElementRef, EvidenceRef, SourceRange
@@ -46,27 +46,6 @@ def external(answer: Answer) -> dict:
 
 def _overlaps(spans: list[CharSpan], others: list[CharSpan]) -> bool:
     return any(a.start < b.end and b.start < a.end for a in spans for b in others)
-
-
-def _remove(body: str, intervals: list[tuple[int, int]]) -> tuple[str, Callable[[int], int]]:
-    """Cut the intervals (and the whitespace that follows each) out of the body; return a position map."""
-    widened = []
-    for start, end in sorted(intervals):
-        match = re.match(r"[ \t]*\n?", body[end:])
-        widened.append((start, end + (match.end() if match else 0)))
-    kept, cuts, position = [], [], 0
-    for start, end in widened:
-        start = max(start, position)
-        kept.append(body[position:start])
-        cuts.append((start, end))
-        position = max(position, end)
-    kept.append(body[position:])
-
-    def moved(index: int) -> int:
-        shift = sum(min(end, index) - start for start, end in cuts if start < index)
-        return index - shift
-
-    return "".join(kept), moved
 
 
 def _documents(ref: EvidenceRef) -> set[DocumentId]:
@@ -99,6 +78,12 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
                 documents is not None and not allowed(documents)) or evidence_lookup is not None and not all(
                 passes(lookup(evidence_id)) for evidence_id in claim.dependency_evidence_ids or ()):
             dependent.append(claim)
+    if dependent:  # a heading that titled only what is left out goes with it
+        removed = [(span.start, span.end) for claim in dependent for span in claim.body_spans]
+        orphans = {(unit.start, unit.end) for unit in orphaned_headings(answer.body, removed)}
+        dependent += [claim for claim in answer.claims if claim not in dependent and claim.body_spans
+                      and all(any(start <= span.start and span.end <= end for start, end in orphans)
+                              for span in claim.body_spans)]
     dependent_ids = {claim.claim_id for claim in dependent}
     remaining = [claim for claim in answer.claims if claim.claim_id not in dependent_ids]
     removed_goals = {claim.goal_id for claim in dependent}
@@ -126,7 +111,8 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
         return None
     if not remaining:
         return None
-    body, moved = _remove(answer.body, [(span.start, span.end) for claim in dependent for span in claim.body_spans])
+    body, moved = markdown.cut(answer.body,
+                               [(span.start, span.end) for claim in dependent for span in claim.body_spans])
     used = [number for claim in remaining for number in claim.citation_numbers if number not in failing]
     removed_numbers = {citation.number for citation in answer.citations} - set(used)
     if set(citation_numbers(body)) & (removed_numbers | failing):
@@ -138,14 +124,13 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
     new_body = renumber(body, order)
     claims, citations = [], []
     for claim in remaining:
-        spans = []
+        spans, texts = [], []
         for span in claim.body_spans:
-            start, end = moved(span.start), moved(span.end)
-            text = renumber(body[start:end], order)
-            new_start = len(renumber(body[:start], order))
-            spans.append(CharSpan(start=new_start, end=new_start + len(text)))
+            text, start, end = renumbered_span(body, moved(span.start), moved(span.end), order)
+            spans.append(CharSpan(start=start, end=end))
+            texts.append(text)
         claims.append(claim.model_copy(update={
-            "text": renumber(claim.text, order), "body_spans": spans,
+            "text": " ".join(texts) if texts else renumber(claim.text, order), "body_spans": spans,
             "citation_numbers": sorted({order[number] for number in claim.citation_numbers if number in order})}))
     for citation in answer.citations:
         if citation.number in order:

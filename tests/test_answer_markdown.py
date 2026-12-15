@@ -1,0 +1,231 @@
+"""The Markdown of an answer (contract 9.1, 9.4, 9.5; issue #72): whatever claims are left out — by verification or
+when a stored answer is given again — what stays keeps its structure, its citations and its spans, and nothing of a
+left-out claim or a structure around nothing remains. Checked over every subset of the claims of each block and of
+every pair of blocks."""
+import itertools
+
+import pytest
+from indexer.agent import markdown
+from indexer.agent.answer import Draft, build_body
+from indexer.agent.citation_text import citation_numbers, split_units, strip_citations
+from indexer.agent.claims import Verified
+from indexer.agent.redaction import redact
+from indexer.contract.answer import Answer, ClaimSupport
+from markdown_it import MarkdownIt
+
+from tests.support.agent import agent_world, ask, goal, stored_answer
+from tests.support.contract_suite import implementations
+from tests.support.ingestion import docx_bytes
+from tests.test_agent_units import evidence_ref
+
+# Each block states `{a}`, `{b}`, `{c}`: a claim each, marked by its own word so that it can be followed.
+BLOCKS = {
+    "paragraph": "{a} 문장이다.[1] {b} 문장이다.[1]",
+    "soft lines": "{a} 문장이다.[1]\n{b} 문장이다.[1]",
+    "emphasis": "**{a} 강조다.** [1] *{b} 기울임*이다.[1]",
+    "heading": "## {a} 제목[1]\n\n{b} 내용이다.[1]\n\n### {c} 소제목[1]",
+    "setext heading": "{a} 제목[1]\n===\n\n{b} 내용이다.[1]",
+    "bullets": "- {a} 항목[1]\n- {b} 항목[1]\n- {c} 항목[1]",
+    "ordered": "1. {a} 항목[1]\n2. {b} 항목[1]\n3. {c} 항목[1]",
+    "tasks": "- [ ] {a} 할 일[1]\n- [x] {b} 한 일[1]",
+    "nested": "- {a} 상위[1]\n  - {b} 하위[1]\n    - {c} 손자[1]",
+    "item of two sentences": "- {a} 문장이다.[1] {b} 문장이다.[1]\n- {c} 항목[1]",
+    "item over two lines": "- {a} 문장이다.[1]\n  {b} 문장이다.[1]\n- {c} 항목[1]",
+    "quote": "> {a} 인용이다.[1]\n> {b} 인용이다.[1]",
+    "table": "| 구분 | 값 |\n|---|---|\n| {a} | 하나 [1] |\n| {b} | 둘 [1] |",
+    "table without outer pipes": "구분 | 값\n---|---\n{a} | 하나 [1]\n{b} | 둘 [1]",
+    "table cited after the row": "| 구분 | 값 |\n|---|---|\n| {a} | 하나 |[1]\n| {b} | 둘 | [1]",
+    "table cell of two sentences": "| 구분 | 값 |\n|---|---|\n| {a} | 하나다. 둘이다. [1] |\n| {b} | a \\| b [1] |",
+    "code": "```bash\n{a} run x[0] `y`\n```\n[1]\n\n{b} 설명이다.[1]",
+    "code in a list": "- {a} 절차[1]\n\n  ```\n  {b} run\n\n  again\n  ```\n  [1]\n- {c} 항목[1]",
+    "indented code": "{a} 설명이다.[1]\n\n    {b} run x[0]\n\n[1]",
+    "rule between": "{a} 문장이다.[1]\n\n---\n\n{b} 문장이다.[1]",
+}
+WORDS = [("가가", "나나", "다다"), ("라라", "마마", "바바")]
+_RENDER = MarkdownIt("commonmark").enable("table")
+
+
+def draft_of(text, kept_words):
+    """A draft whose claims are supported exactly when their word is kept."""
+    draft = Draft({1: "E1"}, markdown.normalize(text))
+    draft.units = split_units(draft.body)
+    every = {word for words in WORDS for word in words}
+    for unit in draft.units:
+        if unit.formatting:
+            continue
+        [word] = [word for word in every if word in unit.text]  # one claim, one word
+        support = ClaimSupport.SUPPORTED if word in kept_words else ClaimSupport.UNSUPPORTED
+        draft.verified.append(Verified(unit, support, "G1", [1], ["E1"]))
+    return draft
+
+
+def word_of(text):
+    [word] = [word for words in WORDS for word in words if word in text]
+    return word
+
+
+def shape(body):
+    """What the screen shows each claim as: its kind, its statement and the containers it is in."""
+    lines = body.split("\n")
+    containers = [token for token in _RENDER.parse(body) if token.type in ("list_item_open", "blockquote_open")]
+    offsets = list(itertools.accumulate([0] + [len(line) + 1 for line in lines]))
+    found = {}
+    for unit in split_units(body):
+        if unit.formatting:
+            continue
+        line = next(index for index in range(len(lines)) if offsets[index] <= unit.start < offsets[index + 1])
+        inside = [token.type for token in containers if token.map[0] <= line < token.map[1]]
+        found[word_of(unit.text)] = (unit.kind, unit.level, unit.statement, inside)
+    return found
+
+
+def sound(body):
+    """No structure around nothing."""
+    tokens = _RENDER.parse(body)
+    for before, after in itertools.pairwise(tokens):
+        assert (before.type, after.type) != ("list_item_open", "list_item_close"), body
+        assert (before.type, after.type) != ("blockquote_open", "blockquote_close"), body
+        assert (before.type, after.type) != ("tbody_open", "tbody_close"), body
+    if any(token.type == "table_open" for token in tokens):
+        assert any(token.type == "tbody_open" for token in tokens), body
+    assert "\n\n\n" not in body or "```" in body or "    " in body, body
+    assert body == body.strip("\n"), repr(body)
+
+
+def build(first, second=None):
+    texts = [block.format(**dict(zip("abc", words, strict=True)))
+             for block, words in zip([first, second], WORDS, strict=True) if block is not None]
+    return "\n\n".join(texts)
+
+
+PAIRS = [pytest.param(block, None, id=name) for name, block in BLOCKS.items()] + [
+    pytest.param(a, b, id=f"{first} + {second}") for (first, a), (second, b) in itertools.product(BLOCKS.items(), repeat=2)]
+
+
+@pytest.mark.parametrize("first,second", PAIRS)
+def test_every_subset_of_claims_leaves_the_rest_as_it_was(first, second):
+    text = build(first, second)
+    words = [word for block, group in zip([first, second], WORDS, strict=True) if block is not None
+             for key, word in zip("abc", group, strict=True) if "{" + key + "}" in block]
+    whole = shape(markdown.normalize(text))
+    assert set(whole) == set(words)
+    sizes = range(len(words) + 1) if len(words) <= 4 else (0, 1, 2, len(words) - 1, len(words))
+    for count in sizes:
+        for kept in itertools.combinations(words, count):
+            draft = draft_of(text, set(kept))
+            body, claims, numbered = build_body(draft)
+            if not kept:
+                assert body == "" and claims == [] and numbered == []
+                continue
+            sound(body)
+            # a heading that titles only left-out content goes with it
+            said = {word_of(claim.text) for claim in claims}
+            assert said <= set(kept) and all(whole[word][0] == "heading" for word in set(kept) - said), body
+            after = shape(body)
+            assert set(after) == said, body
+            for word in said:
+                kind, level, statement, inside = after[word]
+                was = whole[word]
+                assert (kind, level, statement) == was[:3], body
+                # it stays in the lists and quotes it was in, an emptied outer item aside
+                assert inside == was[3] or set(inside) <= set(was[3]) and len(inside) < len(was[3]), body
+            for claim in claims:
+                [span] = claim.body_spans
+                assert body[span.start:span.end] == claim.text
+            assert all(word not in body for word in set(words) - said), body
+            assert [number for number, _ in numbered] == ([1] if citation_numbers(body) else [])
+
+
+@pytest.mark.parametrize("first,second", PAIRS)
+def test_a_stored_answer_given_again_is_the_answer_without_the_restricted_claims(first, second):
+    """9.5 cuts the stored body the way the answer was assembled: giving it again with a claim restricted is the body
+    that would have been built without that claim."""
+    text = build(first, second)
+    words = [word for block, group in zip([first, second], WORDS, strict=True) if block is not None
+             for key, word in zip("abc", group, strict=True) if "{" + key + "}" in block]
+    body, claims, _ = build_body(draft_of(text, set(words)))
+    stored = Answer.model_validate({
+        "run_id": "r1", "answer_status": "answered", "body": body,
+        "claims": [claim.to_contract() for claim in claims],
+        "citations": [{"citation_id": "r1:1", "number": 1, "evidence_ref": evidence_ref("d1").to_contract(),
+                       "display": {"document_title": None, "location_label": "1쪽"}, "region_image_available": False}],
+        "goals": [], "coverage": [], "clarifications": [], "stop_reason": "goals_resolved", "snapshot_id": "s1",
+        "completed_at": "2026-01-01T00:00:00Z"})
+    for claim in claims:
+        view = redact(stored, lambda documents: True, drop={claim.claim_id})
+        rest = set(words) - {word_of(claim.text)}
+        expected, expected_claims, _ = build_body(draft_of(text, rest))
+        if view is None:
+            assert not expected_claims or len(claims) == 1, body
+            continue
+        sound(view.body)
+        assert shape(view.body) == shape(expected), (body, view.body)
+        for kept in view.claims:
+            [span] = kept.body_spans
+            assert view.body[span.start:span.end] == kept.text
+
+
+# --- the answer model's text as a body ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("[공고](https://a.example/x) 참고.[1]", "공고 (https://a.example/x) 참고.[1]"),
+    ("![그림 설명](https://a.example/p.png?q=1) 이다.[1]", "그림 설명 이다.[1]"),
+    ("결과다.[1](각주)", "결과다.[1] (각주)"),
+    ("`[a](b)` 는 코드다.[1]", "`[a](b)` 는 코드다.[1]"),
+    ("첫 줄\r\n둘째 줄[1]", "첫 줄\n둘째 줄[1]"),
+    ("| 가 | 나 |\n|---|---|\n| 1 | 2 | [1] |", "| 가 | 나 |\n|---|---|\n| 1 | 2 [1] |"),
+    ("| 가 | 나 |\n|---|---|\n| 1 | [1] |", "| 가 | 나 |\n|---|---|\n| 1 | [1] |"),
+])
+def test_links_images_and_row_citations_are_written_so_that_what_is_shown_is_what_is_verified(text, expected):
+    assert markdown.normalize(text) == expected
+
+
+def test_brackets_in_code_are_code_not_citations():
+    text = "`a[0]` 를 쓴다.[2]\n\n```\nx[1] = y[9]\n```\n[3]"
+    assert citation_numbers(text) == [2, 3] and strip_citations(text).count("[") == 3
+
+
+@pytest.mark.parametrize("text", [
+    "지원 대상은 전체 임직원이다.[1]\n[2]: https://a.example/hidden",
+    "[1]: https://a.example/hidden\n\n지원 대상은 전체 임직원이다.[1]",
+    "| 2024년 예산 1,200원 |\n|---|\n\n지원 대상은 전체 임직원이다.[1]",
+])
+def test_what_the_screen_would_not_show_or_no_claim_holds_is_not_kept(text):
+    draft = Draft({1: "E1"}, markdown.normalize(text))
+    draft.units = split_units(draft.body)
+    draft.verified = [Verified(unit, ClaimSupport.SUPPORTED if "임직원" in unit.text else ClaimSupport.UNSUPPORTED,
+                               "G1", [1], ["E1"]) for unit in draft.units if not unit.formatting]
+    body, _, _ = build_body(draft)
+    assert body == "지원 대상은 전체 임직원이다.[1]"
+
+
+# --- through a question run ------------------------------------------------------------------------------------
+
+world = implementations(memory=lambda request: agent_world(request, "memory"),
+                        postgres=lambda request: agent_world(request, "postgres"))
+
+
+def test_a_markdown_answer_is_verified_stored_and_shown_again_with_its_structure(world):
+    world.upload(docx_bytes("지원 대상은 전체 임직원이다.", "지원 금액은 100만원이다."), name="규정.docx")
+    world.run()
+    world.llm.analysis = {"goals": [goal("지원 대상", terms="지원 대상")]}
+
+    def write(user):
+        if "claims" in user:
+            return "\n".join(f"{claim['id']}: entailed" for claim in user["claims"])
+        [n] = [item["n"] for item in user["evidence"] if "전체 임직원" in item["text"]]
+        [amount] = [item["n"] for item in user["evidence"] if "100만원" in item["text"]]
+        return (f"## 지원 대상[{n}]\n\n- **지원 대상**은 전체 임직원이다.[{n}]\n- 근거가 없는 항목이다.\n\n"
+                f"| 구분 | 금액 |\n|---|---|\n| 지원 금액 | 100만원 |[{amount}]\n\n## 근거 없는 제목\n\n내용 없는 절이다.")
+
+    world.llm.answer = write
+    run = ask(world, "지원 대상을 알려 줘")
+    stored = stored_answer(world, run.run_id)
+    assert stored["body"] == ("## 지원 대상[1]\n\n- **지원 대상**은 전체 임직원이다.[1]\n\n"
+                              "| 구분 | 금액 |\n|---|---|\n| 지원 금액 | 100만원 [2] |")
+    for claim in stored["claims"]:
+        [span] = claim["body_spans"]
+        assert stored["body"][span["start"]:span["end"]] == claim["text"]
+    judged = [claim for kind, user in world.llm.calls if kind == "answer_entailment" for claim in user["claims"]]
+    assert [claim["claim"] for claim in judged if claim.get("kind") == "heading"] == ["지원 대상"]

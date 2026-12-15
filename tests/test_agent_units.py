@@ -3,7 +3,7 @@ A-04–A-08, A-11). End-to-end behaviour is in `test_agent_runs`."""
 from datetime import UTC, datetime
 
 import pytest
-from indexer.agent import assist
+from indexer.agent import assist, markdown
 from indexer.agent.answer import build_body, verify_text
 from indexer.agent.answer_status import decide
 from indexer.agent.check_registry import PlannedGoal, checks_for
@@ -84,9 +84,10 @@ def test_citation_markers_keep_the_ported_rules():
 
 def test_answer_text_splits_into_claims_whose_spans_cover_every_fact():
     text = "가 사업 예산은 1,000원이다.[1] 나 사업은 2024년에 시작했다.[2]\n- 목록 항목[1]\n|구분|값|\n|---|---|\n|가|1,000|[1]"
-    units = split_units(text)
+    units = split_units(markdown.normalize(text))  # a table written right after a list item is set off
+    text = markdown.normalize(text)
     assert [unit.text for unit in units] == ["가 사업 예산은 1,000원이다.[1]", "나 사업은 2024년에 시작했다.[2]",
-                                             "- 목록 항목[1]", "|구분|값|", "|---|---|", "|가|1,000|[1]"]
+                                             "목록 항목[1]", "|구분|값|", "|---|---|", "|가|1,000 [1] |"]  # no list marker
     assert [unit.formatting for unit in units] == [False, False, False, True, True, False]  # header = labels
     assert units[-1].statement == "구분: 가, 값: 1,000 [1]"  # the row is read with them
     for unit in units:

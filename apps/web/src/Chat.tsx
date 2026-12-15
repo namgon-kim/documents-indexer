@@ -7,6 +7,7 @@ import type {
   Answer, Citation, DocumentListItem, ModelOptions, RequirementCoverage, RunResult,
   RunStatus, RunView, Session, StreamCursor,
 } from "./api";
+import { AnswerBody } from "./AnswerBody";
 import { ElementView, ModelChoice, selectedModels } from "./Documents";
 import { createGeneration, createTargetOrder } from "./ordering";
 import { Pending } from "./Pending";
@@ -90,8 +91,8 @@ function Steps({ answer }: { answer: Answer }) {
   return <details className="chat-coverage"><summary>판단 과정 · {answer.steps.length}단계</summary>
     <ol className="chat-steps">{answer.steps.map(step => <li key={step.goal_id}>
       <strong>{goals.get(step.goal_id)?.statement ?? step.goal_id}</strong>
-      {step.claim_ids.map(id => claims.get(id)).filter(Boolean).map(claim => <p key={claim!.claim_id} className="hint">
-        {claim!.text}{claim!.citation_numbers.length ? ` [${claim!.citation_numbers.join(", ")}]` : ""}{claim!.derived_from ? " · 계산 결과" : ""}</p>)}
+      {step.claim_ids.map(id => claims.get(id)).filter(Boolean).map(claim => <div key={claim!.claim_id} className="hint">
+        <AnswerBody text={claim!.text}/>{claim!.citation_numbers.length ? ` [${claim!.citation_numbers.join(", ")}]` : ""}{claim!.derived_from ? " · 계산 결과" : ""}</div>)}
     </li>)}</ol>
   </details>;
 }
@@ -449,7 +450,7 @@ export function Chat({ session, documents, collections, onError }: {
             [...new Set(Object.values(turn.coverage).flatMap(coverageGaps))].map(line => <p key={line} className="hint">{line}</p>)}
           {turn.answer && answersConfirmed && <>
             <span className="pill">{ANSWER_STATUS_LABELS[turn.answer.answer_status]}</span>
-            <div className="chat-bubble">{turn.answer.body || "표시할 답변이 없습니다."}</div>
+            <div className="chat-bubble"><AnswerBody text={turn.answer.body || "표시할 답변이 없습니다."}/></div>
             {turn.answer.clarifications.map(item => <p key={item.goal_id} className="hint">확인 필요: {item.question} {item.candidates.map(candidate => candidate.label).join(" · ")}</p>)}
             {turn.answer.goals.filter(goal => goal.missing.length).map(goal => <p key={goal.goal_id} className="hint">확인하지 못한 내용: {goal.missing.join(", ")}</p>)}
             <AnswerBasisCard answer={turn.answer} names={names}/>

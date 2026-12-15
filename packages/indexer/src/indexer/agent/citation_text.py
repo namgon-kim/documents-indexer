@@ -1,20 +1,26 @@
-"""Citation markers and sentence units of answer text, ported from the PoC `citations` and `answer_audit`.
+"""Citation markers and claim units of answer text, ported from the PoC `citations` and `answer_audit`.
 
 Kept rules: a bracket is a citation only when it holds digits (Markdown checkboxes stay text), ranges expand
 (`[2-4]`), malformed numeric lists are not citations, at most 100 numbers per marker; unregistered citations in an
-old display can be shown as `[근거 확인 불가]` (never a verification success, 9.3). Answer units split at line
-breaks, at sentence ends not followed by a citation, and after a citation followed by a new sentence.
+old display can be shown as `[근거 확인 불가]` (never a verification success, 9.3). A bracket in code is code.
+
+Units follow the Markdown structure of the body (`markdown.layout`): a sentence of a paragraph, list item or quote,
+a heading, a table row, a whole code block. The markers of the structure (list, quote and heading markers, table
+rules) are outside every unit, so removing a unit is removing what it says.
 """
 import re
 from dataclasses import dataclass, replace
 
-CITATION = re.compile(r'\[((?=[\d,\-\s]*\d)[\d,\-\s]+)\]')
+from indexer.agent import markdown
+from indexer.agent.markdown import CITATION
+
 MAX_CITATIONS = 100
 UNVERIFIED = '[근거 확인 불가]'
-SEPARATOR = re.compile(r'\n+|(?<=[.!?。])[ \t]+(?!\[)|(?<=\])[ \t]+(?=[가-힣A-Za-z])')
-FORMATTING = re.compile(r'^[\s|:\-*#>`_=~+]*$')
-
-
+SEPARATOR = re.compile(r'(?<=[.!?。])[ \t]+(?!\[)|(?<=\])[ \t]+(?=[가-힣A-Za-z*_`~])')
+# What a sentence is not split inside: the two halves would each hold half of the formatting.
+UNSPLIT = re.compile(r'(?<!`)(`+)(?!`).+?(?<!`)\1(?!`)|\*\*(?=\S).+?(?<=\S)\*\*|__(?=\S).+?(?<=\S)__|'
+                     r'~~(?=\S).+?(?<=\S)~~|(?<![*\w])\*(?=[^*\s]).+?(?<=[^*\s])\*(?!\*)')
+FORMATTING = re.compile(r'^[\s|:\-*#>`_=~+.]*$')
 def parse_citation(value: str) -> list[int] | None:
     numbers: list[int] = []
     for part in value.split(','):
@@ -30,12 +36,12 @@ def parse_citation(value: str) -> list[int] | None:
 
 
 def citation_numbers(text: str) -> list[int]:
-    return [number for match in CITATION.finditer(text) if (numbers := parse_citation(match.group(1))) is not None
-            for number in numbers]
+    return [number for match in markdown.outside_code(text, CITATION)
+            if (numbers := parse_citation(match.group(1))) is not None for number in numbers]
 
 
 def has_malformed_citation(text: str) -> bool:
-    return any(parse_citation(match.group(1)) is None for match in CITATION.finditer(text))
+    return any(parse_citation(match.group(1)) is None for match in markdown.outside_code(text, CITATION))
 
 
 def render_citations(text: str, limit: int) -> str:
@@ -45,22 +51,29 @@ def render_citations(text: str, limit: int) -> str:
         if numbers is None:
             return UNVERIFIED
         return ''.join(f'[{number}]' if number <= limit else UNVERIFIED for number in numbers)
-    return CITATION.sub(render, text)
+    return markdown.substitute(text, CITATION, render)
 
 
 def renumber(text: str, mapping: dict[int, int]) -> str:
     """Rewrite citation markers with new numbers; numbers without a mapping are dropped from the marker."""
-    def replace(match):
+    def replace_marker(match):
         numbers = parse_citation(match.group(1))
         if numbers is None:
             return match.group(0)
         kept = [mapping[number] for number in numbers if number in mapping]
         return ''.join(f'[{number}]' for number in dict.fromkeys(kept))
-    return CITATION.sub(replace, text)
+    return markdown.substitute(text, CITATION, replace_marker)
 
 
 def strip_citations(text: str) -> str:
-    return CITATION.sub('', text)
+    return markdown.substitute(text, CITATION, lambda match: '')
+
+
+def renumbered_span(body: str, start: int, end: int, mapping: dict[int, int]) -> tuple[str, int, int]:
+    """The text of a span of `body` and where it is once the body's citations are renumbered. Read up to the span's
+    ends, never the span alone: what is code is decided by what is before it."""
+    head, through = renumber(body[:start], mapping), renumber(body[:end], mapping)
+    return renumber(body, mapping)[len(head):len(through)], len(head), len(through)
 
 
 @dataclass(frozen=True)
@@ -68,72 +81,117 @@ class Unit:
     start: int
     end: int
     text: str
-    separator: str  # the text after the unit up to the next unit (whitespace or line breaks)
+    kind: str = "paragraph"  # the block it is of (`markdown.Block.kind`)
     header: tuple[str, ...] | None = None  # a Markdown table row: the column labels of its table
-    is_header: bool = False  # a Markdown table header row: labels, read with each row below it
+    level: int = 0  # heading level
+    marks: str = ""  # its citation markers, as the whole body reads them (code aside)
+    code: str = ""  # a code unit's code
+
+    @property
+    def is_header(self) -> bool:
+        """A table header row: labels, read with each row below it."""
+        return self.kind == "header"
 
     @property
     def formatting(self) -> bool:
-        """Formatting only (table rules, list markers, separators, table header labels): may stay outside claims
-        (9.4); a header's labels are verified through the rows that use them (`statement`)."""
-        return self.is_header or bool(FORMATTING.match(strip_citations(self.text)))
+        """Formatting only (table rules, separators, table header labels): may stay outside claims (9.4); a header's
+        labels are verified through the rows that use them (`statement`)."""
+        return self.kind in ("header", "rule") or bool(FORMATTING.match(strip_citations(self.statement)))
 
     @property
     def statement(self) -> str:
-        """The claim the unit makes: a table row read with its column labels (`label: cell, …`), else its text."""
-        if not self.header:
+        """The claim the unit makes, as the reader sees it: a table row read with its column labels
+        (`label: cell, …`), a code block as its code, else its text without the Markdown formatting."""
+        if self.kind == "code":
+            code = markdown.fenced(self.code)
+            return f"{code}\n{self.marks}".rstrip() if code else ""
+        if self.kind == "row" and self.header:
+            cells = [markdown.visible(cell) for cell in markdown.cells(strip_citations(self.text))]
+            cells += [""] * (len(self.header) - len(cells))
+            pairs = [f"{label}: {cell}" for label, cell in zip(self.header, cells, strict=False)]
+            return ", ".join(pairs + cells[len(self.header):]) + (f" {self.marks}" if self.marks else "")
+        if self.kind == "rule":
             return self.text
-        cells = _cells(strip_citations(self.text))
-        if len(cells) != len(self.header):
-            return self.text
-        marks = "".join(match.group(0) for match in CITATION.finditer(self.text))
-        return ", ".join(f"{label}: {cell}" for label, cell in zip(self.header, cells, strict=True)) + (
-            f" {marks}" if marks else "")
+        return markdown.visible(self.text)
+
+
+def _sentences(text: str) -> list[tuple[int, int]]:
+    whole = [match.span() for match in UNSPLIT.finditer(text)]
+    found, position = [], 0
+    for match in SEPARATOR.finditer(text):
+        if any(start < match.start() < end for start, end in whole):
+            continue
+        found.append((position, match.start()))
+        position = match.end()
+    found.append((position, len(text)))
+    return [(start, end) for start, end in found if text[start:end].strip()]
 
 
 def split_units(body: str) -> list[Unit]:
+    """The units of a body with `\n` line ends (`markdown.normalize`)."""
+    shape = markdown.layout(body)
+    cited = markdown.marks(body)
     units: list[Unit] = []
-    position = 0
-    pieces = []
-    for match in SEPARATOR.finditer(body):
-        pieces.append((position, match.start(), body[match.start():match.end()]))
-        position = match.end()
-    pieces.append((position, len(body), ""))
-    for start, end, separator in pieces:
+    labels: dict[int, tuple[str, ...]] = {}
+
+    def add(start: int, end: int, kind: str, **fields) -> None:
         raw = body[start:end]
-        stripped = raw.strip()
-        if not stripped:
-            if units:
-                last = units[-1]
-                units[-1] = Unit(last.start, last.end, last.text, last.separator + raw + separator)
+        start, end = start + len(raw) - len(raw.lstrip()) if kind != "code" else start, start + len(raw.rstrip())
+        if start >= end:
+            return
+        # Citations standing alone after a sentence, a heading or a code block are its citations.
+        if kind == "paragraph" and units and not strip_citations(body[start:end]).strip() \
+                and units[-1].kind not in ("header", "rule", "row") \
+                and not body[units[-1].end:start].strip(" \t\n>"):
+            last = units[-1]
+            units[-1] = replace(last, end=end, text=body[last.start:end])
+            return
+        units.append(Unit(start, end, body[start:end], kind, **fields))
+
+    for block in shape.blocks:
+        first, last = shape.lines[block.first][0], shape.lines[block.last][1]
+        if block.kind in ("code", "html"):
+            add(first + block.starts[0], last, block.kind, code=block.content if block.kind == "code" else "")
+        elif block.kind == "header":
+            labels[block.table] = tuple(markdown.visible(strip_citations(cell)).strip()
+                                        for cell in markdown.cells(body[first + block.starts[0]:last]))
+            add(first + block.starts[0], last, "header")
+        elif block.kind == "row":
+            add(first + block.starts[0], last, "row", header=labels.get(block.table))
+        elif block.kind == "rule":
+            add(first + block.starts[0], last, "rule")
+        elif block.kind in ("paragraph", "heading"):
+            for offset, start in enumerate(block.starts):
+                line_start, line_end = shape.lines[block.first + offset]
+                text = body[line_start + start:line_end]
+                if block.kind == "heading":
+                    text = re.sub(r"[ \t]+#+[ \t]*$", "", text)
+                    add(line_start + start, line_start + start + len(text), "heading", level=block.level)
+                    continue
+                for begin, end in _sentences(text):
+                    add(line_start + start + begin, line_start + start + end, "paragraph")
+    return [replace(unit, marks="".join(mark for at, mark in cited if unit.start <= at < unit.end))
+            for unit in units]
+
+
+def orphaned_headings(body: str, removed: list[tuple[int, int]]) -> list[Unit]:
+    """The headings that title only removed content: what was written under them (up to the next heading of their
+    level) is all in `removed`."""
+    units = split_units(body)
+
+    def is_removed(unit: Unit) -> bool:
+        return any(unit.start < end and start < unit.end for start, end in removed)
+
+    found = []
+    for index, unit in enumerate(units):
+        if unit.kind != "heading" or is_removed(unit):
             continue
-        offset = start + (len(raw) - len(raw.lstrip()))
-        trailing = raw[len(raw.rstrip()):]
-        units.append(Unit(offset, offset + len(stripped), stripped, trailing + separator))
-    return _tables(units)
-
-
-def _row(text: str) -> bool:
-    bare = strip_citations(text).strip()
-    return bare.startswith("|") and bare.endswith("|") and len(bare) > 1
-
-
-def _cells(text: str) -> list[str]:
-    return [cell.strip() for cell in text.strip().strip("|").split("|")]
-
-
-def _tables(units: list[Unit]) -> list[Unit]:
-    """Markdown tables: a row followed by a `|---|` rule is the header; the rows after the rule carry its labels."""
-    result = list(units)
-    labels: tuple[str, ...] | None = None
-    for index, unit in enumerate(result):
-        rule = index + 1 < len(result) and _row(result[index + 1].text) and "-" in result[index + 1].text \
-            and bool(FORMATTING.match(result[index + 1].text))
-        if _row(unit.text) and rule:
-            labels = tuple(strip_citations(cell).strip() for cell in _cells(unit.text))
-            result[index] = replace(unit, is_header=True)
-        elif _row(unit.text) and labels is not None and not unit.formatting:
-            result[index] = replace(unit, header=labels)
-        elif not _row(unit.text):
-            labels = None
-    return result
+        under = []
+        for other in units[index + 1:]:
+            if other.kind == "heading" and other.level <= unit.level:
+                break
+            if other.kind != "heading" and not other.formatting:
+                under.append(other)
+        if under and all(is_removed(other) for other in under):
+            found.append(unit)
+    return found

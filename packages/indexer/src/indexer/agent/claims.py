@@ -75,10 +75,10 @@ def top_goal(ledger: Ledger, goal_id: GoalId) -> GoalId:
 def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId],
            content: Content = lambda evidence_id: None) -> Verified:
     """`content`: the tool-result content of a cited `query`/`calculate` result (its value–target bindings)."""
-    numbers = citation_numbers(unit.text)
+    numbers = citation_numbers(unit.marks)
     first_goal = next(iter(ledger.top_goals()), None)
     base = Verified(unit, ClaimSupport.UNSUPPORTED, first_goal.goal_id if first_goal else None, numbers, [])
-    if not numbers or has_malformed_citation(unit.text):
+    if not numbers or has_malformed_citation(unit.marks):
         base.reason = "no valid citation"
         return base
     if any(number not in mapping for number in numbers):

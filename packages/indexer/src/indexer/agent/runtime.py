@@ -1636,7 +1636,7 @@ class RunExecution:
         if not claims:
             body = assembly.status_body(status, clarifications)
         elif clarifications:
-            body += "\n" + "\n".join(f"- {item.question}" for item in clarifications)
+            body += "\n\n" + "\n".join(f"- {item.question}" for item in clarifications)
         citations = assembly.citations_of(numbered, self.ledger, self._titles([item for _, item in numbered]))
         return Answer(run_id=self.run.run_id, answer_status=status, body=body, citations=citations, claims=claims,
                       **({"steps": steps} if (steps := assembly.steps_of(self.ledger, claims)) else {}),

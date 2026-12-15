@@ -239,6 +239,18 @@ label:has(> input[type="checkbox"]) { display: flex !important; align-items: cen
 .chat-stack { display: grid; gap: 6px; min-width: 0; max-width: min(720px, 82%); }
 .chat-row.user .chat-stack { justify-items: end; }
 .chat-bubble { padding: 11px 15px; border-radius: 16px; font-size: .92rem; line-height: 1.65; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* An answer's Markdown: blocks set their own spacing, so the bubble's preserved white space is not added to it. */
+.answer-markdown { white-space: normal; }
+.answer-markdown > * + * { margin-top: .6em; }
+.answer-markdown :is(h1, h2, h3, h4, h5, h6) { color: var(--text-strong); font-size: 1em; font-weight: 750; letter-spacing: normal; }
+.answer-markdown :is(h1, h2) { font-size: 1.08em; }
+.answer-markdown :is(ul, ol) { margin-bottom: 0; padding-left: 1.4em; }
+.answer-markdown blockquote { margin: .6em 0 0; padding-left: .8em; border-left: 3px solid var(--line); color: var(--text-secondary); }
+.answer-markdown pre { overflow-x: auto; padding: 9px 12px; border-radius: 8px; background: var(--surface-sunken); font-size: .84em; line-height: 1.5; }
+.answer-markdown code { font-size: .92em; }
+.answer-table { overflow-x: auto; }
+.answer-table table { border-collapse: collapse; }
+.answer-table :is(th, td) { padding: 4px 10px; border: 1px solid var(--line); text-align: left; vertical-align: top; }
 .chat-row.user .chat-bubble { border-bottom-right-radius: 5px; background: var(--surface-sunken); color: var(--text-strong); }
 .chat-row.assistant .chat-bubble { border: 1px solid var(--line); border-top-left-radius: 5px; background: var(--surface); color: var(--text); box-shadow: var(--shadow-sm); }
 .cite { display: inline-grid; place-items: center; min-width: 19px; height: 19px; margin: 0 1px; padding: 0 5px; border: 0; border-radius: 6px; background: var(--accent-soft); color: var(--accent-strong); font-size: .68rem; font-weight: 800; line-height: 1; vertical-align: 1px; }
