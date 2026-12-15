@@ -21,7 +21,7 @@ and conversation history, event replay, cancel responses and the conversation co
 from collections.abc import Callable, Iterable
 
 from indexer.agent import markdown
-from indexer.agent.citation_text import citation_numbers, orphaned_headings, units_of
+from indexer.agent.citation_text import citation_numbers, units_of
 from indexer.contract.answer import Answer, Claim
 from indexer.contract.common import DocumentId, EvidenceId
 from indexer.contract.values import CharSpan, ElementRef, EvidenceRef, SourceRange
@@ -125,7 +125,7 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
     while True:  # what depended on them for its meaning goes too, and a heading over nothing, and the claims of both
         before = len(removed)
         removed = document.dependents(removed)
-        removed |= orphaned_headings(units, claimed, removed)
+        removed |= document.orphaned(claimed, removed)
         for claim in remaining:
             if of(claim) & removed:
                 removed |= of(claim)

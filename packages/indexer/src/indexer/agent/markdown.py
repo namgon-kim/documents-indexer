@@ -159,21 +159,31 @@ class Document:
         gone = set(removed)
         while True:
             before = len(gone)
-            levels: list[int] = []
-            for unit in self.units:
-                if unit.kind != "heading":
-                    if levels:
-                        gone.add(unit.index)
-                    continue
-                while levels and levels[-1] >= unit.level:
-                    levels.pop()
-                if levels:
-                    gone.add(unit.index)
-                if unit.index in gone:
-                    levels.append(unit.level)
+            for scope in _scopes(self.blocks):
+                _section(scope, gone)
             _nested(self.blocks, gone)
             if len(gone) == before:
                 return gone
+
+    def orphaned(self, claimed: set[int], removed: set[int] | frozenset[int]) -> set[int]:
+        """The headings that title only removed content: the claims written under them, in the container the heading is
+        in and up to the next heading of its level, subheadings included, are all in `removed`. `claimed`: the units
+        that are claims; what is none (the questions appended to an answer) is no content of a section."""
+        gone, found = set(removed), set()
+        for scope in reversed(list(_scopes(self.blocks))):  # inner containers first: a heading in one may be left over nothing
+            for position in range(len(scope) - 1, -1, -1):  # the last first: so may a subheading
+                block = scope[position]
+                if block.kind != "heading" or block.units[0].index in gone:
+                    continue
+                under = []
+                for other in scope[position + 1:]:
+                    if other.kind == "heading" and other.units[0].level <= block.units[0].level:
+                        break
+                    under += [unit.index for unit in _units_in(other) if unit.index in claimed]
+                if under and gone.issuperset(under):
+                    found.add(block.units[0].index)
+                    gone.add(block.units[0].index)
+        return found
 
     def locate(self, body: str) -> dict[int, tuple[int, int]] | None:
         """Where each unit is in `body`, a body that is not written as the writer writes it (an answer stored before):
@@ -231,6 +241,33 @@ def _units_in(block: Block) -> list[Unit]:
         for child in item.blocks:
             found += _units_in(child)
     return found
+
+
+def _scopes(blocks: list[Block]):
+    """The sequences of blocks that a heading's section is in: the body, a quote, a list item."""
+    yield blocks
+    for block in blocks:
+        yield from _scopes(block.children)
+        for item in block.items:
+            yield from _scopes(item.blocks)
+
+
+def _section(scope: list[Block], gone: set[int]) -> None:
+    """What a removed heading of this container gives its subject to: the blocks after it, up to the next heading of its
+    level or above, and the headings below it."""
+    levels: list[int] = []
+    for block in scope:
+        if block.kind != "heading":
+            if levels:
+                gone.update(unit.index for unit in _units_in(block))
+            continue
+        unit = block.units[0]
+        while levels and levels[-1] >= unit.level:
+            levels.pop()
+        if levels:
+            gone.add(unit.index)
+        if unit.index in gone:
+            levels.append(unit.level)
 
 
 def _nested(blocks: list[Block], gone: set[int]) -> None:

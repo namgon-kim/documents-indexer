@@ -8,7 +8,7 @@ from random import Random
 import pytest
 from indexer.agent import markdown
 from indexer.agent.answer import Draft, build_body
-from indexer.agent.citation_text import citation_numbers, orphaned_headings, split_units
+from indexer.agent.citation_text import citation_numbers, split_units
 from indexer.agent.claims import Verified
 from indexer.agent.redaction import redact
 from indexer.contract.answer import Answer, ClaimSupport
@@ -142,7 +142,7 @@ def test_every_subset_of_claims_leaves_the_rest_as_it_was(first, second):
             document = markdown.parse(markdown.normalize(text))
             gone = document.dependents(left_out)
             every = split_units(markdown.normalize(text))
-            gone |= orphaned_headings(every, {unit.index for unit in every if not unit.formatting}, gone)
+            gone |= document.orphaned({unit.index for unit in every if not unit.formatting}, gone)
             expected = {word_of(unit.text) for unit in split_units(markdown.normalize(text))
                         if not unit.formatting and unit.index not in gone}
             assert said == expected, (body, said, expected)
@@ -293,7 +293,7 @@ def test_a_heading_goes_with_its_section_though_questions_follow():
     body = "## 개요[1]\n\n가가 내용이다.[1]\n\n## 나나 절[1]\n\n다다 내용이다.[1]\n\n추가로 확인이 필요합니다.\n\n- 어느 연도인가요?"
     units = split_units(body)
     claimed = {unit.index for unit in units[:4]}
-    found = orphaned_headings(units, claimed, {units[3].index})
+    found = markdown.parse(body).orphaned(claimed, {units[3].index})
     assert [unit.text for unit in units if unit.index in found] == ["나나 절[1]"]
 
 

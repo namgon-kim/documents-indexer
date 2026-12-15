@@ -296,6 +296,19 @@ def _lines(text: str) -> list[str]:
     return [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
 
 
+def _whole_lines(ref: EvidenceRef) -> list[str]:
+    """The lines of an element's excerpt that are whole lines of the element: the excerpt is the element's text cut at a
+    length (its last line may be cut off unless it is shorter than any cut) and the text of a cited range may start and
+    end inside a line. An excerpt of no known element is trusted for no line."""
+    if ref.kind != "element" or ref.element_ref is None:
+        return []
+    text = ref.excerpt or ""
+    lines = _lines(text)
+    if ref.element_ref.range is not None:
+        return lines[1:-1]
+    return lines if len(text) < _CUT else lines[:-1]
+
+
 def holds_code_block(code: str, refs: list[EvidenceRef]) -> bool:
     """Code means what it is written as. A block is confirmed by code only when its lines are whole lines of a cited
     element, one after the other (indentation and case count; line ends and the spaces at a line's end do not). A part
@@ -303,7 +316,7 @@ def holds_code_block(code: str, refs: list[EvidenceRef]) -> bool:
     of meaning for the model."""
     wanted = _lines(code)
     for ref in refs:
-        have = _lines(ref.excerpt or "") if ref.kind == "element" else []
+        have = _whole_lines(ref)
         if any(have[start:start + len(wanted)] == wanted for start in range(len(have) - len(wanted) + 1)):
             return True
     return False
@@ -313,7 +326,7 @@ def holds_code_span(span: str, refs: list[EvidenceRef]) -> bool:
     """A code span is confirmed by code only when the element writes it as code itself (between backticks) or has it as
     a whole line: the plain text of an element does not show where code starts and ends."""
     for ref in refs:
-        if ref.kind == "element" and (f"`{span}`" in (ref.excerpt or "") or span in _lines(ref.excerpt or "")):
+        if ref.kind == "element" and (f"`{span}`" in (ref.excerpt or "") or span in _whole_lines(ref)):
             return True
     return False
 

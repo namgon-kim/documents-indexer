@@ -107,25 +107,3 @@ def units_of(document: markdown.Document, body: str, spans: dict[int, tuple[int,
                           unit.claim if unit.kind != "rule" else body[start:end], unit.marks, unit.header,
                           unit.level, unit.key, unit.code, tuple(unit.code_spans)))
     return units
-
-
-def orphaned_headings(units: list[Unit], claimed: set[int], removed: set[int]) -> set[int]:
-    """The headings that title only removed content: the claims written under them (up to the next heading of their
-    level), subheadings included, are all `removed`. `claimed`: the units that are claims; what is none (the
-    questions appended to an answer) is no content of a section."""
-    gone = set(removed)
-    found: set[int] = set()
-    for position in range(len(units) - 1, -1, -1):  # the deepest and last first: a subheading may be left over nothing
-        unit = units[position]
-        if unit.kind != "heading" or unit.index in gone:
-            continue
-        under = []
-        for other in units[position + 1:]:
-            if other.kind == "heading" and other.level <= unit.level:
-                break
-            if other.index in claimed:
-                under.append(other.index)
-        if under and gone.issuperset(under):
-            found.add(unit.index)
-            gone.add(unit.index)
-    return found
