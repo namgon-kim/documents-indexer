@@ -66,6 +66,9 @@ class Unit:
     marks: str  # its citation markers
     header: tuple[str, ...] | None = None  # a table row: the column labels of its table
     level: int = 0  # heading level
+    key: str = ""  # what makes two claims the same question for the model (`markdown.Unit.key`)
+    code: str = ""  # a code unit's code, as written
+    code_spans: tuple[str, ...] = ()  # the code spans written in it
 
     @property
     def is_header(self) -> bool:
@@ -90,31 +93,39 @@ def split_units(body: str) -> list[Unit]:
     """The units of a body as the writer writes it (`markdown.normalize`), where they are in it."""
     document = markdown.parse(body)
     written, spans = document.write()
+    return units_of(document, written, spans)
+
+
+def units_of(document: markdown.Document, body: str, spans: dict[int, tuple[int, int]]) -> list[Unit]:
+    """The units of `document` that are in `body` at `spans`."""
     units = []
     for unit in document.units:
         if unit.index not in spans:
             continue
         start, end = spans[unit.index]
-        units.append(Unit(unit.index, start, end, written[start:end], unit.kind,
-                          unit.claim if unit.kind != "rule" else written[start:end], unit.marks, unit.header,
-                          unit.level))
+        units.append(Unit(unit.index, start, end, body[start:end], unit.kind,
+                          unit.claim if unit.kind != "rule" else body[start:end], unit.marks, unit.header,
+                          unit.level, unit.key, unit.code, tuple(unit.code_spans)))
     return units
 
 
 def orphaned_headings(units: list[Unit], claimed: set[int], removed: set[int]) -> set[int]:
     """The headings that title only removed content: the claims written under them (up to the next heading of their
-    level) are all `removed`. `claimed`: the units that are claims; what is none (the questions appended to an
-    answer) is no content of a section."""
-    found = set()
-    for position, unit in enumerate(units):
-        if unit.kind != "heading" or unit.index in removed:
+    level), subheadings included, are all `removed`. `claimed`: the units that are claims; what is none (the
+    questions appended to an answer) is no content of a section."""
+    gone = set(removed)
+    found: set[int] = set()
+    for position in range(len(units) - 1, -1, -1):  # the deepest and last first: a subheading may be left over nothing
+        unit = units[position]
+        if unit.kind != "heading" or unit.index in gone:
             continue
         under = []
         for other in units[position + 1:]:
             if other.kind == "heading" and other.level <= unit.level:
                 break
-            if other.kind != "heading" and other.index in claimed:
+            if other.index in claimed:
                 under.append(other.index)
-        if under and removed.issuperset(under):
+        if under and gone.issuperset(under):
             found.add(unit.index)
+            gone.add(unit.index)
     return found

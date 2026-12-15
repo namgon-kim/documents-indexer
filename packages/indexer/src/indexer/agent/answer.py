@@ -26,7 +26,6 @@
   status text written by code, which states no document fact.
 """
 import re
-import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
@@ -88,6 +87,9 @@ RULES = """- Answer the question itself, and put the main point first. Choose th
   write as though documents or parts you were given none for had been covered or summarized. Do not add a sentence
   without a citation to describe what range was covered or not (the answer shows its range itself).
 - Put one fact per sentence, list item or table row, and end each with its citations like [1] or [2][3].
+- Every sentence, list item and table row says what it is about in its own words: it is not left to the heading or
+  the parent item above it, because leaving that out removes what is under it too. A code block or code span is
+  written exactly as the evidence has it, never reindented, renamed or abbreviated.
 - Use only facts and numbers written in the cited evidence; never compute or estimate a number yourself (computed
   values are given as evidence when they exist).
 - Do not state that something does not exist; when a goal is not answered, say only what was found.
@@ -276,9 +278,8 @@ def verify_text(text: str, mapping: dict[int, EvidenceId], ledger: Ledger, valid
 def claim_key(item: Verified) -> tuple[str, tuple[str, ...]]:
     """A claim's normalized expression (citation markers, case, width and spacing aside) and its cited evidence:
     the same key is the same entailment question."""
-    text = re.sub(r"\s+", " ", unicodedata.normalize("NFKC", item.unit.claim).casefold()).strip()
     kind = item.unit.kind if item.unit.kind in JUDGED_KINDS else ""  # judged by a rule of its own
-    return f"{kind}:{text}", tuple(sorted(item.evidence_ids))
+    return f"{kind}:{item.unit.key}", tuple(sorted(item.evidence_ids))
 
 
 def key_claims(draft: Draft, ledger: Ledger) -> list[Verified]:
@@ -339,7 +340,9 @@ JUDGED_KINDS = frozenset({"heading", "code"})
 def build_body(draft: Draft) -> tuple[str, list[Claim], list[tuple[int, EvidenceId]]]:
     """The draft written again without the claims that did not pass; citations renumbered by appearance."""
     verified = {item.unit.index: item for item in draft.verified}
-    removed = {index for index, item in verified.items() if item.support not in KEEP}
+    document = markdown.parse(draft.body)
+    # What a removed heading or list item gave its subject to goes with it, and so does a heading left over nothing.
+    removed = document.dependents({index for index, item in verified.items() if item.support not in KEEP})
     removed |= orphaned_headings(draft.units, set(verified), removed)
     kept = [verified[unit.index] for unit in draft.units if unit.index in verified and unit.index not in removed]
     if not kept:
@@ -351,7 +354,7 @@ def build_body(draft: Draft) -> tuple[str, list[Claim], list[tuple[int, Evidence
         for number in citation_numbers(item.unit.marks):
             if number in draft.mapping and number not in renumbering:
                 renumbering[number] = len(renumbering) + 1
-    body, spans = markdown.parse(draft.body).write(removed, renumbering)
+    body, spans = document.write(removed, renumbering)
     claims = []
     for item in kept:
         start, end = spans[item.unit.index]

@@ -135,9 +135,17 @@ def test_every_subset_of_claims_leaves_the_rest_as_it_was(first, second):
                 assert body == "" and claims == [] and numbered == []
                 continue
             sound(body)
-            # a heading that titles only left-out content goes with it
+            # what a left-out heading or list item gave its subject to goes with it, and a heading over nothing
             said = {word_of(claim.text) for claim in claims}
-            assert said <= set(kept) and all(whole[word][0] == "heading" for word in set(kept) - said), body
+            left_out = {unit.index for unit in split_units(markdown.normalize(text))
+                        if not unit.formatting and word_of(unit.text) not in kept}
+            document = markdown.parse(markdown.normalize(text))
+            gone = document.dependents(left_out)
+            every = split_units(markdown.normalize(text))
+            gone |= orphaned_headings(every, {unit.index for unit in every if not unit.formatting}, gone)
+            expected = {word_of(unit.text) for unit in split_units(markdown.normalize(text))
+                        if not unit.formatting and unit.index not in gone}
+            assert said == expected, (body, said, expected)
             after = shape(body)
             assert set(after) == said, body
             for word in said:
@@ -350,7 +358,8 @@ def test_leaving_units_out_never_changes_how_the_rest_is_read(start):
         for _ in range(3):
             removed = {unit.index for unit in claims if random.random() < .5}
             written, _ = markdown.parse(body).write(removed)
-            assert _said(split_units(written)) == _said([unit for unit in units if unit.index not in removed]), (
+            gone = markdown.parse(body).dependents(removed)
+            assert _said(split_units(written)) == _said([unit for unit in units if unit.index not in gone]), (
                 source, removed, written)
 
 
@@ -370,3 +379,131 @@ def test_formatting_that_would_not_read_back_is_written_as_text(text, expected):
                       for unit in draft.units if not unit.formatting and "[2]" in unit.marks]
     body = build_body(draft)[0]
     assert body == expected and markdown.normalize(body) == body
+
+
+# --- code is what it is written as; a subject goes with its heading ----------------------------------------------
+
+
+def _verify_text(text, evidence_text):
+    from indexer.agent.answer import verify_text
+
+    from tests.test_agent_units import ledger_with
+
+    ledger, _, requirement = ledger_with()
+    item, _ = ledger.add_evidence(evidence_ref(text=evidence_text), "T1")
+    ledger.assess(item.evidence_id, requirement.requirement_id, markdown_stance(), "model")
+    return verify_text(text, {1: item.evidence_id}, ledger, set(ledger.evidence)).verified
+
+
+def markdown_stance():
+    from indexer.contract.agent import Stance
+
+    return Stance.SUPPORTS
+
+
+@pytest.mark.parametrize("claim,evidence,support", [
+    # a bracket in code is code: it is not stripped as a citation, so the number in it is a number
+    ("`items[999]` 를 쓴다.[1]", "`items` 를 쓴다.", ClaimSupport.UNSUPPORTED),
+    ("```\nitems[999]\n```\n[1]", "items", ClaimSupport.UNSUPPORTED),
+    # as written: the code of a claim is in the evidence exactly, or it is a question of meaning for the model
+    ("```\nfor x in xs:\n    print(x)\n```\n[1]", "for x in xs:\n    print(x)", ClaimSupport.SUPPORTED),
+    ("```\nfor x in xs:\nprint(x)\n```\n[1]", "for x in xs:\n    print(x)", ClaimSupport.UNVERIFIABLE),
+    ("`Items` 를 쓴다.[1]", "`items` 를 쓴다.", ClaimSupport.UNVERIFIABLE),
+    ("`items` 를 쓴다.[1]", "`items` 를 쓴다.", ClaimSupport.SUPPORTED),
+])
+def test_code_is_confirmed_only_as_written(claim, evidence, support):
+    [item] = [item for item in _verify_text(claim, evidence) if not item.unit.formatting]
+    assert item.support == support
+
+
+def test_code_that_differs_only_in_indentation_or_case_is_not_the_same_question_for_the_model():
+    from indexer.agent.answer import claim_key
+
+    def key(text):
+        [item] = [item for item in _verify_text(text, "x") if not item.unit.formatting]
+        return claim_key(item)
+
+    assert key("```\nfor x:\n    print(x)\n```\n[1]") != key("```\nfor x:\nprint(x)\n```\n[1]")
+    assert key("`Items` 이다.[1]") != key("`items` 이다.[1]")
+    assert key("지원  대상이다.[1]") == key("지원 대상이다.[1]") and key("Abc 이다.[1]") == key("ABC 이다.[1]")
+
+
+SECTIONS = ("## 국내 사업장[1]\n\n가가 연차 15일이다.[1]\n\n## 해외 사업장[1]\n\n나나 연차 20일이다.[1]\n\n"
+            "### 다다 하위 절[1]\n\n라라 내용이다.[1]\n\n## 기타[1]\n\n마마 내용이다.[1]")
+
+
+def test_a_removed_heading_takes_what_is_under_it_so_that_nothing_is_said_about_another_subject():
+    draft = Draft({1: "E1"}, markdown.normalize(SECTIONS))
+    draft.units = split_units(draft.body)
+    draft.verified = [Verified(unit, ClaimSupport.UNSUPPORTED if "해외" in unit.text else ClaimSupport.SUPPORTED,
+                               "G1", [1], ["E1"]) for unit in draft.units if not unit.formatting]
+    body, claims, _ = build_body(draft)
+    assert body == ("## 국내 사업장[1]\n\n가가 연차 15일이다.[1]\n\n## 기타[1]\n\n마마 내용이다.[1]")
+    assert len(claims) == 4
+
+
+def test_a_removed_list_item_takes_the_lists_under_it():
+    text = "- 해외 사업장[1]\n  - 나나 연차 20일[1]\n- 국내 사업장[1]\n  - 가가 연차 15일[1]"
+    draft = Draft({1: "E1"}, markdown.normalize(text))
+    draft.units = split_units(draft.body)
+    draft.verified = [Verified(unit, ClaimSupport.UNSUPPORTED if unit.text.startswith("해외") else
+                               ClaimSupport.SUPPORTED, "G1", [1], ["E1"]) for unit in draft.units]
+    assert build_body(draft)[0] == "- 국내 사업장[1]\n  - 가가 연차 15일[1]"
+
+
+def test_a_stored_answer_given_again_loses_the_sections_of_a_restricted_heading_too():
+    stored_text = markdown.normalize(SECTIONS)
+    body, claims, _ = build_body(_everything_supported(stored_text))
+    stored = _stored(body, claims)
+    heading = next(claim for claim in claims if claim.text.startswith("해외"))
+    view = redact(stored, lambda documents: True, drop={heading.claim_id})
+    assert view.body == "## 국내 사업장[1]\n\n가가 연차 15일이다.[1]\n\n## 기타[1]\n\n마마 내용이다.[1]"
+    assert [claim.text for claim in view.claims] == ["국내 사업장[1]", "가가 연차 15일이다.[1]", "기타[1]",
+                                                      "마마 내용이다.[1]"]
+
+
+def _everything_supported(text):
+    draft = Draft({1: "E1"}, markdown.normalize(text))
+    draft.units = split_units(draft.body)
+    draft.verified = [Verified(unit, ClaimSupport.SUPPORTED, "G1", [1], ["E1"])
+                      for unit in draft.units if not unit.formatting]
+    return draft
+
+
+def _stored(body, claims):
+    return Answer.model_validate({
+        "run_id": "r1", "answer_status": "answered", "body": body,
+        "claims": [claim.to_contract() for claim in claims],
+        "citations": [{"citation_id": "r1:1", "number": 1, "evidence_ref": evidence_ref("d1").to_contract(),
+                       "display": {"document_title": None, "location_label": "1쪽"}, "region_image_available": False}],
+        "goals": [], "coverage": [], "clarifications": [], "stop_reason": "goals_resolved", "snapshot_id": "s1",
+        "completed_at": "2026-01-01T00:00:00Z"})
+
+
+@pytest.mark.parametrize("body", [
+    "첫째이다.[1] 둘째이다.[2]\n- 어느 것인가요?",  # the questions of an answer were appended without a blank line
+    "10~20명이다.[1]\n둘째이다.[2]",
+    "항목 a_b이다.[1]\n둘째 *이다.[2]",
+    "표는 <b> 이다.[1]\n\n둘째 & 이다.[2]",
+])
+def test_an_answer_stored_before_is_given_again_without_a_restricted_claim(body):
+    first, second = body.index("[1]") + 3, body.index("[2]") + 3
+    start = body.rindex("\n", 0, body.index("[2]")) + 1 if "\n" in body[:body.index("[2]")] else body.index("[1]") + 4
+    claims = [
+        {"claim_id": "K1", "text": body[:first], "goal_id": "G1", "citation_numbers": [1], "support": "supported",
+         "dependency_document_ids": ["d1"], "dependency_evidence_ids": ["E1"], "body_spans": [{"start": 0, "end": first}]},
+        {"claim_id": "K2", "text": body[start:second], "goal_id": "G1", "citation_numbers": [2], "support": "supported",
+         "dependency_document_ids": ["d2"], "dependency_evidence_ids": ["E2"],
+         "body_spans": [{"start": start, "end": second}]}]
+    stored = Answer.model_validate({
+        "run_id": "r1", "answer_status": "answered", "body": body, "claims": claims,
+        "citations": [{"citation_id": f"r1:{n}", "number": n, "evidence_ref": evidence_ref(f"d{n}").to_contract(),
+                       "display": {"document_title": None, "location_label": "1쪽"}, "region_image_available": False}
+                      for n in (1, 2)],
+        "goals": [], "coverage": [], "clarifications": [], "stop_reason": "goals_resolved", "snapshot_id": "s1",
+        "completed_at": "2026-01-01T00:00:00Z"})
+    view = redact(stored, lambda documents: "d1" not in documents)
+    assert view is not None and [claim.claim_id for claim in view.claims] == ["K2"]
+    assert "[2]" not in view.body and view.body.count("[1]") == 1 and "첫째" not in view.body and "10~20명" not in view.body
+    [span] = view.claims[0].body_spans
+    assert view.body[span.start:span.end] == view.claims[0].text

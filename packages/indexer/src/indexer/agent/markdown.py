@@ -14,7 +14,8 @@ address, an image its description, HTML and a reference definition the character
 """
 import itertools
 import re
-from dataclasses import dataclass, field
+import unicodedata
+from dataclasses import dataclass, field, replace
 
 from markdown_it import MarkdownIt
 from markdown_it.tree import SyntaxTreeNode
@@ -47,6 +48,8 @@ class Atom:
     text: str
     cite: bool = False
     joined: bool = False  # inside formatting: a sentence is not split here
+    code: bool = False  # a code span: its characters are the claim, not words
+    synthetic: bool = False  # written by the reader of the model's text (a link's address), not found in it
 
 
 @dataclass
@@ -70,6 +73,20 @@ class Unit:
         return "".join(atom.markdown for atom in self.every_atom() if atom.cite)
 
     @property
+    def code_spans(self) -> list[str]:
+        """The code spans written in the unit (their characters, the backticks aside)."""
+        return [atom.text.strip("`") for atom in self.every_atom() if atom.code]
+
+    @property
+    def key(self) -> str:
+        """What makes two claims the same question for the model: their words, case, width and spacing aside, but
+        never the characters of code, which mean what they are written as."""
+        if self.kind == "code":
+            return f"code\n{self.code}"
+        parts = [atom.text if atom.code else _fold(atom.text) for atom in self.every_atom() if not atom.cite]
+        return "".join(parts).strip()
+
+    @property
     def claim(self) -> str:
         """What the unit says, its citation markers aside: a table row with its column labels."""
         if self.kind == "code":
@@ -79,6 +96,10 @@ class Unit:
             labels = self.header or ()
             return ", ".join(f"{label}: {cell}" for label, cell in zip(labels, cells, strict=False))
         return _said(self.atoms)
+
+
+def _fold(text: str) -> str:
+    return re.sub(r"\s+", " ", unicodedata.normalize("NFKC", text).casefold())
 
 
 def _said(atoms: list[Atom]) -> str:
@@ -119,15 +140,60 @@ class Document:
     blocks: list[Block]
     units: list[Unit]
 
+    def dependents(self, removed: set[int] | frozenset[int]) -> set[int]:
+        """`removed` and what depends on it for its meaning. A heading gives the subject of everything under it (up
+        to the next heading of its level or above), and a list item with text of its own that of its nested lists:
+        without them, what is left would say the same words about another subject. Code cannot tell what still makes
+        sense alone, so it does not decide that: the answer model is told to write each sentence with its own subject."""
+        gone = set(removed)
+        while True:
+            before = len(gone)
+            levels: list[int] = []
+            for unit in self.units:
+                if unit.kind != "heading":
+                    if levels:
+                        gone.add(unit.index)
+                    continue
+                while levels and levels[-1] >= unit.level:
+                    levels.pop()
+                if levels:
+                    gone.add(unit.index)
+                if unit.index in gone:
+                    levels.append(unit.level)
+            _nested(self.blocks, gone)
+            if len(gone) == before:
+                return gone
+
+    def locate(self, body: str) -> dict[int, tuple[int, int]] | None:
+        """Where each unit is in `body`, a body that is not written as the writer writes it (an answer stored before):
+        found by the characters the unit reads, in order. None when that cannot be done without a guess."""
+        found, cursor = {}, 0
+        for unit in self.units:
+            atoms = unit.every_atom()
+            if any(atom.synthetic for atom in atoms):
+                return None
+            needles = [unit.code] if unit.kind == "code" else [atom.text.strip() for atom in atoms if atom.text.strip()]
+            start = None
+            for needle in needles:
+                at = body.find(needle, cursor)
+                if at < 0:
+                    return None
+                start = at if start is None else start
+                cursor = at + len(needle)
+            if start is not None:
+                found[unit.index] = (start, cursor)
+        return found
+
     def write(self, removed: frozenset[int] | set[int] = frozenset(),
               mapping: dict[int, int] | None = None) -> tuple[str, dict[int, tuple[int, int]]]:
-        """The body without the `removed` units and what only held them, its citation numbers rewritten by `mapping`
-        (numbers without one are left out), and where each written unit is in it."""
-        body, spans = self._write(set(removed), mapping, plain=False)
+        """The body without the `removed` units and what depends on them (`dependents`), its citation numbers
+        rewritten by `mapping` (numbers without one are left out), and where each written unit is in it."""
+        gone = self.dependents(removed)
+        body, spans = self._write(gone, mapping, plain=False)
         if parse(body)._write(set(), None, plain=False)[0] != body:
             # Formatting that would not read back as written (an emphasis left empty or unbalanced by what was
             # left out) is written as plain text.
-            body, spans = self._write(set(removed), mapping, plain=True)
+            body, spans = self._write(gone, mapping, plain=True)
         return body, spans
 
     def _write(self, removed: set[int], mapping: dict[int, int] | None,
@@ -144,6 +210,28 @@ class Document:
             body.append("\n")
             position += 1
         return "".join(body[:-1]), spans
+
+
+def _units_in(block: Block) -> list[Unit]:
+    found = list(block.units)
+    for child in block.children:
+        found += _units_in(child)
+    for item in block.items:
+        for child in item.blocks:
+            found += _units_in(child)
+    return found
+
+
+def _nested(blocks: list[Block], gone: set[int]) -> None:
+    """A list item whose own text is all gone takes its nested lists with it."""
+    for block in blocks:
+        _nested(block.children, gone)
+        for item in block.items:
+            own = [unit.index for child in item.blocks if child.kind != "list" for unit in _units_in(child)]
+            if own and gone.issuperset(own):
+                gone.update(unit.index for child in item.blocks if child.kind == "list"
+                            for unit in _units_in(child))
+            _nested(item.blocks, gone)
 
 
 # --- reading ------------------------------------------------------------------------------------------------------
@@ -243,7 +331,8 @@ class _Reader:
             extra = re.split(r"(?<!\\)\|", written)[len(columns):]
             if cells:
                 for inner in CITATION.findall(" ".join(extra)):
-                    cells[-1] += [Atom(" ", " "), Atom(f"[{inner}]", f"[{inner}]", cite=True)]
+                    cells[-1] += [Atom(" ", " ", synthetic=True),
+                                  Atom(f"[{inner}]", f"[{inner}]", cite=True, synthetic=True)]
             units.append(self.unit("row", cells=cells, header=labels))
         return Block("table", units, align=aligns)
 
@@ -258,7 +347,7 @@ def _inline(nodes, joined: bool = False) -> list[Atom]:
         elif node.type == "code_inline":
             pad = " " if node.content.startswith("`") or node.content.endswith("`") else ""
             written = f"{node.markup}{pad}{node.content}{pad}{node.markup}"
-            atoms.append(Atom(written, f"`{node.content}`", joined=True))
+            atoms.append(Atom(written, f"`{node.content}`", joined=True, code=True))
         elif node.type in ("em", "strong"):
             mark = Atom(node.markup, "", joined=True)
             atoms += [mark, *_inline(node.children, True), mark]
@@ -268,13 +357,15 @@ def _inline(nodes, joined: bool = False) -> list[Atom]:
             if _numbers(_said(label)):  # `[1](note)`: a citation followed by a parenthesis
                 written = f"[{_said(label)}]"
                 atoms.append(Atom(written, written, cite=True, joined=joined))
-                atoms += _text(f"({address})", joined)
+                atoms += [replace(atom, synthetic=True) for atom in _text(f"({address})", joined)]
                 continue
             atoms += label
             if node.markup != "autolink" and address and address != _said(label):
-                atoms += [Atom(" (", " (", joined=True), *_text(address, True), Atom(")", ")", joined=True)]
+                atoms += [Atom(" (", " (", joined=True, synthetic=True),
+                          *[replace(atom, synthetic=True) for atom in _text(address, True)],
+                          Atom(")", ")", joined=True, synthetic=True)]
         elif node.type == "image":
-            atoms += _text(node.content, joined)
+            atoms += [replace(atom, synthetic=True) for atom in _text(node.content, joined)]
     return atoms
 
 
@@ -469,19 +560,16 @@ class _Writer:
             inner = _without_edge_rules(inner)
             if not inner:
                 continue
-            own = any(chunk.kind not in ("bullet", "ordered", "rule") for chunk in inner)
-            lifted = not own and any(child.kind != "list" for child in item.blocks)
-            rendered.append((item, inner, None if lifted else _join(inner, tight=True)))
+            if any(child.kind != "list" for child in item.blocks) and not any(
+                    chunk.kind not in ("bullet", "ordered", "rule") for chunk in inner):
+                continue  # its own text is left out: what is under it would be about nothing
+            rendered.append((item, inner, _join(inner, tight=True)))
         # What a reader takes the list to be from what is written: a blank line inside an item makes it loose, and
         # without a paragraph in it nothing else does.
         loose = any(body and [] in body for _, _, body in rendered) or not block.tight and any(
             chunk.kind == "paragraph" for _, inner, body in rendered if body for chunk in inner)
         number = None
         for item, inner, body in rendered:
-            if body is None:  # its own text is left out: what is under it moves up to its place
-                flush()
-                chunks += inner
-                continue
             number = item.number if number is None else number + 1
             marker = f"{number}. " if block.ordered else "- "
             indent = " " * len(marker)

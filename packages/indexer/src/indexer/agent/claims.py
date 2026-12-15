@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from indexer.agent.binding import bind, evidence_statements, restates
+from indexer.agent.binding import bind, evidence_statements, holds_verbatim, restates
 from indexer.agent.citation_text import (
     Unit,
     citation_numbers,
@@ -103,7 +103,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         base.requirement_ids = list(deciding)
     statements = [statement for evidence_id, ref in zip(evidence_ids, refs, strict=True)
                   for statement in evidence_statements(ref, content(evidence_id))]
-    binding = bind(unit.statement, statements)  # a table row is read with its column labels
+    binding = bind(unit.claim, statements)  # what the unit says: a table row with its column labels, code as written
     if binding.support == ClaimSupport.UNSUPPORTED:
         base.reason = binding.reason
         return base
@@ -124,7 +124,10 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         # What the value is, not what the claim means: no entailment judgment makes it a confirmed value.
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value is not confirmed"
         return base
-    if binding.support is None and restates(unit.statement, refs):
+    # Code is confirmed only as written: a block is in a cited element exactly, and so is each code span of a sentence
+    # that restates one.
+    if binding.support is None and (holds_verbatim([unit.code], refs) if unit.kind == "code" else (
+            restates(unit.claim, refs) and holds_verbatim(list(unit.code_spans), refs))):
         base.support = ClaimSupport.SUPPORTED
         return base
     base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True

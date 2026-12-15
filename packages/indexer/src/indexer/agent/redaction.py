@@ -21,7 +21,7 @@ and conversation history, event replay, cancel responses and the conversation co
 from collections.abc import Callable, Iterable
 
 from indexer.agent import markdown
-from indexer.agent.citation_text import citation_numbers, orphaned_headings, split_units
+from indexer.agent.citation_text import citation_numbers, orphaned_headings, units_of
 from indexer.contract.answer import Answer, Claim
 from indexer.contract.common import DocumentId, EvidenceId
 from indexer.contract.values import CharSpan, ElementRef, EvidenceRef, SourceRange
@@ -106,21 +106,31 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
     # The body is read into its tree and written again without the dependent claims. Spans are positions in the body
     # as the writer writes it; a body it would write differently cannot be separated safely (9.5.5).
     document = markdown.parse(answer.body)
-    units = split_units(answer.body)
-    if document.write()[0] != answer.body:
-        return None
+    written, spans = document.write()
+    if written != answer.body:  # an answer stored before: where its units are in the body as it was stored
+        spans = document.locate(answer.body)
+        if spans is None:
+            return None
+    units = units_of(document, answer.body, spans)
 
     def of(claim: Claim) -> set[int]:
         return {unit.index for unit in units for span in claim.body_spans
                 if unit.start < span.end and span.start < unit.end}
 
-    removed = set().union(*(of(claim) for claim in dependent)) if dependent else set()
     if any(not of(claim) for claim in dependent):
         return None
     claimed = set().union(*(of(claim) for claim in answer.claims)) if answer.claims else set()
-    orphans = orphaned_headings(units, claimed, removed)
-    removed |= orphans
-    dependent_ids |= {claim.claim_id for claim in remaining if of(claim) and of(claim) <= orphans}
+    removed = set().union(*(of(claim) for claim in dependent)) if dependent else set()
+    while True:  # what depended on them for its meaning goes too, and a heading over nothing, and the claims of both
+        before = len(removed)
+        removed = document.dependents(removed)
+        removed |= orphaned_headings(units, claimed, removed)
+        for claim in remaining:
+            if of(claim) & removed:
+                removed |= of(claim)
+        if len(removed) == before:
+            break
+    dependent_ids |= {claim.claim_id for claim in remaining if of(claim) & removed}
     remaining = [claim for claim in remaining if claim.claim_id not in dependent_ids]
     if not remaining:
         return None
