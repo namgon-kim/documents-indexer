@@ -169,17 +169,22 @@ def _active_extraction(jobs: Sequence[JobRecord], generation: int):
     state = (made.progress or {}).get(PROGRESS_KEY) if made is not None else None
     if not state:
         return made, None
-    learned: dict[str, str] = {}
-    for job in jobs:
+    for job in jobs:  # in the order they ran
         later = (job.progress or {}).get(PROGRESS_KEY) or {}
-        if (job.job.job_kind == JobKind.EXTRACT and (job.result or {}).get("unchanged")
+        if not (job.job.job_kind == JobKind.EXTRACT and (job.result or {}).get("unchanged")
                 and (later.get("basis") or {}).get("generation") == generation
                 and later.get("source") == state.get("source")):
-            learned |= later.get("unreadable", {})
-    if learned:
+            continue
         results = state.get("results", {})
-        state = {**state, "unreadable": {**state.get("unreadable", {}),
-                                         **{unit: why for unit, why in learned.items() if unit not in results}}}
+        if "native" in later:
+            # that reprocess identified the source's pictures again: its plan of pictures, and what it found of the
+            # bytes of each, replace the earlier identification (an `image-x0` it could not identify then is the
+            # picture it names now), while what was read stays
+            state = {**state, "units": later["units"], "native": later["native"]}
+        known = {unit["unit_id"] for unit in state["units"]}
+        state = {**state, "unreadable": {unit: why for unit, why in {**state.get("unreadable", {}),
+                                                                      **later.get("unreadable", {})}.items()
+                                         if unit in known and unit not in results}}
     return made, state
 
 

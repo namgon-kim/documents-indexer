@@ -99,7 +99,12 @@ class NativeExtractor:
         # `keep_images`: the source is read as it is (no substituted image data) and each image is identified by the
         # digest of its bytes, which are kept for analysis within the per-image and total limits (`routes.native_images`)
         self.keep_images = keep_images
-        self.wanted = wanted  # digests whose bytes are kept (None: any, within the limits)
+        # `wanted`: the digests whose bytes are kept, in the order they are to be read (None: any, in the order met),
+        # within the limits; when the limits are reached it is the later ones that give way, whatever the order the
+        # source is walked in
+        self.rank = None if wanted is None else {digest: place for place, digest in enumerate(dict.fromkeys(wanted))}
+        self.wanted = None if self.rank is None else set(self.rank)
+        self.priority = {}
         self.placeholders = False  # the package is the structural view: each picture's data says who it stands for
         self.assets, self.assets_bytes = {}, 0
         self.oversize = set()  # digests of wanted pictures over the size of one picture: known, never kept
@@ -180,15 +185,23 @@ class NativeExtractor:
         return False
 
     def retain(self, asset_id, size, data, suffix):
-        """Keep the bytes of a picture for analysis when it is one to read now (`wanted`) and within the limits of one
-        picture, of their number and of their total size."""
+        """Keep the bytes of a picture for analysis when it is one to read now (`wanted`) and within the size of one
+        picture. Within the limits on how many are held and how much, a picture asked for earlier takes the place of
+        one asked for later that is already held: what is held does not depend on the order the source is walked in."""
         if size > MAX_IMAGE_BYTES:
             self.oversize.add(asset_id)
             return
-        if (asset_id not in self.assets and (self.wanted is None or asset_id in self.wanted)
-                and len(self.assets) < MAX_IMAGES and self.assets_bytes + size <= MAX_IMAGES_BYTES):
-            self.assets[asset_id] = (data, suffix)
-            self.assets_bytes += size
+        if asset_id in self.assets or (self.rank is not None and asset_id not in self.rank):
+            return
+        place = self.rank[asset_id] if self.rank is not None else len(self.priority)
+        self.priority.setdefault(asset_id, place)
+        while len(self.assets) >= MAX_IMAGES or self.assets_bytes + size > MAX_IMAGES_BYTES:
+            latest = max(self.assets, key=self.priority.get, default=None)
+            if latest is None or self.priority[latest] <= place:
+                return
+            self.assets_bytes -= len(self.assets.pop(latest)[0])
+        self.assets[asset_id] = (data, suffix)
+        self.assets_bytes += size
 
     def image(self, data, suffix, location, layout=None, container=None, *, preview=False, ref=None):
         """`ref`: what the source calls the picture where the content itself does not tell (an HWP or HWPX entry);
