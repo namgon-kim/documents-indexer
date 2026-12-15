@@ -22,7 +22,8 @@ PRINCIPLES = {
     "one synthesized summary": "one synthesized summary",
     "per document only when asked": "only when the question",
     "overviews are material": "not text to list",
-    "only the covered range": "never write as though documents or parts",
+    "only the covered range": "documents or parts you were given none for",
+    "no uncitable range sentence": "without a citation to describe what range",
     "one fact per sentence with citations": "one fact per sentence",
     "no computed numbers": "never compute or estimate",
 }

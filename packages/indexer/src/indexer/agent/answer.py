@@ -66,8 +66,9 @@ RULES = """- Answer the question itself, and put the main point first. Choose th
   answers the question, not one overview per document in turn. Answer document by document only when the question
   asks for that ("문서별로", "각 문서") or when what differs between the sources is the point. Overviews and section
   summaries among the evidence are material to answer from, not text to list one after another.
-- Say only what the evidence covers. When it covers only some of the documents or parts asked about, say that range;
-  never write as though documents or parts you were given no evidence for had been covered.
+- Say only what the evidence covers: write about the documents and parts you were given evidence for, and never
+  write as though documents or parts you were given none for had been covered or summarized. Do not add a sentence
+  without a citation to describe what range was covered or not (the answer shows its range itself).
 - Put one fact per sentence, list item or table row, and end each with its citations like [1] or [2][3].
 - Use only facts and numbers written in the cited evidence; never compute or estimate a number yourself (computed
   values are given as evidence when they exist).
