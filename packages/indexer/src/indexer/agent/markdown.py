@@ -7,7 +7,8 @@ blank line and escape itself. So leaving something out cannot change how the res
 stays are known from the writing.
 
 What the writer can write, and nothing else: paragraphs, headings, bullet, ordered and task lists, quotes, GFM
-tables, code blocks (always fenced), thematic breaks; emphasis, strong, code spans and citations.
+tables, code blocks (always fenced), thematic breaks; emphasis, strong, code spans and citations. A task list's
+box is written as the text it is: its state is then part of what the item says, and is verified with it.
 Anything else becomes text the reader sees, which is therefore verified like any text: a link is its label and its
 address, an image its description, HTML and a reference definition the characters they are written with.
 """
@@ -26,11 +27,10 @@ _PARSER.validateLink = lambda url: True
 
 CITATION = re.compile(r'\[((?=[\d,\-\s]*\d)[\d,\-\s]+)\]')
 # Not before a citation or a parenthesis: they belong to the sentence they follow.
-_SENTENCE_END = re.compile(r'(?<=[.!?。])[ \t]+(?![\[(])|(?<=\])[ \t]+(?=[^\s(\[])')
+_SENTENCE_END = re.compile(r'(?<=[.!?。])[ \t]+(?![\[(])|(?<=\d\])[ \t]+(?=[^\s(\[])')
 _NUMBERING = re.compile(r"\d{1,3}[.)]")
 _ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 _QUOTES = re.compile(r"^(?:[ \t]*>)*")
-_TASK = re.compile(r"\[[ xX]\][ \t]+")
 _LANGUAGE = re.compile(r"[A-Za-z0-9+#.\-]{1,20}")
 _MARKUP_ONLY = re.compile(r'^[\s|:\-*#>`_=~+.\\]*$')
 # Characters of plain text that would be read as syntax anywhere in a line.
@@ -99,7 +99,6 @@ class Block:
 @dataclass
 class Item:
     number: int
-    task: str
     blocks: list[Block]
 
 
@@ -124,7 +123,16 @@ class Document:
               mapping: dict[int, int] | None = None) -> tuple[str, dict[int, tuple[int, int]]]:
         """The body without the `removed` units and what only held them, its citation numbers rewritten by `mapping`
         (numbers without one are left out), and where each written unit is in it."""
-        lines = _Writer(set(removed), mapping).sequence(self.blocks)
+        body, spans = self._write(set(removed), mapping, plain=False)
+        if parse(body)._write(set(), None, plain=False)[0] != body:
+            # Formatting that would not read back as written (an emphasis left empty or unbalanced by what was
+            # left out) is written as plain text.
+            body, spans = self._write(set(removed), mapping, plain=True)
+        return body, spans
+
+    def _write(self, removed: set[int], mapping: dict[int, int] | None,
+               plain: bool) -> tuple[str, dict[int, tuple[int, int]]]:
+        lines = _Writer(removed, mapping, plain).sequence(self.blocks)
         body, spans, position = [], {}, 0
         for line in lines:
             for text, unit in line:
@@ -211,14 +219,9 @@ class _Reader:
         block = Block("list", ordered=ordered, tight=True)
         for number, item in enumerate(node.children, int(node.attrs.get("start", 1))):
             first = item.children[0] if item.children else None
-            task = ""
             if first is not None and first.type == "paragraph":
                 block.tight = block.tight and first.hidden
-                inline = first.children[0]
-                text = inline.children[0] if inline.children else None
-                if text is not None and text.type == "text" and (found := _TASK.match(text.content)):
-                    task, text.token.content = found.group(0), text.content[found.end():]
-            block.items.append(Item(number, task, self.blocks(item.children)))
+            block.items.append(Item(number, self.blocks(item.children)))
         return block
 
     def table(self, node) -> Block:
@@ -373,14 +376,17 @@ def _slice(atoms: list[Atom], start: int, end: int) -> list[Atom]:
 
 
 class _Writer:
-    def __init__(self, removed: set[int], mapping: dict[int, int] | None):
+    def __init__(self, removed: set[int], mapping: dict[int, int] | None, plain: bool = False):
         self.removed = removed
         self.mapping = mapping
+        self.plain = plain  # without emphasis marks
 
     def inline(self, atoms: list[Atom]) -> str:
         written = []
         cited = False  # after a marker, `(` would make a link of it and `:` a definition
         for atom in atoms:
+            if self.plain and atom.joined and not atom.text and not atom.cite:
+                continue  # an emphasis mark
             numbers = _numbers(atom.markdown[1:-1]) if atom.cite and self.mapping is not None else None
             if numbers is None:
                 text = atom.markdown
@@ -478,11 +484,10 @@ class _Writer:
                 continue
             number = item.number if number is None else number + 1
             marker = f"{number}. " if block.ordered else "- "
-            box = item.task if inner[0].kind == "paragraph" else ""
             indent = " " * len(marker)
             if items and loose:
                 items.append([])
-            items.append([(marker + box, MARKER), *body[0]])
+            items.append([(marker, MARKER), *body[0]])
             items += [[(indent, None), *line] if line else [] for line in body[1:]]
         flush()
         return chunks

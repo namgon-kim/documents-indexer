@@ -43,6 +43,9 @@ BLOCKS = {
     "indented code in an item": "- {a} 절차[1]\n\n  ```python\n  def f():\n      return 1  # {b}\n  ```\n  [1]\n- {c} 항목[1]",
     "code on the marker line": "- ```bash\n      {a} ls\n  ```\n  [1]\n\n- {b} 항목[1]\n    - {c} 하위[1]",
     "task lists nested": "- [ ] {a} 상위[1]\n  - [ ] {b} 하위[1]\n    - [x] {c} 손자[1]",
+    "emphasis around citations": "| **구분 [1]** | 값 |\n|---|---|\n| **({a})**[1]후 | 하나 [1] |\n| {b} | 둘 [1] |\n| **{c}** [1] | 셋 |",
+    "emphasis broken by a citation": "## **{a}[1]**\n\n**({b})**[1]후 이다.[1]\n**{c} [1]** 이다.[1]",
+    "task box with text": "- [x] {a} 충족[1] \\[ ] {b} 칸이다.[1]",
     "marks inside a line": "{a} 이다.[1] - {b} 이다.[1] # {c} 이다.[1]",
     "number inside a paragraph": "{a} 이다.[1]\n2. {b} 이다.[1] --- {c} 이다.[1]",
     "rule between": "{a} 문장이다.[1]\n\n---\n\n{b} 문장이다.[1]",
@@ -349,3 +352,21 @@ def test_leaving_units_out_never_changes_how_the_rest_is_read(start):
             written, _ = markdown.parse(body).write(removed)
             assert _said(split_units(written)) == _said([unit for unit in units if unit.index not in removed]), (
                 source, removed, written)
+
+
+def test_a_task_box_is_text_that_is_verified_with_its_item():
+    [unit] = [unit for unit in split_units(markdown.normalize("- [x] 지원 자격을 충족한다.[1]")) if not unit.formatting]
+    assert unit.claim == "[x] 지원 자격을 충족한다." and markdown.normalize("- [x] 가나.[1]") == "- \\[x] 가나.[1]"
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("| **금액 [1]** | 구분 |\n|---|---|\n| 1,000원 | 예산 [2] |", "| 금액 | 구분 |\n|---|---|\n| 1,000원 | 예산 [1] |"),
+    ("## **[1]**\n\n내용이다.[2]", "내용이다.[1]"),
+])
+def test_formatting_that_would_not_read_back_is_written_as_text(text, expected):
+    draft = Draft({1: "E1", 2: "E2"}, markdown.normalize(text))
+    draft.units = split_units(draft.body)
+    draft.verified = [Verified(unit, ClaimSupport.SUPPORTED, "G1", [2], ["E2"])
+                      for unit in draft.units if not unit.formatting and "[2]" in unit.marks]
+    body = build_body(draft)[0]
+    assert body == expected and markdown.normalize(body) == body
