@@ -21,7 +21,7 @@ PRINCIPLES = {
     "differences kept apart": "Set apart the differences",
     "sources named only by the marker": "named only by its marker",
     "no source number or count as digits": "a count of documents as digits",
-    "several items cited only when each states it": "only when each of them states",
+    "several items may be combined by a conclusion": "items a conclusion combines",
     "one synthesized summary": "one synthesized summary",
     "per document only when asked": "only when the question",
     "overviews are material": "not text to list",
@@ -64,3 +64,63 @@ def test_letters_run_on_without_a_digit_or_a_repeat():
     labels = [_letter(index) for index in range(60)]
     assert labels[:3] == ["A", "B", "C"] and labels[25:28] == ["Z", "AA", "AB"]
     assert len(set(labels)) == 60 and not any(char.isdigit() for label in labels for char in label)
+
+
+# --- a synthesized answer goes through the claim verification and is returned ---------------------------------------
+
+
+def _policy_documents(world):
+    for name, text in (("지원규정.docx", "지원 대상은 전체 임직원이다."), ("예외규정.docx", "지원 대상에서 계약직을 제외한다.")):
+        world.upload(docx_bytes(text), name=name)
+        world.run()
+    world.llm.analysis = {"goals": [goal("지원 대상", terms="지원 대상")]}
+
+
+def _entailed(user):
+    return "\n".join(f"{claim['id']}: entailed" for claim in user["claims"])
+
+
+def test_a_conclusion_combining_two_documents_is_verified_and_returned(world):
+    from tests.support.agent import stored_answer
+
+    _policy_documents(world)
+
+    def answer(user):
+        if "claims" in user:
+            return _entailed(user)
+        numbers = [item["n"] for item in user["evidence"]]
+        cited = "".join(f"[{number}]" for number in numbers)
+        return f"한 문서는 전체 임직원을, 다른 문서는 계약직 제외를 정해 두 문서의 지원 대상 범위가 서로 다르다.{cited}"
+
+    world.llm.answer = answer
+    run = ask(world, "두 문서의 지원 대상을 비교해 줘")
+    stored = stored_answer(world, run.run_id)
+    [claim] = [claim for claim in stored["claims"] if "범위가 서로 다르다" in claim["text"]]
+    assert claim["support"] == "supported" and sorted(claim["citation_numbers"]) == [1, 2]  # both documents combined
+    assert "범위가 서로 다르다" in stored["body"] and len(stored["citations"]) == 2
+
+
+def test_an_answer_given_document_by_document_keeps_each_paragraph_with_its_own_citation(world):
+    from tests.support.agent import stored_answer
+
+    _policy_documents(world)
+
+    def answer(user):
+        if "claims" in user:
+            return _entailed(user)
+        by_letter = {item["document"]: item["n"] for item in user["evidence"]}
+        first, second = (by_letter[letter] for letter in sorted(by_letter))
+        return f"지원 대상은 전체 임직원이다.[{first}]\n지원 대상에서 계약직을 제외한다.[{second}]"
+
+    world.llm.answer = answer
+    run = ask(world, "문서별로 지원 대상을 알려 줘")
+    stored = stored_answer(world, run.run_id)
+    assert len(stored["claims"]) == 2 and all(claim["support"] == "supported" for claim in stored["claims"])
+
+
+def test_each_evidence_item_says_which_requirement_of_the_question_it_was_judged_for(world):
+    _policy_documents(world)
+    ask(world, "지원 대상을 알려 줘")
+    payload = next(user for kind, user in world.llm.calls if kind == "answer_generation" and "evidence" in user
+                   and "claims" not in user)
+    assert all(item.get("for") for item in payload["evidence"])  # linked to the question's own targets

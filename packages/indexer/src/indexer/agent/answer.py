@@ -63,8 +63,9 @@ RULES = """- Answer the question itself, and put the main point first. Choose th
   number in a sentence must be a value the evidence holds). Evidence items with the same `document` letter are from
   the same document; that is how you see what documents share and how you group an answer given document by
   document, as separate paragraphs each led by what it says, with its citations.
-- Cite several evidence items in one sentence only when each of them states that fact. When they give different
-  values or different statements, write one sentence for each with its own citations.
+- A sentence may cite several evidence items: items that each state a shared fact, or items a conclusion combines
+  (the sentence then follows from them together, as when one document sets a rule and another sets an exception).
+  Where items give different values, say each with the citations that hold it.
 - A request to summarize everything, or a set of documents, gets one synthesized summary of the main points that
   answers the question, not one overview per document in turn. Answer document by document only when the question
   asks for that ("문서별로", "각 문서") or when what differs between the sources is the point. Overviews and section
@@ -171,6 +172,11 @@ def prompt_input(ledger: Ledger, question: str, evidence_ids: list[EvidenceId], 
         values = [] if result else [value.to_contract() for value in ref.values or ()]  # a result holds them all
         item: dict[str, Any] = {"n": number, "kind": ref.kind, "text": (ref.excerpt or "")[:TEXT_CHARS],
                                 "values": values[:VALUES]}
+        judged = [requirement.statement for requirement in (
+            ledger.requirements.get(entry.requirement_id) for entry in ledger.evidence[evidence_id].assessments
+            if entry.superseded_by is None and entry.stance in (Stance.SUPPORTS, Stance.REFUTES)) if requirement]
+        if judged:  # what it was judged to bear on: the question's own targets, as already established
+            item["for"] = list(dict.fromkeys(judged))
         if len(ref.document_ids) == 1:  # which document it is from; a check over many documents is from none alone
             item["document"] = letters.setdefault(ref.document_ids[0], _letter(len(letters)))
         cut = {**({"text": {"shown": TEXT_CHARS, "total": len(ref.excerpt)}}
