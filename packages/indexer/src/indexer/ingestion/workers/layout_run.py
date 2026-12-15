@@ -354,8 +354,15 @@ class LayoutRun:
         confirmed: set[int] = set()
         failed_pages: set[int] = set()
         for unit_id, key in old.get("results", {}).items():
-            with stores.objects.get(key) as stream:
-                data = stream.read()
+            try:
+                with stores.objects.get(key) as stream:
+                    data = stream.read()
+            except StoreError as error:
+                if error.code != "RESOURCE_NOT_FOUND":
+                    raise
+                # the record names a result the store no longer holds: nothing to reuse, and the whole document is
+                # not read in its place (3.12); the active generation stays
+                raise IndexerError("CAPABILITY_UNAVAILABLE", "저장된 판독 결과가 없어 재사용할 수 없습니다.", 422) from error
             answer = json.loads(data)
             confirmed |= set(answer.get("confirmed_pages", ()))
             failed_pages |= set(answer.get("failed_pages", ()))

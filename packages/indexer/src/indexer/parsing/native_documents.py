@@ -203,8 +203,9 @@ class NativeExtractor:
         self.assets[asset_id] = (data, suffix)
         self.assets_bytes += size
 
-    def image(self, data, suffix, location, layout=None, container=None, *, preview=False, ref=None):
-        """`ref`: what the source calls the picture where the content itself does not tell (an HWP or HWPX entry);
+    def image(self, data, suffix, location, layout=None, container=None, *, preview=False, ref=None, absent=False):
+        """`absent`: the source places a picture here and gives nothing to read (its reference is broken or the part it
+        names is missing). `ref`: what the source calls the picture where the content itself does not tell (an HWP or HWPX entry);
         it is the picture's identity for whoever pairs two readings of the same source. A picture of an Office package
         is identified by its content: the structural view stands each one in by a placeholder that carries the digest
         and size of the payload it replaced (`office_text_package`)."""
@@ -212,6 +213,13 @@ class NativeExtractor:
         index = self.visual_count
         self.visual_count += 1
         asset_id, size = None, None
+        if absent:
+            # That a picture is there is established, and it is recorded as one nobody can identify or read (`data` is
+            # not the test: a text-only reading does not open the payloads either)
+            self.elements.append({'_native_image_index': index, 'asset_id': None, 'size': None, 'ref': None,
+                                  'suffix': suffix, 'source_location': location, '_layout': layout,
+                                  '_container': container, '_image_is_preview': preview})
+            return
         if self.keep_images and not preview:  # a preview is drawn by this system: not a picture of the source
             data = data() if callable(data) else data
             if data is not None:  # None: not kept (over a limit), so the picture is not identified
@@ -386,6 +394,7 @@ class NativeExtractor:
                     part = document.part.related_parts.get(rel) if rel else None
                     if part is None or not part.content_type.startswith('image/'):
                         self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
+                        self.image(None, '', location, container=container, absent=True)  # the picture is there; its data is not
                         continue
                     self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, container=container)
         except (IndexerError, OSError):
@@ -852,11 +861,13 @@ class NativeExtractor:
                     name = next((n for n in names if n in archive.namelist()), None)
                     if not name:
                         self.warning('원본을 찾을 수 없는 이미지가 있습니다.')
+                        self.image(None, '', location, container=container, absent=True)  # the picture is there; its data is not
                     else:
                         self.image(lambda name=name: archive.read(name), Path(name).suffix, location, container=container,
                                    ref=f'hwpx:{name}')
                 if not refs:
                     self.warning('참조를 확인할 수 없는 이미지가 있습니다.')
+                    self.image(None, '', location, container=container, absent=True)
                 return
             if tag in {'chart', 'rect', 'ellipse', 'line', 'polygon', 'container'}:
                 self.warning('도형 또는 차트의 관계는 직접 추출하지 않았습니다.')
