@@ -76,46 +76,94 @@ def _policy_documents(world):
     world.llm.analysis = {"goals": [goal("지원 대상", terms="지원 대상")]}
 
 
-def _entailed(user):
-    return "\n".join(f"{claim['id']}: entailed" for claim in user["claims"])
+def _judge(needs):
+    """An entailment judge that reads what it is given: a claim is entailed only when the evidence cited for it holds
+    every text the claim rests on (`needs`: claim text → texts; a claim not listed rests on its own words)."""
+    def judge(user):
+        texts = {item["ref"]: item["text"] for item in user["evidence"]}
+        lines = []
+        for claim in user["claims"]:
+            cited = " ".join(texts[ref] for ref in claim["evidence"])
+            held = all(text in cited for text in needs.get(claim["claim"].strip(), [claim["claim"].strip()]))
+            lines.append(f"{claim['id']}: {'entailed' if held else 'not_entailed'}")
+        return "\n".join(lines)
+
+    return judge
+
+
+EVERYONE, EXCLUDED = "지원 대상은 전체 임직원이다.", "지원 대상에서 계약직을 제외한다."
+CONCLUSION = "한 문서는 전체 임직원을, 다른 문서는 계약직 제외를 정해 두 문서의 지원 대상 범위가 서로 다르다."
+NEEDS = {CONCLUSION: [EVERYONE, EXCLUDED]}
+
+
+def _number_of(user, text):
+    [number] = [item["n"] for item in user["evidence"] if text in item["text"]]
+    return number
+
+
+def _cited_texts(stored, claim):
+    by_number = {citation["number"]: citation["evidence_ref"]["excerpt"] for citation in stored["citations"]}
+    return [by_number[number] for number in claim["citation_numbers"]]
+
+
+def _answered(world, question, write):
+    from tests.support.agent import stored_answer
+
+    _policy_documents(world)
+    judge = _judge(NEEDS)
+    world.llm.answer = lambda user: judge(user) if "claims" in user else write(user)
+    return stored_answer(world, ask(world, question).run_id)
 
 
 def test_a_conclusion_combining_two_documents_is_verified_and_returned(world):
-    from tests.support.agent import stored_answer
-
-    _policy_documents(world)
-
-    def answer(user):
-        if "claims" in user:
-            return _entailed(user)
-        numbers = [item["n"] for item in user["evidence"]]
-        cited = "".join(f"[{number}]" for number in numbers)
-        return f"한 문서는 전체 임직원을, 다른 문서는 계약직 제외를 정해 두 문서의 지원 대상 범위가 서로 다르다.{cited}"
-
-    world.llm.answer = answer
-    run = ask(world, "두 문서의 지원 대상을 비교해 줘")
-    stored = stored_answer(world, run.run_id)
+    stored = _answered(world, "두 문서의 지원 대상을 비교해 줘",
+                       lambda user: f"{CONCLUSION}[{_number_of(user, EVERYONE)}][{_number_of(user, EXCLUDED)}]")
     [claim] = [claim for claim in stored["claims"] if "범위가 서로 다르다" in claim["text"]]
-    assert claim["support"] == "supported" and sorted(claim["citation_numbers"]) == [1, 2]  # both documents combined
+    cited = " ".join(_cited_texts(stored, claim))
+    assert claim["support"] == "supported" and EVERYONE in cited and EXCLUDED in cited  # both documents combined
     assert "범위가 서로 다르다" in stored["body"] and len(stored["citations"]) == 2
 
 
+def test_a_conclusion_citing_only_one_of_its_two_grounds_is_not_returned(world):
+    stored = _answered(world, "두 문서의 지원 대상을 비교해 줘",
+                       lambda user: f"{CONCLUSION}[{_number_of(user, EVERYONE)}]")
+    assert "범위가 서로 다르다" not in stored["body"] and stored["claims"] == []
+
+
 def test_an_answer_given_document_by_document_keeps_each_paragraph_with_its_own_citation(world):
-    from tests.support.agent import stored_answer
+    stored = _answered(world, "문서별로 지원 대상을 알려 줘", lambda user: (
+        f"{EVERYONE}[{_number_of(user, EVERYONE)}]\n{EXCLUDED}[{_number_of(user, EXCLUDED)}]"))
+    assert len(stored["claims"]) == 2
+    for claim in stored["claims"]:
+        [cited] = _cited_texts(stored, claim)
+        assert claim["support"] == "supported" and claim["text"].split("[")[0] in cited
 
+
+def test_paragraphs_with_their_citations_swapped_are_not_returned(world):
+    stored = _answered(world, "문서별로 지원 대상을 알려 줘", lambda user: (
+        f"{EVERYONE}[{_number_of(user, EXCLUDED)}]\n{EXCLUDED}[{_number_of(user, EVERYONE)}]"))
+    assert stored["claims"] == [] and EVERYONE not in stored["body"]
+
+
+def test_the_judge_is_told_which_documents_the_cited_evidence_is_from(world):
+    _answered(world, "두 문서의 지원 대상을 비교해 줘",
+              lambda user: f"{CONCLUSION}[{_number_of(user, EVERYONE)}][{_number_of(user, EXCLUDED)}]")
+    [judged] = [user for kind, user in world.llm.calls if kind == "answer_entailment"]
+    assert {item["document"] for item in judged["evidence"]} == {"A", "B"}
+    assert "예외규정.docx" not in str(judged)
+
+
+def test_requirements_worded_alike_are_told_apart_by_their_conditions(world):
     _policy_documents(world)
-
-    def answer(user):
-        if "claims" in user:
-            return _entailed(user)
-        by_letter = {item["document"]: item["n"] for item in user["evidence"]}
-        first, second = (by_letter[letter] for letter in sorted(by_letter))
-        return f"지원 대상은 전체 임직원이다.[{first}]\n지원 대상에서 계약직을 제외한다.[{second}]"
-
-    world.llm.answer = answer
-    run = ask(world, "문서별로 지원 대상을 알려 줘")
-    stored = stored_answer(world, run.run_id)
-    assert len(stored["claims"]) == 2 and all(claim["support"] == "supported" for claim in stored["claims"])
+    world.llm.analysis = {"goals": [
+        goal("지원 대상", ref=ref, terms="지원 대상",
+             conditions=[{"kind": "document", "value": value, "origin": "user_explicit"}])
+        for ref, value in (("g1", "지원규정"), ("g2", "예외규정"))]}
+    ask(world, "지원규정의 지원 대상과 예외규정의 지원 대상을 알려 줘")
+    payload = next(user for kind, user in world.llm.calls if kind == "answer_generation" and "evidence" in user
+                   and "claims" not in user)
+    linked = {condition for item in payload["evidence"] for entry in item["for"] for condition in entry["conditions"]}
+    assert linked == {"지원규정", "예외규정"}
 
 
 def test_each_evidence_item_says_which_requirement_of_the_question_it_was_judged_for(world):
