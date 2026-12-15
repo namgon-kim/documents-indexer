@@ -13,6 +13,7 @@ dependencies = [
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
   "langgraph>=1,<2",
+  "markdown-it-py>=3,<5",
   "olefile>=0.47,<1",
   "openpyxl>=3.1,<4",
   "pillow>=10,<13",

@@ -33,7 +33,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from indexer.agent.binding import bind, evidence_statements, restates
+from indexer.agent.binding import bind, evidence_statements, holds_code_block, holds_code_span, restates
 from indexer.agent.citation_text import (
     Unit,
     citation_numbers,
@@ -75,10 +75,10 @@ def top_goal(ledger: Ledger, goal_id: GoalId) -> GoalId:
 def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: set[EvidenceId],
            content: Content = lambda evidence_id: None) -> Verified:
     """`content`: the tool-result content of a cited `query`/`calculate` result (its value–target bindings)."""
-    numbers = citation_numbers(unit.text)
+    numbers = citation_numbers(unit.marks)
     first_goal = next(iter(ledger.top_goals()), None)
     base = Verified(unit, ClaimSupport.UNSUPPORTED, first_goal.goal_id if first_goal else None, numbers, [])
-    if not numbers or has_malformed_citation(unit.text):
+    if not numbers or has_malformed_citation(unit.marks):
         base.reason = "no valid citation"
         return base
     if any(number not in mapping for number in numbers):
@@ -103,7 +103,7 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         base.requirement_ids = list(deciding)
     statements = [statement for evidence_id, ref in zip(evidence_ids, refs, strict=True)
                   for statement in evidence_statements(ref, content(evidence_id))]
-    binding = bind(unit.statement, statements)  # a table row is read with its column labels
+    binding = bind(unit.claim, statements)  # what the unit says: a table row with its column labels, code as written
     if binding.support == ClaimSupport.UNSUPPORTED:
         base.reason = binding.reason
         return base
@@ -124,7 +124,9 @@ def verify(unit: Unit, mapping: dict[int, EvidenceId], ledger: Ledger, valid: se
         # What the value is, not what the claim means: no entailment judgment makes it a confirmed value.
         base.support, base.reason = ClaimSupport.UNVERIFIABLE, "the derived value is not confirmed"
         return base
-    if binding.support is None and restates(unit.statement, refs):
+    # Code is confirmed only as written (`binding.holds_code_block`, `holds_code_span`); what is less is for the model.
+    if binding.support is None and (holds_code_block(unit.code, refs) if unit.kind == "code" else (
+            restates(unit.claim, refs) and all(holds_code_span(span, refs) for span in unit.code_spans))):
         base.support = ClaimSupport.SUPPORTED
         return base
     base.support, base.needs_judgment = ClaimSupport.UNVERIFIABLE, True

@@ -33,6 +33,7 @@ from langgraph.graph import END, START, StateGraph
 
 from indexer.agent import answer as assembly
 from indexer.agent import assist as assist_module
+from indexer.agent import markdown
 from indexer.agent.answer_status import decide
 from indexer.agent.check_registry import PlannedGoal, checks_for, strictness
 from indexer.agent.coverage import (
@@ -1636,7 +1637,9 @@ class RunExecution:
         if not claims:
             body = assembly.status_body(status, clarifications)
         elif clarifications:
-            body += "\n" + "\n".join(f"- {item.question}" for item in clarifications)
+            # A line of its own between: the questions are not more items of a list the answer ends with.
+            body = markdown.normalize(body + "\n\n추가로 확인이 필요합니다.\n\n"
+                                      + "\n".join(f"- {item.question}" for item in clarifications))
         citations = assembly.citations_of(numbered, self.ledger, self._titles([item for _, item in numbered]))
         return Answer(run_id=self.run.run_id, answer_status=status, body=body, citations=citations, claims=claims,
                       **({"steps": steps} if (steps := assembly.steps_of(self.ledger, claims)) else {}),

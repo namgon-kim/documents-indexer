@@ -43,7 +43,6 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
-from indexer.agent.citation_text import strip_citations
 from indexer.contract.answer import ClaimSupport
 from indexer.contract.values import EvidenceRef, TypedValue
 from indexer.search.service import EXCERPT_CHARS as SEARCH_EXCERPT
@@ -238,7 +237,7 @@ def _mentioned(claim: str, statements: list[Statement]) -> set[str]:
 
 def bind(text: str, statements: list[Statement]) -> Binding:
     """Bind the claim's quantities, targets and negation to the cited statements (rules in the module doc)."""
-    cleaned = _LIST_MARKER.sub("", strip_citations(text))
+    cleaned = _LIST_MARKER.sub("", text)
     claim = _fold(cleaned)
     stated = [item for item, _ in quantities(cleaned)]
     negated = bool(_NEGATION.search(cleaned))
@@ -285,12 +284,51 @@ def restates(text: str, refs: list[EvidenceRef]) -> bool:
     제기됐다` — is not a fact unit; neither is a cut-off end of an excerpt, the text of a cited range (it may
     start inside a sentence) or a generated summary of a derived result. Anything else that passed the value
     checks is a meaning question for the model."""
-    claim = _sentences(_LIST_MARKER.sub("", strip_citations(text)), whole=True)
+    claim = _sentences(_LIST_MARKER.sub("", text), whole=True)
     if not claim:
         return False
     units = {unit for ref in refs if ref.kind == "element" and ref.element_ref is not None
              and ref.element_ref.range is None for unit in _sentences(ref.excerpt or "")}
     return all(sentence in units for sentence in claim)
+
+
+def _lines(text: str) -> list[str]:
+    return [line.rstrip() for line in text.replace("\r\n", "\n").split("\n")]
+
+
+def _whole_lines(ref: EvidenceRef) -> list[str]:
+    """The lines of an element's excerpt that are whole lines of the element: the excerpt is the element's text cut at a
+    length (its last line may be cut off unless it is shorter than any cut) and the text of a cited range may start and
+    end inside a line. An excerpt of no known element is trusted for no line."""
+    if ref.kind != "element" or ref.element_ref is None:
+        return []
+    text = ref.excerpt or ""
+    lines = _lines(text)
+    if ref.element_ref.range is not None:
+        return lines[1:-1]
+    return lines if len(text) < _CUT else lines[:-1]
+
+
+def holds_code_block(code: str, refs: list[EvidenceRef]) -> bool:
+    """Code means what it is written as. A block is confirmed by code only when its lines are whole lines of a cited
+    element, one after the other (indentation and case count; line ends and the spaces at a line's end do not). A part
+    of a line is a different statement (`active = True` in `inactive = True`), and what is less than that is a question
+    of meaning for the model."""
+    wanted = _lines(code)
+    for ref in refs:
+        have = _whole_lines(ref)
+        if any(have[start:start + len(wanted)] == wanted for start in range(len(have) - len(wanted) + 1)):
+            return True
+    return False
+
+
+def holds_code_span(span: str, refs: list[EvidenceRef]) -> bool:
+    """A code span is confirmed by code only when the element writes it as code itself (between backticks) or has it as
+    a whole line: the plain text of an element does not show where code starts and ends."""
+    for ref in refs:
+        if ref.kind == "element" and (f"`{span}`" in (ref.excerpt or "") or span in _whole_lines(ref)):
+            return True
+    return False
 
 
 def _plain(text: str) -> str:

@@ -1,18 +1,20 @@
-"""Citation markers and sentence units of answer text, ported from the PoC `citations` and `answer_audit`.
+"""Citation markers and claim units of answer text, ported from the PoC `citations` and `answer_audit`.
 
 Kept rules: a bracket is a citation only when it holds digits (Markdown checkboxes stay text), ranges expand
 (`[2-4]`), malformed numeric lists are not citations, at most 100 numbers per marker; unregistered citations in an
-old display can be shown as `[근거 확인 불가]` (never a verification success, 9.3). Answer units split at line
-breaks, at sentence ends not followed by a citation, and after a citation followed by a new sentence.
+old display can be shown as `[근거 확인 불가]` (never a verification success, 9.3).
+
+The units of a body follow its Markdown structure (`markdown.parse`): a sentence of a paragraph, list item or quote,
+a heading, a table row, a whole code block. The markers of the structure are outside every unit.
 """
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
-CITATION = re.compile(r'\[((?=[\d,\-\s]*\d)[\d,\-\s]+)\]')
+from indexer.agent import markdown
+from indexer.agent.markdown import CITATION
+
 MAX_CITATIONS = 100
 UNVERIFIED = '[근거 확인 불가]'
-SEPARATOR = re.compile(r'\n+|(?<=[.!?。])[ \t]+(?!\[)|(?<=\])[ \t]+(?=[가-힣A-Za-z])')
-FORMATTING = re.compile(r'^[\s|:\-*#>`_=~+]*$')
 
 
 def parse_citation(value: str) -> list[int] | None:
@@ -30,8 +32,9 @@ def parse_citation(value: str) -> list[int] | None:
 
 
 def citation_numbers(text: str) -> list[int]:
-    return [number for match in CITATION.finditer(text) if (numbers := parse_citation(match.group(1))) is not None
-            for number in numbers]
+    """The numbers of the markers written in `text` (of a body: its units' `marks`, which leave code aside)."""
+    return [number for match in CITATION.finditer(text)
+            if (numbers := parse_citation(match.group(1))) is not None for number in numbers]
 
 
 def has_malformed_citation(text: str) -> bool:
@@ -48,92 +51,59 @@ def render_citations(text: str, limit: int) -> str:
     return CITATION.sub(render, text)
 
 
-def renumber(text: str, mapping: dict[int, int]) -> str:
-    """Rewrite citation markers with new numbers; numbers without a mapping are dropped from the marker."""
-    def replace(match):
-        numbers = parse_citation(match.group(1))
-        if numbers is None:
-            return match.group(0)
-        kept = [mapping[number] for number in numbers if number in mapping]
-        return ''.join(f'[{number}]' for number in dict.fromkeys(kept))
-    return CITATION.sub(replace, text)
-
-
 def strip_citations(text: str) -> str:
     return CITATION.sub('', text)
 
 
 @dataclass(frozen=True)
 class Unit:
+    index: int  # in its document (`markdown.Document.units`)
     start: int
     end: int
     text: str
-    separator: str  # the text after the unit up to the next unit (whitespace or line breaks)
-    header: tuple[str, ...] | None = None  # a Markdown table row: the column labels of its table
-    is_header: bool = False  # a Markdown table header row: labels, read with each row below it
+    kind: str  # paragraph, heading, header, rule, row, code
+    claim: str  # what it says, its citation markers aside
+    marks: str  # its citation markers
+    header: tuple[str, ...] | None = None  # a table row: the column labels of its table
+    level: int = 0  # heading level
+    key: str = ""  # what makes two claims the same question for the model (`markdown.Unit.key`)
+    code: str = ""  # a code unit's code, as written
+    code_spans: tuple[str, ...] = ()  # the code spans written in it
+
+    @property
+    def is_header(self) -> bool:
+        """A table header row: labels, read with each row below it."""
+        return self.kind == "header"
 
     @property
     def formatting(self) -> bool:
-        """Formatting only (table rules, list markers, separators, table header labels): may stay outside claims
-        (9.4); a header's labels are verified through the rows that use them (`statement`)."""
-        return self.is_header or bool(FORMATTING.match(strip_citations(self.text)))
+        """No claim of its own (table rules, header labels, punctuation): may stay outside claims (9.4); a header's
+        labels are verified through the rows that use them (`statement`)."""
+        return self.kind in ("header", "rule") or markdown.is_markup_only(self.claim)
 
     @property
     def statement(self) -> str:
-        """The claim the unit makes: a table row read with its column labels (`label: cell, …`), else its text."""
-        if not self.header:
-            return self.text
-        cells = _cells(strip_citations(self.text))
-        if len(cells) != len(self.header):
-            return self.text
-        marks = "".join(match.group(0) for match in CITATION.finditer(self.text))
-        return ", ".join(f"{label}: {cell}" for label, cell in zip(self.header, cells, strict=True)) + (
-            f" {marks}" if marks else "")
+        """The claim the unit makes as the reader sees it, with its markers."""
+        if not self.marks or self.kind == "rule":
+            return self.claim
+        return f"{self.claim}{chr(10) if self.kind == 'code' else ' '}{self.marks}"
 
 
 def split_units(body: str) -> list[Unit]:
-    units: list[Unit] = []
-    position = 0
-    pieces = []
-    for match in SEPARATOR.finditer(body):
-        pieces.append((position, match.start(), body[match.start():match.end()]))
-        position = match.end()
-    pieces.append((position, len(body), ""))
-    for start, end, separator in pieces:
-        raw = body[start:end]
-        stripped = raw.strip()
-        if not stripped:
-            if units:
-                last = units[-1]
-                units[-1] = Unit(last.start, last.end, last.text, last.separator + raw + separator)
+    """The units of a body as the writer writes it (`markdown.normalize`), where they are in it."""
+    document = markdown.parse(body)
+    written, spans = document.write()
+    return units_of(document, written, spans)
+
+
+def units_of(document: markdown.Document, body: str, spans: dict[int, tuple[int, int]]) -> list[Unit]:
+    """The units of `document` that are in `body` at `spans`."""
+    units = []
+    for unit in document.units:
+        if unit.index not in spans:
             continue
-        offset = start + (len(raw) - len(raw.lstrip()))
-        trailing = raw[len(raw.rstrip()):]
-        units.append(Unit(offset, offset + len(stripped), stripped, trailing + separator))
-    return _tables(units)
-
-
-def _row(text: str) -> bool:
-    bare = strip_citations(text).strip()
-    return bare.startswith("|") and bare.endswith("|") and len(bare) > 1
-
-
-def _cells(text: str) -> list[str]:
-    return [cell.strip() for cell in text.strip().strip("|").split("|")]
-
-
-def _tables(units: list[Unit]) -> list[Unit]:
-    """Markdown tables: a row followed by a `|---|` rule is the header; the rows after the rule carry its labels."""
-    result = list(units)
-    labels: tuple[str, ...] | None = None
-    for index, unit in enumerate(result):
-        rule = index + 1 < len(result) and _row(result[index + 1].text) and "-" in result[index + 1].text \
-            and bool(FORMATTING.match(result[index + 1].text))
-        if _row(unit.text) and rule:
-            labels = tuple(strip_citations(cell).strip() for cell in _cells(unit.text))
-            result[index] = replace(unit, is_header=True)
-        elif _row(unit.text) and labels is not None and not unit.formatting:
-            result[index] = replace(unit, header=labels)
-        elif not _row(unit.text):
-            labels = None
-    return result
+        start, end = spans[unit.index]
+        units.append(Unit(unit.index, start, end, body[start:end], unit.kind,
+                          unit.claim if unit.kind != "rule" else body[start:end], unit.marks, unit.header,
+                          unit.level, unit.key, unit.code, tuple(unit.code_spans)))
+    return units

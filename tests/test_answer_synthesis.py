@@ -29,6 +29,9 @@ PRINCIPLES = {
     "no uncitable range sentence": "without a citation to describe what range",
     "one fact per sentence with citations": "one fact per sentence",
     "no computed numbers": "never compute or estimate",
+    "Markdown where it helps, never forced": "never force a format",
+    "formatting is no exemption from citation": "Formatting never exempts",
+    "nothing fetched or opened": "No links, images or HTML",
 }
 
 

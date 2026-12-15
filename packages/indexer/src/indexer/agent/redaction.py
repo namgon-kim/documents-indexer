@@ -18,10 +18,10 @@ and conversation history, event replay, cancel responses and the conversation co
    number still in the remaining body, or no claim left.
 6. Nothing tells what was removed or why. 7. `answer_status` and verdicts are the stored judgment.
 """
-import re
 from collections.abc import Callable, Iterable
 
-from indexer.agent.citation_text import citation_numbers, renumber
+from indexer.agent import markdown
+from indexer.agent.citation_text import citation_numbers, units_of
 from indexer.contract.answer import Answer, Claim
 from indexer.contract.common import DocumentId, EvidenceId
 from indexer.contract.values import CharSpan, ElementRef, EvidenceRef, SourceRange
@@ -46,27 +46,6 @@ def external(answer: Answer) -> dict:
 
 def _overlaps(spans: list[CharSpan], others: list[CharSpan]) -> bool:
     return any(a.start < b.end and b.start < a.end for a in spans for b in others)
-
-
-def _remove(body: str, intervals: list[tuple[int, int]]) -> tuple[str, Callable[[int], int]]:
-    """Cut the intervals (and the whitespace that follows each) out of the body; return a position map."""
-    widened = []
-    for start, end in sorted(intervals):
-        match = re.match(r"[ \t]*\n?", body[end:])
-        widened.append((start, end + (match.end() if match else 0)))
-    kept, cuts, position = [], [], 0
-    for start, end in widened:
-        start = max(start, position)
-        kept.append(body[position:start])
-        cuts.append((start, end))
-        position = max(position, end)
-    kept.append(body[position:])
-
-    def moved(index: int) -> int:
-        shift = sum(min(end, index) - start for start, end in cuts if start < index)
-        return index - shift
-
-    return "".join(kept), moved
 
 
 def _documents(ref: EvidenceRef) -> set[DocumentId]:
@@ -124,28 +103,58 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
             _overlaps(claim.body_spans, other.body_spans) for claim in dependent for other in answer.claims
             if other.claim_id != claim.claim_id):
         return None
+    # The body is read into its tree and written again without the dependent claims. Spans are positions in the body
+    # as the writer writes it; a body it would write differently cannot be separated safely (9.5.5).
+    document = markdown.parse(answer.body)
+    written, spans = document.write()
+    if written != answer.body:  # an answer stored before: where its units are in the body as it was stored
+        spans = document.locate(answer.body)
+        if spans is None:
+            return None
+    units = units_of(document, answer.body, spans)
+    silent = {unit.index for unit in units if unit.formatting}  # says nothing, so is never written
+
+    def of(claim: Claim) -> set[int]:
+        return {unit.index for unit in units for span in claim.body_spans
+                if unit.start < span.end and span.start < unit.end}
+
+    if any(not of(claim) for claim in dependent):
+        return None
+    claimed = set().union(*(of(claim) for claim in answer.claims)) if answer.claims else set()
+    removed = set().union(*(of(claim) for claim in dependent)) if dependent else set()
+    while True:  # what depended on them for its meaning goes too, and a heading over nothing, and the claims of both
+        before = len(removed)
+        removed = document.dependents(removed)
+        removed |= document.orphaned(claimed, removed)
+        for claim in remaining:
+            if of(claim) & removed:
+                removed |= of(claim)
+        written_now = document.write(removed)[1]  # a claim whose text the writer did not write goes too
+        for claim in remaining:
+            if any(index not in written_now and index not in removed and index not in silent for index in of(claim)):
+                removed |= of(claim)
+        if len(removed) == before:
+            break
+    dependent_ids |= {claim.claim_id for claim in remaining if of(claim) & removed}
+    remaining = [claim for claim in remaining if claim.claim_id not in dependent_ids]
     if not remaining:
         return None
-    body, moved = _remove(answer.body, [(span.start, span.end) for claim in dependent for span in claim.body_spans])
     used = [number for claim in remaining for number in claim.citation_numbers if number not in failing]
     removed_numbers = {citation.number for citation in answer.citations} - set(used)
-    if set(citation_numbers(body)) & (removed_numbers | failing):
+    stays = [number for unit in units if unit.index not in removed and unit.index in claimed
+             for number in citation_numbers(unit.marks)]
+    if set(stays) & (removed_numbers | failing):
         return None
     order: dict[int, int] = {}
-    for number in citation_numbers(body):
-        if number not in removed_numbers and number not in order:
-            order[number] = len(order) + 1
-    new_body = renumber(body, order)
+    for number in stays:
+        order.setdefault(number, len(order) + 1)
+    new_body, written = document.write(removed, order)
     claims, citations = [], []
     for claim in remaining:
-        spans = []
-        for span in claim.body_spans:
-            start, end = moved(span.start), moved(span.end)
-            text = renumber(body[start:end], order)
-            new_start = len(renumber(body[:start], order))
-            spans.append(CharSpan(start=new_start, end=new_start + len(text)))
+        spans = [written[index] for index in sorted(of(claim)) if index in written]
         claims.append(claim.model_copy(update={
-            "text": renumber(claim.text, order), "body_spans": spans,
+            "text": " ".join(new_body[start:end] for start, end in spans),
+            "body_spans": [CharSpan(start=start, end=end) for start, end in spans],
             "citation_numbers": sorted({order[number] for number in claim.citation_numbers if number in order})}))
     for citation in answer.citations:
         if citation.number in order:
