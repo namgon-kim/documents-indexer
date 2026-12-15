@@ -205,7 +205,6 @@ class RunExecution:
         self.valid: set[EvidenceId] = set()
         self.withheld: set[EvidenceId] = set()  # failed the pre-provision check before answering (8.5)
         self.claim_judgments: dict = {}  # claim key → the model's entailment judgment in this run
-        self._answer_names: dict[str, str | None] = {}  # document id → the name the answer model was given
         self.bytes_per_token: float | None = None  # measured on this run's calls (input estimate, 8.2)
         self.incomplete: set[GoalId] = set()  # goals whose result the answer model got only in part
         self.stale_calls: set[str] = set()  # calls whose input rests on an invalidated premise (7.6)
@@ -1559,8 +1558,7 @@ class RunExecution:
                             for doc in self.ledger.evidence[evidence_id].evidence_ref.document_ids})
         try:
             reply = self._model_call(False, TaskType.ANSWER_GENERATION, documents, assembly.ENTAIL,
-                                     assembly.entailment_input(self.ledger, claims, self._content_of,
-                                                                    self._answer_names))
+                                     assembly.entailment_input(self.ledger, claims, self._content_of))
         except AgentModelError:
             reply = None
         if reply is None:
@@ -1599,10 +1597,9 @@ class RunExecution:
         evidence_ids = assembly.answer_evidence(self.ledger, self.valid)
         body, claims, numbered = "", [], []
         if evidence_ids:
-            self._answer_names = self._titles(evidence_ids)
             payload, mapping, partial = assembly.prompt_input(
                 self.ledger, self.request.question, evidence_ids, settings.answer_budget_bytes,
-                self.request.answer_options.output_format, self._content_of, self._answer_names)
+                self.request.answer_options.output_format, self._content_of)
             self.incomplete = assembly.incomplete_goals(self.ledger, partial)
             documents = sorted({doc for evidence_id in mapping.values()
                                 for doc in self.ledger.evidence[evidence_id].evidence_ref.document_ids})
@@ -1612,8 +1609,7 @@ class RunExecution:
                 reply = None
             if reply is not None:
                 self.model_usages.append(reply.usage)
-                draft = assembly.verify_text(reply.value, mapping, self.ledger, self.valid, self._content_of,
-                                             self._answer_names)
+                draft = assembly.verify_text(reply.value, mapping, self.ledger, self.valid, self._content_of)
                 self._judge_claims(draft)
                 revise = assembly.revision_input(draft)
                 if revise:
@@ -1624,8 +1620,7 @@ class RunExecution:
                         second = None
                     if second is not None:
                         self.model_usages.append(second.usage)
-                        draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of,
-                                                 self._answer_names)
+                        draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of)
                         self._judge_claims(draft)
                 kept = Counter(item.support.value for item in draft.verified)
                 LOG.info("run %s: answer draft of %s chars, %s statements by verification: %s", self.run.run_id,
