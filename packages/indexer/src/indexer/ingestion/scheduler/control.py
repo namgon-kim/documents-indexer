@@ -66,11 +66,13 @@ from indexer.ingestion.scheduler.pipeline import (
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.source_reading import apply_change
 from indexer.ingestion.workers.layout_run import (
+    OCR,
     Basis,
     extraction_progress,
     reading_summary,
     unprocessed_basis,
     unread_ranges,
+    unread_readers,
 )
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
@@ -133,8 +135,12 @@ class IngestionControl:
         document = facts.document
         if requested is not None:
             document = document.model_copy(update={"data_policy": combined_policy(document.data_policy, requested)})
-        if not parser_available(self.runtime.gateway, document):
-            return "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 파서가 없습니다."
+        # each unread unit is read by its own reader (pages by the parser, images by the OCR model): there has to be a
+        # usable one for something that is left to read
+        readers = unread_readers(basis.state, self.runtime.stores.objects)
+        if not any(parser_available(self.runtime.gateway, document, ocr=reader == OCR) for reader in readers):
+            return ("문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 이미지 OCR 모델이 없습니다." if readers == {OCR}
+                    else "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 파서가 없습니다.")
         return None
 
     def reading(self, facts: DocumentFacts, jobs):
@@ -318,8 +324,7 @@ class IngestionControl:
                                      "영역 단위·경로 지정·단계 지정·모델 지정 재처리는 아직 지원하지 않습니다.")
         else:
             unsupported = None
-        if unsupported is None and request.page_ocr is not None and request.from_step not in (None, "extract",
-                                                                                               "assess_security"):
+        if request.page_ocr is not None and request.from_step not in (None, "extract", "assess_security"):
             unsupported = make_error("INVALID_REQUEST", "page_ocr는 추출 단계부터 다시 읽는 재처리에서만 바꿀 수 있습니다.")
         key = request.model_dump(mode="json", include={"region_ids", "reason", "requested_route", "model_selection",
                                                        "from_step", "source_reading", "page_ocr", "scope"},

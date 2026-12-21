@@ -128,8 +128,9 @@ def test_forced_ocr_sends_every_page_with_the_dpi_and_no_image_alone(world):
     units = _state(world, document_id)["units"]
     assert all(unit["ocr"] == "force" and unit["dpi"] == 300 and unit["image"] is None for unit in units)
     assert sorted(page for unit in units for page in unit["pages"]) == [1, 2, 3]
-    reading = _extract(world, document_id).result["reading"]["page_ocr"]
-    assert reading == {"ocr": {"value": "force", "basis": "document"}, "dpi": {"value": 300, "basis": "document"}}
+    recorded = _extract(world, document_id).result["page_ocr"]  # contract 2.4: what was applied, with the parser
+    assert recorded == {"ocr": {"value": "force", "basis": "document"}, "dpi": {"value": 300, "basis": "document"},
+                        "parser": {"model": "fake-parser"}}
 
 
 def test_the_default_reads_only_scanned_pages_with_forced_ocr_and_sends_the_dpi_with_them(world):
@@ -262,8 +263,8 @@ def test_a_reprocess_that_fails_leaves_the_declaration_and_the_generation(world)
 
 @pytest.mark.parametrize("options,code", [
     ({"scope": "unprocessed"}, "INVALID_REQUEST"),  # reused results were read under the old setting
-    ({"from_step": "build_model"}, "CAPABILITY_UNAVAILABLE"),
-    ({"from_step": "embed"}, "CAPABILITY_UNAVAILABLE"),
+    ({"from_step": "build_model"}, "INVALID_REQUEST"),  # a change of the reading starts at the extraction
+    ({"from_step": "embed"}, "INVALID_REQUEST"),
 ])
 def test_a_page_ocr_change_is_taken_only_as_a_reading_of_the_whole_document(world, options, code):
     world.parser.pages = {1: "a"}
@@ -312,3 +313,63 @@ def test_the_same_change_requested_twice_is_one_reprocess(world):
     except IngestionError:
         pass  # a different request while one waits is refused: never run beside it
     assert second["merged_into"] == first["job_ids"][0] and other is None
+
+
+# --- the model that is called is the one the OCR in force was checked against ----------------------------------------
+
+
+def _read(applied, unit, support, tmp_path):
+    from types import SimpleNamespace
+
+    from indexer.contract.common import DataPolicy
+    from indexer.ingestion.routes.layout import LayoutUnit, read_unit
+
+    requests = []
+    adapter = SimpleNamespace(page_ocr_support=support, parser=lambda: SimpleNamespace(parse=requests.append))
+    gateway = SimpleNamespace(invoke=lambda call, operation: operation(adapter))
+    document = SimpleNamespace(document_id="d", data_policy=DataPolicy(external_transfer="allowed", policy_version="p"),
+                               model_selection=None)
+    unit = LayoutUnit("pages-1-1", (1,), ocr=unit[0], dpi=unit[1])
+    return requests, lambda: read_unit(gateway, document, unit, b"x", "pdf", timeout_seconds=1,
+                                       call=SimpleNamespace(send=lambda: None), page_ocr=applied)
+
+
+@pytest.mark.parametrize("force,dpi,support,code", [
+    (True, None, PageOcrSupport(), "CAPABILITY_UNAVAILABLE"),  # a fallback that cannot force OCR
+    (False, 300, PageOcrSupport(), "CAPABILITY_UNAVAILABLE"),  # ... or take a dpi
+    (False, 300, PageOcrSupport(forced_ocr=True, dpi_range=(50, 200)), "INVALID_REQUEST"),
+])
+def test_a_model_the_decision_falls_back_to_is_refused_what_it_cannot_take_before_any_request(tmp_path, force, dpi,
+                                                                                            support, code):
+    applied = page_ocr.Applied("force" if force else "auto", "document", dpi, "document")
+    requests, read = _read(applied, ("force", dpi), support, tmp_path)
+    with pytest.raises(Exception) as error:
+        read()
+    assert error.value.code == code
+    assert requests == []
+
+
+def test_a_scanned_page_of_the_default_mode_is_still_read_by_a_parser_that_ignores_ocr(tmp_path):
+    applied = page_ocr.Applied("auto", "product_default", None, "product_default")
+    requests, read = _read(applied, ("force", None), PageOcrSupport(), tmp_path)
+    with pytest.raises(AttributeError):  # past the check: the fake reader answers nothing, the request was made
+        read()
+    assert len(requests) == 1
+
+
+def test_a_failed_document_is_retried_with_a_changed_page_ocr_that_becomes_the_documents(world):
+    world.parser.pages = {1: "a"}
+    document_id = _upload(world, pdf_bytes("a"), page_ocr={"ocr": "force"})
+    world.parser.page_ocr_support = lambda decision: PageOcrSupport()  # the parser cannot force OCR: the document fails
+    world.run()
+    assert world.phase(document_id) == "failed"
+    world.parser.page_ocr_support = lambda decision: PageOcrSupport(forced_ocr=True, dpi_range=(50, 600))
+    with pytest.raises(IngestionError) as error:  # a setting the parser cannot take is refused, the document is kept
+        world.ingestion.control.retry(context(USER), document_id, page_ocr={"dpi": 9999})
+    assert error.value.code == "INVALID_REQUEST"
+    assert world.stores.documents.get_document(document_id).document.page_ocr == PageOcr(ocr="force")
+    world.ingestion.control.retry(context(USER), document_id, page_ocr={"ocr": "auto", "dpi": 120})
+    assert world.stores.documents.get_document(document_id).document.page_ocr == PageOcr(ocr="auto", dpi=120)
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert [(r.ocr, r.dpi) for r in _pdf_requests(world)] == [("auto", None)]

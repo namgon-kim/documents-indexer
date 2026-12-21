@@ -158,7 +158,9 @@ class RegistryParser:
     """A parser from the existing `ParserRegistry` factory with the registered model's settings."""
 
     def __init__(self, client: httpx.Client, provider: ModelProvider, secret: Secret | None,
-                 model: RegisteredModel, *, remote_timeout: int, job_timeout: int):
+                 model: RegisteredModel, *, remote_timeout: int, job_timeout: int,
+                 page_ocr_support: PageOcrSupport | None = None):
+        self.page_ocr_support = page_ocr_support or PageOcrSupport()  # what the adapter declares (contract 2.4)
         settings = model.settings
         self._config = ParserConfig(
             provider=provider.provider_kind, base_url=provider.base_url, api_key=secret.reveal() if secret else "",
@@ -237,6 +239,8 @@ class ProviderAdapters:
         if kind == "upstage" and model_type == ModelType.OCR:
             return RegistryOcr(self.client, provider, secret, model)
         if kind in {"upstage", "paddle_vl"} and model_type == ModelType.DOCUMENT_PARSER:
+            spec = self.spec(kind)
             return RegistryParser(self.client, provider, secret, model, remote_timeout=self.remote_timeout,
-                                  job_timeout=self.job_timeout)
+                                  job_timeout=self.job_timeout,
+                                  page_ocr_support=spec.page_ocr.get(model_type) if spec is not None else None)
         raise model_error("MODEL_TYPE_MISMATCH", "the provider's adapter does not serve this model type")

@@ -254,6 +254,9 @@ def test_without_an_ocr_model_the_image_stays_unread_and_the_status_says_why(par
     view = w.ingestion.control.status(context(USER), document_id)
     assert view.reading.image_ocr.deferred == 1 and view.reading.image_ocr.reason == "no_model"
     assert view.reading.image_ocr.model is None
+    # nothing is left that the document parser could read: the images are the OCR model's, and there is none
+    assert view.reading.unprocessed == 1 and view.reading.reprocess_unavailable is not None
+    assert "OCR" in view.reading.reprocess_unavailable
     elements = w.stores.models.list_elements(document_id, 1).items
     assert "read 1" in [element.text for element in elements]
 
@@ -268,7 +271,8 @@ def test_a_document_that_forbids_external_transfer_makes_no_external_call_by_eit
     w.run()
     assert _calls(w) == []
     view = w.ingestion.control.status(context(USER), document_id)
-    assert view.reading.image_ocr is None or view.reading.image_ocr.model is None
+    assert view.reading.image_ocr.model is None and view.reading.image_ocr.deferred == 1
+    assert view.reading.image_ocr.reason == "external_denied"
 
 
 def test_a_reprocess_of_unprocessed_images_reads_them_once_an_ocr_model_is_set(parser_only):
@@ -284,9 +288,13 @@ def test_a_reprocess_of_unprocessed_images_reads_them_once_an_ocr_model_is_set(p
     assert _calls(w)[-1][0] == "ocr" and _calls(w).count(("document-parse", "auto", None)) == 1  # pages not read again
     texts = [element.text for element in w.stores.models.list_elements(document_id, 2).items if element.text]
     assert "stamp text" in texts
+    # what was taken over keeps the model that read it, next to the one that read the rest
+    view = w.ingestion.control.status(context(USER), document_id)
+    assert view.reading.page_ocr["parser"]["model"]["model_id"] == "parser-1"
+    assert view.reading.image_ocr.model["model"]["model_id"] == "ocr-1" and view.reading.image_ocr.deferred == 0
 
 
-def test_the_png_of_an_image_never_leaves_as_a_document_parse_request(both):
+def test_a_png_document_is_a_page_document_read_by_the_parser_not_an_image_for_the_ocr_model(both):
     from PIL import Image
     buffer = BytesIO()
     Image.new("RGB", (40, 40), (128, 0, 0)).save(buffer, format="PNG")
@@ -294,3 +302,15 @@ def test_the_png_of_an_image_never_leaves_as_a_document_parse_request(both):
     w.upload(buffer.getvalue(), name="p.png", page_ocr={"ocr": "force"})
     w.run()
     assert _calls(w) == [("document-parse", "force", None)]  # a page document is read by the parser
+
+
+def test_each_reader_is_judged_on_its_own_availability(both, parser_only):
+    from indexer.ingestion.routes.layout import parser_available
+    document = both.stores.documents.get_document(
+        both.upload(pdf_bytes("a"), name="r.pdf").document_id).document
+    assert parser_available(both.ingestion.runtime.gateway, document)
+    assert parser_available(both.ingestion.runtime.gateway, document, ocr=True)
+    only = parser_only.stores.documents.get_document(
+        parser_only.upload(pdf_bytes("a"), name="r.pdf").document_id).document
+    assert parser_available(parser_only.ingestion.runtime.gateway, only)
+    assert not parser_available(parser_only.ingestion.runtime.gateway, only, ocr=True)

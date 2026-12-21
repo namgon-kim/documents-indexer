@@ -41,6 +41,7 @@ from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import EvidenceKind, SourceUnitKind
 from indexer.contract.values import Completeness, SourceRange
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
+from indexer.ingestion.formats import NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, ModelBuild, build_model
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_available
@@ -287,7 +288,8 @@ def run(ctx: JobContext) -> None:
     if NOT_COMPLETED & set(outcome.statuses):  # another caller still runs the same unit
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
     ctx.checkpoint(approval_gate=False)
-    if not items_have_content(items) and not parser_available(ctx.runtime.gateway, record.document):
+    if not items_have_content(items) and not parser_available(
+            ctx.runtime.gateway, record.document, ocr=record.document.format in NATIVE_FORMATS):
         _warn(ctx, [PARSER_UNAVAILABLE_WARNING])
     state = outcome.state
     if state is None:

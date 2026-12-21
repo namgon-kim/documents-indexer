@@ -8,6 +8,8 @@ export const hasDpi = (format: string | undefined) => (format ?? "").toLowerCase
 export const formatOf = (name: string) => (name.includes(".") ? name.split(".").pop()! : "").toLowerCase();
 
 export type OcrChoice = "" | "auto" | "force";
+/** A reprocess may also take the document's own declaration back (the contract's `"auto"` as the whole change). */
+export type ReprocessChoice = OcrChoice | "revert";
 /**
  * What a choice sends: only what the person chose, and only what the format can take (a DPI is a PDF's; a page OCR
  * is a page document's). Nothing chosen sends nothing, so the operator's default decides. A DPI that is not a whole

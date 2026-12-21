@@ -406,8 +406,7 @@ def run(ctx: JobContext) -> None:
               "failed_region_ratio": report.failed_region_ratio, "source_text_recall": report.source_text_recall}
     if no_parser:
         result["parser_unavailable"] = no_parser
-    if reading:  # the page OCR in force and the models that read: the generation's provenance (contract 2.4)
-        result["reading"] = reading
+    result.update(reading or {})  # the page OCR in force and the models that read: the generation's provenance (2.4)
     ctx.checkpoint(approval_gate=False)
     # From the dataset build on no approval-gated checkpoint: an assessment result that needs approval leaves the
     # decision to the `publish` job, which waits for it.

@@ -3,7 +3,7 @@ import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
 import { Pending } from "./Pending";
 import { formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf } from "./pageOcr";
-import type { OcrChoice } from "./pageOcr";
+import type { OcrChoice, ReprocessChoice } from "./pageOcr";
 import { ProcessProgress, readingLabel } from "./ProcessProgress";
 import {
   APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, REPROCESS_ACTIVE,
@@ -411,7 +411,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
   const [accessTags, setAccessTags] = useState((item.document?.access_tags ?? []).join(", "));
   const [busy, setBusy] = useState(false);
   const [structure, setStructure] = useState(false);
-  const [ocrChoice, setOcrChoice] = useState<OcrChoice>("");
+  const [ocrChoice, setOcrChoice] = useState<ReprocessChoice>("");
   const [dpi, setDpi] = useState("");
   const lastEvent = useRef<StreamCursor>({ last: 0 });
   const id = view.document_id;
@@ -504,17 +504,22 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
         {view.paused && <button className="secondary" disabled={busy} onClick={() => void control("resume")}>재개</button>}
         {view.phase === "failed" && !blocked && <button className="secondary" disabled={busy} onClick={() => void control("retry")}>다시 시도</button>}
         {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && hasPageReading(attributes?.format) && <>
-          <select aria-label="재처리의 OCR" value={ocrChoice} disabled={busy} onChange={event => setOcrChoice(event.target.value as OcrChoice)}>
+          <select aria-label="재처리의 OCR" value={ocrChoice} disabled={busy} onChange={event => setOcrChoice(event.target.value as ReprocessChoice)}>
             <option value="">현재 방식 유지</option>
+            <option value="revert">문서 지정 취소 (기본값으로)</option>
             <option value="auto">자동 (스캔 쪽만 강제 OCR)</option>
             <option value="force">모든 쪽 강제 OCR</option>
           </select>
           {hasDpi(attributes?.format) && <input aria-label="재처리의 DPI" className="dpi-input" inputMode="numeric" value={dpi}
             placeholder="DPI" disabled={busy} onChange={event => setDpi(event.target.value)}/>}
         </>}
-        {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy || !!pageOcrOf(attributes?.format, ocrChoice, dpi).error}
-          onClick={() => void act(() => post(`/v1/documents/${id}/reprocess`, session,
-            { reason: "user_request", ...(pageOcrOf(attributes?.format, ocrChoice, dpi).value ? { page_ocr: pageOcrOf(attributes?.format, ocrChoice, dpi).value } : {}) }))}>재처리</button>}
+        {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy || !!pageOcrOf(attributes?.format, ocrChoice === "revert" ? "" : ocrChoice, dpi).error}
+          onClick={() => {
+            const change = ocrChoice === "revert" ? "auto" : pageOcrOf(attributes?.format, ocrChoice, dpi).value;
+            // the reprocess asked for is sent as chosen; what was chosen for it is not kept for the next one
+            void act(async () => { await post(`/v1/documents/${id}/reprocess`, session, { reason: "user_request", ...(change ? { page_ocr: change } : {}) });
+              setOcrChoice(""); setDpi(""); });
+          }}>재처리</button>}
         {attributes && <button className="secondary" disabled={busy}
           onClick={() => void download(`/v1/ingest/${id}/source`, session, view.file_name).catch(onError)}>원본</button>}
         {view.phase !== "deleting" && view.phase !== "deleted" && <button className="secondary danger" disabled={busy}

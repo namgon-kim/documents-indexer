@@ -204,6 +204,15 @@ def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source:
     return Basis(made.job_id, generation, state)
 
 
+def unread_readers(state: Mapping[str, Any], objects=None) -> set[str]:
+    """Which readers the units left unread need (`PARSER` for pages and for pages an answer reported failed, `OCR` for
+    images): what a reprocess of the unprocessed ranges asks of the gateway."""
+    results, unreadable = state.get("results", {}), state.get("unreadable", {})
+    readers = {OCR if unit.get("image") is not None else PARSER for unit in state["units"]
+               if unit["unit_id"] not in results and unit["unit_id"] not in unreadable}
+    return readers | ({PARSER} if lost_pages(state, objects) else set())
+
+
 def lost_pages(state: Mapping[str, Any], objects=None) -> list[int]:
     """Pages an answer reported failed and no answer confirmed: the stored answers are the truth, the plan's own list
     is a copy of what they say (`_read`). A plan stored without it is read from its answers (`objects`)."""
@@ -403,6 +412,13 @@ class LayoutRun:
             results[unit_id] = ctx.put_object(
                 f"{document_prefix(ctx.document_id)}/raw/{ctx.record.job_id}/attempt-{ctx.fence.fencing_token}/"
                 f"{unit_id}.json", BytesIO(data))
+        # the models that read what is taken over are in the stored answers (each carries its `model`): what this job
+        # reads adds to them, it does not replace them
+        models = dict(old.get("models", {}))
+        for unit in old["units"]:
+            if unit["unit_id"] in results:
+                with stores.objects.get(results[unit["unit_id"]]) as stream:
+                    models[OCR if unit.get("image") is not None else PARSER] = json.load(stream)["model"]
         units = copy.deepcopy(old["units"])
         known = {unit["unit_id"] for unit in units}
         for page in sorted(failed_pages - confirmed):  # from the answers themselves
@@ -444,7 +460,7 @@ class LayoutRun:
                 "running": None, "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
                 "resent_pages": 0, "image_bytes": 0, "images_sent": 0, "lost_pages": [], "reused": sorted(results),
                 "unreadable": unreadable, "basis": {"job_id": basis.job_id, "generation": basis.generation},
-                "page_ocr": old.get("page_ocr"),
+                "page_ocr": old.get("page_ocr"), "models": models,
                 **({"native": native} if native is not None else {})}
 
     @property
@@ -523,7 +539,8 @@ class LayoutRun:
 
         def operation(call: ExternalCall) -> dict[str, Any]:
             try:
-                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call)
+                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call,
+                                 page_ocr=self.page_ocr)
             except Exception as error:
                 raise _CallFailed() from error
 
@@ -660,8 +677,12 @@ class LayoutRun:
         """What the generation records of how its pages and images were read (contract 2.4): the OCR in force with the
         source of each value, and the models that read (None for a document with no page reading and no picture
         read)."""
-        found = {"page_ocr": self.state.get("page_ocr"), "models": self.state.get("models") or None}
-        found = {key: value for key, value in found.items() if value}
+        models, applied = self.state.get("models") or {}, self.state.get("page_ocr")
+        found: dict[str, Any] = {}
+        if applied:
+            found["page_ocr"] = {**applied, "parser": models.get(PARSER)}  # contract 2.4 `page_ocr` of the extract result
+        if models.get(OCR):
+            found["image_ocr"] = {"model": models[OCR]}
         return found or None
 
     def run(self) -> tuple[Assembly, str | None]:

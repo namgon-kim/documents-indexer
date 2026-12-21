@@ -90,13 +90,14 @@ def error_code(error: Exception) -> str | None:
     return getattr(contract_error, "code", None) if contract_error is not None else None
 
 
-def parser_available(gateway: ModelInvoker | None, document: Document) -> bool:
-    """Whether the gateway can decide a parser for the document now, without calling it. A transient
-    condition (open circuit breaker) counts as available."""
+def parser_available(gateway: ModelInvoker | None, document: Document, *, ocr: bool = False) -> bool:
+    """Whether the gateway can decide the reader for the document now, without calling it: the document parser, or
+    with `ocr` the OCR model that reads images (the two are decided apart). A transient condition (open circuit
+    breaker) counts as available."""
     if gateway is None:
         return False
     try:
-        gateway.decide(layout_call(document))
+        gateway.decide((ocr_call if ocr else layout_call)(document))
     except Exception as error:  # gateway errors carry the contract `Error`
         if error_code(error) is None:
             raise
@@ -315,7 +316,7 @@ def ocr_call(document: Document) -> ModelCall:
 
 
 def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data: bytes, suffix: str, *,
-              timeout_seconds: float, call: Any) -> dict[str, Any]:
+              timeout_seconds: float, call: Any, page_ocr: Applied | None = None) -> dict[str, Any]:
     """One gateway call for the unit (raises the gateway's or the adapter's error). `call.send()` runs right
     before the request goes out (after the provider's concurrency cap let it through). An image is read within the
     parser's own image timeout when it has one (`image_timeout_seconds`, as for images of Office documents)."""
@@ -324,6 +325,13 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
         path.write_bytes(data)
 
         def parse(adapter):
+            # the model the decision picked (a fallback, or the document's own selection, is not the one the OCR in
+            # force was checked against): it takes what is in force or the unit is refused, never read another way
+            support = getattr(adapter, "page_ocr_support", None)
+            if page_ocr is not None and unit.image is None and support is not None:
+                problem = support.problem(force=page_ocr.force, dpi=unit.dpi)
+                if problem is not None:
+                    raise IndexerError(problem[0], problem[1], 422)
             parser = adapter.parser()
             image_limit = getattr(parser, "image_timeout_seconds", None) if unit.image is not None else None
             request = ParseRequest(path, suffix, ocr=unit.ocr, dpi=unit.dpi,
