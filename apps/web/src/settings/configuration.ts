@@ -64,7 +64,7 @@ export const FIELD_LABELS: Record<string, string> = {
   context_tokens: "컨텍스트 토큰 수", reasoning_effort: "추론 수준", temperature: "temperature",
   max_output_tokens: "최대 출력 토큰 수", document_model: "문서 인코더", query_model: "질의 인코더",
   dimension_count: "벡터 차원 수", max_input_bytes: "최대 입력 크기 (바이트)", batch_size: "배치 크기",
-  mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)",
+  mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)", prompt: "OCR 지시문",
 };
 export const FIELD_HINTS: Record<string, string> = {
   context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
@@ -72,6 +72,7 @@ export const FIELD_HINTS: Record<string, string> = {
   temperature: "비우면 보내지 않습니다. 추론 모델은 대개 1만 받습니다(추론 수준이 none이면 0 가능).",
   max_output_tokens: "한 번에 생성할 최대 토큰. 비우면 모델이 거부할 때 알려 준 상한을 자동으로 씁니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
+  prompt: "이미지의 글자만 옮겨 적게 하는 지시문. 비우면 기본 지시문(글자만, 설명 없이, 글자가 없으면 빈 응답)을 씁니다.",
   options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "모델이 반환하는 벡터의 길이 (예: 1024)",
 };
 export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
@@ -170,7 +171,7 @@ export interface Category { key: string; modelType: string; providerKind?: strin
 const TYPE_ORDER = ["llm", "embedding", "document_parser", "ocr", "reranker"];
 export const PARSER_LABELS: Record<string, string> = { upstage: "Upstage Document Parse", paddle_vl: "PaddleOCR-VL" };
 /** The image OCR is a model type of its own: one category per adapter, like the document parsers. */
-export const OCR_LABELS: Record<string, string> = { upstage: "Upstage OCR API" };
+export const OCR_LABELS: Record<string, string> = { upstage: "Upstage OCR API", openai_compatible: "OpenAI 호환 비전 모델 (OCR)" };
 /** Types whose models are registered per adapter, with the label each adapter has for the type. */
 const PER_ADAPTER: Record<string, Record<string, string>> = { document_parser: PARSER_LABELS, ocr: OCR_LABELS };
 export const CATEGORY_DESCRIPTIONS: Record<string, string> = {

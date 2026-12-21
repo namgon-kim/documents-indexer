@@ -124,7 +124,7 @@ def test_configuration_catalog_matches_adapters_and_wired_tasks(api):
     assert adapters["upstage"]["requires_credential"]
     assert adapters["upstage"]["validation_kind"] == "configuration"
     models = {item["model_type"]: item for item in adapters["openai_compatible"]["model_types"]}
-    assert set(models) == {"llm", "embedding"}
+    assert set(models) == {"llm", "embedding", "ocr"}
     fields = {item["key"]: item for item in models["embedding"]["settings"]}
     assert fields["dimension_count"] == {"key": "dimension_count", "required": True, "types": ["int"]}
     assert fields["document_model"]["required"]

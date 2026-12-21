@@ -9,6 +9,8 @@ which are required, and registration refuses settings that do not match:
   fields)
 - `upstage`, `paddle_vl` document_parser: `mode` (str), `options` (str, the existing `key=value;...` text),
   `sync_timeout` (int); `upstage` ocr (the OCR API): `sync_timeout` (int)
+- `openai_compatible` ocr (a vision model reading one image): `prompt` (str), `max_output_tokens` (int),
+  `temperature` (number), `reasoning_effort` (str), `sync_timeout` (int)
 - `cohere` reranker: none
 """
 import logging
@@ -34,6 +36,9 @@ _INT, _STR, _NUMBER = Setting((int,)), Setting((str,)), Setting((int, float))
 LLM_SETTINGS = {"context_tokens": _INT, "reasoning_effort": _STR, "temperature": _NUMBER, "max_output_tokens": _INT}
 _PARSER_SETTINGS = {"mode": _STR, "options": _STR, "sync_timeout": _INT}
 _OCR_SETTINGS = {"sync_timeout": _INT}
+# an OpenAI-compatible vision model as an image OCR: the instruction and the sampling parameters it takes
+_VISION_OCR_SETTINGS = {"prompt": _STR, "max_output_tokens": _INT, "temperature": _NUMBER, "reasoning_effort": _STR,
+                        "sync_timeout": _INT}
 EMBEDDING_SETTINGS = {"document_model": Setting((str,), required=True), "query_model": Setting((str,), required=True),
                       "dimension_count": Setting((int,), required=True), "max_input_bytes": _INT, "batch_size": _INT}
 
@@ -41,8 +46,9 @@ SPECS: dict[str, AdapterSpec] = {
     "openai_compatible": AdapterSpec(
         "openai_compatible",
         {ModelType.LLM: frozenset({Cap.TEXT_GENERATION, Cap.STRUCTURED_OUTPUT}),
-         ModelType.EMBEDDING: frozenset({Cap.DOCUMENT_EMBEDDING, Cap.QUERY_EMBEDDING})},
-        {ModelType.LLM: LLM_SETTINGS, ModelType.EMBEDDING: EMBEDDING_SETTINGS},
+         ModelType.EMBEDDING: frozenset({Cap.DOCUMENT_EMBEDDING, Cap.QUERY_EMBEDDING}),
+         ModelType.OCR: frozenset({Cap.TEXT_RECOGNITION})},
+        {ModelType.LLM: LLM_SETTINGS, ModelType.EMBEDDING: EMBEDDING_SETTINGS, ModelType.OCR: _VISION_OCR_SETTINGS},
         requires_credential=False),
     # Upstage serves two model types over one connection: Document Parse (a page reader) and the OCR API (an image
     # reader). They are registered, validated and chosen apart.
@@ -177,12 +183,18 @@ class RegistryOcr:
     """The OCR API of a connection (`ocr` model type): reads one image at a time. Not a document parser."""
 
     def __init__(self, client: httpx.Client, provider: ModelProvider, secret: Secret | None, model: RegisteredModel):
+        from indexer.parsing.openai_ocr_adapter import OpenAIVisionOcrReader
         from indexer.parsing.upstage_ocr_adapter import UpstageOcrReader
 
-        self._reader = UpstageOcrReader(ParserConfig(
-            provider=provider.provider_kind, base_url=provider.base_url, api_key=secret.reveal() if secret else "",
-            model=model.provider_model_name, sync_timeout=int(model.settings.get("sync_timeout", 900)),
-            profile_id=model.model_id), client)
+        key = secret.reveal() if secret else ""
+        if provider.provider_kind == "openai_compatible":
+            self._reader = OpenAIVisionOcrReader(provider.base_url, key, model.provider_model_name,
+                                                 dict(model.settings), client)
+        else:
+            self._reader = UpstageOcrReader(ParserConfig(
+                provider=provider.provider_kind, base_url=provider.base_url, api_key=key,
+                model=model.provider_model_name, sync_timeout=int(model.settings.get("sync_timeout", 900)),
+                profile_id=model.model_id), client)
 
     def parser(self) -> Parser:
         return self._reader
@@ -236,7 +248,7 @@ class ProviderAdapters:
             return OpenAICompatibleEmbedding(self.client, provider.base_url, secret, model)
         if kind == "cohere" and model_type == ModelType.RERANKER:
             return CohereRerankerAdapter(self.client, provider.base_url, secret, model.provider_model_name)
-        if kind == "upstage" and model_type == ModelType.OCR:
+        if kind in {"upstage", "openai_compatible"} and model_type == ModelType.OCR:
             return RegistryOcr(self.client, provider, secret, model)
         if kind in {"upstage", "paddle_vl"} and model_type == ModelType.DOCUMENT_PARSER:
             spec = self.spec(kind)
