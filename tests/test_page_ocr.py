@@ -138,10 +138,8 @@ def test_the_default_reads_only_scanned_pages_with_forced_ocr_and_sends_the_dpi_
     data = with_image(pdf_bytes("scanned words", "page text"), 1, box=(0, 0, 612, 792))  # page 1 is a picture
     document_id = _upload(world, data, page_ocr={"dpi": 200})
     world.run()
-    by_pages = {tuple(r.page_count and [1] or []): (r.ocr, r.dpi) for r in _pdf_requests(world)}
     assert sorted((r.ocr, r.dpi) for r in _pdf_requests(world)) == [("auto", None), ("force", 200)]
     assert _state(world, document_id)["page_ocr"]["ocr"] == {"value": "auto", "basis": "product_default"}
-    assert by_pages
 
 
 def test_without_any_setting_nothing_beyond_the_default_is_asked(world):
@@ -373,3 +371,18 @@ def test_a_failed_document_is_retried_with_a_changed_page_ocr_that_becomes_the_d
     world.run()
     assert world.phase(document_id) == "basic_published"
     assert [(r.ocr, r.dpi) for r in _pdf_requests(world)] == [("auto", None)]
+
+
+def test_reprocess_and_retry_tell_at_once_when_what_is_in_force_cannot_be_taken_even_if_they_change_nothing(world):
+    world.parser.pages = {1: "a"}
+    document_id = _upload(world, pdf_bytes("a"))
+    world.run()
+    world.parser.operator_page_ocr = lambda: PageOcr(ocr="force")  # the operator's default changed since
+    world.parser.page_ocr_support = lambda decision: PageOcrSupport()  # and the parser cannot take it
+    jobs = len(world.stores.jobs.list_for_document(document_id))
+    with pytest.raises(IngestionError) as error:
+        world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    assert error.value.code == "CAPABILITY_UNAVAILABLE"
+    assert len(world.stores.jobs.list_for_document(document_id)) == jobs  # nothing was queued to fail later
+    # a reprocess that asks for another reading is judged on the setting it asks for
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", page_ocr={"ocr": "auto"})

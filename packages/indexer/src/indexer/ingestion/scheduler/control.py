@@ -261,15 +261,18 @@ class IngestionControl:
 
         def rule(facts: DocumentFacts) -> Error | None:
             refused = self._phase_rule(DocumentControlAction.RETRY, facts)
-            if refused is not None or (source_reading is None and page_ocr is None):
+            if refused is not None:
                 return refused
             try:
                 if source_reading is not None:
                     settled[:] = [apply_change(facts.document.source_reading, source_reading, facts.document.format)]
+                # what is in force is checked whether or not the request changes it (the operator default or an
+                # earlier declaration may be one the parser cannot take now): the reason is told here, not by a
+                # job that fails later
+                value, asked = page_ocr_setting.settle(facts.document.page_ocr, page_ocr, facts.document.format)
+                self._check_page_ocr(facts.document, value, asked, None)
                 if page_ocr is not None:
-                    value, asked = page_ocr_setting.settle(facts.document.page_ocr, page_ocr, facts.document.format)
                     settled_ocr[:] = [value]
-                    self._check_page_ocr(facts.document, value, asked, None)
             except IngestionError as error:
                 return error.error
             return None
@@ -350,13 +353,13 @@ class IngestionControl:
                                                facts.document.format)]
                 except IngestionError as error:
                     return error.error
+            try:  # what is in force is checked whether or not this request changes it (see `retry`)
+                value, asked = page_ocr_setting.settle(facts.document.page_ocr, request.page_ocr,
+                                                       facts.document.format)
+                self._check_page_ocr(facts.document, value, asked, request.data_policy)
+            except IngestionError as error:
+                return error.error
             if request.page_ocr is not None:
-                try:
-                    value, asked = page_ocr_setting.settle(facts.document.page_ocr, request.page_ocr,
-                                                           facts.document.format)
-                    self._check_page_ocr(facts.document, value, asked, request.data_policy)
-                except IngestionError as error:
-                    return error.error
                 settled_ocr[:] = [(value, asked)]
             jobs = stores.jobs.list_for_document(document_id)
             waiting = [job for job in jobs if job.job.job_kind == JobKind.EXTRACT
