@@ -77,23 +77,29 @@ def settle(current: PageOcr | None, change: PageOcr | Mapping[str, Any] | str | 
 
 @dataclass(frozen=True)
 class Applied:
-    """The page OCR in force: each value with the source that decided it."""
+    """The page reading in force: each value with the source that decided it. `ocr` and `dpi` mean something only
+    when the whole-document parser reads the pages (`whole_document`)."""
     ocr: str
     ocr_basis: str
     dpi: int | None
     dpi_basis: str
+    whole_document: bool = False
+    whole_document_basis: str = "product_default"
 
     @property
     def force(self) -> bool:
-        return self.ocr == FORCE
+        return self.whole_document and self.ocr == FORCE
 
     def to_json(self) -> dict[str, Any]:
-        return {"ocr": {"value": self.ocr, "basis": self.ocr_basis},
+        return {"whole_document": {"value": self.whole_document, "basis": self.whole_document_basis},
+                "ocr": {"value": self.ocr, "basis": self.ocr_basis},
                 "dpi": {"value": self.dpi, "basis": self.dpi_basis}}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "Applied":
-        return cls(data["ocr"]["value"], data["ocr"]["basis"], data["dpi"]["value"], data["dpi"]["basis"])
+        whole = data.get("whole_document") or {"value": False, "basis": "product_default"}
+        return cls(data["ocr"]["value"], data["ocr"]["basis"], data["dpi"]["value"], data["dpi"]["basis"],
+                   bool(whole["value"]), whole["basis"])
 
 
 def resolve(document_format: DocumentFormat, *, requested: PageOcr | None, document: PageOcr | None,
@@ -111,9 +117,10 @@ def resolve(document_format: DocumentFormat, *, requested: PageOcr | None, docum
                 return value, label
         return None, PRODUCT_DEFAULT
 
+    whole, whole_basis = pick("whole_document")
     ocr, ocr_basis = pick("ocr")
     dpi, dpi_basis = pick("dpi") if document_format == DocumentFormat.PDF else (None, PRODUCT_DEFAULT)
-    return Applied(ocr or AUTO, ocr_basis, dpi, dpi_basis)
+    return Applied(ocr or AUTO, ocr_basis, dpi, dpi_basis, bool(whole), whole_basis)
 
 
 def operator_default(gateway: Any) -> PageOcr | None:
@@ -147,7 +154,7 @@ def effective(document: Document, payload: Mapping[str, Any], operator: PageOcr 
 def refusal(applied: Applied | None, support: PageOcrSupport) -> IngestionError | None:
     """Why the parser cannot take what is in force, None when it can: forced OCR it does not offer, a `dpi` it does not
     take (`CAPABILITY_UNAVAILABLE`), a `dpi` outside the range it declares (`INVALID_REQUEST`)."""
-    if applied is None:
+    if applied is None or not applied.whole_document:
         return None
     problem = support.problem(force=applied.force, dpi=applied.dpi)
     return IngestionError(make_error(*problem)) if problem is not None else None
@@ -160,8 +167,8 @@ def check(gateway: Any, document: Document, applied: Applied | None) -> None:
     sends every page outside, which a data policy against external transfer forbids: that is told at once."""
     from indexer.ingestion.routes.layout import error_code
 
-    if applied is None or (not applied.force and applied.dpi is None):
-        return
+    if applied is None or not applied.whole_document or (not applied.force and applied.dpi is None):
+        return  # only the whole-document parser is asked for the OCR and the dpi
     if gateway is None:
         return
     try:

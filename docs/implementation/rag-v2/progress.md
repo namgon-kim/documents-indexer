@@ -979,3 +979,9 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 - 웹: 기능별 설정에서 "문서 페이지 전체 OCR 파서"(OCR 기본값 포함)와 "이미지 OCR 모델"을 따로 두고, 모델 분류도 Upstage Document Parse / Upstage OCR API로 나눈다. 업로드의 "문서 읽기 방식"과 재처리의 OCR·DPI 선택, 상태의 읽는 방식·미처리 그림 안내를 추가했다.
 - 확인: `tests/test_page_ocr.py`(우선순위 전수 행렬, 형식별 허용, 어댑터 선언 행렬, 계획·재처리·병합), `tests/test_page_ocr_models.py`(OCR 어댑터 응답 형태, 등록 규칙, 실제 게이트웨이 위 요청 본문·그림 경로·외부 전송 금지), 웹 단위 테스트. PostgreSQL 저장소(마이그레이션 0012, `page_ocr` 열의 INSERT·UPDATE)는 로컬에서 실행하지 못했다. CI에서 확인한다.
 - 이미지 OCR 어댑터 추가: OpenAI 호환 API의 비전 모델을 `ocr` 모델 유형으로 등록한다(`parsing/openai_ocr_adapter.py`, `/chat/completions`에 이미지를 data URL로 보냄). 좌표 없이 그림 전체 위치에 글자를 놓고, `finish_reason = length`로 잘린 응답은 미완료(`incomplete`)로 다시 읽거나 실패로 기록한다. 계약 변경 없음(1.10의 `ocr` 유형·`text_recognition` 능력 그대로).
+
+### #59 변경: 문서 전체 파서는 지정할 때만, VLM은 두 파서 모두 (2026-12-21)
+- 요구 정리: 설정은 "문서 전체 파서"(Upstage Document Parse, VLM)와 "이미지 파서"(Upstage OCR, VLM)로 나눈다. 문서 전체 파서는 복잡한 문서용이라 사용자가 업로드·재처리에서 지정한 때만 쓰고(비용 경고), 기본은 PDF의 글자를 원본에서 읽고 그림·스캔된 쪽(쪽 전체가 사진인 쪽)·이미지 파일을 이미지 파서로 읽는다. 계약 2.4 `PageOcr`에 `whole_document`를 추가하고 `ocr`·`dpi`는 그때만 뜻이 있다. 1.10: `layout_analysis`는 `document_parser`·`vlm`, `ocr`은 `ocr`·`vlm`을 받는다.
+- 기본 읽기: `plan_units`가 쪽 단위를 만들지 않고 모든 쪽(회전한 쪽 제외)의 그림을 이미지 단위로 만든다. 이미지 파일은 `reader="ocr"` 쪽 단위 하나다(`LayoutUnit.reader_kind`). 어느 쪽 읽기든 `assemble`의 "처리되지 않은 쪽" 경로(원본 글자 + 그림 OCR)를 그대로 쓴다. `ocr`을 쓸 수 없으면 그 단위만 `deferred`이고 상태 `reading.image_ocr`가 이유를 보인다.
+- VLM: `openai_compatible`의 `vlm` 유형(`parsing/openai_vision_adapter.py`). 이미지 파서일 때 `ocr_prompt`로 글자만, 문서 전체 파서일 때 `pypdfium2`로 쪽을 렌더링(`dpi`, 기본 150)해 `layout_prompt`로 JSON `{elements:[{category,text,html?,level?}]}`를 받아 검증한다(형식이 틀리면 그 쪽은 실패, 잘리면 미확정). 쪽 렌더링용으로 `pypdfium2` 의존성을 추가했다. 앞서 `ocr` 유형으로 넣었던 OpenAI 호환 어댑터는 `vlm`으로 옮겼다.
+- 확인하지 못한 것: 실제 VLM·Upstage 호출(가짜 HTTP로만 검증), PostgreSQL 저장소(마이그레이션 0012), 브라우저 화면.

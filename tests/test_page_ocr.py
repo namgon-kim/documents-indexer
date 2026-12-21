@@ -22,7 +22,8 @@ from tests.support.ingestion import (
 )
 
 world = implementations(memory=memory_world, postgres=postgres_world)
-SOURCES = [None, PageOcr(ocr="auto"), PageOcr(ocr="force"), PageOcr(dpi=300), PageOcr(ocr="force", dpi=150)]
+SOURCES = [None, PageOcr(ocr="auto"), PageOcr(ocr="force"), PageOcr(dpi=300), PageOcr(ocr="force", dpi=150),
+           PageOcr(whole_document=True), PageOcr(whole_document=False, ocr="force")]
 
 
 def _extract(w, document_id):
@@ -48,7 +49,7 @@ def test_each_field_is_taken_from_the_first_source_that_has_it(document_format, 
     if document_format not in page_ocr.PAGE_FORMATS:
         assert applied is None  # a document without a page reading has no page OCR in force
         return
-    for name, label in (("ocr", "ocr_basis"), ("dpi", "dpi_basis")):
+    for name, label in (("whole_document", "whole_document_basis"), ("ocr", "ocr_basis"), ("dpi", "dpi_basis")):
         if name == "dpi" and document_format != DocumentFormat.PDF:
             assert applied.dpi is None  # only a PDF is rendered at a resolution
             continue
@@ -56,7 +57,7 @@ def test_each_field_is_taken_from_the_first_source_that_has_it(document_format, 
                                                           ("request", "document", "operator_default"), strict=True)
                  if source is not None and getattr(source, name) is not None]
         value, basis = (getattr(order[0][0], name), order[0][1]) if order else (None, "product_default")
-        assert getattr(applied, name) == (value or ("auto" if name == "ocr" else None))
+        assert getattr(applied, name) == (value or ("auto" if name == "ocr" else False if name == "whole_document" else None))
         assert getattr(applied, label) == basis
 
 
@@ -119,7 +120,7 @@ def test_forced_ocr_sends_every_page_with_the_dpi_and_no_image_alone(world):
     world.parser.pages = {1: "text one", 2: "text two", 3: "text three"}
     world.parser.figures = {128: "chart label"}
     data = with_image(pdf_bytes("text one", "text two", "text three"), 1, box=(72, 400, 200, 100))
-    document_id = _upload(world, data, page_ocr={"ocr": "force", "dpi": 300})
+    document_id = _upload(world, data, page_ocr={"whole_document": True, "ocr": "force", "dpi": 300})
     world.run()
     assert world.phase(document_id) == "basic_published"
     requests = _pdf_requests(world)
@@ -129,7 +130,8 @@ def test_forced_ocr_sends_every_page_with_the_dpi_and_no_image_alone(world):
     assert all(unit["ocr"] == "force" and unit["dpi"] == 300 and unit["image"] is None for unit in units)
     assert sorted(page for unit in units for page in unit["pages"]) == [1, 2, 3]
     recorded = _extract(world, document_id).result["page_ocr"]  # contract 2.4: what was applied, with the parser
-    assert recorded == {"ocr": {"value": "force", "basis": "document"}, "dpi": {"value": 300, "basis": "document"},
+    assert recorded == {"whole_document": {"value": True, "basis": "document"},
+                        "ocr": {"value": "force", "basis": "document"}, "dpi": {"value": 300, "basis": "document"},
                         "parser": {"model": "fake-parser"}}
 
 
@@ -198,7 +200,7 @@ def test_a_parser_without_forced_ocr_or_dpi_refuses_them_with_the_reason(world):
 
 def test_the_operator_default_is_checked_too_not_only_what_the_request_says(world):
     world.parser.page_ocr_support = lambda decision: PageOcrSupport()
-    world.parser.operator_page_ocr = lambda: PageOcr(ocr="force")
+    world.parser.operator_page_ocr = lambda: PageOcr(whole_document=True, ocr="force")
     with pytest.raises(IngestionError) as error:
         _upload(world, pdf_bytes("a"))
     assert error.value.code == "CAPABILITY_UNAVAILABLE"
@@ -218,14 +220,16 @@ def test_a_parser_that_changed_since_the_request_fails_the_extraction_instead_of
 
 
 def test_the_operator_default_applies_where_nothing_is_declared_and_each_field_is_decided_on_its_own(world):
-    world.parser.operator_page_ocr = lambda: PageOcr(ocr="force", dpi=300)
+    world.parser.operator_page_ocr = lambda: PageOcr(whole_document=True, ocr="force", dpi=300)
     world.parser.pages = {1: "a", 2: "b"}
     plain = _upload(world, pdf_bytes("a", "b"))
     declared = _upload(world, pdf_bytes("c", "d"), page_ocr={"dpi": 100})
     world.run()
-    assert _state(world, plain)["page_ocr"] == {"ocr": {"value": "force", "basis": "operator_default"},
+    assert _state(world, plain)["page_ocr"] == {"whole_document": {"value": True, "basis": "operator_default"},
+                                                 "ocr": {"value": "force", "basis": "operator_default"},
                                                  "dpi": {"value": 300, "basis": "operator_default"}}
-    assert _state(world, declared)["page_ocr"] == {"ocr": {"value": "force", "basis": "operator_default"},
+    assert _state(world, declared)["page_ocr"] == {"whole_document": {"value": True, "basis": "operator_default"},
+                                                    "ocr": {"value": "force", "basis": "operator_default"},
                                                     "dpi": {"value": 100, "basis": "document"}}
 
 
@@ -243,7 +247,8 @@ def test_a_reprocess_reads_with_the_new_setting_and_the_document_takes_it_when_p
     assert new and all(r.ocr == "force" and r.dpi == 250 for r in new)  # the earlier reading was not reused
     assert world.stores.documents.get_document(document_id).document.page_ocr == PageOcr(ocr="force", dpi=250)
     view = world.ingestion.control.status(context(USER), document_id)
-    assert view.reading.page_ocr == {"ocr": "force", "dpi": 250, "basis": {"ocr": "request", "dpi": "request"},
+    assert view.reading.page_ocr == {"whole_document": True, "ocr": "force", "dpi": 250,
+                                     "basis": {"whole_document": "operator_default", "ocr": "request", "dpi": "request"},
                                      "parser": view.reading.page_ocr["parser"]}
 
 
@@ -339,7 +344,7 @@ def _read(applied, unit, support, tmp_path):
 ])
 def test_a_model_the_decision_falls_back_to_is_refused_what_it_cannot_take_before_any_request(tmp_path, force, dpi,
                                                                                             support, code):
-    applied = page_ocr.Applied("force" if force else "auto", "document", dpi, "document")
+    applied = page_ocr.Applied("force" if force else "auto", "document", dpi, "document", True, "document")
     requests, read = _read(applied, ("force", dpi), support, tmp_path)
     with pytest.raises(Exception) as error:
         read()
@@ -348,7 +353,7 @@ def test_a_model_the_decision_falls_back_to_is_refused_what_it_cannot_take_befor
 
 
 def test_a_scanned_page_of_the_default_mode_is_still_read_by_a_parser_that_ignores_ocr(tmp_path):
-    applied = page_ocr.Applied("auto", "product_default", None, "product_default")
+    applied = page_ocr.Applied("auto", "product_default", None, "product_default", True, "document")
     requests, read = _read(applied, ("force", None), PageOcrSupport(), tmp_path)
     with pytest.raises(AttributeError):  # past the check: the fake reader answers nothing, the request was made
         read()
@@ -377,7 +382,7 @@ def test_reprocess_and_retry_tell_at_once_when_what_is_in_force_cannot_be_taken_
     world.parser.pages = {1: "a"}
     document_id = _upload(world, pdf_bytes("a"))
     world.run()
-    world.parser.operator_page_ocr = lambda: PageOcr(ocr="force")  # the operator's default changed since
+    world.parser.operator_page_ocr = lambda: PageOcr(whole_document=True, ocr="force")  # the operator's default changed since
     world.parser.page_ocr_support = lambda decision: PageOcrSupport()  # and the parser cannot take it
     jobs = len(world.stores.jobs.list_for_document(document_id))
     with pytest.raises(IngestionError) as error:
@@ -402,3 +407,68 @@ def test_an_unprocessed_range_reprocess_is_not_refused_for_a_default_it_will_not
         world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
     except Refused as error:  # nothing left to read is a refusal, but never one that names the page OCR
         assert "강제 OCR" not in error.error.message
+
+
+# --- without the whole-document parser (the default): text from the source, images to the image parser -------------
+
+
+def _by_default(w):
+    w.parser.operator_page_ocr = lambda: None  # no operator choice: the product default
+
+
+def test_by_default_no_page_is_sent_to_the_whole_document_parser_and_every_image_goes_to_the_image_parser(world):
+    _by_default(world)
+    world.parser.figures = {128: "chart label", 7: "scanned words"}
+    data = with_image(pdf_bytes("typed text", ""), 1, box=(72, 400, 200, 100))  # a picture on a typed page
+    data = with_image(data, 2, shade=7, box=(0, 0, 612, 792))  # page 2 is one picture: a scan
+    document_id = _upload(world, data)
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    assert _pdf_requests(world) == []  # the document parser was not asked for a page
+    assert sorted(world.parser.sent_images()) == [7, 128]
+    assert {call.task_type for call in world.parser.calls} == {TaskType.OCR}
+    texts = [element.text for element in world.stores.models.list_elements(document_id, 1).items if element.text]
+    assert {"typed text", "chart label", "scanned words"} <= set(texts)
+    plan = _state(world, document_id)
+    from indexer.ingestion.routes.layout import LayoutUnit
+    assert plan["units"] and all(LayoutUnit.from_json(unit).reader_kind == "ocr" for unit in plan["units"])
+    assert plan["page_ocr"]["whole_document"] == {"value": False, "basis": "product_default"}
+
+
+def test_by_default_an_image_file_is_read_once_by_the_image_parser(world):
+    from io import BytesIO
+
+    from PIL import Image
+    _by_default(world)
+    buffer = BytesIO()
+    Image.new("RGB", (40, 40), (128, 0, 0)).save(buffer, format="PNG")
+    world.parser.figures = {(128, 0, 0): "photo text"}
+    document_id = world.upload(buffer.getvalue(), name="p.png").document_id
+    world.run()
+    assert [(c.task_type, r.format) for c, r in zip(world.parser.calls, world.parser.requests, strict=True)] == [
+        (TaskType.OCR, "png")]
+    assert "photo text" in [e.text for e in world.stores.models.list_elements(document_id, 1).items]
+
+
+def test_asking_for_the_whole_document_parser_reads_every_page_with_it_and_a_default_that_asks_for_it_can_be_declined(world):
+    _by_default(world)
+    world.parser.pages = {1: "a", 2: "b"}
+    asked = _upload(world, pdf_bytes("a", "b"), page_ocr={"whole_document": True})
+    world.run()
+    assert [r.format for r in world.parser.requests] == ["pdf"] and _state(world, asked)["page_ocr"][
+        "whole_document"] == {"value": True, "basis": "document"}
+    world.parser.requests.clear()
+    world.parser.operator_page_ocr = lambda: PageOcr(whole_document=True)
+    declined = world.upload(pdf_bytes("c", "d"), name="d.pdf", page_ocr={"whole_document": False}).document_id
+    world.run()
+    assert world.parser.requests == [] and _state(world, declined)["page_ocr"]["whole_document"] == {
+        "value": False, "basis": "document"}
+
+
+def test_ocr_and_dpi_mean_nothing_until_the_whole_document_parser_is_asked_for_and_are_then_checked(world):
+    _by_default(world)
+    world.parser.page_ocr_support = lambda decision: PageOcrSupport()  # a parser that takes neither
+    _upload(world, pdf_bytes("a"), page_ocr={"ocr": "force", "dpi": 300})  # not used: nothing to refuse
+    with pytest.raises(IngestionError) as error:
+        world.upload(pdf_bytes("b"), name="b.pdf", page_ocr={"whole_document": True, "ocr": "force"})
+    assert error.value.code == "CAPABILITY_UNAVAILABLE"

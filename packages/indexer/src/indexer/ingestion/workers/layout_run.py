@@ -208,7 +208,7 @@ def unread_readers(state: Mapping[str, Any], objects=None) -> set[str]:
     """Which readers the units left unread need (`PARSER` for pages and for pages an answer reported failed, `OCR` for
     images): what a reprocess of the unprocessed ranges asks of the gateway."""
     results, unreadable = state.get("results", {}), state.get("unreadable", {})
-    readers = {OCR if unit.get("image") is not None else PARSER for unit in state["units"]
+    readers = {OCR if LayoutUnit.from_json(unit).reader_kind == "ocr" else PARSER for unit in state["units"]
                if unit["unit_id"] not in results and unit["unit_id"] not in unreadable}
     return readers | ({PARSER} if lost_pages(state, objects) else set())
 
@@ -255,7 +255,7 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
     state = _active_extraction(jobs, generation)[1]
     if not state or not state.get("units"):
         return None
-    images = [unit for unit in state["units"] if unit.get("image") is not None]
+    images = [unit for unit in state["units"] if LayoutUnit.from_json(unit).reader_kind == "ocr"]
     models, absent = state.get("models", {}), state.get("no_model", {})
 
     def counts(units: list[dict[str, Any]]) -> dict[str, int]:
@@ -275,8 +275,10 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
     applied = state.get("page_ocr")
     return ReadingSummary.model_validate({
         "units": pages, "images": counts(images), "unprocessed": unprocessed, "reprocessable": readable,
-        "page_ocr": ({"ocr": applied["ocr"]["value"], "dpi": applied["dpi"]["value"],
-                      "basis": {"ocr": applied["ocr"]["basis"], "dpi": applied["dpi"]["basis"]},
+        "page_ocr": ({"whole_document": (applied.get("whole_document") or {}).get("value", False),
+                      "ocr": applied["ocr"]["value"], "dpi": applied["dpi"]["value"],
+                      "basis": {"whole_document": (applied.get("whole_document") or {}).get("basis", "product_default"),
+                                "ocr": applied["ocr"]["basis"], "dpi": applied["dpi"]["basis"]},
                       "parser": models.get(PARSER)} if applied else None),
         "image_ocr": {"model": models.get(OCR), "deferred": deferred, "reason": reason} if images else None})
 
@@ -418,7 +420,8 @@ class LayoutRun:
         for unit in old["units"]:
             if unit["unit_id"] in results:
                 with stores.objects.get(results[unit["unit_id"]]) as stream:
-                    models[OCR if unit.get("image") is not None else PARSER] = json.load(stream)["model"]
+                    models[OCR if LayoutUnit.from_json(unit).reader_kind == "ocr" else PARSER] = \
+                        json.load(stream)["model"]
         units = copy.deepcopy(old["units"])
         known = {unit["unit_id"] for unit in units}
         for page in sorted(failed_pages - confirmed):  # from the answers themselves
@@ -671,7 +674,7 @@ class LayoutRun:
     def _reader(unit: LayoutUnit) -> str:
         """Which registered model reads the unit: the document parser reads pages, the OCR model reads images (the two
         are decided apart; one cannot be used for the other's units)."""
-        return OCR if unit.image is not None else PARSER
+        return OCR if unit.reader_kind == "ocr" else PARSER
 
     def provenance(self) -> dict[str, Any] | None:
         """What the generation records of how its pages and images were read (contract 2.4): the OCR in force with the
@@ -741,7 +744,10 @@ class LayoutRun:
         for unit_id, key in self.state["results"].items():
             with self.ctx.runtime.stores.objects.get(key) as stream:
                 done[unit_id] = json.loads(stream.read())
-        no_parser = absent.get(OCR if self.images is not None else PARSER)
+        # the cause that matters for the document is the reader its pages depend on: the whole-document parser when it
+        # reads them, otherwise the image parser (the only reader a document read by its pictures alone has)
+        pages_by_parser = self.images is None and (self.page_ocr is None or self.page_ocr.whole_document)
+        no_parser = absent.get(PARSER if pages_by_parser else OCR)
         return assemble(self.content, self.specs, self._units(), done,
                         [*self.state["failed"], *self.state.get("unreadable", {})], self.images,
                         self.page_ocr is not None and self.page_ocr.force), no_parser

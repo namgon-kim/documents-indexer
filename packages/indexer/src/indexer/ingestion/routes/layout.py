@@ -119,16 +119,23 @@ class LayoutUnit:
     source_name: str | None = None
     ocr: str = "auto"
     dpi: int | None = None  # the resolution a forced-OCR page is rendered at (contract 2.4 `PageOcr`); never an image's
+    reader: str | None = None  # `ocr`: read by the image parser (an image, or an image file); None: by its shape
+
+    @property
+    def reader_kind(self) -> str:
+        """Which registered model reads the unit: the image parser (`ocr`) reads images and image files, the
+        whole-document parser (`parser`) reads pages."""
+        return self.reader or ("ocr" if self.image is not None else "parser")
 
     def to_json(self) -> dict[str, Any]:
         return {"unit_id": self.unit_id, "pages": list(self.pages), "image": self.image,
                 "source_page": self.source_page, "source_name": self.source_name, "ocr": self.ocr,
-                "dpi": self.dpi}
+                "dpi": self.dpi, "reader": self.reader}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "LayoutUnit":
         return cls(data["unit_id"], tuple(data["pages"]), data.get("image"), data.get("source_page"),
-                   data.get("source_name"), data.get("ocr", "auto"), data.get("dpi"))
+                   data.get("source_name"), data.get("ocr", "auto"), data.get("dpi"), data.get("reader"))
 
 
 def _pages_unit(pages: Sequence[int], ocr: str, dpi: int | None = None) -> LayoutUnit:
@@ -163,12 +170,13 @@ def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: b
             and (spec.source_layer == SourceLayer.IMAGE or spec.ordinal in full)}
 
 
-def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: bool = False) -> set[int]:
+def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: bool = False,
+              scans_too: bool = False) -> set[int]:
     """Pages whose images are read alone for OCR: neither scanned (the page read is the image read) nor rotated
     (the image's box on the page is not known). Planning and assembly both go by this."""
     rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
-    return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE} \
-        - scanned_pages(specs, content, force_all) - rotated
+    pages = {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE}
+    return pages - (set() if scans_too else scanned_pages(specs, content, force_all)) - rotated
 
 
 UNIDENTIFIED = "unidentified-"  # the `image` of a unit for a picture the source could not identify (never read)
@@ -206,29 +214,34 @@ def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], conte
                ) -> list[LayoutUnit]:
     """Ranges of consecutive pages that are all scanned or all not (at most `range_pages`), then one unit per
     distinct image drawn on a page that is neither scanned nor rotated (module doc). A document of a native format
-    has no pages to read: its units are its pictures alone (`images`: `routes.native_images`). `page_ocr`: the OCR in
-    force for the page reading (contract 2.4): forced for every page, each is read with forced OCR (at the `dpi` in
-    force) and no image is sent alone, as for a scan; otherwise only the scanned pages are, at that `dpi`."""
+    has no pages to read: its units are its pictures alone (`images`: `routes.native_images`). `page_ocr`: how the pages
+    are read (contract 2.4). With the whole-document parser (`whole_document`) every page is read by it: forced for
+    every page, each with forced OCR (at the `dpi` in force) and no image is sent alone, as for a scan; otherwise
+    only the scanned pages are, at that `dpi`. Without it (the default) there is no page unit: what the PDF stores
+    as text is read from the source and the image parser reads each image, the page-sized picture of a scan
+    included; an image file is one unit for the image parser."""
     if document_format in NATIVE_FORMATS:
         return _native_units(content, images) if images is not None else []
-    force_all = page_ocr is not None and page_ocr.force
-    dpi = page_ocr.dpi if page_ocr is not None else None
+    whole = page_ocr is not None and page_ocr.whole_document
+    force_all = whole and page_ocr.force
+    dpi = page_ocr.dpi if whole else None
     if document_format in IMAGE_FORMATS:
-        return [LayoutUnit("file", (1,), ocr="force" if force_all else "auto")]
+        return [LayoutUnit("file", (1,), ocr="force" if force_all else "auto") if whole
+                else LayoutUnit("file", (1,), reader="ocr")]
     if document_format == DocumentFormat.TIFF:
         return [_pages_unit([spec.ordinal], "force") for spec in sorted(specs, key=lambda spec: spec.ordinal)
                 if spec.unit_kind == SourceUnitKind.PAGE]
     scanned = scanned_pages(specs, content, force_all)
     units: list[LayoutUnit] = []
     run: list[int] = []
-    for page in sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE):
+    for page in sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE) if whole else ():
         if run and (page != run[-1] + 1 or len(run) >= range_pages or (page in scanned) != (run[-1] in scanned)):
             units.append(_pages_unit(run, "force" if run[0] in scanned else "auto", dpi))
             run = []
         run.append(page)
     if run:
         units.append(_pages_unit(run, "force" if run[0] in scanned else "auto", dpi))
-    alone = ocr_pages(specs, content, force_all)
+    alone = ocr_pages(specs, content, force_all, scans_too=not whole)
     images: dict[str, list[Mapping[str, Any]]] = {}
     for element in content.elements:
         if _is_image(element) and element["page"] in alone and not element.get("_image_suppressed"):
@@ -284,6 +297,8 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict
     Only confirmed pages keep their elements, on source page numbers. An image's elements are kept as returned
     (boxes relative to the image). An answer that confirms no page and fails none, or names pages outside the
     request, is `PARSE_RESPONSE_INVALID` (the unit is read again)."""
+    if unit.reader_kind == "ocr" and parsed.incomplete:  # a reading cut short is no reading of the image
+        raise IndexerError("PARSE_RESPONSE_INVALID", "이미지 파서가 결과를 모두 돌려주지 않았습니다.", 502)
     count = 1 if unit.image is not None else len(unit.pages)
     elements = []
     for element in parsed.elements:
@@ -324,22 +339,25 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
         path = Path(folder) / f"unit.{suffix}"
         path.write_bytes(data)
 
+        by_ocr = unit.reader_kind == "ocr"
+
         def parse(adapter):
             # the model the decision picked (a fallback, or the document's own selection, is not the one the OCR in
             # force was checked against): it takes what is in force or the unit is refused, never read another way
             support = getattr(adapter, "page_ocr_support", None)
-            if page_ocr is not None and unit.image is None and support is not None:
+            if page_ocr is not None and not by_ocr and support is not None:
                 problem = support.problem(force=page_ocr.force, dpi=unit.dpi)
                 if problem is not None:
                     raise IndexerError(problem[0], problem[1], 422)
-            parser = adapter.parser()
-            image_limit = getattr(parser, "image_timeout_seconds", None) if unit.image is not None else None
+            # a model that serves both parsers (a vision model) reads an image its own way
+            parser = adapter.image_parser() if by_ocr and hasattr(adapter, "image_parser") else adapter.parser()
+            image_limit = getattr(parser, "image_timeout_seconds", None) if by_ocr else None
             request = ParseRequest(path, suffix, ocr=unit.ocr, dpi=unit.dpi,
                                    page_count=1 if unit.image is not None else len(unit.pages),
                                    timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds)
             call.send()
             return parser.parse(request)
-        result = gateway.invoke((ocr_call if unit.image is not None else layout_call)(document), parse)
+        result = gateway.invoke((ocr_call if by_ocr else layout_call)(document), parse)
     return unit_result(unit, result.value, result.usage.to_contract())
 
 

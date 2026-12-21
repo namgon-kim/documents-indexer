@@ -252,6 +252,21 @@ test("one dialog per category, the same from the model list and from a service",
   assert.match(services, /외부 처리/);
 });
 
+const vlm: TypeSpec = { model_type: "vlm", capabilities: ["image_input", "layout_analysis", "text_recognition"],
+  settings: [{ key: "layout_prompt", types: ["str"], required: false }, { key: "ocr_prompt", types: ["str"], required: false }] };
+
+test("a vision model is one category that serves the whole-document parser and the image parser alike", () => {
+  const withVlm: Configuration = { ...fixture, adapters: fixture.adapters.map(item => item.provider_kind === "openai_compatible"
+    ? { ...item, model_types: [...item.model_types, vlm] } : item) };
+  assert.ok(categories(withVlm).some(item => item.key === "vlm:openai_compatible" && item.label === "OpenAI 호환 비전 모델 (VLM)"));
+  assert.equal(categoryOf(withVlm, { model_type: "vlm", provider_id: "OpenAI-local" }), "vlm:openai_compatible");
+  const model = { ...modelA, model_type: "vlm", capabilities: vlm.capabilities };
+  const layout: TaskSpec = { task_type: "layout_analysis", active: true, model_types: ["document_parser", "vlm"], capabilities: ["layout_analysis"], fallback_supported: true };
+  const ocr: TaskSpec = { task_type: "ocr", active: true, model_types: ["ocr", "vlm"], capabilities: ["text_recognition"], fallback_supported: true };
+  assert.ok(compatible(model, layout) && compatible(model, ocr));
+  assert.ok(!compatible({ ...modelA, model_type: "document_parser", capabilities: ["layout_analysis", "text_recognition"] }, ocr));
+});
+
 test("the OCR API is a category of its own, apart from the document parser of the same connection", () => {
   const withOcr: Configuration = { ...fixture, adapters: fixture.adapters.map(item => item.provider_kind === "upstage"
     ? { ...item, model_types: [{ ...parser, page_ocr: { forced_ocr: true, dpi_range: [50, 600] as [number, number] } }, ocrApi] } : item) };
@@ -264,7 +279,7 @@ test("the OCR API is a category of its own, apart from the document parser of th
   assert.deepEqual(categoriesOf(withOcr, withOcr.providers[2]).map(item => item.key), ["document_parser:upstage", "ocr:upstage"]);
   assert.equal(categoryOf(withOcr, { model_type: "ocr", provider_id: "Upstage-doc" }), "ocr:upstage");
   assert.ok(!compatible({ ...modelA, model_type: "document_parser", capabilities: ["layout_analysis", "text_recognition"] },
-    { task_type: "ocr", active: true, model_types: ["ocr"], capabilities: ["text_recognition"], fallback_supported: true }));
+    { task_type: "ocr", active: true, model_types: ["ocr", "vlm"], capabilities: ["text_recognition"], fallback_supported: true }));
 });
 
 test("a page OCR default is refused where the model's parser declares it cannot take it, and says why", () => {

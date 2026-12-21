@@ -221,7 +221,7 @@ def test_saving_the_default_again_without_the_page_ocr_takes_it_back(tmp_path):
 def test_forced_ocr_reaches_the_document_parser_as_the_request_body_says_and_images_go_to_the_ocr_model(both):
     w = both
     data = with_image(pdf_bytes("one", "two"), 1, box=(72, 400, 200, 100))
-    document_id = w.upload(data, name="r.pdf", page_ocr={"ocr": "force", "dpi": 300}).document_id
+    document_id = w.upload(data, name="r.pdf", page_ocr={"whole_document": True, "ocr": "force", "dpi": 300}).document_id
     w.run()
     assert w.phase(document_id) == "basic_published"
     assert _calls(w) == [("document-parse", "force", "300")]  # every page at once, the image not sent alone
@@ -229,19 +229,17 @@ def test_forced_ocr_reaches_the_document_parser_as_the_request_body_says_and_ima
     assert "read 1" in texts and "read 2" in texts and "stamp text" not in texts
 
 
-def test_an_image_drawn_on_a_page_goes_to_the_ocr_model_and_never_to_the_document_parser(both):
+def test_by_default_the_pdf_text_is_read_from_the_source_and_only_the_image_goes_to_the_image_parser(both):
     w = both
     data = with_image(pdf_bytes("one"), 1, box=(72, 400, 200, 100))
     document_id = w.upload(data, name="r.pdf").document_id
     w.run()
-    assert sorted(_calls(w)) == sorted([("document-parse", "auto", None), ("ocr", None, None)])
-    parse = next(r for r in w.models.http.requests if _form(r).get("model") == "document-parse")
-    assert b"stamp" not in parse.content
+    assert _calls(w) == [("ocr", None, None)]  # the document parser is not called at all
     texts = [element.text for element in w.stores.models.list_elements(document_id, 1).items if element.text]
-    assert "stamp text" in texts and "read 1" in texts
+    assert "stamp text" in texts and "one" in texts and "read 1" not in texts
     view = w.ingestion.control.status(context(USER), document_id)
     assert view.reading.image_ocr.deferred == 0 and view.reading.image_ocr.model["model"]["model_id"] == "ocr-1"
-    assert view.reading.page_ocr["parser"]["model"]["model_id"] == "parser-1"
+    assert view.reading.page_ocr["whole_document"] is False and view.reading.page_ocr["parser"] is None
 
 
 def test_without_an_ocr_model_the_image_stays_unread_and_the_status_says_why(parser_only):
@@ -250,7 +248,7 @@ def test_without_an_ocr_model_the_image_stays_unread_and_the_status_says_why(par
     document_id = w.upload(data, name="r.pdf").document_id
     w.run()
     assert w.phase(document_id) == "basic_published"
-    assert _calls(w) == [("document-parse", "auto", None)]  # the parser did not read the image in its place
+    assert _calls(w) == []  # nothing else read the image in its place, and the pages are read from the source
     view = w.ingestion.control.status(context(USER), document_id)
     assert view.reading.image_ocr.deferred == 1 and view.reading.image_ocr.reason == "no_model"
     assert view.reading.image_ocr.model is None
@@ -258,14 +256,15 @@ def test_without_an_ocr_model_the_image_stays_unread_and_the_status_says_why(par
     assert view.reading.unprocessed == 1 and view.reading.reprocess_unavailable is not None
     assert "OCR" in view.reading.reprocess_unavailable
     elements = w.stores.models.list_elements(document_id, 1).items
-    assert "read 1" in [element.text for element in elements]
+    assert "one" in [element.text for element in elements]  # the page's own text is there
 
 
 def test_a_document_that_forbids_external_transfer_makes_no_external_call_by_either_path(both):
     w = both
     data = with_image(pdf_bytes("one"), 1, box=(72, 400, 200, 100))
-    with pytest.raises(IngestionError) as error:  # forced OCR sends every page outside
-        w.upload(data, name="r.pdf", page_ocr={"ocr": "force"}, document_external_transfer="denied")
+    with pytest.raises(IngestionError) as error:  # the whole-document parser sends every page outside
+        w.upload(data, name="r.pdf", page_ocr={"whole_document": True, "ocr": "force"},
+                 document_external_transfer="denied")
     assert error.value.code == "EXTERNAL_PROCESSING_DISABLED"
     document_id = w.upload(data, name="r.pdf", document_external_transfer="denied").document_id
     w.run()
@@ -285,23 +284,26 @@ def test_a_reprocess_of_unprocessed_images_reads_them_once_an_ocr_model_is_set(p
     models.service.put_task_default(TaskType.OCR, "ocr-1", [], ADMIN, None)
     w.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
     w.run()
-    assert _calls(w)[-1][0] == "ocr" and _calls(w).count(("document-parse", "auto", None)) == 1  # pages not read again
+    assert _calls(w) == [("ocr", None, None)]  # the page text is from the source: the image is the only thing read
     texts = [element.text for element in w.stores.models.list_elements(document_id, 2).items if element.text]
     assert "stamp text" in texts
     # what was taken over keeps the model that read it, next to the one that read the rest
     view = w.ingestion.control.status(context(USER), document_id)
-    assert view.reading.page_ocr["parser"]["model"]["model_id"] == "parser-1"
+    assert view.reading.page_ocr["parser"] is None  # no whole-document parser read anything
     assert view.reading.image_ocr.model["model"]["model_id"] == "ocr-1" and view.reading.image_ocr.deferred == 0
 
 
-def test_a_png_document_is_a_page_document_read_by_the_parser_not_an_image_for_the_ocr_model(both):
+def test_an_image_file_goes_to_the_image_parser_and_to_the_whole_document_parser_only_when_asked(both):
     from PIL import Image
     buffer = BytesIO()
     Image.new("RGB", (40, 40), (128, 0, 0)).save(buffer, format="PNG")
     w = both
-    w.upload(buffer.getvalue(), name="p.png", page_ocr={"ocr": "force"})
+    w.upload(buffer.getvalue(), name="p.png")
     w.run()
-    assert _calls(w) == [("document-parse", "force", None)]  # a page document is read by the parser
+    assert _calls(w) == [("ocr", None, None)]
+    w.upload(buffer.getvalue(), name="q.png", page_ocr={"whole_document": True, "ocr": "force"}, allow_duplicate=True)
+    w.run()
+    assert _calls(w)[1:] == [("document-parse", "force", None)]
 
 
 def test_each_reader_is_judged_on_its_own_availability(both, parser_only):
@@ -316,27 +318,32 @@ def test_each_reader_is_judged_on_its_own_availability(both, parser_only):
     assert not parser_available(parser_only.ingestion.runtime.gateway, only, ocr=True)
 
 
-# --- an OpenAI-compatible vision model as the image OCR ----------------------------------------------------------------
+# --- an OpenAI-compatible vision model as either parser ---------------------------------------------------------------
 
 
-def _vision(handler, **settings):
-    from indexer.parsing.openai_ocr_adapter import OpenAIVisionOcrReader
-    return OpenAIVisionOcrReader("https://llm.example/v1", "k", "vlm-1", settings,
-                                 httpx.Client(transport=httpx.MockTransport(handler)))
+def _vision(handler, cls="ocr", **settings):
+    from indexer.parsing.openai_vision_adapter import OpenAIVisionOcrReader, OpenAIVisionPageReader
+    reader = OpenAIVisionOcrReader if cls == "ocr" else OpenAIVisionPageReader
+    return reader("https://llm.example/v1", "k", "vlm-1", settings, httpx.Client(transport=httpx.MockTransport(handler)))
 
 
 def _completion(text, finish="stop"):
     return httpx.Response(200, json={"choices": [{"message": {"content": text}, "finish_reason": finish}]})
 
 
-def test_the_vision_reader_sends_the_image_as_a_data_url_with_the_instruction_and_only_the_set_parameters(tmp_path):
+def _asked(seen):
+    """The text part and the image part of the one message of a recorded request."""
+    return seen["messages"][0]["content"]
+
+
+def test_the_image_reader_sends_the_image_as_a_data_url_with_its_own_prompt_and_only_the_set_parameters(tmp_path):
     import json
     seen = []
     reader = _vision(lambda request: seen.append(json.loads(request.content)) or _completion(" stamp text \n"),
-                     prompt="Only the text", max_output_tokens=500, temperature=0)
+                     ocr_prompt="Only the text", layout_prompt="NOT THIS", max_output_tokens=500, temperature=0)
     result = reader.parse(ParseRequest(_image(tmp_path), "png"))
     [body] = seen
-    text, image = body["messages"][0]["content"]
+    text, image = _asked(body)
     assert text == {"type": "text", "text": "Only the text"} and image["image_url"]["url"].startswith("data:image/png;base64,")
     assert body["model"] == "vlm-1" and body["max_tokens"] == 500 and body["temperature"] == 0
     assert "reasoning_effort" not in body  # sent only when the model sets it
@@ -345,12 +352,12 @@ def test_the_vision_reader_sends_the_image_as_a_data_url_with_the_instruction_an
     assert not result.incomplete
 
 
-def test_the_vision_reader_has_a_default_instruction_and_nothing_to_read_is_an_empty_reading(tmp_path):
+def test_the_image_reader_has_a_default_prompt_and_nothing_to_read_is_an_empty_reading(tmp_path):
     import json
     seen = []
     reader = _vision(lambda request: seen.append(json.loads(request.content)) or _completion(""))
     assert reader.parse(ParseRequest(_image(tmp_path), "jpg")).elements == []
-    assert seen[0]["messages"][0]["content"][0]["text"].startswith("Transcribe all the text")
+    assert _asked(seen[0])[0]["text"].startswith("Transcribe all the text")
 
 
 def test_a_transcription_cut_short_is_not_a_reading_and_a_bad_answer_is_invalid(tmp_path):
@@ -366,56 +373,132 @@ def test_a_transcription_cut_short_is_not_a_reading_and_a_bad_answer_is_invalid(
     assert error.value.code == "PARSER_INPUT_UNSUPPORTED"
 
 
-def _vision_world(models):
-    models.service.put_provider(provider("up", provider_kind="upstage", base_url="https://up.example/v1"),
-                                credential="sk-test")
-    models.service.put_model(model("parser-1", "up", model_type="document_parser", provider_model_name="document-parse"))
-    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
-    models.service.put_provider(provider("llm", base_url="https://llm.example/v1"), credential="sk-llm")
-    models.service.put_model(model("vlm-1", "llm", model_type="ocr", provider_model_name="gpt-vision",
-                                   settings={"prompt": "Only the text"}))
-    models.service.put_task_default(TaskType.OCR, "vlm-1", [], ADMIN, None)
-    models.http.handlers["/document-digitization"] = lambda request: _parse_reply(request)
-    models.http.handlers["/chat/completions"] = lambda request: (200, {"choices": [{
-        "message": {"content": "vision stamp"}, "finish_reason": "stop"}]})
-
-
-vision = implementations(**dict(zip(("memory", "postgres"), registry_worlds(_vision_world), strict=True)))
-
-
-def test_an_image_of_a_pdf_is_read_by_the_vision_model_over_the_gateway_and_the_pages_by_the_parser(vision):
-    w = vision
-    document_id = w.upload(with_image(pdf_bytes("one"), 1, box=(72, 400, 200, 100)), name="r.pdf").document_id
-    w.run()
-    assert w.phase(document_id) == "basic_published"
-    paths = sorted(request.url.path.rsplit("/", 1)[-1] for request in w.models.http.requests)
-    assert paths == ["completions", "document-digitization"]
-    texts = [element.text for element in w.stores.models.list_elements(document_id, 1).items if element.text]
-    assert "vision stamp" in texts and "read 1" in texts
-
-
-def test_the_vision_model_registers_as_an_ocr_model_only_and_with_its_declared_settings(tmp_path):
-    models = make_world(tmp_path)
-    models.service.put_provider(provider("llm", base_url="https://llm.example/v1"), credential="sk")
-    models.service.put_model(model("vlm-1", "llm", model_type="ocr", settings={"prompt": "x", "temperature": 0}))
-    assert models.service.options(TaskType.OCR)[0].model_id == "vlm-1"
-    with pytest.raises(ModelError):  # a key the adapter does not declare for this type
-        models.service.put_model(model("vlm-2", "llm", model_type="ocr", settings={"mode": "x"}))
-    with pytest.raises(ModelError) as error:  # it is no page reader
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None)
-    assert error.value.code == "MODEL_TYPE_MISMATCH"
-
-
 def test_a_null_text_part_of_a_vision_answer_is_an_empty_part_not_a_crash(tmp_path):
     body = {"choices": [{"message": {"content": [{"type": "text", "text": None}, {"type": "text", "text": "ok"}]},
                          "finish_reason": "stop"}]}
-    [element] = _vision(lambda request: httpx.Response(200, json=body)).parse(ParseRequest(_image(tmp_path), "png")).elements
+    [element] = _vision(lambda request: httpx.Response(200, json=body)).parse(
+        ParseRequest(_image(tmp_path), "png")).elements
     assert element["content"]["text"] == "ok"
+
+
+def _pdf(tmp_path, *pages):
+    path = tmp_path / "p.pdf"
+    path.write_bytes(pdf_bytes(*pages))
+    return path
+
+
+PAGE_ONE = ('{"elements": [{"category": "heading", "text": "Title", "level": 2}, '
+            '{"category": "paragraph", "text": "Body"}, '
+            '{"category": "table", "text": "A B", "html": "<table><tr><th>A</th><th>B</th></tr></table>"}]}')
+
+
+def test_the_page_reader_renders_each_page_at_the_dpi_and_reads_the_json_elements_of_each(tmp_path):
+    import json
+    seen = []
+    answers = [PAGE_ONE, "```json\n" + '{"elements": [{"category": "paragraph", "text": "Second"}]}' + "\n```"]
+
+    def handler(request):
+        seen.append(json.loads(request.content))
+        return _completion(answers[len(seen) - 1])
+
+    result = _vision(handler, "page", layout_prompt="Page JSON").parse(
+        ParseRequest(_pdf(tmp_path, "one", "two"), "pdf", dpi=72, page_count=2))
+    assert len(seen) == 2 and _asked(seen[0])[0]["text"] == "Page JSON"
+    assert _asked(seen[0])[1]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert [(e["page"], e["category"], e["content"]["text"]) for e in result.elements] == [
+        (1, "heading2", "Title"), (1, "paragraph", "Body"), (1, "table", "A B"), (2, "paragraph", "Second")]
+    assert "<th>A</th>" in result.elements[2]["content"]["html"] and "coordinates" not in result.elements[0]
+    assert not result.failed and not result.unavailable
+
+
+@pytest.mark.parametrize("answer", [
+    "not json", "[]", '{"elements": "x"}', '{"elements": [{"category": "banner", "text": "x"}]}',
+    '{"elements": [{"category": "table", "text": "x"}]}',  # a table without its html
+    '{"elements": [{"category": "paragraph", "text": 5}]}', '{"elements": [5]}',
+])
+def test_a_page_answer_that_is_not_the_contracts_format_is_a_page_not_read_and_nothing_is_guessed(tmp_path, answer):
+    result = _vision(lambda request: _completion(answer), "page").parse(
+        ParseRequest(_pdf(tmp_path, "one"), "pdf", page_count=1))
+    assert result.failed == {1} and result.elements == []
+
+
+def test_a_page_answer_cut_short_is_left_unconfirmed_to_be_read_again(tmp_path):
+    answers = iter([_completion(PAGE_ONE), _completion('{"elements": [{"cat', "length")])
+    result = _vision(lambda request: next(answers), "page").parse(
+        ParseRequest(_pdf(tmp_path, "one", "two"), "pdf", page_count=2))
+    assert result.unavailable == {2} and not result.failed and {e["page"] for e in result.elements} == {1}
+
+
+def test_the_page_reader_takes_a_pdf_only(tmp_path):
+    with pytest.raises(IndexerError) as error:
+        _vision(lambda request: _completion("{}"), "page").parse(ParseRequest(_image(tmp_path), "png"))
+    assert error.value.code == "PARSER_FORMAT_UNSUPPORTED"
+
+
+def _vlm_world(models):
+    models.service.put_provider(provider("llm", base_url="https://llm.example/v1"), credential="sk-llm")
+    models.service.put_model(model("vlm-1", "llm", model_type="vlm", provider_model_name="gpt-vision"))
+    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None)
+    models.service.put_task_default(TaskType.OCR, "vlm-1", [], ADMIN, None)
+
+    def reply(request):
+        import json
+        prompt = json.loads(request.content)["messages"][0]["content"][0]["text"]
+        if prompt.startswith("Transcribe"):
+            return 200, {"choices": [{"message": {"content": "vision stamp"}, "finish_reason": "stop"}]}
+        return 200, {"choices": [{"message": {"content": PAGE_ONE}, "finish_reason": "stop"}]}
+
+    models.http.handlers["/chat/completions"] = reply
+
+
+vision = implementations(**dict(zip(("memory", "postgres"), registry_worlds(_vlm_world), strict=True)))
+
+
+def _completions(w):
+    import json
+    return [json.loads(request.content)["messages"][0]["content"][0]["text"][:10]
+            for request in w.models.http.requests if request.url.path.endswith("/completions")]
+
+
+def test_one_vision_model_reads_pages_as_the_whole_document_parser_and_images_as_the_image_parser(vision):
+    w = vision
+    data = with_image(pdf_bytes("one"), 1, box=(72, 400, 200, 100))
+    by_default = w.upload(data, name="r.pdf").document_id
+    w.run()
+    assert _completions(w) == ["Transcribe"]  # only the image: the text is read from the source
+    texts = [element.text for element in w.stores.models.list_elements(by_default, 1).items if element.text]
+    assert "vision stamp" in texts and "one" in texts
+    whole = w.upload(data, name="r2.pdf", page_ocr={"whole_document": True}, allow_duplicate=True).document_id
+    w.run()
+    # the page by the whole-document parser; its text-page's drawn image is still the image parser's (a page read does
+    # not read the text inside a picture), unless the pages are all forced to OCR (then the page read is the image read)
+    assert _completions(w)[1:] == ["You read o", "Transcribe"]
+    texts = [element.text for element in w.stores.models.list_elements(whole, 1).items if element.text]
+    assert {"Title", "Body", "vision stamp"} <= set(texts)
+    view = w.ingestion.control.status(context(USER), whole)
+    assert view.reading.page_ocr["whole_document"] is True and view.reading.page_ocr["parser"]["model"]["model_id"] == "vlm-1"
+
+
+def test_the_vision_model_registers_for_both_tasks_with_its_declared_settings_and_no_forced_ocr(tmp_path):
+    models = make_world(tmp_path)
+    models.service.put_provider(provider("llm", base_url="https://llm.example/v1"), credential="sk")
+    models.service.put_model(model("vlm-1", "llm", model_type="vlm", settings={"layout_prompt": "x", "ocr_prompt": "y"}))
+    assert [item.model_id for item in models.service.options(TaskType.OCR)] == ["vlm-1"]
+    assert [item.model_id for item in models.service.options(TaskType.LAYOUT_ANALYSIS)] == ["vlm-1"]
+    with pytest.raises(ModelError):  # a key the adapter does not declare for this type
+        models.service.put_model(model("vlm-2", "llm", model_type="vlm", settings={"mode": "x"}))
+    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None, page_ocr=PageOcr(dpi=200))
+    with pytest.raises(ModelError) as error:  # it always reads the picture: there is no forced OCR to ask for
+        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN,
+                                        models.service.task_default(TaskType.LAYOUT_ANALYSIS).updated_at,
+                                        page_ocr=PageOcr(whole_document=True, ocr="force"))
+    assert error.value.code == "CAPABILITY_UNAVAILABLE"
 
 
 def test_a_model_of_the_wrong_type_is_told_as_that_before_the_page_ocr_is_judged(tmp_path):
     models = make_world(tmp_path)
     _register(models)
     with pytest.raises(ModelError) as error:
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None, page_ocr=PageOcr(ocr="force"))
+        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None,
+                                        page_ocr=PageOcr(ocr="force"))
     assert error.value.code == "MODEL_TYPE_MISMATCH"

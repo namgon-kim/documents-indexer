@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
 import { Pending } from "./Pending";
-import { formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf } from "./pageOcr";
-import type { OcrChoice, ReprocessChoice } from "./pageOcr";
+import { COSTLY, COST_WARNING, formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf } from "./pageOcr";
+import type { ReadChoice } from "./pageOcr";
 import { ProcessProgress, readingLabel } from "./ProcessProgress";
 import {
   APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, REPROCESS_ACTIVE,
@@ -285,7 +285,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
   const [selection, setSelection] = useState<Record<string, string[]>>({});
   const [progress, setProgress] = useState<number | null>();
   const [duplicate, setDuplicate] = useState(false);
-  const [ocrChoice, setOcrChoice] = useState<OcrChoice>("");
+  const [ocrChoice, setOcrChoice] = useState<ReadChoice>("");
   const [dpi, setDpi] = useState("");
   const format = file ? formatOf(file.name) : undefined;
   const pageOcr = pageOcrOf(format, ocrChoice, dpi);
@@ -358,18 +358,22 @@ function UploadCard({ session, requester, onUploaded, onError }: {
       </details>
       <details className="form-section is-collapsible">
         <summary><span className="form-section-title">문서 읽기 방식</span>
-          <span className="form-section-value">{ocrChoice === "force" ? "모든 쪽 강제 OCR" : ocrChoice === "auto" ? "자동" : "운영자 기본값"}</span></summary>
-        <p className="form-section-hint">PDF·이미지 문서에만 적용됩니다. 고르지 않으면 설정의 기본값을 따릅니다. 모든 쪽을 강제 OCR로 읽으면
-          문서 전체를 외부 파서로 보내므로 외부 전송 금지와 함께 쓸 수 없습니다.</p>
+          <span className="form-section-value">{ocrChoice === "force" ? "문서 전체 파서 · 모든 쪽 강제 OCR" : ocrChoice === "whole" ? "문서 전체 파서"
+            : ocrChoice === "default" ? "원본 + 이미지 파서" : "설정의 기본값"}</span></summary>
+        <p className="form-section-hint">PDF·이미지 문서에만 적용됩니다. 기본은 글자를 원본에서 읽고 그림·스캔된 쪽만 이미지 파서로 읽습니다.
+          문서가 복잡하거나 여러 요소가 섞여 있을 때만 문서 전체 파서를 고르세요. 모든 쪽을 파서로 읽어 비용이 많이 들고, 문서를 외부 파서로 보내므로
+          외부 전송 금지와 함께 쓸 수 없습니다.</p>
         <div className="field-pair">
-          <label className="field">OCR<select value={ocrChoice} disabled={!!file && !hasPageReading(format)}
-            onChange={event => setOcrChoice(event.target.value as OcrChoice)}>
-            <option value="">기본값 사용</option>
-            <option value="auto">자동 (스캔으로 판정한 쪽만 강제 OCR)</option>
-            <option value="force">모든 쪽 강제 OCR</option>
+          <label className="field">읽는 방식<select value={ocrChoice} disabled={!!file && !hasPageReading(format)}
+            onChange={event => { const next = event.target.value as ReadChoice;
+              if (COSTLY(next) && !window.confirm(COST_WARNING)) return; setOcrChoice(next); }}>
+            <option value="">설정의 기본값 사용</option>
+            <option value="default">원본에서 읽고 이미지만 이미지 파서로</option>
+            <option value="whole">문서 전체 파서 (비용 많음)</option>
+            <option value="force">문서 전체 파서 + 모든 쪽 강제 OCR (비용 많음)</option>
           </select></label>
-          <label className="field">DPI<input inputMode="numeric" value={dpi} placeholder="기본값" disabled={!!file && !hasDpi(format)}
-            onChange={event => setDpi(event.target.value)}/></label>
+          <label className="field">DPI<input inputMode="numeric" value={dpi} placeholder="기본값"
+            disabled={!COSTLY(ocrChoice) || (!!file && !hasDpi(format))} onChange={event => setDpi(event.target.value)}/></label>
         </div>
         {pageOcr.error && <p className="settings-alert" role="alert">{pageOcr.error}</p>}
         {!!file && !hasPageReading(format) && <p className="hint">이 파일 형식에는 적용되지 않습니다.</p>}
@@ -411,7 +415,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
   const [accessTags, setAccessTags] = useState((item.document?.access_tags ?? []).join(", "));
   const [busy, setBusy] = useState(false);
   const [structure, setStructure] = useState(false);
-  const [ocrChoice, setOcrChoice] = useState<ReprocessChoice>("");
+  const [ocrChoice, setOcrChoice] = useState<ReadChoice>("");
   const [dpi, setDpi] = useState("");
   const lastEvent = useRef<StreamCursor>({ last: 0 });
   const id = view.document_id;
@@ -504,16 +508,19 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
         {view.paused && <button className="secondary" disabled={busy} onClick={() => void control("resume")}>재개</button>}
         {view.phase === "failed" && !blocked && <button className="secondary" disabled={busy} onClick={() => void control("retry")}>다시 시도</button>}
         {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && hasPageReading(attributes?.format) && <>
-          <select aria-label="재처리의 OCR" value={ocrChoice} disabled={busy} onChange={event => setOcrChoice(event.target.value as ReprocessChoice)}>
+          <select aria-label="재처리의 읽는 방식" value={ocrChoice} disabled={busy}
+            onChange={event => { const next = event.target.value as ReadChoice;
+              if (COSTLY(next) && !window.confirm(COST_WARNING)) return; setOcrChoice(next); }}>
             <option value="">현재 방식 유지</option>
-            <option value="revert">문서 지정 취소 (기본값으로)</option>
-            <option value="auto">자동 (스캔 쪽만 강제 OCR)</option>
-            <option value="force">모든 쪽 강제 OCR</option>
+            <option value="revert">문서 지정 취소 (설정의 기본값으로)</option>
+            <option value="default">원본에서 읽고 이미지만 이미지 파서로</option>
+            <option value="whole">문서 전체 파서 (비용 많음)</option>
+            <option value="force">문서 전체 파서 + 모든 쪽 강제 OCR (비용 많음)</option>
           </select>
-          {hasDpi(attributes?.format) && <input aria-label="재처리의 DPI" className="dpi-input" inputMode="numeric" value={dpi}
-            placeholder="DPI" disabled={busy} onChange={event => setDpi(event.target.value)}/>}
+          {hasDpi(attributes?.format) && COSTLY(ocrChoice) && <input aria-label="재처리의 DPI" className="dpi-input" inputMode="numeric"
+            value={dpi} placeholder="DPI" disabled={busy} onChange={event => setDpi(event.target.value)}/>}
         </>}
-        {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy || !!pageOcrOf(attributes?.format, ocrChoice === "revert" ? "" : ocrChoice, dpi).error}
+        {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy || !!pageOcrOf(attributes?.format, ocrChoice, dpi).error}
           onClick={() => {
             const change = ocrChoice === "revert" ? "auto" : pageOcrOf(attributes?.format, ocrChoice, dpi).value;
             // the reprocess asked for is sent as chosen; what was chosen for it is not kept for the next one

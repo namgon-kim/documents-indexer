@@ -58,7 +58,7 @@ export interface ReadingSummary {
   // Ranges a reprocess of the unprocessed ranges would read, and why it cannot be asked for (null: it can).
   unprocessed: number; reprocess_unavailable: string | null;
   // The page OCR in force when the extraction was planned and what decided each value, and the image OCR's state.
-  page_ocr?: { ocr: string; dpi: number | null; basis: { ocr: string; dpi: string }; parser: { model: { model_id: string } } | null } | null;
+  page_ocr?: { whole_document: boolean; ocr: string; dpi: number | null; basis: { whole_document: string; ocr: string; dpi: string }; parser: { model: { model_id: string } } | null } | null;
   image_ocr?: { model: { model: { model_id: string } } | null; deferred: number; reason: "no_model" | "external_denied" | null } | null;
 }
 
@@ -166,7 +166,7 @@ export interface RegisteredModel {
 }
 
 /** The OCR of a page document's page reading (contract 2.4): all pages read with forced OCR, and the DPI it renders at. */
-export interface PageOcr { ocr?: "auto" | "force"; dpi?: number }
+export interface PageOcr { whole_document?: boolean; ocr?: "auto" | "force"; dpi?: number }
 export interface TaskModelDefault { task_type: string; model_id: string; fallback_model_ids: string[]; page_ocr?: PageOcr | null; updated_at?: string }
 export interface Validation { ok: boolean; error: { message: string } | null }
 export interface ModelOption { model_id: string; display_name: string; model_type: string; capabilities: string[] }

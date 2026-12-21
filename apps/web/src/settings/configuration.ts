@@ -40,8 +40,8 @@ export const GROUPS: { label: string; pages: { page: Page; label: string }[] }[]
   { label: "보안 판별", pages: [{ page: "security", label: "판별 모델 및 지침" }] },
 ];
 export const TASKS: Record<string, { page: Page; label: string; description: string }> = {
-  layout_analysis: { page: "ingestion", label: "문서 페이지 전체 OCR 파서", description: "쪽 문서(PDF·이미지)의 쪽을 통째로 읽어 레이아웃과 텍스트를 추출합니다. 강제 OCR 모드와 DPI의 기본값도 여기서 정합니다." },
-  ocr: { page: "ingestion", label: "이미지 OCR 모델", description: "PDF에 그려진 그림과 Office·HWP 문서의 그림 한 장씩의 글자를 읽습니다. 문서 파서로 대신 읽지 않으므로, 지정하지 않으면 그림은 읽지 않은 채로 남고 문서 상태에 표시됩니다." },
+  layout_analysis: { page: "ingestion", label: "문서 전체 파서", description: "문서(쪽 전체)를 통째로 읽어 제목·표 같은 구조까지 추출합니다. 문서가 복잡하거나 여러 요소가 섞여 있을 때 쓰며 비용이 많이 듭니다. 업로드·재처리에서 문서마다 지정한 때만 호출합니다. Upstage Document Parse나 비전 모델(VLM)을 지정합니다." },
+  ocr: { page: "ingestion", label: "이미지 파서", description: "이미지 한 장씩 글자를 읽습니다. PDF의 그림과 스캔된 쪽(쪽 전체가 사진인 쪽), 이미지 파일, Office·HWP 문서의 그림이 대상입니다. 문서 전체 파서로 대신 읽지 않으므로, 지정하지 않으면 그림은 읽지 않은 채로 남고 문서 상태에 표시됩니다. Upstage OCR이나 비전 모델(VLM)을 지정합니다." },
   embedding: { page: "embedding", label: "기본 임베딩 모델", description: "신규 문서의 색인에 사용하는 기본 모델입니다. 기존 색인의 검색은 해당 공간과 호환되는 질의 인코더를 사용합니다." },
   document_summarization: { page: "embedding", label: "문서 개요 생성 모델", description: "색인할 때 문서 개요와 구역 요약을 만들어 넓은 질문의 탐색 진입점으로 씁니다. 답변의 근거로는 쓰지 않고 원문을 다시 확인합니다. 지정하지 않으면 만들지 않습니다." },
   reranking: { page: "search", label: "재순위 모델", description: "검색 후보의 관련도를 다시 평가합니다. 사용할 수 없는 경우 기존 검색 순위를 유지할 수 있습니다." },
@@ -50,8 +50,8 @@ export const TASKS: Record<string, { page: Page; label: string; description: str
   security_assessment: { page: "security", label: "보안 판별 모델", description: "문서 및 검색 근거의 보안 판별에 사용합니다. 일반 사용자가 변경할 수 없습니다." },
 };
 export const TYPE_LABELS: Record<string, string> = {
-  llm: "언어 모델 (LLM)", embedding: "임베딩 모델", document_parser: "문서 페이지 전체 OCR 파서",
-  reranker: "재순위 모델", ocr: "이미지 OCR", vlm: "비전 언어 모델",
+  llm: "언어 모델 (LLM)", embedding: "임베딩 모델", document_parser: "문서 전체 파서",
+  reranker: "재순위 모델", ocr: "이미지 파서 (OCR)", vlm: "비전 언어 모델 (VLM)",
 };
 export const ADAPTER_LABELS: Record<string, string> = {
   openai_compatible: "OpenAI 호환 API", upstage: "Upstage", paddle_vl: "PaddleOCR-VL", cohere: "Cohere",
@@ -64,7 +64,7 @@ export const FIELD_LABELS: Record<string, string> = {
   context_tokens: "컨텍스트 토큰 수", reasoning_effort: "추론 수준", temperature: "temperature",
   max_output_tokens: "최대 출력 토큰 수", document_model: "문서 인코더", query_model: "질의 인코더",
   dimension_count: "벡터 차원 수", max_input_bytes: "최대 입력 크기 (바이트)", batch_size: "배치 크기",
-  mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)", prompt: "OCR 지시문",
+  mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)", layout_prompt: "문서 전체 파서 지시문", ocr_prompt: "이미지 파서 지시문",
 };
 export const FIELD_HINTS: Record<string, string> = {
   context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
@@ -72,7 +72,8 @@ export const FIELD_HINTS: Record<string, string> = {
   temperature: "비우면 보내지 않습니다. 추론 모델은 대개 1만 받습니다(추론 수준이 none이면 0 가능).",
   max_output_tokens: "한 번에 생성할 최대 토큰. 비우면 모델이 거부할 때 알려 준 상한을 자동으로 씁니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
-  prompt: "이미지의 글자만 옮겨 적게 하는 지시문. 비우면 기본 지시문(글자만, 설명 없이, 글자가 없으면 빈 응답)을 씁니다.",
+  layout_prompt: "쪽 한 장을 JSON 요소(제목·문단·목록·표·그림 등)로 답하게 하는 지시문. 비우면 기본 지시문을 씁니다. 답이 JSON 형식이 아니면 그 쪽은 읽지 못한 쪽으로 남습니다.",
+  ocr_prompt: "이미지의 글자만 옮겨 적게 하는 지시문. 비우면 기본 지시문(글자만, 설명 없이, 글자가 없으면 빈 응답)을 씁니다.",
   options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "모델이 반환하는 벡터의 길이 (예: 1024)",
 };
 export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
@@ -168,17 +169,20 @@ export function moveFallback(ids: string[], index: number, direction: -1 | 1): s
  * which get one per adapter (Upstage Document Parse, PaddleOCR-VL) since each takes its own settings.
  */
 export interface Category { key: string; modelType: string; providerKind?: string; label: string; group: string }
-const TYPE_ORDER = ["llm", "embedding", "document_parser", "ocr", "reranker"];
+const TYPE_ORDER = ["llm", "embedding", "document_parser", "ocr", "vlm", "reranker"];
 export const PARSER_LABELS: Record<string, string> = { upstage: "Upstage Document Parse", paddle_vl: "PaddleOCR-VL" };
 /** The image OCR is a model type of its own: one category per adapter, like the document parsers. */
-export const OCR_LABELS: Record<string, string> = { upstage: "Upstage OCR API", openai_compatible: "OpenAI 호환 비전 모델 (OCR)" };
+export const OCR_LABELS: Record<string, string> = { upstage: "Upstage OCR API" };
+/** A vision model serves both parsers (the task decides how it reads); one category per adapter that offers it. */
+export const VLM_LABELS: Record<string, string> = { openai_compatible: "OpenAI 호환 비전 모델 (VLM)" };
 /** Types whose models are registered per adapter, with the label each adapter has for the type. */
-const PER_ADAPTER: Record<string, Record<string, string>> = { document_parser: PARSER_LABELS, ocr: OCR_LABELS };
+const PER_ADAPTER: Record<string, Record<string, string>> = { document_parser: PARSER_LABELS, ocr: OCR_LABELS, vlm: VLM_LABELS };
 export const CATEGORY_DESCRIPTIONS: Record<string, string> = {
   llm: "Agent 추론, 답변 생성, 보안 판별에 쓰는 생성 모델입니다.",
   embedding: "문서 색인과 질문 검색에 쓰는 임베딩 모델입니다.",
-  document_parser: "쪽 문서의 쪽을 통째로 읽어 레이아웃 분석과 텍스트 추출에 씁니다.",
-  ocr: "PDF에 그려진 그림과 Office·HWP 그림 한 장씩의 글자를 읽습니다. 문서 파서와 따로 등록합니다.",
+  document_parser: "문서 전체 파서: 쪽을 통째로 읽어 레이아웃 분석과 텍스트 추출에 씁니다.",
+  ocr: "이미지 파서: 이미지 한 장씩의 글자를 읽습니다. 문서 전체 파서와 따로 등록합니다.",
+  vlm: "비전 모델: 문서 전체 파서와 이미지 파서 어느 쪽으로도 지정할 수 있습니다. 작업마다 읽는 방식과 지시문이 다릅니다.",
   reranker: "검색 후보의 관련도를 다시 매깁니다.",
 };
 export function categories(data: Configuration): Category[] {
@@ -214,7 +218,7 @@ export const categoriesOf = (data: Configuration, provider: ModelProvider) =>
  * APIs serve language and embedding models, Upstage and PaddleOCR-VL document parsing, Cohere reranking).
  */
 /** What a connection is for, in the services' group headings (a connection is not a model). */
-const API_WORDS: Record<string, string> = { llm: "언어", embedding: "임베딩", document_parser: "문서 분석", ocr: "이미지 OCR", reranker: "재순위" };
+const API_WORDS: Record<string, string> = { llm: "언어", embedding: "임베딩", document_parser: "문서 분석", ocr: "이미지 OCR", vlm: "비전", reranker: "재순위" };
 export interface ServiceGroup { key: string; label: string; kinds: string[]; modelType: string }
 export function serviceGroups(data: Configuration): ServiceGroup[] {
   const all = categories(data);

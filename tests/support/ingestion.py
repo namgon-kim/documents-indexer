@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from docx import Document as DocxDocument
 from indexer.contract.common import Actor, RequestContext
+from indexer.contract.documents import PageOcr
 from indexer.contract.model_registry import PageOcrSupport
 from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores
 from indexer.ingestion.quality import QualityPolicy
@@ -83,6 +84,13 @@ class FakeParserGateway:
 
     def decide(self, call):  # a parser is always registered and usable
         return None
+
+    def sent_images(self) -> list:
+        """The gray shade (or pixel) of each image sent alone."""
+        return [held for kind, held in self.sent if kind == "png"]
+
+    def operator_page_ocr(self):  # the operator reads every page with the whole-document parser unless a test says not
+        return PageOcr(whole_document=True)
 
     def page_ocr_support(self, decision):  # the parser reads every page with forced OCR at 50-600 dpi (Upstage)
         return PageOcrSupport(forced_ocr=True, dpi_range=(50, 600))

@@ -124,7 +124,8 @@ def test_configuration_catalog_matches_adapters_and_wired_tasks(api):
     assert adapters["upstage"]["requires_credential"]
     assert adapters["upstage"]["validation_kind"] == "configuration"
     models = {item["model_type"]: item for item in adapters["openai_compatible"]["model_types"]}
-    assert set(models) == {"llm", "embedding", "ocr"}
+    assert set(models) == {"llm", "embedding", "vlm"}
+    assert models["vlm"]["page_ocr"] == {"forced_ocr": False, "dpi_range": [50, 600]}
     fields = {item["key"]: item for item in models["embedding"]["settings"]}
     assert fields["dimension_count"] == {"key": "dimension_count", "required": True, "types": ["int"]}
     assert fields["document_model"]["required"]
@@ -141,7 +142,8 @@ def test_configuration_catalog_matches_adapters_and_wired_tasks(api):
     paddle = {item["model_type"]: item for item in adapters["paddle_vl"]["model_types"]}
     assert set(paddle) == {"document_parser"}
     assert paddle["document_parser"]["page_ocr"] == {"forced_ocr": False, "dpi_range": None}
-    assert tasks["ocr"]["model_types"] == ["ocr"]
+    assert tasks["ocr"]["model_types"] == ["ocr", "vlm"] and tasks["layout_analysis"]["model_types"] == [
+        "document_parser", "vlm"]
     assert not tasks["embedding"]["fallback_supported"]
     assert not tasks["query_rewrite"]["active"]
     assert set(api.get("/v1/model-options/catalog?purpose=upload", USER).json()) == {"layout_analysis", "ocr", "embedding"}

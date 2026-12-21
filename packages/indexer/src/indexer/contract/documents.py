@@ -99,12 +99,16 @@ OcrMode = Literal["auto", "force"]
 
 
 class PageOcr(ContractModel):
-    """Contract 2.4 `page_ocr`: how the OCR of a page document's page reading is used. `ocr`: `auto` reads the pages
-    judged to be scans with forced OCR; `force` reads every page that way (the document-wide OCR mode). `dpi`: the
-    resolution a forced-OCR page is rendered at (PDF only; the parser declares its range). A field left out takes the
-    next source in the order of the contract (`ingestion.page_ocr.resolve`): never decided here."""
+    """Contract 2.4 `page_ocr`: how a page document (PDF, PNG, JPEG) is read. `whole_document`: every page goes to the
+    whole-document parser (`layout_analysis`; costly, for complex documents); otherwise the text a PDF stores as text
+    is read from the source and only images (pictures, pages that are one picture, image files) go to the image
+    parser. `ocr` and `dpi` apply to the whole-document parser only: `auto` reads the pages judged to be scans with
+    forced OCR, `force` every page that way; `dpi` is the resolution a page is rendered at (PDF only; the model
+    declares its range). A field left out takes the next source in the order of the contract
+    (`ingestion.page_ocr.resolve`): never decided here."""
     model_config = ConfigDict(extra="forbid", frozen=True)
 
+    whole_document: bool | None = None
     ocr: OcrMode | None = None
     dpi: int | None = None
 

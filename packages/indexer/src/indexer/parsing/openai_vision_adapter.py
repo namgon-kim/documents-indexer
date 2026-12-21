@@ -1,0 +1,161 @@
+"""An OpenAI-compatible vision model (`vlm` model type, contract 1.10) as the two parsers it can be: the image parser
+(one image's text) and the whole-document parser (a page's elements), both through `/chat/completions` with the
+image as a data URL. The model is the same; what it is asked and how its answer is read differ by task.
+
+A vision model's answer is a transcription, not a recognizer's output: it has no boxes (an image's text is shown where
+the image is, a page's elements are placed on the whole page), and an answer cut short (`finish_reason = length`) is not
+a reading (the unit is read again or recorded as failed, never kept half read). What a page answer is, is fixed by the
+contract (1.10 `vlm`): JSON `{"elements": [{"category", "text", "html"?, "level"?}]}`; anything else is a page that was
+not read, never text guessed from it.
+"""
+import base64
+import io
+import json
+import re
+
+import httpx
+
+from indexer.contracts import IndexerError
+from indexer.parsing.contracts import (
+    ParseRequest,
+    ParseResult,
+    call_timeout,
+    sync_status_error,
+    sync_transport_error,
+)
+
+IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
+DEFAULT_OCR_PROMPT = ("Transcribe all the text in this image exactly as written, in reading order, keeping line breaks. "
+                      "Answer with the text only: no explanation, no description of the image, no quotation marks. "
+                      "If the image has no text, answer with nothing.")
+DEFAULT_LAYOUT_PROMPT = (
+    "You read one page of a document. Answer with JSON only, no other text: "
+    '{"elements": [{"category": "...", "text": "...", "html": "...", "level": 1}]} listing what the page holds in '
+    "reading order. category is one of heading, paragraph, list, table, figure, caption, footnote, header, footer. "
+    "text is the text exactly as written (for a figure: its text, or empty). A table also needs html: one <table> with "
+    "the rows, header cells as <th>, merged cells with rowspan/colspan. A heading may have level 1-6. "
+    "Do not describe images and do not add anything that is not on the page.")
+CATEGORIES = {"heading", "paragraph", "list", "table", "figure", "caption", "footnote", "header", "footer"}
+DEFAULT_DPI = 150
+MAX_PAGES = 100
+
+
+class _Vision:
+    """One chat completion with an image; the settings of the model decide what is sent."""
+
+    def __init__(self, base_url: str, api_key: str, model: str, settings: dict, client: httpx.Client):
+        self.base_url, self.api_key, self.model, self.settings, self.client = base_url.rstrip("/"), api_key, model, \
+            settings, client
+        self.sync_timeout = float(settings.get("sync_timeout", 900))
+        self.image_timeout_seconds = self.sync_timeout
+
+    def ask(self, prompt: str, image: bytes, image_type: str, timeout: float | None) -> tuple[str, bool]:
+        """(the answer's text, whether it was cut short)."""
+        body = {"model": self.model, "messages": [{"role": "user", "content": [
+            {"type": "text", "text": prompt},
+            {"type": "image_url", "image_url": {"url": f"data:{image_type};base64,{base64.b64encode(image).decode()}"}}]}]}
+        for key in ("temperature", "reasoning_effort"):  # sent only when set: models differ in what they accept
+            if self.settings.get(key) not in (None, ""):
+                body[key] = self.settings[key]
+        if isinstance(self.settings.get("max_output_tokens"), int):
+            body["max_tokens"] = self.settings["max_output_tokens"]
+        headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
+        try:
+            response = self.client.post(self.base_url + "/chat/completions", headers=headers, json=body,
+                                        timeout=call_timeout(timeout, self.sync_timeout))
+            response.raise_for_status()
+        except httpx.TransportError as error:
+            raise sync_transport_error(error) from error
+        except httpx.HTTPStatusError as error:
+            raise sync_status_error(error) from error
+        except httpx.HTTPError as error:
+            raise IndexerError("PARSE_RESPONSE_INVALID", "비전 모델 응답을 확인할 수 없습니다.", 503) from error
+        try:
+            choice = response.json()["choices"][0]
+            content = choice["message"]["content"]
+        except (ValueError, KeyError, IndexError, TypeError) as error:
+            raise IndexerError("PARSE_RESPONSE_INVALID", "비전 모델 응답 형식을 확인할 수 없습니다.", 502) from error
+        if isinstance(content, list):  # content parts
+            content = "".join(part.get("text") or "" for part in content if isinstance(part, dict))
+        if content is None:
+            content = ""
+        if not isinstance(content, str):
+            raise IndexerError("PARSE_RESPONSE_INVALID", "비전 모델 응답 형식을 확인할 수 없습니다.", 502)
+        return content, choice.get("finish_reason") == "length"
+
+
+class OpenAIVisionOcrReader(_Vision):
+    """The image parser: the text of one image (`ocr_prompt`)."""
+
+    def parse(self, request: ParseRequest) -> ParseResult:
+        if request.format.lower() not in IMAGE_TYPES:
+            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "이미지 파서는 PNG·JPEG 이미지만 읽습니다.", 422)
+        text, cut = self.ask(str(self.settings.get("ocr_prompt") or DEFAULT_OCR_PROMPT), request.path.read_bytes(),
+                             IMAGE_TYPES[request.format.lower()], request.timeout_seconds)
+        text = text.strip()
+        elements = [{"category": "paragraph", "page": 1, "content": {"text": text, "html": ""}}] if text else []
+        return ParseResult(provider="openai_compatible", elements=elements, raw={}, incomplete=cut)
+
+
+def page_elements(answer: str, page: int) -> list[dict] | None:
+    """The elements a page answer holds, as parser elements; None when the answer is not the format of the contract."""
+    text = re.sub(r"^\s*```(?:json)?\s*|\s*```\s*$", "", answer.strip())
+    try:
+        found = json.loads(text)
+    except ValueError:
+        return None
+    items = found.get("elements") if isinstance(found, dict) else None
+    if not isinstance(items, list):
+        return None
+    elements = []
+    for item in items:
+        if not isinstance(item, dict) or item.get("category") not in CATEGORIES or not isinstance(item.get("text", ""), str):
+            return None
+        category, body, html = item["category"], item.get("text", "").strip(), item.get("html", "")
+        if not isinstance(html, str) or (category == "table" and not html.strip()):
+            return None
+        if category == "heading":
+            level = item.get("level", 1)
+            category = f"heading{level}" if type(level) is int and 1 <= level <= 6 else "heading1"
+        if not body and not html.strip():
+            continue
+        elements.append({"category": category, "page": page, "content": {"text": body, "html": html}})
+    return elements
+
+
+class OpenAIVisionPageReader(_Vision):
+    """The whole-document parser: each page of the PDF is rendered (`request.dpi`, else `DEFAULT_DPI`) and read on its
+    own (`layout_prompt`). A page whose answer is cut short is left unconfirmed (read again); one whose answer is not the
+    contract's format is a failed page. The elements have no boxes: a page's elements are on the whole page."""
+
+    def parse(self, request: ParseRequest) -> ParseResult:
+        import pypdfium2
+        from PIL import Image
+
+        if request.format.lower() != "pdf":
+            raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "비전 모델 문서 파서는 PDF 쪽을 읽습니다.", 415)
+        try:
+            document = pypdfium2.PdfDocument(str(request.path))
+        except (pypdfium2.PdfiumError, OSError) as error:
+            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "PDF를 열 수 없습니다.", 422) from error
+        with document:
+            if not 1 <= len(document) <= MAX_PAGES:
+                raise IndexerError("PARSER_PAGE_LIMIT", "한 번에 읽을 수 있는 쪽 수를 넘었습니다.", 413)
+            elements, failed, unavailable, raw = [], set(), set(), {}
+            for number in range(1, len(document) + 1):
+                rendered = document[number - 1].render(scale=(request.dpi or DEFAULT_DPI) / 72).to_pil()
+                buffer = io.BytesIO()
+                Image.Image.save(rendered.convert("RGB"), buffer, format="PNG")
+                answer, cut = self.ask(str(self.settings.get("layout_prompt") or DEFAULT_LAYOUT_PROMPT),
+                                       buffer.getvalue(), "image/png", request.timeout_seconds)
+                if cut:
+                    unavailable.add(number)
+                    continue
+                found = page_elements(answer, number)
+                if found is None:
+                    failed.add(number)
+                    continue
+                elements += found
+                raw[number] = answer
+        return ParseResult(provider="openai_compatible", elements=elements, raw=raw, failed=failed,
+                           unavailable=unavailable)
