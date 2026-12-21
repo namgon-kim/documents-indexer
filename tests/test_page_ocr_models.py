@@ -358,7 +358,9 @@ def test_the_image_reader_has_a_default_prompt_and_nothing_to_read_is_an_empty_r
     seen = []
     reader = _vision(lambda request: seen.append(json.loads(request.content)) or _completion(""))
     assert reader.parse(ParseRequest(_image(tmp_path), "jpg")).elements == []
-    assert _asked(seen[0])[0]["text"].startswith("Transcribe all the text")
+    assert _asked(seen[0])[0]["text"] == (
+        "Transcribe the text that appears in this image. Output only the text, nothing else. "
+        "If there is no text, output nothing.")
 
 
 def test_a_transcription_cut_short_is_not_a_reading_and_a_bad_answer_is_invalid(tmp_path):

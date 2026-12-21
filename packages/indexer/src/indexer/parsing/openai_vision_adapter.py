@@ -27,9 +27,11 @@ from indexer.parsing.contracts import (
 )
 
 IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
-DEFAULT_OCR_PROMPT = ("Transcribe all the text in this image exactly as written, in reading order, keeping line breaks. "
-                      "Answer with the text only: no explanation, no description of the image, no quotation marks. "
-                      "If the image has no text, answer with nothing.")
+# One short sentence on purpose: a prompt that fixes the reading order, boxes or how lines are joined made a reasoning
+# model spend ~8,600 reasoning tokens resolving rules that contradict each other on a diagram; this one took 35. The
+# order of the text is not the point (the text is read to be found), so none is asked for.
+DEFAULT_OCR_PROMPT = ("Transcribe the text that appears in this image. Output only the text, nothing else. "
+                      "If there is no text, output nothing.")
 DEFAULT_LAYOUT_PROMPT = (
     "You read one page of a document. Answer with JSON only, no other text: "
     '{"elements": [{"category": "...", "text": "...", "html": "...", "level": 1}]} listing what the page holds in '

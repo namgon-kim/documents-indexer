@@ -73,7 +73,7 @@ export const FIELD_HINTS: Record<string, string> = {
   max_output_tokens: "한 번에 생성할 최대 토큰. 비우면 모델이 거부할 때 알려 준 상한을 자동으로 씁니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
   layout_prompt: "쪽 한 장을 JSON 요소(제목·문단·목록·표·그림 등)로 답하게 하는 지시문. 비우면 기본 지시문을 씁니다. 답이 JSON 형식이 아니면 그 쪽은 읽지 못한 쪽으로 남습니다.",
-  ocr_prompt: "이미지의 글자만 옮겨 적게 하는 지시문. 비우면 기본 지시문(글자만, 설명 없이, 글자가 없으면 빈 응답)을 씁니다.",
+  ocr_prompt: "이미지의 글자만 옮겨 적게 하는 지시문. 비우면 기본 지시문(보이는 글자만 출력, 글자가 없으면 빈 응답)을 씁니다. 읽는 순서·줄 합치기 같은 규칙을 많이 붙이면 추론 모델의 계산량만 크게 늘 수 있습니다.",
   options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "모델이 반환하는 벡터의 길이 (예: 1024)",
 };
 export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
