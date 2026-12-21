@@ -588,3 +588,19 @@ def test_the_operator_default_cannot_say_whether_the_whole_document_parser_is_us
                                         models.service.task_default(TaskType.LAYOUT_ANALYSIS).updated_at,
                                         page_ocr=PageOcr(whole_document=True))
     assert error.value.code == "INVALID_REQUEST"
+
+
+def test_a_reasoning_model_answer_as_a_vllm_server_gives_it_reads_the_text_and_not_the_reasoning(tmp_path):
+    """A real answer (qwen3.8-27b on vLLM) to the default prompt: leading blank lines, a `reasoning_content` next to the
+    `content`, the refusal only inside `provider_specific_fields`, and reasoning tokens counted in the usage."""
+    body = {"id": "chatcmpl-1", "model": "qwen3.8-27b", "object": "chat.completion", "choices": [{
+        "finish_reason": "stop", "index": 0, "message": {
+            "content": "\n\nRetrieval\nFreshdesk\nTicket detail\n\ncdnpro\nmidibus\ncommerce\nIndex",
+            "role": "assistant",
+            "reasoning_content": "The user wants a transcription of all text in the image.",
+            "provider_specific_fields": {"refusal": None, "reasoning": "The user wants a transcription."}}}],
+        "usage": {"completion_tokens": 288, "prompt_tokens": 2781, "completion_tokens_details": {"reasoning_tokens": 35}}}
+    result = _vision(lambda request: httpx.Response(200, json=body)).parse(ParseRequest(_image(tmp_path), "png"))
+    [element] = result.elements
+    assert element["content"]["text"] == "Retrieval\nFreshdesk\nTicket detail\n\ncdnpro\nmidibus\ncommerce\nIndex"
+    assert "user wants" not in element["content"]["text"] and not result.incomplete
