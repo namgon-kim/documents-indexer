@@ -65,7 +65,7 @@ class OpenAIVisionOcrReader:
         except (ValueError, KeyError, IndexError, TypeError) as error:
             raise IndexerError("PARSE_RESPONSE_INVALID", "OCR 응답 형식을 확인할 수 없습니다.", 502) from error
         if isinstance(content, list):  # content parts
-            content = "".join(part.get("text", "") for part in content if isinstance(part, dict))
+            content = "".join(part.get("text") or "" for part in content if isinstance(part, dict))
         if content is None:
             content = ""
         if not isinstance(content, str):

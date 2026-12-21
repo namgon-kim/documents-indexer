@@ -482,7 +482,6 @@ class ModelRegistryService:
     def put_task_default(self, task_type: TaskType, model_id: ModelId, fallback_model_ids: list[ModelId],
                          actor: Actor, expected_updated_at: datetime | None,
                          page_ocr: PageOcr | None = None) -> TaskModelDefault:
-        self._check_page_ocr(task_type, model_id, page_ocr)
         ids = [model_id, *fallback_model_ids]
         if len(set(ids)) != len(ids):
             raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
@@ -490,6 +489,7 @@ class ModelRegistryService:
             if not meets_task(self._model(item), task_type):
                 raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
                                   model_id=item, task_type=task_type.value)
+        self._check_page_ocr(task_type, model_id, page_ocr)  # after the type: a wrong model is told as that
         default = TaskModelDefault(task_type=task_type, model_id=model_id, fallback_model_ids=fallback_model_ids,
                                    page_ocr=page_ocr, updated_by=actor, updated_at=self.clock())
         try:
@@ -510,7 +510,6 @@ class ModelRegistryService:
         defaults = []
         for task_type, model_id, fallback_model_ids, *rest in items:
             page_ocr = rest[0] if rest else None
-            self._check_page_ocr(task_type, model_id, page_ocr)
             ids = [model_id, *fallback_model_ids]
             if len(set(ids)) != len(ids):
                 raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
@@ -518,6 +517,7 @@ class ModelRegistryService:
                 if not meets_task(self._model(item), task_type):
                     raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
                                       model_id=item, task_type=task_type.value)
+            self._check_page_ocr(task_type, model_id, page_ocr)
             found = current.get(task_type)
             defaults.append((TaskModelDefault(task_type=task_type, model_id=model_id,
                                               fallback_model_ids=fallback_model_ids, page_ocr=page_ocr,

@@ -386,3 +386,19 @@ def test_reprocess_and_retry_tell_at_once_when_what_is_in_force_cannot_be_taken_
     assert len(world.stores.jobs.list_for_document(document_id)) == jobs  # nothing was queued to fail later
     # a reprocess that asks for another reading is judged on the setting it asks for
     world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", page_ocr={"ocr": "auto"})
+
+
+def test_an_unprocessed_range_reprocess_is_not_refused_for_a_default_it_will_not_read_under(world):
+    world.parser.pages = {1: "a"}
+    world.parser.figures = {128: "label"}
+    data = with_image(pdf_bytes("a"), 1, box=(72, 400, 200, 100))
+    document_id = _upload(world, data)
+    world.parser.failed = set()
+    world.run()
+    world.parser.operator_page_ocr = lambda: PageOcr(ocr="force")  # became the default after the plan was made
+    world.parser.page_ocr_support = lambda decision: PageOcrSupport()
+    from indexer.ingestion.errors import IngestionError as Refused
+    try:
+        world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
+    except Refused as error:  # nothing left to read is a refusal, but never one that names the page OCR
+        assert "강제 OCR" not in error.error.message

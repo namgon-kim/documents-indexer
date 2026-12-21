@@ -353,14 +353,15 @@ class IngestionControl:
                                                facts.document.format)]
                 except IngestionError as error:
                     return error.error
-            try:  # what is in force is checked whether or not this request changes it (see `retry`)
-                value, asked = page_ocr_setting.settle(facts.document.page_ocr, request.page_ocr,
-                                                       facts.document.format)
-                self._check_page_ocr(facts.document, value, asked, request.data_policy)
-            except IngestionError as error:
-                return error.error
-            if request.page_ocr is not None:
-                settled_ocr[:] = [(value, asked)]
+            if scope != "unprocessed":  # that reads under the stored plan's setting, not under today's default
+                try:  # what is in force is checked whether or not this request changes it (see `retry`)
+                    value, asked = page_ocr_setting.settle(facts.document.page_ocr, request.page_ocr,
+                                                           facts.document.format)
+                    self._check_page_ocr(facts.document, value, asked, request.data_policy)
+                except IngestionError as error:
+                    return error.error
+                if request.page_ocr is not None:
+                    settled_ocr[:] = [(value, asked)]
             jobs = stores.jobs.list_for_document(document_id)
             waiting = [job for job in jobs if job.job.job_kind == JobKind.EXTRACT
                        and job.status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT)

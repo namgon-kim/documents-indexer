@@ -404,3 +404,18 @@ def test_the_vision_model_registers_as_an_ocr_model_only_and_with_its_declared_s
     with pytest.raises(ModelError) as error:  # it is no page reader
         models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None)
     assert error.value.code == "MODEL_TYPE_MISMATCH"
+
+
+def test_a_null_text_part_of_a_vision_answer_is_an_empty_part_not_a_crash(tmp_path):
+    body = {"choices": [{"message": {"content": [{"type": "text", "text": None}, {"type": "text", "text": "ok"}]},
+                         "finish_reason": "stop"}]}
+    [element] = _vision(lambda request: httpx.Response(200, json=body)).parse(ParseRequest(_image(tmp_path), "png")).elements
+    assert element["content"]["text"] == "ok"
+
+
+def test_a_model_of_the_wrong_type_is_told_as_that_before_the_page_ocr_is_judged(tmp_path):
+    models = make_world(tmp_path)
+    _register(models)
+    with pytest.raises(ModelError) as error:
+        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None, page_ocr=PageOcr(ocr="force"))
+    assert error.value.code == "MODEL_TYPE_MISMATCH"
