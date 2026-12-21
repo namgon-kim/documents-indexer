@@ -95,6 +95,20 @@ class SourceReadingChange(ContractModel):
     header: HeaderReading | Literal["auto"] | None = None
 
 
+OcrMode = Literal["auto", "force"]
+
+
+class PageOcr(ContractModel):
+    """Contract 2.4 `page_ocr`: how the OCR of a page document's page reading is used. `ocr`: `auto` reads the pages
+    judged to be scans with forced OCR; `force` reads every page that way (the document-wide OCR mode). `dpi`: the
+    resolution a forced-OCR page is rendered at (PDF only; the parser declares its range). A field left out takes the
+    next source in the order of the contract (`ingestion.page_ocr.resolve`): never decided here."""
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    ocr: OcrMode | None = None
+    dpi: int | None = None
+
+
 class Document(ContractModel):
     document_id: DocumentId
     collection_id: CollectionId
@@ -113,6 +127,7 @@ class Document(ContractModel):
     security: DocumentSecurityState
     model_selection: ModelSelection | None = None
     source_reading: SourceReading | None = None
+    page_ocr: PageOcr | None = None
     created_at: datetime
     retention: DocumentRetention
     conversation_id: ConversationId | None = None

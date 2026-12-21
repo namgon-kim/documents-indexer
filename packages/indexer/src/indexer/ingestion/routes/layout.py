@@ -51,6 +51,7 @@ from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
 from indexer.element_types.html_content import first_table, grid_cells
 from indexer.ingestion.formats import NATIVE_FORMATS
+from indexer.ingestion.page_ocr import Applied
 from indexer.ingestion.parser_output import UnitSpec, has_content, normalized_box, readable_text
 from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.routes.native_images import (
@@ -116,24 +117,27 @@ class LayoutUnit:
     source_page: int | None = None
     source_name: str | None = None
     ocr: str = "auto"
+    dpi: int | None = None  # the resolution a forced-OCR page is rendered at (contract 2.4 `PageOcr`); never an image's
 
     def to_json(self) -> dict[str, Any]:
         return {"unit_id": self.unit_id, "pages": list(self.pages), "image": self.image,
-                "source_page": self.source_page, "source_name": self.source_name, "ocr": self.ocr}
+                "source_page": self.source_page, "source_name": self.source_name, "ocr": self.ocr,
+                "dpi": self.dpi}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "LayoutUnit":
         return cls(data["unit_id"], tuple(data["pages"]), data.get("image"), data.get("source_page"),
-                   data.get("source_name"), data.get("ocr", "auto"))
+                   data.get("source_name"), data.get("ocr", "auto"), data.get("dpi"))
 
 
-def _pages_unit(pages: Sequence[int], ocr: str) -> LayoutUnit:
-    return LayoutUnit(f"pages-{pages[0]}-{pages[-1]}", tuple(pages), ocr=ocr)
+def _pages_unit(pages: Sequence[int], ocr: str, dpi: int | None = None) -> LayoutUnit:
+    """`dpi` is carried by forced-OCR units only: it is the resolution forced OCR renders at."""
+    return LayoutUnit(f"pages-{pages[0]}-{pages[-1]}", tuple(pages), ocr=ocr, dpi=dpi if ocr == "force" else None)
 
 
 def split(unit: LayoutUnit) -> list[LayoutUnit]:
     """A range read page by page (one bad page no longer takes its neighbours with it)."""
-    return [_pages_unit([page], unit.ocr) for page in unit.pages]
+    return [_pages_unit([page], unit.ocr, unit.dpi) for page in unit.pages]
 
 
 def _area(element: Mapping[str, Any]) -> float:
@@ -145,22 +149,25 @@ def _is_image(element: Mapping[str, Any]) -> bool:
     return element.get("category") == "image" and bool(element.get("_pdf_image"))
 
 
-def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
+def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: bool = False) -> set[int]:
     """Pages that look like pictures of a page: the pre-inspection `image` layer, or an image covering
     `FULL_PAGE_SHARE` of the page. This decides how a page is read (with forced OCR, its images not sent alone), not
-    whether its text layer is trusted: that is whether the text is shown (`pdf_pages`, `_ocr_layer`)."""
+    whether its text layer is trusted: that is whether the text is shown (`pdf_pages`, `_ocr_layer`). With every page
+    forced to OCR (`force_all`, contract 2.4 `PageOcr`) every page is read that way, whatever it looks like."""
+    if force_all:
+        return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE}
     full = {element["page"] for element in content.elements
             if _is_image(element) and not element.get("_image_suppressed") and _area(element) >= FULL_PAGE_SHARE}
     return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE
             and (spec.source_layer == SourceLayer.IMAGE or spec.ordinal in full)}
 
 
-def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
+def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: bool = False) -> set[int]:
     """Pages whose images are read alone for OCR: neither scanned (the page read is the image read) nor rotated
     (the image's box on the page is not known). Planning and assembly both go by this."""
     rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
-    return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE} - scanned_pages(specs, content) \
-        - rotated
+    return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE} \
+        - scanned_pages(specs, content, force_all) - rotated
 
 
 UNIDENTIFIED = "unidentified-"  # the `image` of a unit for a picture the source could not identify (never read)
@@ -194,28 +201,33 @@ def _native_units(content: LocalContent, images: NativeImages) -> list[LayoutUni
 
 
 def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], content: LocalContent,
-               range_pages: int, images: NativeImages | None = None) -> list[LayoutUnit]:
+               range_pages: int, images: NativeImages | None = None, page_ocr: Applied | None = None
+               ) -> list[LayoutUnit]:
     """Ranges of consecutive pages that are all scanned or all not (at most `range_pages`), then one unit per
     distinct image drawn on a page that is neither scanned nor rotated (module doc). A document of a native format
-    has no pages to read: its units are its pictures alone (`images`: `routes.native_images`)."""
+    has no pages to read: its units are its pictures alone (`images`: `routes.native_images`). `page_ocr`: the OCR in
+    force for the page reading (contract 2.4): forced for every page, each is read with forced OCR (at the `dpi` in
+    force) and no image is sent alone, as for a scan; otherwise only the scanned pages are, at that `dpi`."""
     if document_format in NATIVE_FORMATS:
         return _native_units(content, images) if images is not None else []
+    force_all = page_ocr is not None and page_ocr.force
+    dpi = page_ocr.dpi if page_ocr is not None else None
     if document_format in IMAGE_FORMATS:
-        return [LayoutUnit("file", (1,))]
+        return [LayoutUnit("file", (1,), ocr="force" if force_all else "auto")]
     if document_format == DocumentFormat.TIFF:
         return [_pages_unit([spec.ordinal], "force") for spec in sorted(specs, key=lambda spec: spec.ordinal)
                 if spec.unit_kind == SourceUnitKind.PAGE]
-    scanned = scanned_pages(specs, content)
+    scanned = scanned_pages(specs, content, force_all)
     units: list[LayoutUnit] = []
     run: list[int] = []
     for page in sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE):
         if run and (page != run[-1] + 1 or len(run) >= range_pages or (page in scanned) != (run[-1] in scanned)):
-            units.append(_pages_unit(run, "force" if run[0] in scanned else "auto"))
+            units.append(_pages_unit(run, "force" if run[0] in scanned else "auto", dpi))
             run = []
         run.append(page)
     if run:
-        units.append(_pages_unit(run, "force" if run[0] in scanned else "auto"))
-    alone = ocr_pages(specs, content)
+        units.append(_pages_unit(run, "force" if run[0] in scanned else "auto", dpi))
+    alone = ocr_pages(specs, content, force_all)
     images: dict[str, list[Mapping[str, Any]]] = {}
     for element in content.elements:
         if _is_image(element) and element["page"] in alone and not element.get("_image_suppressed"):
@@ -295,6 +307,13 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict
             "failed_pages": sorted(failed)}
 
 
+def ocr_call(document: Document) -> ModelCall:
+    """The call of one image's OCR (`TaskType.OCR`, the registered OCR model: never the document parser)."""
+    return ModelCall(task_type=TaskType.OCR, data_policy=document.data_policy,
+                     source_document_ids=(document.document_id,), document_selection=document.model_selection,
+                     phase="processing")
+
+
 def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data: bytes, suffix: str, *,
               timeout_seconds: float, call: Any) -> dict[str, Any]:
     """One gateway call for the unit (raises the gateway's or the adapter's error). `call.send()` runs right
@@ -307,12 +326,12 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
         def parse(adapter):
             parser = adapter.parser()
             image_limit = getattr(parser, "image_timeout_seconds", None) if unit.image is not None else None
-            request = ParseRequest(path, suffix, ocr=unit.ocr,
+            request = ParseRequest(path, suffix, ocr=unit.ocr, dpi=unit.dpi,
                                    page_count=1 if unit.image is not None else len(unit.pages),
                                    timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds)
             call.send()
             return parser.parse(request)
-        result = gateway.invoke(layout_call(document), parse)
+        result = gateway.invoke((ocr_call if unit.image is not None else layout_call)(document), parse)
     return unit_result(unit, result.value, result.usage.to_contract())
 
 
@@ -549,7 +568,8 @@ def assemble_native(content: LocalContent, units: Sequence[LayoutUnit], done: Ma
 
 
 def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[LayoutUnit],
-             done: Mapping[str, Mapping], failed: Collection[str], images: NativeImages | None = None) -> Assembly:
+             done: Mapping[str, Mapping], failed: Collection[str], images: NativeImages | None = None,
+             force_all: bool = False) -> Assembly:
     """The elements of the document, page by page, with three things told apart for each page: whether a parser
     processed it, what content that yielded, and how complete it is.
 
@@ -573,7 +593,7 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
     if images is not None:
         return assemble_native(content, units, done, failed, images)
     pages = sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE) or [1]
-    scanned = scanned_pages(specs, content)
+    scanned = scanned_pages(specs, content, force_all)
     rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
     images = {unit.image: unit for unit in units if unit.image is not None}
     asked: dict[int, list[str]] = {}

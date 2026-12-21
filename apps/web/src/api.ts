@@ -57,6 +57,9 @@ export interface ReadingSummary {
   units: ReadingCounts; images: ReadingCounts;
   // Ranges a reprocess of the unprocessed ranges would read, and why it cannot be asked for (null: it can).
   unprocessed: number; reprocess_unavailable: string | null;
+  // The page OCR in force when the extraction was planned and what decided each value, and the image OCR's state.
+  page_ocr?: { ocr: string; dpi: number | null; basis: { ocr: string; dpi: string }; parser: { model: { model_id: string } } | null } | null;
+  image_ocr?: { model: { model: { model_id: string } } | null; deferred: number; reason: "no_model" | "external_denied" | null } | null;
 }
 
 export interface DocumentAttributes {
@@ -162,7 +165,9 @@ export interface RegisteredModel {
   availability: ModelAvailability;
 }
 
-export interface TaskModelDefault { task_type: string; model_id: string; fallback_model_ids: string[]; updated_at?: string }
+/** The OCR of a page document's page reading (contract 2.4): all pages read with forced OCR, and the DPI it renders at. */
+export interface PageOcr { ocr?: "auto" | "force"; dpi?: number }
+export interface TaskModelDefault { task_type: string; model_id: string; fallback_model_ids: string[]; page_ocr?: PageOcr | null; updated_at?: string }
 export interface Validation { ok: boolean; error: { message: string } | null }
 export interface ModelOption { model_id: string; display_name: string; model_type: string; capabilities: string[] }
 export interface ModelOptions { models: ModelOption[]; default_model_id: string | null }
@@ -283,6 +288,8 @@ export interface UploadOptions {
   modelSelection: Record<string, string[]>;
   denyExternalTransfer: boolean;
   allowDuplicate?: boolean;
+  /** Chosen for this document only: a field left out is decided by the operator's default. */
+  pageOcr?: PageOcr;
 }
 
 export function upload(file: File, options: UploadOptions, session: Session,
@@ -302,6 +309,7 @@ export function upload(file: File, options: UploadOptions, session: Session,
     if (options.tags.length) form.set("tags", JSON.stringify(options.tags));
     if (Object.keys(options.modelSelection).length) form.set("model_selection", JSON.stringify(options.modelSelection));
     if (options.denyExternalTransfer) form.set("document_policy", JSON.stringify({ external_transfer: "denied" }));
+    if (options.pageOcr && Object.keys(options.pageOcr).length) form.set("page_ocr", JSON.stringify(options.pageOcr));
     if (options.allowDuplicate) form.set("allow_duplicate", "true");
     xhr.send(form);
   });

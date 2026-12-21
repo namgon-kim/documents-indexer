@@ -284,8 +284,6 @@ class NativeExtractor:
         elif self.mode == 'native_visual':
             if visual_count and getattr(self.parser, 'config', None) is None:
                 raise IndexerError('VISUAL_PARSER_UNSUPPORTED', '선택한 파서는 이미지 분석을 지원하지 않습니다.', 422)
-            if visual_count and getattr(self.parser.config, 'provider', '') != 'paddle_vl':
-                raise IndexerError('VISUAL_PARSER_UNSUPPORTED', '이미지 분석은 현재 PaddleOCR-VL 파서에서 지원합니다.', 422)
             if visual_count and self.progress:
                 self.progress(0, visual_count)
             unknown_previous = any(item.get('status') != 'completed' for item in self.checkpoint.get('visuals', []))
@@ -308,7 +306,7 @@ class NativeExtractor:
                     self.warning('이전 이미지 요청의 완료 여부를 확인할 수 없어 추가 분석을 중단했습니다. 이미지 목록에서 처리 방식을 선택해 주세요.')
                     continue
                 if saved:
-                    result = ParseResult('paddle_vl', saved.get('elements', []), {})
+                    result = ParseResult(getattr(self.parser.config, 'provider', ''), saved.get('elements', []), {})
                 else:
                     if self.persist:
                         self.persist('visual', {'index': image_index, 'sha256': digest, 'status': 'started'})

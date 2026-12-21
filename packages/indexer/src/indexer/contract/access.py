@@ -1,6 +1,6 @@
 """Contract 4.9 access filter and document status view (types only; access judgment lives in indexer.access)."""
 from datetime import datetime
-from typing import Literal
+from typing import Any, Literal
 
 from indexer.contract.base import ContractModel
 from indexer.contract.common import AccessScope, CollectionId, DocumentId, JobId, UserId
@@ -65,6 +65,16 @@ class ReadingCounts(ContractModel):
     waiting: int
 
 
+class ImageOcrStatus(ContractModel):
+    """The OCR of the images the extraction sent alone (contract 4.9 `reading.image_ocr`): the OCR model that read
+    them, and how many were left unread because no OCR model could be used, with why (`no_model`: none registered,
+    selected, enabled or fit; `external_denied`: the data policy forbids sending them outside). Never a document
+    parser's reading in its place."""
+    model: dict[str, Any] | None = None
+    deferred: int = 0
+    reason: Literal["no_model", "external_denied"] | None = None
+
+
 class ReadingSummary(ContractModel):
     """What the extraction that made the active generation read with a parser (ahead of the contract text: an
     implementation field): all its calls (pages and images, or the images of an Office or HWP document) and the
@@ -76,6 +86,10 @@ class ReadingSummary(ContractModel):
     unprocessed: int = 0  # source units (pages and pictures) the extraction left unread
     reprocessable: int = 0  # of them, what a reprocess can read (not a picture the source could not give)
     reprocess_unavailable: str | None = None
+    # The OCR of the page reading in force when the extraction was planned, each value with what decided it
+    # (`request`, `document`, `operator_default`, `product_default`), and the parser that read the pages (contract 2.4)
+    page_ocr: dict[str, Any] | None = None
+    image_ocr: ImageOcrStatus | None = None
 
 
 class DocumentStatusView(ContractModel):

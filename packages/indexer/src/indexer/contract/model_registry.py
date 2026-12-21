@@ -1,4 +1,5 @@
 """Contract 1.10 model registration: providers, registered models, availability and task defaults."""
+from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from typing import Literal
@@ -7,6 +8,7 @@ from pydantic import field_validator
 
 from indexer.contract.base import ContractModel
 from indexer.contract.common import Actor, ModelId, ProviderId
+from indexer.contract.documents import PageOcr
 from indexer.contract.errors import Error
 from indexer.contract.model_refs import TaskType
 
@@ -75,10 +77,31 @@ class RegisteredModel(ContractModel):
         return [item for item in value if str(item) in known] if isinstance(value, list) else value
 
 
+@dataclass(frozen=True)
+class PageOcrSupport:
+    """What a document parser declares about the OCR of its page reading (contract 2.4 `PageOcr`): whether it can
+    be asked to read every page with forced OCR, and the range of `dpi` it takes (None: it takes none)."""
+    forced_ocr: bool = False
+    dpi_range: tuple[int, int] | None = None
+
+    def problem(self, *, force: bool, dpi: int | None) -> tuple[str, str] | None:
+        """(contract code, reason) of what this declaration cannot take, None when it takes it: forced OCR it does not
+        offer or a `dpi` it does not take (`CAPABILITY_UNAVAILABLE`), a `dpi` outside its range (`INVALID_REQUEST`)."""
+        if force and not self.forced_ocr:
+            return "CAPABILITY_UNAVAILABLE", "선택한 파서는 문서 전체 강제 OCR을 지원하지 않습니다."
+        if dpi is None:
+            return None
+        if self.dpi_range is None:
+            return "CAPABILITY_UNAVAILABLE", "선택한 파서는 DPI 지정을 지원하지 않습니다."
+        low, high = self.dpi_range
+        return None if low <= dpi <= high else ("INVALID_REQUEST", f"DPI는 {low}–{high} 범위여야 합니다.")
+
+
 class TaskModelDefault(ContractModel):
     task_type: TaskType
     model_id: ModelId
     fallback_model_ids: list[ModelId]
+    page_ocr: PageOcr | None = None  # `layout_analysis` only: the operator default of the page reading (2.4)
     updated_by: Actor
     updated_at: datetime
 
@@ -92,8 +115,7 @@ TASK_MODEL_REQUIREMENTS: dict[TaskType, tuple[frozenset[ModelType], frozenset[Mo
     TaskType.SECURITY_ASSESSMENT: (frozenset({ModelType.LLM}),
                                    frozenset({ModelCapability.TEXT_GENERATION, ModelCapability.STRUCTURED_OUTPUT})),
     TaskType.LAYOUT_ANALYSIS: (frozenset({ModelType.DOCUMENT_PARSER}), frozenset({ModelCapability.LAYOUT_ANALYSIS})),
-    TaskType.OCR: (frozenset({ModelType.OCR, ModelType.DOCUMENT_PARSER}),
-                   frozenset({ModelCapability.TEXT_RECOGNITION})),
+    TaskType.OCR: (frozenset({ModelType.OCR}), frozenset({ModelCapability.TEXT_RECOGNITION})),
     TaskType.TABLE_RECOGNITION: (frozenset({ModelType.VLM}), frozenset({ModelCapability.TABLE_RECOGNITION})),
     TaskType.CHART_RECOGNITION: (frozenset({ModelType.VLM}), frozenset({ModelCapability.CHART_RECOGNITION})),
     TaskType.DIAGRAM_RECOGNITION: (frozenset({ModelType.VLM}), frozenset({ModelCapability.DIAGRAM_RECOGNITION})),

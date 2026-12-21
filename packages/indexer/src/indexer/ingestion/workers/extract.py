@@ -94,9 +94,11 @@ def _fresh(ctx: JobContext, run: LayoutRun) -> int | None:
     return run.fresh if (ctx.payload.get("reprocess") or {}).get("scope") == "unprocessed" else None
 
 
-def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput, str | None, int | None]:
+def parser_output(ctx: JobContext, record: DocumentRecord
+                  ) -> tuple[ParserOutput, str | None, int | None, dict | None]:
     """The first-pass input, the gateway's cause when it was read without a parser, and — for a reprocess of the
-    unprocessed ranges only (3.12 `scope = unprocessed`) — how many units this job read itself."""
+    unprocessed ranges only (3.12 `scope = unprocessed`) — how many units this job read itself, and how the pages and
+    images were read (`LayoutRun.provenance`)."""
     document = record.document
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     specs = specs_of(units)
@@ -104,19 +106,20 @@ def parser_output(ctx: JobContext, record: DocumentRecord) -> tuple[ParserOutput
     if document.format in LOCAL_FORMATS:
         output = local_output(ctx.document_id, document.format, content, units)
         if document.format not in NATIVE_FORMATS or not local_images(content):
-            return output, None, None
+            return output, None, None, None
         # the structure is read from the source as before; each picture alone is sent for OCR (`routes.layout`)
         run = LayoutRun(ctx, record, specs, content)
         assembly, no_parser = run.run()
         return (replace(output, elements=assembly.elements, parser_provider=assembly.provider), no_parser,
-                _fresh(ctx, run))
+                _fresh(ctx, run), run.provenance())
     run = LayoutRun(ctx, record, specs, content)
     assembly, no_parser = run.run()
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
                         failed_pages=frozenset(assembly.failed_pages), units=specs,
                         source_text_recall=assembly.text_recall,
-                        incomplete_pages=frozenset(assembly.incomplete_pages)), no_parser, _fresh(ctx, run)
+                        incomplete_pages=frozenset(assembly.incomplete_pages)), no_parser, _fresh(ctx, run), \
+        run.provenance()
 
 
 def _table_sources(ctx: JobContext, record: DocumentRecord, output: ParserOutput, build) -> dict:
@@ -355,7 +358,7 @@ def coverage_of_generation(document_id, build, units, covered: set[str], items, 
 
 def run(ctx: JobContext) -> None:
     record = ctx.checkpoint()
-    output, no_parser, fresh = parser_output(ctx, record)
+    output, no_parser, fresh, reading = parser_output(ctx, record)
     ctx.checkpoint()
     if fresh == 0:
         # nothing new was read (the parser is still unusable, or every call failed): there is nothing to build, the
@@ -403,6 +406,8 @@ def run(ctx: JobContext) -> None:
               "failed_region_ratio": report.failed_region_ratio, "source_text_recall": report.source_text_recall}
     if no_parser:
         result["parser_unavailable"] = no_parser
+    if reading:  # the page OCR in force and the models that read: the generation's provenance (contract 2.4)
+        result["reading"] = reading
     ctx.checkpoint(approval_gate=False)
     # From the dataset build on no approval-gated checkpoint: an assessment result that needs approval leaves the
     # decision to the `publish` job, which waits for it.
@@ -425,7 +430,8 @@ def run(ctx: JobContext) -> None:
         ctx.finish(result | {"held_for_review": True}, phase=ProcessingPhase.HELD_FOR_REVIEW,
                    expected={ProcessingPhase.EXTRACTING}, quality_warnings=warnings)
         return
-    reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy", "source_reading") if key in ctx.payload}
+    reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy", "source_reading", "page_ocr",
+                                                           "page_ocr_requested") if key in ctx.payload}
     publish = publish_after(ctx.document_id, ctx.record.job_id, generation, {
         "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
         "assessment_coverage": coverage.to_contract(),

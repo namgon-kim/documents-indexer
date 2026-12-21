@@ -3,7 +3,7 @@ import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   activeUses, apiNameOf, categories, serviceGroups, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
-  moveFallback, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel, withProvider, statusTone,
+  moveFallback, pageOcrProblem, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel, withProvider, statusTone,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
 import type { ModelProvider, RegisteredModel } from "../api";
@@ -75,6 +75,7 @@ const llm: TypeSpec = { model_type: "llm", capabilities: ["text_generation", "st
 const parser: TypeSpec = { model_type: "document_parser", capabilities: ["layout_analysis"], settings: [
   { key: "mode", types: ["str"], required: false },
 ] };
+const ocrApi: TypeSpec = { model_type: "ocr", capabilities: ["text_recognition"], settings: [{ key: "sync_timeout", types: ["int"], required: false }] };
 const reranker: TypeSpec = { model_type: "reranker", capabilities: ["reranking"], settings: [] };
 const service = (id: string, kind: string): ModelProvider => ({ provider_id: id, provider_kind: kind, display_name: id,
   enabled: true, base_url: "https://test.example/v1", data_location: "external", credential_ref: null,
@@ -249,4 +250,32 @@ test("one dialog per category, the same from the model list and from a service",
   assert.doesNotMatch(services, /연결 확인|모델 서비스|서비스 식별자/);
   assert.match(services, /API 연결/);
   assert.match(services, /외부 처리/);
+});
+
+test("the OCR API is a category of its own, apart from the document parser of the same connection", () => {
+  const withOcr: Configuration = { ...fixture, adapters: fixture.adapters.map(item => item.provider_kind === "upstage"
+    ? { ...item, model_types: [{ ...parser, page_ocr: { forced_ocr: true, dpi_range: [50, 600] as [number, number] } }, ocrApi] } : item) };
+  const keys = categories(withOcr).map(item => item.key);
+  assert.deepEqual(keys, ["llm", "embedding", "document_parser:upstage", "document_parser:paddle_vl", "ocr:upstage", "reranker"]);
+  const ocr = categories(withOcr).find(item => item.key === "ocr:upstage")!;
+  assert.equal(ocr.label, "Upstage OCR API");
+  assert.notEqual(ocr.label, categories(withOcr).find(item => item.key === "document_parser:upstage")!.label);
+  assert.deepEqual(servicesFor(withOcr, ocr).map(item => item.provider_id), ["Upstage-doc"]);  // the same connection serves both
+  assert.deepEqual(categoriesOf(withOcr, withOcr.providers[2]).map(item => item.key), ["document_parser:upstage", "ocr:upstage"]);
+  assert.equal(categoryOf(withOcr, { model_type: "ocr", provider_id: "Upstage-doc" }), "ocr:upstage");
+  assert.ok(!compatible({ ...modelA, model_type: "document_parser", capabilities: ["layout_analysis", "text_recognition"] },
+    { task_type: "ocr", active: true, model_types: ["ocr"], capabilities: ["text_recognition"], fallback_supported: true }));
+});
+
+test("a page OCR default is refused where the model's parser declares it cannot take it, and says why", () => {
+  const upstage = { forced_ocr: true, dpi_range: [50, 600] as [number, number] };
+  const paddle = { forced_ocr: false, dpi_range: null };
+  for (const support of [upstage, paddle, undefined]) for (const ocr of [undefined, "auto", "force"] as const)
+    for (const dpi of [undefined, 49, 50, 300, 600, 601, 0, 2.5]) {
+      const problem = pageOcrProblem({ ocr, dpi }, support);
+      const expected = (ocr === "force" && !support?.forced_ocr)
+        || (dpi !== undefined && (!Number.isInteger(dpi) || dpi <= 0 || !support?.dpi_range
+          || dpi < support.dpi_range[0] || dpi > support.dpi_range[1]));
+      assert.equal(!!problem, expected, `${support?.forced_ocr}/${ocr}/${dpi}`);
+    }
 });

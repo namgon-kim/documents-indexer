@@ -12,7 +12,7 @@ import type { FieldSpec, ModelEditorRequest, ScreenProps, TypeSpec } from "./con
 /** Declared settings the runtime does not read: kept as stored, never asked for. */
 const UNUSED_FIELDS = new Set(["context_tokens"]);
 const NAME_EXAMPLES: Record<string, string> = {
-  llm: "예: gpt-4o-mini", embedding: "예: text-embedding-3-large", "document_parser:upstage": "예: document-parse", "document_parser:paddle_vl": "예: PaddleOCR-VL",
+  llm: "예: gpt-4o-mini", embedding: "예: text-embedding-3-large", "document_parser:upstage": "예: document-parse", "document_parser:paddle_vl": "예: PaddleOCR-VL", "ocr:upstage": "예: ocr",
   reranker: "예: rerank-v3.5",
 };
 /**

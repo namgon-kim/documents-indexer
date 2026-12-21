@@ -2,6 +2,8 @@ import { useEffect, useRef, useState } from "react";
 import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
 import { Pending } from "./Pending";
+import { formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf } from "./pageOcr";
+import type { OcrChoice } from "./pageOcr";
 import { ProcessProgress, readingLabel } from "./ProcessProgress";
 import {
   APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, REPROCESS_ACTIVE,
@@ -283,6 +285,10 @@ function UploadCard({ session, requester, onUploaded, onError }: {
   const [selection, setSelection] = useState<Record<string, string[]>>({});
   const [progress, setProgress] = useState<number | null>();
   const [duplicate, setDuplicate] = useState(false);
+  const [ocrChoice, setOcrChoice] = useState<OcrChoice>("");
+  const [dpi, setDpi] = useState("");
+  const format = file ? formatOf(file.name) : undefined;
+  const pageOcr = pageOcrOf(format, ocrChoice, dpi);
 
   useEffect(() => {
     let current = true;
@@ -295,14 +301,14 @@ function UploadCard({ session, requester, onUploaded, onError }: {
 
   async function submit(event: FormEvent, allowDuplicate = false) {
     event.preventDefault();
-    if (!file || !collection) return;
+    if (!file || !collection || pageOcr.error) return;
     setDuplicate(false);
     const modelSelection = selectedModels(selection);
     try {
       setProgress(0);
-      await upload(file, { collectionId: collection, tags: parseTags(tags), modelSelection, denyExternalTransfer: deny, allowDuplicate },
-        session, setProgress);
-      setFile(undefined); setTags(""); setDeny(false);
+      await upload(file, { collectionId: collection, tags: parseTags(tags), modelSelection, denyExternalTransfer: deny, allowDuplicate,
+        pageOcr: pageOcr.value }, session, setProgress);
+      setFile(undefined); setTags(""); setDeny(false); setOcrChoice(""); setDpi("");
       onUploaded();
     } catch (reason) {
       if (reason instanceof ApiError && reason.code === "DUPLICATE_DOCUMENT") setDuplicate(true);
@@ -350,6 +356,24 @@ function UploadCard({ session, requester, onUploaded, onError }: {
           : !groups.length && <p className="hint">고를 수 있는 모델이 없습니다. 기본 모델로 처리합니다.</p>}
         {chosen > 0 && <button type="button" className="text-button" onClick={() => setSelection({})}>모두 기본 모델로 되돌리기</button>}
       </details>
+      <details className="form-section is-collapsible">
+        <summary><span className="form-section-title">문서 읽기 방식</span>
+          <span className="form-section-value">{ocrChoice === "force" ? "모든 쪽 강제 OCR" : ocrChoice === "auto" ? "자동" : "운영자 기본값"}</span></summary>
+        <p className="form-section-hint">PDF·이미지 문서에만 적용됩니다. 고르지 않으면 설정의 기본값을 따릅니다. 모든 쪽을 강제 OCR로 읽으면
+          문서 전체를 외부 파서로 보내므로 외부 전송 금지와 함께 쓸 수 없습니다.</p>
+        <div className="field-pair">
+          <label className="field">OCR<select value={ocrChoice} disabled={!!file && !hasPageReading(format)}
+            onChange={event => setOcrChoice(event.target.value as OcrChoice)}>
+            <option value="">기본값 사용</option>
+            <option value="auto">자동 (스캔으로 판정한 쪽만 강제 OCR)</option>
+            <option value="force">모든 쪽 강제 OCR</option>
+          </select></label>
+          <label className="field">DPI<input inputMode="numeric" value={dpi} placeholder="기본값" disabled={!!file && !hasDpi(format)}
+            onChange={event => setDpi(event.target.value)}/></label>
+        </div>
+        {pageOcr.error && <p className="settings-alert" role="alert">{pageOcr.error}</p>}
+        {!!file && !hasPageReading(format) && <p className="hint">이 파일 형식에는 적용되지 않습니다.</p>}
+      </details>
       <fieldset className="form-section">
         <legend>보안</legend>
         <label className="switch-row"><input type="checkbox" role="switch" className="switch" checked={deny} onChange={event => setDeny(event.target.checked)}/>
@@ -360,7 +384,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
         <span>{summary.models}</span><span className={deny ? "is-guarded" : undefined}>{summary.transfer}</span></p>
       {duplicate && <div className="settings-notice" role="status"><p>같은 파일이 이미 등록되어 있습니다.</p>
         <button type="button" className="secondary" onClick={event => void submit(event as unknown as FormEvent, true)}>그래도 새 문서로 등록</button></div>}
-      <button className="primary" disabled={!file || !collection || progress !== undefined}>
+      <button className="primary" disabled={!file || !collection || !!pageOcr.error || progress !== undefined}>
         {progress !== undefined ? `업로드 중${progress !== null ? ` ${Math.round(progress * 100)}%` : ""}` : "등록"}</button>
     </form>
   </section>;
@@ -387,6 +411,8 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
   const [accessTags, setAccessTags] = useState((item.document?.access_tags ?? []).join(", "));
   const [busy, setBusy] = useState(false);
   const [structure, setStructure] = useState(false);
+  const [ocrChoice, setOcrChoice] = useState<OcrChoice>("");
+  const [dpi, setDpi] = useState("");
   const lastEvent = useRef<StreamCursor>({ last: 0 });
   const id = view.document_id;
   const blocked = view.approval_state === "pending" || view.approval_state === "rejected";
@@ -464,6 +490,8 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
         {!view.reading.reprocess_unavailable && REPROCESSABLE.has(view.phase) && !blocked && !reprocessing &&
           <button className="secondary" disabled={busy} onClick={() => void act(() => post(`/v1/documents/${id}/reprocess`, session,
             { reason: "user_request", scope: "unprocessed" }))}>읽지 못한 범위만 다시 읽기</button>}</p>}
+      {view.reading?.page_ocr && <p className="hint">{pageOcrLabel(view.reading.page_ocr)}</p>}
+      {view.reading && imageOcrLabel(view.reading.image_ocr) && <p className="settings-inline-notice">{imageOcrLabel(view.reading.image_ocr)}</p>}
       {view.reading && view.reading.images.units > 0 && <p className={view.reading.images.failed || view.reading.images.waiting ? "settings-inline-notice" : "hint"}>{readingLabel(view.reading.images)}</p>}
       {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {FAILURE_REASON_LABELS[view.failure.reason] ?? ""} {failureActionLabel(view.failure)}</p>}
       {view.reprocess && REPROCESS_RESULTS[view.reprocess.state] && <p className={view.reprocess.state === "failed"
@@ -475,8 +503,18 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
         {PAUSABLE.has(view.phase) && !view.paused && !blocked && <button className="secondary" disabled={busy} onClick={() => void control("pause")}>일시 중단</button>}
         {view.paused && <button className="secondary" disabled={busy} onClick={() => void control("resume")}>재개</button>}
         {view.phase === "failed" && !blocked && <button className="secondary" disabled={busy} onClick={() => void control("retry")}>다시 시도</button>}
-        {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy}
-          onClick={() => void act(() => post(`/v1/documents/${id}/reprocess`, session, { reason: "user_request" }))}>재처리</button>}
+        {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && hasPageReading(attributes?.format) && <>
+          <select aria-label="재처리의 OCR" value={ocrChoice} disabled={busy} onChange={event => setOcrChoice(event.target.value as OcrChoice)}>
+            <option value="">현재 방식 유지</option>
+            <option value="auto">자동 (스캔 쪽만 강제 OCR)</option>
+            <option value="force">모든 쪽 강제 OCR</option>
+          </select>
+          {hasDpi(attributes?.format) && <input aria-label="재처리의 DPI" className="dpi-input" inputMode="numeric" value={dpi}
+            placeholder="DPI" disabled={busy} onChange={event => setDpi(event.target.value)}/>}
+        </>}
+        {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy || !!pageOcrOf(attributes?.format, ocrChoice, dpi).error}
+          onClick={() => void act(() => post(`/v1/documents/${id}/reprocess`, session,
+            { reason: "user_request", ...(pageOcrOf(attributes?.format, ocrChoice, dpi).value ? { page_ocr: pageOcrOf(attributes?.format, ocrChoice, dpi).value } : {}) }))}>재처리</button>}
         {attributes && <button className="secondary" disabled={busy}
           onClick={() => void download(`/v1/ingest/${id}/source`, session, view.file_name).catch(onError)}>원본</button>}
         {view.phase !== "deleting" && view.phase !== "deleted" && <button className="secondary danger" disabled={busy}

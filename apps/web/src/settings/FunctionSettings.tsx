@@ -2,16 +2,21 @@ import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import { get, put, remove } from "../api";
 import { Pending } from "../Pending";
-import type { SecurityAssessmentMode, SecurityAssessmentSettings, Session, TaskModelDefault } from "../api";
-import { CAPABILITY_LABELS, TASKS, categories, compatible, isUnconfirmed, moveFallback, serviceName, servicesFor, statusLabel } from "./configuration";
+import type { PageOcr, SecurityAssessmentMode, SecurityAssessmentSettings, Session, TaskModelDefault } from "../api";
+import { CAPABILITY_LABELS, TASKS, categories, compatible, isUnconfirmed, moveFallback, pageOcrProblem, pageOcrSupport, serviceName, servicesFor, statusLabel } from "./configuration";
 import type { Page, ScreenProps, TaskSpec } from "./configuration";
 
 function TaskModelSelector({ task, data, session, busy, perform, patch, navigate, openModel }: ScreenProps & { task: TaskSpec }) {
   const meta = TASKS[task.task_type];
   const stored = data.defaults.find(item => item.task_type === task.task_type);
-  const [draft, setDraft] = useState<{ model: string; fallbacks: string[]; revision: string | null }>();
+  const [draft, setDraft] = useState<{ model: string; fallbacks: string[]; revision: string | null; pageOcr: PageOcr }>();
   const model = draft?.model ?? stored?.model_id ?? "";
   const fallbacks = draft?.fallbacks ?? stored?.fallback_model_ids ?? [];
+  // The operator default of the page reading belongs to the layout parser alone; saved with it, so it is read from
+  // the same stored default and never overwritten by a stale one (the save is compare-and-set on `updated_at`).
+  const hasPageOcr = task.task_type === "layout_analysis";
+  const pageOcr: PageOcr = draft?.pageOcr ?? stored?.page_ocr ?? {};
+  const pageOcrIssue = hasPageOcr && model ? pageOcrProblem(pageOcr, pageOcrSupport(data, model)) : "";
   const revision = draft ? draft.revision : stored?.updated_at ?? null;
   const conflict = !!draft && revision !== (stored?.updated_at ?? null);
   const candidates = data.models.filter(item => compatible(item, task));
@@ -22,20 +27,24 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
     return item ? item.display_name + " · " + serviceName(data, item.provider_id) + " · " + statusLabel(data, item) : id + " (등록 정보 없음)";
   };
   function edit(next: string, ordered: string[]) {
-    setDraft({ model: next, fallbacks: ordered, revision });
+    setDraft({ model: next, fallbacks: ordered, revision, pageOcr });
+  }
+  function editPageOcr(next: PageOcr) {
+    setDraft({ model, fallbacks, revision, pageOcr: next });
   }
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!draft || conflict || busy) return;
-    if (model && (!valid(model) || (task.fallback_supported && fallbacks.some(id => !valid(id))))) return;
+    if (model && (!valid(model) || (task.fallback_supported && fallbacks.some(id => !valid(id))) || pageOcrIssue)) return;
     if (await perform(async () => {
       if (!model) {
         if (revision) await remove("/v1/task-model-defaults/" + encodeURIComponent(task.task_type) +
           "?expected_updated_at=" + encodeURIComponent(revision), session);
         patch(current => ({ ...current, defaults: current.defaults.filter(item => item.task_type !== task.task_type) }));
       } else {
+        const page = Object.fromEntries(Object.entries(pageOcr).filter(([, value]) => value !== undefined)) as PageOcr;
         const item = { task_type: task.task_type, model_id: model, fallback_model_ids: task.fallback_supported ? fallbacks : [],
-          expected_updated_at: revision };
+          ...(hasPageOcr ? { page_ocr: Object.keys(page).length ? page : null } : {}), expected_updated_at: revision };
         const defaults = await put<TaskModelDefault[]>("/v1/task-model-defaults", session, { defaults: [item] });
         // Shown at once; kept even if the full read that follows fails (R03).
         if (Array.isArray(defaults)) patch(current => ({ ...current, defaults }));
@@ -60,6 +69,21 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
         <p className="settings-alert">기본 모델의 API 연결을 바꾼 뒤 최신 상태를 불러오지 못했습니다. 새로 고침으로 사용 가능 여부를 확인하세요.</p> :
         model && !ready(model) && <p className="settings-alert">현재 기본 모델을 실행에 사용할 수 없습니다. 모델 설정과 연결 상태를 확인하세요.</p>}
       {!candidates.length && <p className="settings-alert">이 기능에 지정할 수 있는 모델이 없습니다. 먼저 모델을 등록하세요.</p>}
+      {hasPageOcr && <fieldset className="settings-fallbacks" disabled={busy || !model}>
+        <span className="field-label">OCR 기본값 <small>업로드와 재처리에서 문서가 따로 고르지 않을 때 쓰는 값입니다.</small></span>
+        <label className="field">읽는 방식<select value={pageOcr.ocr ?? ""}
+          onChange={event => editPageOcr({ ...pageOcr, ocr: event.target.value ? event.target.value as "force" : undefined })}>
+          <option value="">자동 — 스캔으로 판정한 쪽만 강제 OCR</option>
+          <option value="force">모든 쪽 강제 OCR (문서 페이지 전체 OCR)</option>
+        </select><small>모든 쪽을 강제 OCR로 읽으면 쪽 안의 그림도 쪽 읽기가 함께 읽으므로 그림을 따로 읽지 않습니다. 문서 전체를 외부 파서로 보내므로
+          외부 전송을 금지한 문서에는 쓸 수 없습니다.</small></label>
+        <label className="field">DPI (PDF만)<input type="number" inputMode="numeric" min={1} value={pageOcr.dpi ?? ""} placeholder="지정 안 함"
+          onChange={event => editPageOcr({ ...pageOcr, dpi: event.target.value === "" ? undefined : Number(event.target.value) })}/>
+          <small>{(() => { const range = pageOcrSupport(data, model)?.dpi_range;
+            return range ? `이 파서는 ${range[0]}–${range[1]}를 받습니다. 강제 OCR로 읽는 쪽에만 적용합니다.` : "이 파서는 DPI 지정을 받지 않습니다."; })()}</small></label>
+        {pageOcrIssue && <p className="settings-alert" role="alert">{pageOcrIssue}</p>}
+      </fieldset>}
+      {task.task_type === "ocr" && !model && <p className="hint">지정하지 않으면 그림은 문서 파서로 읽지 않고 미처리로 남습니다. 문서 상태에서 개수와 이유를 볼 수 있습니다.</p>}
       {task.fallback_supported && model && <div className="settings-fallbacks">
         <span className="field-label">대체 모델 <small>기본 모델을 쓸 수 없을 때 위에서부터 순서대로 검토합니다.</small></span>
         {fallbacks.length > 0 && <ol>{fallbacks.map((id, index) => <li className="settings-fallback" key={id}>
@@ -92,7 +116,7 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
       </div>
     </div>
     {draft && <footer className="settings-panel-foot"><button type="button" className="secondary" disabled={busy} onClick={() => setDraft(undefined)}>취소</button>
-      <button className="primary" disabled={busy || conflict ||
+      <button className="primary" disabled={busy || conflict || !!pageOcrIssue ||
         (!!model && (!valid(model) || (task.fallback_supported && fallbacks.some(id => !valid(id)))))}>저장</button></footer>}
   </form>;
 }
@@ -182,7 +206,7 @@ const TITLES: Partial<Record<Page, string>> = {
   search: "검색 및 재순위", agent: "Agent 및 답변 생성", security: "판별 모델 및 지침",
 };
 const DESCRIPTIONS: Partial<Record<Page, string>> = {
-  ingestion: "업로드한 문서의 레이아웃을 분석하고 텍스트를 추출하는 모델을 지정합니다.",
+  ingestion: "쪽을 통째로 읽는 문서 페이지 전체 OCR 파서와, 그림 한 장씩 읽는 이미지 OCR 모델을 따로 지정합니다.",
   embedding: "문서 색인과 질문 검색에 함께 쓰는 기본 임베딩 모델을 지정합니다.",
   search: "검색 후보의 순위를 다시 매기는 모델을 지정합니다.",
   agent: "질문을 분석해 근거를 찾고 답변을 작성하는 모델을 지정합니다.",

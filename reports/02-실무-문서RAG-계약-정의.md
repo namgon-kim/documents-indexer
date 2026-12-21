@@ -459,7 +459,7 @@
 
 **`TaskModelDefault`** — 작업 유형별 기본 모델: `{ task_type: TaskType, model_id: ModelId, fallback_model_ids: ModelId[], page_ocr?: PageOcr, updated_by: Actor, updated_at: timestamp }`. 대체 목록은 순서대로 쓴다(구조 방안 3.6 공급자·모델 축). `page_ocr`는 `layout_analysis`에만 둘 수 있는 운영자 기본값이며(2.4 `PageOcr`), 다른 작업 유형에 넣으면 `INVALID_REQUEST`다. 저장할 때 기본 모델의 어댑터 선언으로 검사한다(2.4).
 
-**문서 파서와 이미지 OCR의 분리:** 쪽을 통째로 읽는 모델(`layout_analysis`, `document_parser`)과 이미지 한 장의 글자를 읽는 모델(`ocr`, `ocr`)은 다른 작업·다른 모델 유형이다. 같은 연결(예: 같은 Upstage 인증 정보)을 쓸 수는 있으나 모델은 따로 등록하고 따로 검증하며, 한쪽 모델을 다른 쪽 작업의 모델로 고를 수 없다(`MODEL_TYPE_MISMATCH`). 이미지 OCR(`ocr` 작업)은 이미지 하나를 한 번 호출하고(같은 이미지는 한 번만), 결과를 이미지 기준 상대 좌표의 글자 요소로 바꿔 `figure_reading`으로 이미지에 묶는다. 같은 이미지의 결과 저장·재사용, 호출 임대·차단 토큰, 동시 실행 제한은 문서 파서 이미지 단위와 같은 규칙을 따른다. `ocr` 모델이 없거나(기본값 미지정) 결정 규칙 2를 통과하는 모델이 없으면 문서 파서로 대신 읽지 않는다. 그 이미지는 `deferred`(3.5, 규칙 4)인 미처리 빈틈으로 남고, 문서 상태가 그 이유(OCR 모델 없음·사용 불가·외부 전송 거부)와 개수를 보인다. 미처리 범위 재처리(3.12 `scope = unprocessed`)로 나중에 읽을 수 있다.
+**문서 파서와 이미지 OCR의 분리:** 쪽을 통째로 읽는 모델(`layout_analysis`, `document_parser`)과 이미지 한 장의 글자를 읽는 모델(`ocr`, `ocr`)은 다른 작업·다른 모델 유형이다. 같은 연결(예: 같은 Upstage 인증 정보)을 쓸 수는 있으나 모델은 따로 등록하고 따로 검증하며, 한쪽 모델을 다른 쪽 작업의 모델로 고를 수 없다(`MODEL_TYPE_MISMATCH`). 이미지 OCR(`ocr` 작업)은 이미지 하나를 한 번 호출하고(같은 이미지는 한 번만), 결과를 이미지 기준 상대 좌표의 글자 요소로 바꿔 `figure_reading`으로 이미지에 묶는다. 같은 이미지의 결과 저장·재사용, 호출 임대·차단 토큰, 동시 실행 제한은 문서 파서 이미지 단위와 같은 규칙을 따른다. `ocr` 모델이 없거나(기본값 미지정) 결정 규칙 2를 통과하는 모델이 없으면 문서 파서로 대신 읽지 않는다. 그 이미지는 `deferred`(3.5, 규칙 4)인 미처리 빈틈으로 남고, 문서 상태가 그 이유(쓸 수 있는 OCR 모델 없음·외부 전송 거부)와 개수를 보인다. 미처리 범위 재처리(3.12 `scope = unprocessed`)로 나중에 읽을 수 있다.
 
 **`ModelSelection`**: `map<TaskType, ModelId[]>`. 업로드·재처리·질문 요청에서 사용자가 고른 모델이다. `embedding`만 여러 개를 받고 나머지는 1개다. 업로드 때 받은 값은 문서에 저장한다(2.4). 화면과 API가 받는 작업 유형은 같다.
 
@@ -1825,7 +1825,7 @@ preparing → ready → committing → active → superseded → retired
 | `failure` | `{ reason: FailureReason, user_action: UserAction } \| null` | Y? | 오류 상세(`Error.details`)는 넣지 않는다 |
 | `assessment_state` | `pending` \| `running` \| `succeeded` \| `failed` | N | 소유자와 `document_approval` 권한 사용자에게만 |
 | `approval_state` | `ApprovalState` | N | 소유자와 `document_approval` 권한 사용자에게만 |
-| `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 OCR의 상태(`image_ocr: { model: ModelUsage \| null, deferred: integer, reason: no_model \| unavailable \| external_denied \| null }`. `deferred`는 OCR 모델을 쓸 수 없어 읽지 못한 그림 수, `reason`은 그 이유)를 보인다 |
+| `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 OCR의 상태(`image_ocr: { model: ModelUsage \| null, deferred: integer, reason: no_model \| external_denied \| null }`. `deferred`는 OCR 모델을 쓸 수 없어 읽지 못한 그림 수, `reason`은 그 이유: `no_model`은 쓸 수 있는 OCR 모델이 없음(미지정·미등록·비활성·부적합), `external_denied`는 문서의 데이터 정책이 외부 전송을 금지함)를 보인다 |
 | `updated_at` | `timestamp` | Y | |
 
 **변경 요청** — 수집 제어(3.14), 재처리(3.12), 태그·접근 태그, 사용자 수정, 검토 대기열 처리, 개정 관계, 영구 전환. 모델·설정 변경은 문서 변경 요청이 아니며 10.1의 설정 접근 확인을 따른다.

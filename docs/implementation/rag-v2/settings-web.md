@@ -38,7 +38,7 @@
 
 ## 모델 등록 및 목록
 
-API 연결 화면은 모델 목록과 같은 분류 기준으로 묶되, 연결은 모델이 아니므로 묶음 제목을 API의 용도로 쓴다(OpenAI 호환 → 언어·임베딩 API, Upstage·PaddleOCR-VL → 문서 분석 API, Cohere → 재순위 API). 연결은 한 묶음에 한 번씩 나오고, 펼친 영역의 '이 연결로 등록한 모델'에 모델 분류별 목록과 '+ 추가'가 있으며, 묶음마다 그 API 유형만 고를 수 있는 '+ 연결 추가'가 있다. 연결 행은 이름, API 주소, 데이터 처리 위치(외부/내부 처리), 등록 모델 수, 상태를 보여 준다.
+API 연결 화면은 모델 목록과 같은 분류 기준으로 묶되, 연결은 모델이 아니므로 묶음 제목을 API의 용도로 쓴다(OpenAI 호환 → 언어·임베딩 API, Upstage → 문서 분석·이미지 OCR API, PaddleOCR-VL → 문서 분석 API, Cohere → 재순위 API). 연결은 한 묶음에 한 번씩 나오고, 펼친 영역의 '이 연결로 등록한 모델'에 모델 분류별 목록과 '+ 추가'가 있으며, 묶음마다 그 API 유형만 고를 수 있는 '+ 연결 추가'가 있다. 연결 행은 이름, API 주소, 데이터 처리 위치(외부/내부 처리), 등록 모델 수, 상태를 보여 준다.
 
 모델은 분류별로 등록한다. 분류는 서버 어댑터 선언에서 만든다: 모델 유형마다 하나(언어 모델, 임베딩, 재순위)이고, 문서 분석은 어댑터마다 하나(Upstage Document Parse, PaddleOCR-VL)다. 모델 목록의 분류별 '추가', API 연결 상세의 분류별 '+ 추가', 기능별 설정의 '+ 분류 등록'은 모두 같은 등록 창을 분류가 정해진 상태로 연다. 창에는 용도 선택이 없고, 그 분류를 지원하는 API 연결만 고를 수 있다(연결에서 열면 그 연결이 선택된다). 입력 항목은 API 유형의 선언을 따르며, 후보 서비스가 모두 같은 API 유형이면 서비스를 고르기 전에도 같은 항목을 보여 주므로 어디서 열든 창이 같다. PaddleOCR-VL은 쓰지 않는 `mode`를 보여 주지 않는다. 창 앞쪽에는 모델을 식별하는 항목(서비스, API 모델 이름 또는 임베딩의 두 인코더와 차원)만 두고, 표시 이름은 비우면 API 모델 이름을, 모델 ID는 API 모델 이름에서 만든 값을 쓴다. 모델 ID와 선택 설정, 활성 여부는 '고급 설정'에 접어 둔다. 실행에서 읽지 않는 `context_tokens`는 묻지 않고 기존 값은 그대로 보존한다. 임베딩 모델은 'API 모델 이름' 하나를 문서 인코더(`document_model`)와 질의 인코더(`query_model`)에 같이 저장하는 것이 기본이다. 질의용 모델이 다른 경우만 '고급 설정'의 '질의용 모델 이름(다를 때만)'을 채우며, 비우면 API 모델 이름과 같은 값을 저장한다. 수정할 때 두 값이 같으면 질의용 칸은 비어 있고, 다르면 고급 설정이 펼쳐진 채 그 값을 보여 준다. 호환 API 연결이 없으면 이유와 API 연결로 가는 버튼을 보여 준다. 모델 등록은 작업별 기본·대체 지정을 자동 변경하지 않는다.
 
@@ -46,7 +46,9 @@ API 연결 화면은 모델 목록과 같은 분류 기준으로 묶되, 연결�
 
 ## 모델 선택 및 상태
 
-현재 실행 경로: layout_analysis, embedding, reranking, agent_reasoning, answer_generation, security_assessment. 이 중 일반 업로드 선택은 layout_analysis와 embedding, 질문 선택은 agent_reasoning, answer_generation, embedding, reranking이다. 보안 판별 모델은 운영 설정이다. OCR은 문서 파서 경로에 포함하고 질의 재작성은 Agent 목표 분석에 포함한다.
+현재 실행 경로: layout_analysis, ocr, embedding, reranking, agent_reasoning, answer_generation, security_assessment. 이 중 일반 업로드 선택은 layout_analysis, ocr과 embedding, 질문 선택은 agent_reasoning, answer_generation, embedding, reranking이다. 보안 판별 모델은 운영 설정이다. 질의 재작성은 Agent 목표 분석에 포함한다.
+
+쪽을 통째로 읽는 모델(`layout_analysis`, 설정 화면의 "문서 페이지 전체 OCR 파서", 모델 유형 `document_parser`)과 그림 한 장씩 읽는 모델(`ocr`, "이미지 OCR 모델", 모델 유형 `ocr`)은 다른 작업이다(이슈 #59). 같은 Upstage 연결을 쓸 수 있지만 모델은 "Upstage Document Parse"와 "Upstage OCR API"로 따로 등록하고 따로 검증하며, 한쪽 모델을 다른 쪽 작업에 고를 수 없다. `ocr` 모델이 없거나 쓸 수 없으면 그림을 문서 파서로 대신 읽지 않고 미처리로 남기며, 문서 상태가 개수와 이유(모델 없음·외부 전송 금지)를 보인다. 문서 페이지 전체 OCR 파서의 기능별 설정에는 OCR 기본값(읽는 방식 자동/모든 쪽 강제 OCR, DPI)이 함께 있고 `TaskModelDefault(layout_analysis).page_ocr`로 저장한다(`PUT /v1/task-model-defaults`는 항목을 통째로 바꾸므로 화면은 저장된 `page_ocr`를 함께 보낸다). 선택한 파서의 어댑터 선언(`GET /v1/model-configuration`의 `model_types[].page_ocr`: `forced_ocr`, `dpi_range`)을 넘는 값은 저장할 때 서버가 거부한다(`CAPABILITY_UNAVAILABLE`, `INVALID_REQUEST`).
 
 사용자 선택 우선순위 및 모델 호환성은 기존 Gateway 규칙을 따른다. 임베딩 대체 모델 설정은 UI에서 제거하고, 임베딩 작업 설정을 다시 저장할 때만 해당 작업의 사용되지 않는 기존 대체 목록을 비운다. 모델 변경으로 기존 문서가 자동 재색인되지는 않는다. 저장된 임베딩 공간과 질의 인코더 호환 조건은 유지한다.
 

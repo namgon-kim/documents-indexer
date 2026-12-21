@@ -8,7 +8,7 @@ which are required, and registration refuses settings that do not match:
   `dimension_count` (int, required), `max_input_bytes`, `batch_size` (int) (the existing `EmbeddingProfile`
   fields)
 - `upstage`, `paddle_vl` document_parser: `mode` (str), `options` (str, the existing `key=value;...` text),
-  `sync_timeout` (int)
+  `sync_timeout` (int); `upstage` ocr (the OCR API): `sync_timeout` (int)
 - `cohere` reranker: none
 """
 import logging
@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from indexer.contract.model_registry import ModelCapability as Cap
-from indexer.contract.model_registry import ModelProvider, ModelType, RegisteredModel
+from indexer.contract.model_registry import ModelProvider, ModelType, PageOcrSupport, RegisteredModel
 from indexer.contracts import IndexerError
 from indexer.model_gateway.adapters.clients import CohereReranker, EmbeddingClient, EmbeddingProfile
 from indexer.model_registry.catalog import AdapterSpec, Setting, ValidationOutcome
@@ -33,6 +33,7 @@ _PARSER_CAPS = frozenset({Cap.LAYOUT_ANALYSIS, Cap.TEXT_RECOGNITION})
 _INT, _STR, _NUMBER = Setting((int,)), Setting((str,)), Setting((int, float))
 LLM_SETTINGS = {"context_tokens": _INT, "reasoning_effort": _STR, "temperature": _NUMBER, "max_output_tokens": _INT}
 _PARSER_SETTINGS = {"mode": _STR, "options": _STR, "sync_timeout": _INT}
+_OCR_SETTINGS = {"sync_timeout": _INT}
 EMBEDDING_SETTINGS = {"document_model": Setting((str,), required=True), "query_model": Setting((str,), required=True),
                       "dimension_count": Setting((int,), required=True), "max_input_bytes": _INT, "batch_size": _INT}
 
@@ -43,10 +44,16 @@ SPECS: dict[str, AdapterSpec] = {
          ModelType.EMBEDDING: frozenset({Cap.DOCUMENT_EMBEDDING, Cap.QUERY_EMBEDDING})},
         {ModelType.LLM: LLM_SETTINGS, ModelType.EMBEDDING: EMBEDDING_SETTINGS},
         requires_credential=False),
-    "upstage": AdapterSpec("upstage", {ModelType.DOCUMENT_PARSER: _PARSER_CAPS},
-                           {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS}),
+    # Upstage serves two model types over one connection: Document Parse (a page reader) and the OCR API (an image
+    # reader). They are registered, validated and chosen apart.
+    "upstage": AdapterSpec("upstage", {ModelType.DOCUMENT_PARSER: frozenset({Cap.LAYOUT_ANALYSIS, Cap.TEXT_RECOGNITION}),
+                                       ModelType.OCR: frozenset({Cap.TEXT_RECOGNITION})},
+                           {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS, ModelType.OCR: _OCR_SETTINGS},
+                           page_ocr={ModelType.DOCUMENT_PARSER: PageOcrSupport(forced_ocr=True, dpi_range=(50, 600))}),
+    # PaddleOCR-VL reads pages and images by itself: it takes neither a forced OCR mode nor a DPI.
     "paddle_vl": AdapterSpec("paddle_vl", {ModelType.DOCUMENT_PARSER: _PARSER_CAPS},
-                             {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS}, requires_credential=False),
+                             {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS}, requires_credential=False,
+                             page_ocr={ModelType.DOCUMENT_PARSER: PageOcrSupport()}),
     "cohere": AdapterSpec("cohere", {ModelType.RERANKER: frozenset({Cap.RERANKING})}),
 }
 
@@ -164,6 +171,21 @@ class RegistryParser:
         return self._registry.create(self._config)
 
 
+class RegistryOcr:
+    """The OCR API of a connection (`ocr` model type): reads one image at a time. Not a document parser."""
+
+    def __init__(self, client: httpx.Client, provider: ModelProvider, secret: Secret | None, model: RegisteredModel):
+        from indexer.parsing.upstage_ocr_adapter import UpstageOcrReader
+
+        self._reader = UpstageOcrReader(ParserConfig(
+            provider=provider.provider_kind, base_url=provider.base_url, api_key=secret.reveal() if secret else "",
+            model=model.provider_model_name, sync_timeout=int(model.settings.get("sync_timeout", 900)),
+            profile_id=model.model_id), client)
+
+    def parser(self) -> Parser:
+        return self._reader
+
+
 class ProviderAdapters:
     """`AdapterCatalog` for `model_registry` and the adapter factory for `model_gateway`."""
 
@@ -183,7 +205,7 @@ class ProviderAdapters:
         if model is not None:
             try:
                 adapter = self.create(provider, model, credential)
-                if isinstance(adapter, RegistryParser):
+                if isinstance(adapter, RegistryParser | RegistryOcr):
                     adapter.parser()
             except CONSTRUCTION_ERRORS:
                 return ValidationOutcome(False, error=model_error(
@@ -212,6 +234,8 @@ class ProviderAdapters:
             return OpenAICompatibleEmbedding(self.client, provider.base_url, secret, model)
         if kind == "cohere" and model_type == ModelType.RERANKER:
             return CohereRerankerAdapter(self.client, provider.base_url, secret, model.provider_model_name)
+        if kind == "upstage" and model_type == ModelType.OCR:
+            return RegistryOcr(self.client, provider, secret, model)
         if kind in {"upstage", "paddle_vl"} and model_type == ModelType.DOCUMENT_PARSER:
             return RegistryParser(self.client, provider, secret, model, remote_timeout=self.remote_timeout,
                                   job_timeout=self.job_timeout)

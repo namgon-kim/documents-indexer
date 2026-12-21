@@ -14,6 +14,7 @@ from typing import Protocol
 
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import Actor, ModelId, ProviderId
+from indexer.contract.documents import PageOcr
 from indexer.contract.errors import Error
 from indexer.contract.model_refs import ModelRef, TaskType
 from indexer.contract.model_registry import (
@@ -21,6 +22,7 @@ from indexer.contract.model_registry import (
     ModelAvailability,
     ModelCapability,
     ModelProvider,
+    PageOcrSupport,
     RegisteredModel,
     TaskModelDefault,
 )
@@ -462,8 +464,25 @@ class ModelRegistryService:
 
     # Task defaults ---------------------------------------------------------------------------------------
 
+    def _check_page_ocr(self, task_type: TaskType, model_id: ModelId, page_ocr: PageOcr | None) -> None:
+        """The operator default of the page reading (contract 2.4) belongs to `layout_analysis` and must be one the
+        default model's adapter declares it can take."""
+        if page_ocr is None:
+            return
+        if task_type != TaskType.LAYOUT_ANALYSIS:
+            raise model_error("INVALID_REQUEST", "page_ocr belongs to the layout_analysis task default",
+                              task_type=task_type.value)
+        model = self._model(model_id)
+        spec = self.catalog.spec(self._provider(model.provider_id).provider_kind)
+        support = (spec.page_ocr.get(model.model_type) if spec is not None else None) or PageOcrSupport()
+        problem = support.problem(force=page_ocr.ocr == "force", dpi=page_ocr.dpi)
+        if problem is not None:
+            raise model_error(problem[0], problem[1], model_id=model_id)
+
     def put_task_default(self, task_type: TaskType, model_id: ModelId, fallback_model_ids: list[ModelId],
-                         actor: Actor, expected_updated_at: datetime | None) -> TaskModelDefault:
+                         actor: Actor, expected_updated_at: datetime | None,
+                         page_ocr: PageOcr | None = None) -> TaskModelDefault:
+        self._check_page_ocr(task_type, model_id, page_ocr)
         ids = [model_id, *fallback_model_ids]
         if len(set(ids)) != len(ids):
             raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
@@ -472,22 +491,26 @@ class ModelRegistryService:
                 raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
                                   model_id=item, task_type=task_type.value)
         default = TaskModelDefault(task_type=task_type, model_id=model_id, fallback_model_ids=fallback_model_ids,
-                                   updated_by=actor, updated_at=self.clock())
+                                   page_ocr=page_ocr, updated_by=actor, updated_at=self.clock())
         try:
             return self.store.put_task_defaults(default, expected_updated_at)
         except StoreError as error:
             raise _converted(error) from None
 
-    def put_task_defaults(self, items: list[tuple[TaskType, ModelId, list[ModelId]]], actor: Actor,
+    def put_task_defaults(self, items: list[tuple], actor: Actor,
                           *, expected: dict[TaskType, datetime | None] | None = None
                           ) -> list[TaskModelDefault]:
         """Several task defaults at once: every item is checked first (`put_task_default`'s rules), then all are
-        written in one transaction (compare-and-set on each stored `updated_at`); a failure keeps none."""
-        if len({task_type for task_type, _, _ in items}) != len(items):
+        written in one transaction (compare-and-set on each stored `updated_at`); a failure keeps none. An item is
+        `(task_type, model_id, fallback_model_ids)` with the operator default of the page reading (`PageOcr`) as an
+        optional fourth element."""
+        if len({item[0] for item in items}) != len(items):
             raise model_error("INVALID_REQUEST", "a task type appears twice")
         current = {item.task_type: item for item in self.store.get_task_defaults()}
         defaults = []
-        for task_type, model_id, fallback_model_ids in items:
+        for task_type, model_id, fallback_model_ids, *rest in items:
+            page_ocr = rest[0] if rest else None
+            self._check_page_ocr(task_type, model_id, page_ocr)
             ids = [model_id, *fallback_model_ids]
             if len(set(ids)) != len(ids):
                 raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
@@ -497,8 +520,8 @@ class ModelRegistryService:
                                       model_id=item, task_type=task_type.value)
             found = current.get(task_type)
             defaults.append((TaskModelDefault(task_type=task_type, model_id=model_id,
-                                              fallback_model_ids=fallback_model_ids, updated_by=actor,
-                                              updated_at=self.clock()),
+                                              fallback_model_ids=fallback_model_ids, page_ocr=page_ocr,
+                                              updated_by=actor, updated_at=self.clock()),
                              (expected or {}).get(task_type, found.updated_at if found else None)))
         try:
             return self.store.put_task_defaults_all(defaults)
