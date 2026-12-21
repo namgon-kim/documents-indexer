@@ -445,7 +445,7 @@
 | `query_rewrite` | 질의 재작성 | `llm` | `text_generation` |
 | `security_assessment` | 보안 판별(3.13) | `llm` | `text_generation`, `structured_output` |
 | `layout_analysis` | `layout_analysis` 경로 | `document_parser` | `layout_analysis` |
-| `ocr` | `high_res_ocr` 경로 | `ocr`, `document_parser` | `text_recognition` |
+| `ocr` | 이미지 OCR(PDF에 그려진 그림, Office·HWP 그림, `high_res_ocr` 경로) | `ocr` | `text_recognition` |
 | `table_recognition` | `table_vlm` 경로 | `vlm` | `table_recognition` |
 | `chart_recognition` | `chart_vlm` 경로 | `vlm` | `chart_recognition` |
 | `diagram_recognition` | `diagram_vlm` 경로 | `vlm` | `diagram_recognition` |
@@ -457,7 +457,9 @@
 | `embedding` | 표현 임베딩 | `embedding` | `document_embedding`, `query_embedding` |
 | `reranking` | 검색 재순위 | `reranker` | `reranking` |
 
-**`TaskModelDefault`** — 작업 유형별 기본 모델: `{ task_type: TaskType, model_id: ModelId, fallback_model_ids: ModelId[], updated_by: Actor, updated_at: timestamp }`. 대체 목록은 순서대로 쓴다(구조 방안 3.6 공급자·모델 축).
+**`TaskModelDefault`** — 작업 유형별 기본 모델: `{ task_type: TaskType, model_id: ModelId, fallback_model_ids: ModelId[], page_ocr?: PageOcr, updated_by: Actor, updated_at: timestamp }`. 대체 목록은 순서대로 쓴다(구조 방안 3.6 공급자·모델 축). `page_ocr`는 `layout_analysis`에만 둘 수 있는 운영자 기본값이며(2.4 `PageOcr`), 다른 작업 유형에 넣으면 `INVALID_REQUEST`다. 저장할 때 기본 모델의 어댑터 선언으로 검사한다(2.4).
+
+**문서 파서와 이미지 OCR의 분리:** 쪽을 통째로 읽는 모델(`layout_analysis`, `document_parser`)과 이미지 한 장의 글자를 읽는 모델(`ocr`, `ocr`)은 다른 작업·다른 모델 유형이다. 같은 연결(예: 같은 Upstage 인증 정보)을 쓸 수는 있으나 모델은 따로 등록하고 따로 검증하며, 한쪽 모델을 다른 쪽 작업의 모델로 고를 수 없다(`MODEL_TYPE_MISMATCH`). 이미지 OCR(`ocr` 작업)은 이미지 하나를 한 번 호출하고(같은 이미지는 한 번만), 결과를 이미지 기준 상대 좌표의 글자 요소로 바꿔 `figure_reading`으로 이미지에 묶는다. 같은 이미지의 결과 저장·재사용, 호출 임대·차단 토큰, 동시 실행 제한은 문서 파서 이미지 단위와 같은 규칙을 따른다. `ocr` 모델이 없거나(기본값 미지정) 결정 규칙 2를 통과하는 모델이 없으면 문서 파서로 대신 읽지 않는다. 그 이미지는 `deferred`(3.5, 규칙 4)인 미처리 빈틈으로 남고, 문서 상태가 그 이유(OCR 모델 없음·사용 불가·외부 전송 거부)와 개수를 보인다. 미처리 범위 재처리(3.12 `scope = unprocessed`)로 나중에 읽을 수 있다.
 
 **`ModelSelection`**: `map<TaskType, ModelId[]>`. 업로드·재처리·질문 요청에서 사용자가 고른 모델이다. `embedding`만 여러 개를 받고 나머지는 1개다. 업로드 때 받은 값은 문서에 저장한다(2.4). 화면과 API가 받는 작업 유형은 같다.
 
@@ -585,6 +587,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `security` | `DocumentSecurityState` (3.13) | Y | 현재 보안 분류·판별·승인 상태 |
 | `model_selection` | `ModelSelection` (1.10) | N | 업로드 때 사용자가 고른 모델. 재처리 요청의 선택이 이보다 우선한다 |
 | `source_reading` | `SourceReading` | N | 텍스트 원본(`txt`·`md`·`csv`·`tsv`)을 어떻게 읽을지 사용자가 **지정한** 값. 없으면 파일에서 판별한 값으로 읽는다. 아래 "`SourceReading`" |
+| `page_ocr` | `PageOcr` | N | 쪽 문서(`pdf`·`png`·`jpeg`)의 쪽 읽기에서 OCR을 어떻게 쓸지 사용자가 **지정한** 값. 없으면 운영자 기본값(`TaskModelDefault(layout_analysis).page_ocr`), 그것도 없으면 `auto`. 아래 "`PageOcr`" |
 | `created_at` | `timestamp` | Y | 업로드 시각 |
 | `retention` | `{ retention_expires_at: timestamp \| null, legal_hold: boolean }` | Y | 보존 정책(4.6) |
 | `conversation_id` | `ConversationId` | N | 대화 중 올린 임시 문서일 때. 대화가 끝나면 삭제하거나 영구 문서로 전환한다(구조 방안 4.4) |
@@ -602,6 +605,22 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 - **같은 설정을 쓰는 곳:** 업로드 검증, 보안 판별, 추출, 대용량 스트림 적재는 모두 같은 유효 설정(`payload.source_reading` 또는 `Document.source_reading`)으로 원본을 읽는다.
 - **재처리:** `ReprocessRequest.source_reading`(`SourceReadingChange`)은 필드를 생략하면 기존 지정을 유지하고 `"auto"`면 지정을 취소해 자동 판별로 돌아간다. 요청 시점에 합성해 작업 `payload.source_reading`에 싣고, 문서의 지정값은 그 재처리가 **게시된 때** 바뀐다. 재처리가 실패하면 기존 게시 세대와 지정값이 그대로 남는다.
 - **보안 판별 재사용:** 같은 바이트라도 읽는 방식이 다르면 다른 내용이므로 `SecurityAssessmentTarget.source_sha256`에 지정값의 지문을 `+`로 붙이고, 판별 결과를 다른 읽기에 재사용하지 않는다.
+
+**`PageOcr`** — 쪽 읽기의 OCR 지정값. 모든 필드가 선택이며, 빠진 필드는 다음 순서로 정한다.
+
+| 필드 | 타입 | 설명 |
+|---|---|---|
+| `ocr` | `auto` \| `force` | `auto`(기본): 스캔으로 판정한 쪽만 강제 OCR로 읽고 나머지는 파서가 원본 텍스트 계층과 함께 읽는다. `force`: 모든 쪽을 강제 OCR(문서 페이지 전체 OCR)로 문서 파서에 보낸다. 어휘는 `auto\|force` 하나로 통일한다(`automatic`은 쓰지 않는다, 12.2) |
+| `dpi` | `integer` | OCR로 읽는 쪽을 렌더링하는 해상도. `pdf`만. 어댑터가 선언한 범위(Upstage 50–600) 안이어야 한다 |
+
+- **적용 순서:** 필드마다 요청 선택(재처리·재시도의 `page_ocr`) → 문서의 지정값(`Document.page_ocr`, 업로드 선택) → 운영자 기본값(`TaskModelDefault(layout_analysis).page_ocr`) → 제품 기본값(`ocr = auto`, `dpi` 없음) 중 먼저 값을 가진 쪽을 쓴다. 이 값을 합친 결과가 **유효 설정**이며 업로드·재처리·재시도·보안 판별·추출이 모두 같은 유효 설정을 쓴다.
+- **대상:** `pdf`·`png`·`jpeg`만 지정할 수 있다. 다른 형식에 지정하면 `INVALID_REQUEST`다(`tiff`는 쪽 이미지 경로가 생긴 뒤 같은 규칙을 따른다). `dpi`는 `pdf`에만 지정할 수 있다. `png`·`jpeg`는 `ocr = force`만 뜻이 있다(파일 자체가 한 쪽).
+- **`force`의 계획:** 모든 쪽 단위를 `ocr = force`로 만들고 스캔 판정과 쪽 안 그림의 개별 OCR을 하지 않는다(파서가 쪽을 읽으며 그림까지 읽는다. 스캔 쪽 처리와 같은 규칙). `dpi`는 강제 OCR로 보내는 모든 쪽 요청에 싣는다(`auto`에서는 스캔 쪽 요청에만).
+- **어댑터 선언 검사:** 문서 파서 어댑터는 강제 OCR 지원 여부와 `dpi` 범위를 선언한다. 지정(또는 합친 유효 설정)이 결정 규칙(1.10)이 고른 파서의 선언을 넘으면 거부하고 이유를 밝힌다: 강제 OCR·DPI를 지원하지 않으면 `CAPABILITY_UNAVAILABLE`, 범위를 벗어난 `dpi`는 `INVALID_REQUEST`. 요청·저장 시점의 검사와 추출이 쪽을 계획할 때의 검사는 같은 규칙이며, 계획 시점에 파서가 바뀌어 맞지 않으면 `auto`로 조용히 바꾸지 않고 그 추출이 `CAPABILITY_UNAVAILABLE`로 실패한다.
+- **데이터 정책:** `ocr = force`는 외부 파서로 문서의 모든 쪽을 보낸다. 결합한 `DataPolicy`(1.7)가 외부 전송을 거부하면 이 모드는 쓸 수 없다(`EXTERNAL_PROCESSING_DISABLED`). 요청에서 이유를 보이고 대체 모델이나 `auto`로 바꾸지 않는다.
+- **지정값과 적용값:** `Document.page_ocr`와 운영자 기본값은 말한 값이고, 실제 **적용한** 값은 처리 세대의 `extract` 결과 `page_ocr`에 `{ ocr: { value, basis }, dpi: { value, basis }, parser: ModelUsage }`로 남는다. `basis`는 `request`·`document`·`operator_default`·`product_default`다. 같은 값을 쪽 읽기 시도 `ProcessingAttempt.parameters`(3.8)의 `ocr`·`dpi`에 남기고, 문서 상태(`DocumentStatusView.reading.page_ocr`, 4.9)가 활성 세대의 적용값을 보인다.
+- **재처리·재시도:** `ReprocessRequest.page_ocr`(`PageOcr`, 필드를 생략하면 기존 유지, `"auto"`는 문서의 지정을 취소)는 기존 판독 결과에 영향을 주므로 `scope = all`로만 받는다(`scope = unprocessed`와 함께 쓰면 `INVALID_REQUEST`). 요청 시점에 합성해 작업 `payload.page_ocr`에 싣고 문서의 지정값은 그 재처리가 **게시된 때** 바뀐다(`source_reading`과 같다). 실패한 재처리는 기존 세대와 지정값을 그대로 둔다. 다른 조건에서 읽은 결과는 재사용하지 않는다. `retry`도 같은 필드를 받으며, 실패 문서에는 게시된 세대가 없으므로 지정값이 바로 문서의 값이 된다.
+- **보안 판별 재사용:** `force`로 읽은 내용과 `auto`로 읽은 내용은 다른 내용이므로 판별용 추출을 따로 쓴다(`SecurityAssessmentTarget.source_sha256`에 유효 설정의 지문을 붙인다. `source_reading`과 같은 방식).
 
 **`SourceFile`**
 
@@ -1227,7 +1246,7 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `region_id` | `RegionId` | Y | |
 | `route` | `RouteId` | Y | |
 | `model` | `ModelUsage \| null` (1.10) | Y? | 사용한 등록 모델과 설정 버전. 모델을 쓰지 않는 경로는 `null` |
-| `parameters` | `map<string, string \| number \| boolean>` | Y | 해상도·자르기·지시 형식 등 이번 시도에서 바꾼 조건 |
+| `parameters` | `map<string, string \| number \| boolean>` | Y | 해상도·자르기·지시 형식 등 이번 시도에서 바꾼 조건. 쪽 읽기는 `ocr`(`auto`·`force`)와 `dpi`를 남긴다(2.4 `PageOcr`) |
 | `policy_version` | `string` | Y | 3.9 |
 | `processor_contract` | `string` | Y | 경로 구현 버전과 `model.settings_hash`의 해시. 기존 `parser_contract`를 일반화한 값. 비밀값을 포함하지 않는다 |
 | `input_hash` | `string` | Y | |
@@ -1378,6 +1397,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `requested_route` | `RouteId` | N | 사용자·운영자가 경로를 지정한 경우 |
 | `from_step` | `assess_security` \| `extract` \| `build_model` \| `represent` \| `embed` | N | 다시 처리를 시작할 처리 단계(`JobKind`). 생략하면 `extract`. 앞 단계의 유효한 결과는 재사용한다. `assess_security`는 내용이 같아도 현재 판별 지침으로 다시 판별하며(3.13 판별 여부와 재사용의 예외), 결과는 "분류 결합과 승인 유지"를 따른다. `document` 방식에서는 같은 원본이어도 문서를 다시 판별한다 |
 | `model_selection` | `ModelSelection` (1.10) | N | 이 재처리에 쓸 모델. `embedding`을 고르면 그 모델의 임베딩 공간 색인을 추가하며 기존 공간을 지우지 않는다(구조 방안 5.1 신규 모델 추가) |
+| `page_ocr` | `PageOcr \| "auto"` | N | 쪽 읽기의 OCR 지정 변경(2.4 `PageOcr`). `scope = all`일 때만 |
 | `source_reading` | `SourceReadingChange` | N | 텍스트 원본을 읽는 방식의 변경(2.4 `SourceReading`). 생략한 필드는 기존 지정을 유지하고 `"auto"`는 지정을 취소한다 |
 | `scope` | `all` \| `unprocessed` | N | 생략하면 `all`(문서 전체). `unprocessed`는 활성 세대를 만든 추출의 파싱 계획에서 읽지 못했거나(`failed`) 읽지 않은(`deferred`) 쪽·이미지만 파서로 다시 읽는다(아래 "미처리 범위 재처리"). `region_ids`·`requested_route`·`model_selection`·`from_step`과 함께 쓸 수 없다 |
 
@@ -1566,7 +1586,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `cancel` | `deleting`·`deleted`를 뺀 모든 단계 | 문서 삭제 절차(4.6)와 같다. `phase → deleting`. 되돌릴 수 없다 |
 | `pause` | `uploaded`·`inspecting`·`assessing_security`·`extracting`·`refining`, 정밀 처리 작업이 대기 중인 `basic_published`. 승인 상태가 `pending`·`rejected`인 문서는 제외 | `pause` 설정, 대기 작업 `paused`, 실행 중 작업은 다음 체크포인트에서 `paused`(3.12). 보안 판별도 멈춘다 |
 | `resume` | `pause`가 있음 | `pause` 해제, `paused` 작업을 `queued`로 |
-| `retry` | `phase = failed` | `phase → inspecting`, 새 작업 등록. 유효한 체크포인트와 원시 산출물은 재사용. 본문에 `source_reading`(`SourceReadingChange`)을 담으면 다시 읽기 전에 문서의 지정값을 바꾼다. 인코딩·구분자를 판별하지 못해 실패한 문서가 지정값으로 다시 처리되는 경로다. 실패 문서에는 게시된 세대가 없으므로 지정값이 바로 문서의 값이 된다 |
+| `retry` | `phase = failed` | `phase → inspecting`, 새 작업 등록. 유효한 체크포인트와 원시 산출물은 재사용(`page_ocr`를 바꾸면 다른 조건의 쪽 읽기 결과는 재사용하지 않는다). 본문에 `page_ocr`(`PageOcr`, 2.4)를 담으면 같은 방식으로 문서의 지정값을 바꾼다. 본문에 `source_reading`(`SourceReadingChange`)을 담으면 다시 읽기 전에 문서의 지정값을 바꾼다. 인코딩·구분자를 판별하지 못해 실패한 문서가 지정값으로 다시 처리되는 경로다. 실패 문서에는 게시된 세대가 없으므로 지정값이 바로 문서의 값이 된다 |
 
 - 재처리는 `ReprocessRequest`(3.12)로 받는다.
 - 판정 순서: (1) 승인 상태가 `pending`·`rejected`이고 요청이 `pause`·`resume`·`retry`·재처리이면 `SECURITY_APPROVAL_REQUIRED`. 승인 대기·거부 문서에서 받는 제어는 `cancel`뿐이며, 승인·거부는 3.13의 승인 결정으로 한다. (2) 그 외에 위 표의 받는 상태가 아니면 `CONTROL_NOT_ALLOWED`.
@@ -1805,6 +1825,7 @@ preparing → ready → committing → active → superseded → retired
 | `failure` | `{ reason: FailureReason, user_action: UserAction } \| null` | Y? | 오류 상세(`Error.details`)는 넣지 않는다 |
 | `assessment_state` | `pending` \| `running` \| `succeeded` \| `failed` | N | 소유자와 `document_approval` 권한 사용자에게만 |
 | `approval_state` | `ApprovalState` | N | 소유자와 `document_approval` 권한 사용자에게만 |
+| `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 OCR의 상태(`image_ocr: { state: read \| no_model \| unavailable \| external_denied, deferred: integer }`)를 보인다 |
 | `updated_at` | `timestamp` | Y | |
 
 **변경 요청** — 수집 제어(3.14), 재처리(3.12), 태그·접근 태그, 사용자 수정, 검토 대기열 처리, 개정 관계, 영구 전환. 모델·설정 변경은 문서 변경 요청이 아니며 10.1의 설정 접근 확인을 따른다.
@@ -2816,8 +2837,8 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET /v1/documents/{document_id}/regions` | `status?`, `content_type?`, `cursor` | `Page<Region>` | 내용 | 영역 목록 |
 | `GET /v1/documents/{document_id}/regions/{region_id}/image` | — | 영역 이미지 | 내용 | 영역 목록·근거·보안 승인 |
 | `GET /v1/documents/{document_id}/elements/{element_id}` | `generation?`, `range?` | `ReadView`(6.4) | 내용 | 표·도식 확인·보안 승인 |
-| `POST /v1/documents/{document_id}/cancel` · `/pause` · `/resume` · `/retry` | `{ context, reason? }` (`/retry`는 `source_reading?` 추가) | `DocumentStatusView` (`cancel`은 `202`) | 변경 | 업로드·문서 상태 (3.14) |
-| `POST /v1/documents/{document_id}/reprocess` | `{ context, region_ids?, requested_route?, from_step?, model_selection?, source_reading?, reason }` | `202` 3.12 응답 | 변경 | 문서 상태·영역 목록 |
+| `POST /v1/documents/{document_id}/cancel` · `/pause` · `/resume` · `/retry` | `{ context, reason? }` (`/retry`는 `source_reading?`, `page_ocr?` 추가) | `DocumentStatusView` (`cancel`은 `202`) | 변경 | 업로드·문서 상태 (3.14) |
+| `POST /v1/documents/{document_id}/reprocess` | `{ context, region_ids?, requested_route?, from_step?, model_selection?, source_reading?, page_ocr?, scope?, reason }` | `202` 3.12 응답 | 변경 | 문서 상태·영역 목록 |
 | `PUT /v1/documents/{document_id}/tags` | `{ context, tags: string[] }` | `{ document_id, tags }` | 변경 | 문서 상태(일반 문서 태그). 재임베딩하지 않으며 보안·접근 상태를 바꾸지 않는다 |
 | `PUT /v1/documents/{document_id}/access-tags` | `{ context, access_tags: string[] }` | `{ document_id, access_tags }` | 변경. 처리 중인 문서는 `CONTROL_NOT_ALLOWED`(4.9 처리 중 접근 권한 변경) | 접근 태그 변경(구조 방안 4.4). 받을 수 있는 조건은 4.9 "처리 중 접근 권한 변경"을 따른다. 받으면 재임베딩 없이 반영하고 하위 문서에 전파하며, 접근을 줄이는 변경은 색인 반영 전에도 막는다(4.9) |
 | `POST /v1/documents/{document_id}/overrides` | `{ context, region_id, input_hash, target, operation, value? }` | `Override` | 변경. 대상 요소는 내용 접근이 필요 | 표·도식 확인·검토 |
@@ -2836,7 +2857,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET`·`PUT /v1/security-assessment-settings` | `PUT`: `{ context, additional_instructions: string \| null }` | `SecurityAssessmentSettings`(3.13) | 설정 | 보안 판별 설정. 판별 모델은 `task-model-defaults`의 `security_assessment`로 지정 |
 
 - **실행의 끝 상태와 답변:** `POST /v1/runs`(`wait = true`), `GET /v1/runs/{run_id}`, `POST .../cancel`이 돌려주는 값은 다음과 같다. `queued`·`running`·`answering`이면 `answer = null`이다. `completed`면 실행 결과로 `answer`가 만들어진다(모든 `AnswerStatus`). 끝난 실행을 다시 조회할 때는 9.5에 따라 `answer = null`일 수 있다. `cancelled`면 8.5의 조건을 만족할 때만 `answer`가 있다. `failed`면 `answer = null`이고 `run.stop_reason = internal_error`다. `wait = false`는 `202 { run_id }`만 돌려주고 결과는 조회·이벤트로 받는다. 모든 외부 실행 조회 및 응답에 9.5의 접근 판정을 적용한다.
-- 업로드(`POST /v1/ingest`)는 기존 경로를 유지하고 `context` 파트, `collection_id`, `tags`, `model_selection`, `document_policy: { external_transfer?: denied }`(문서별 정책을 금지로만 강화, 1.7), `source_reading`(JSON `SourceReading`, 2.4), 임시 문서용 `conversation_id` 필드를 추가한다. 권한에 `document_upload`가 있어야 한다. 파일마다 별도 `Document`와 승인 상태를 만든다(3.13). 본문은 객체 저장소로 스트리밍하며 상한은 200MB다(구조 방안 1.1).
+- 업로드(`POST /v1/ingest`)는 기존 경로를 유지하고 `context` 파트, `collection_id`, `tags`, `model_selection`, `document_policy: { external_transfer?: denied }`(문서별 정책을 금지로만 강화, 1.7), `source_reading`(JSON `SourceReading`, 2.4), `page_ocr`(JSON `PageOcr`, 2.4), 임시 문서용 `conversation_id` 필드를 추가한다. 권한에 `document_upload`가 있어야 한다. 파일마다 별도 `Document`와 승인 상태를 만든다(3.13). 본문은 객체 저장소로 스트리밍하며 상한은 200MB다(구조 방안 1.1).
 - 문서 삭제는 기존 `DELETE /v1/ingest/{document_id}`를 유지하며 `POST .../cancel`과 같은 처리(3.14, 4.6)다. 접근은 변경이다.
 - 개별 원본 제공(기존 `GET /v1/ingest/{document_id}/source`)은 4.9의 원본 열람·다운로드 규칙을 따른다. 업로더 및 Admin·팀장은 승인 대기 중에도 동일 경로에서 원본 자체를 열거나 다운로드할 수 있다. 승인 검토 화면에서도 같은 경로를 사용하며 판별 상세는 검토 API로 조회한다. 하위 원본 포함 여부는 같은 원본 제공 조건으로 확인하고, 접근할 수 없는 내용을 분리할 수 없으면 원본 제공만 미발견으로 처리한다. 원본 파일의 자동 재작성 기능은 추가하지 않는다. 객체 저장소의 직접 접근 URL 등으로 권한 판정을 우회할 수 없어야 한다.
 - 모델 설정 API는 인증 정보를 응답·로그·오류 메시지에 넣지 않는다. `credential`을 생략한 `PUT`은 기존 인증 정보를 유지한다.
@@ -3006,7 +3027,7 @@ api, tools, search ──> access ──> store.documents, store.security
 | Qdrant 필터 `document_id`만 | 접근 범위·스냅샷 사전 필터 불가 | `RepresentationMembership`(5.1)과 문서 접근 속성(4.9)의 사전 필터 |
 | 작업 기록 `processing.json`(타입 없는 딕셔너리, `status`·`stage`·`mode`·`recovery_mode` 겹침) | 단일 스키마 없음 | `Job`(3.12), `DocumentProcessingState`(3.1), `ProcessingAttempt`(3.8) |
 | 결과 수 `limit`(API) / `top_k`(모델) / `result_limit`(집계) | 같은 개념 세 이름 | `limit`으로 통일(5.3, 10.4) |
-| OCR 정책 `automatic\|force`와 `auto\|force` | 두 어휘 | 처리 설정 계약에서 하나로 통일(13.1) |
+| OCR 정책 `automatic\|force`와 `auto\|force` | 두 어휘 | `PageOcr.ocr = auto\|force` 하나로 통일(2.4) |
 | 출처 어휘 `origin`·`source_origin`·`heading_path_origin`, 검증 어휘 `status`·`quality`·`source_range_quality`·`verification` | 같은 개념의 여러 어휘 | `Origin`(1.4), `QualityStatus`(1.5) |
 | `profile`이 처리 프리셋·임베딩 프로필·파서 프로필 세 의미 | 이름 충돌 | 처리 프리셋은 `DocumentCategory`(3.3)와 처리 설정으로, 임베딩·파서 프로필은 등록 모델(1.10)로 바꾼다. 문서 카드는 `DocumentOverview` |
 | 공급자 접속 정보가 서버 설정·파서 프로필·임베딩 프로필에 따로 있고 API 키가 각각 저장됨 | 같은 공급자 정보가 흩어지고 처리 이력에 모델 설정을 남길 기준이 없음 | `ModelProvider`·`RegisteredModel`·`ModelUsage`(1.10) |
@@ -3062,7 +3083,7 @@ api, tools, search ──> access ──> store.documents, store.security
 | 색인 접근 속성의 물리 필드와 `excluded_document_ids` 구현 | 저장소 구현 설계 (4.9) |
 | 공급자 어댑터별 `settings` 허용 키, 인증 정보 비밀 저장소 제품 | 모델 등록 구현 시 (1.10) |
 | 유형별 `candidate_schema`·식별 규칙의 `position_key` | 해당 유형 묶음 착수 시 |
-| 처리 설정 계약(기존 `ProcessingSettings`의 추출 모드·OCR 정책·DPI·청크 크기 통합) | 수집 골격(단계 3) 착수 시 |
+| 처리 설정 계약(기존 `ProcessingSettings`의 추출 모드·청크 크기 통합). OCR 정책과 DPI는 `PageOcr`(2.4)로 정했다 | 수집 골격(단계 3) 착수 시 |
 | 기존 API 호환 기간 | 구현 계획 |
 
 ### 13.2 종결한 쟁점
