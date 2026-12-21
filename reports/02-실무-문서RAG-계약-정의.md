@@ -613,14 +613,14 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `ocr` | `auto` \| `force` | `auto`(기본): 스캔으로 판정한 쪽만 강제 OCR로 읽고 나머지는 파서가 원본 텍스트 계층과 함께 읽는다. `force`: 모든 쪽을 강제 OCR(문서 페이지 전체 OCR)로 문서 파서에 보낸다. 어휘는 `auto\|force` 하나로 통일한다(`automatic`은 쓰지 않는다, 12.2) |
 | `dpi` | `integer` | OCR로 읽는 쪽을 렌더링하는 해상도. `pdf`만. 어댑터가 선언한 범위(Upstage 50–600) 안이어야 한다 |
 
-- **적용 순서:** 필드마다 요청 선택(재처리·재시도의 `page_ocr`) → 문서의 지정값(`Document.page_ocr`, 업로드 선택) → 운영자 기본값(`TaskModelDefault(layout_analysis).page_ocr`) → 제품 기본값(`ocr = auto`, `dpi` 없음) 중 먼저 값을 가진 쪽을 쓴다. 이 값을 합친 결과가 **유효 설정**이며 업로드·재처리·재시도·보안 판별·추출이 모두 같은 유효 설정을 쓴다.
+- **적용 순서:** 필드마다 요청 선택(재처리·재시도의 `page_ocr`) → 문서의 지정값(`Document.page_ocr`, 업로드 선택) → 운영자 기본값(`TaskModelDefault(layout_analysis).page_ocr`) → 제품 기본값(`ocr = auto`, `dpi` 없음) 중 먼저 값을 가진 쪽을 쓴다. 이 값을 합친 결과가 **유효 설정**이며 업로드·재처리·재시도의 검사와 추출이 모두 같은 유효 설정을 쓴다.
 - **대상:** `pdf`·`png`·`jpeg`만 지정할 수 있다. 다른 형식에 지정하면 `INVALID_REQUEST`다(`tiff`는 쪽 이미지 경로가 생긴 뒤 같은 규칙을 따른다). `dpi`는 `pdf`에만 지정할 수 있다. `png`·`jpeg`는 `ocr = force`만 뜻이 있다(파일 자체가 한 쪽).
 - **`force`의 계획:** 모든 쪽 단위를 `ocr = force`로 만들고 스캔 판정과 쪽 안 그림의 개별 OCR을 하지 않는다(파서가 쪽을 읽으며 그림까지 읽는다. 스캔 쪽 처리와 같은 규칙). `dpi`는 강제 OCR로 보내는 모든 쪽 요청에 싣는다(`auto`에서는 스캔 쪽 요청에만).
 - **어댑터 선언 검사:** 문서 파서 어댑터는 강제 OCR 지원 여부와 `dpi` 범위를 선언한다. 지정(또는 합친 유효 설정)이 결정 규칙(1.10)이 고른 파서의 선언을 넘으면 거부하고 이유를 밝힌다: 강제 OCR·DPI를 지원하지 않으면 `CAPABILITY_UNAVAILABLE`, 범위를 벗어난 `dpi`는 `INVALID_REQUEST`. 요청·저장 시점의 검사와 추출이 쪽을 계획할 때의 검사는 같은 규칙이며, 계획 시점에 파서가 바뀌어 맞지 않으면 `auto`로 조용히 바꾸지 않고 그 추출이 `CAPABILITY_UNAVAILABLE`로 실패한다.
 - **데이터 정책:** `ocr = force`는 외부 파서로 문서의 모든 쪽을 보낸다. 결합한 `DataPolicy`(1.7)가 외부 전송을 거부하면 이 모드는 쓸 수 없다(`EXTERNAL_PROCESSING_DISABLED`). 요청에서 이유를 보이고 대체 모델이나 `auto`로 바꾸지 않는다.
 - **지정값과 적용값:** `Document.page_ocr`와 운영자 기본값은 말한 값이고, 실제 **적용한** 값은 처리 세대의 `extract` 결과 `page_ocr`에 `{ ocr: { value, basis }, dpi: { value, basis }, parser: ModelUsage }`로 남는다. `basis`는 `request`·`document`·`operator_default`·`product_default`다. 같은 값을 쪽 읽기 시도 `ProcessingAttempt.parameters`(3.8)의 `ocr`·`dpi`에 남기고, 문서 상태(`DocumentStatusView.reading.page_ocr`, 4.9)가 활성 세대의 적용값을 보인다.
-- **재처리·재시도:** `ReprocessRequest.page_ocr`(`PageOcr`, 필드를 생략하면 기존 유지, `"auto"`는 문서의 지정을 취소)는 기존 판독 결과에 영향을 주므로 `scope = all`로만 받는다(`scope = unprocessed`와 함께 쓰면 `INVALID_REQUEST`). 요청 시점에 합성해 작업 `payload.page_ocr`에 싣고 문서의 지정값은 그 재처리가 **게시된 때** 바뀐다(`source_reading`과 같다). 실패한 재처리는 기존 세대와 지정값을 그대로 둔다. 다른 조건에서 읽은 결과는 재사용하지 않는다. `retry`도 같은 필드를 받으며, 실패 문서에는 게시된 세대가 없으므로 지정값이 바로 문서의 값이 된다.
-- **보안 판별 재사용:** `force`로 읽은 내용과 `auto`로 읽은 내용은 다른 내용이므로 판별용 추출을 따로 쓴다(`SecurityAssessmentTarget.source_sha256`에 유효 설정의 지문을 붙인다. `source_reading`과 같은 방식).
+- **재처리·재시도:** `ReprocessRequest.page_ocr`(`PageOcr`, 필드를 생략하면 기존 유지, `"auto"`는 문서의 지정을 취소)는 기존 판독 결과에 영향을 주므로 `scope = all`로만 받으며 `from_step`은 생략하거나 `assess_security`·`extract`여야 한다(`scope = unprocessed`이거나 더 뒤 단계를 지정하면 `INVALID_REQUEST`). 요청 시점에 합성해 작업 `payload.page_ocr`에 싣고 문서의 지정값은 그 재처리가 **게시된 때** 바뀐다(`source_reading`과 같다). 실패한 재처리는 기존 세대와 지정값을 그대로 둔다. 다른 조건에서 읽은 결과는 재사용하지 않는다. `retry`도 같은 필드를 받으며, 실패 문서에는 게시된 세대가 없으므로 지정값이 바로 문서의 값이 된다.
+- **보안 판별:** 업로드 판별은 원본 구조와 텍스트 계층(로컬 읽기)만 보므로 `page_ocr`는 판별 내용과 재사용 키를 바꾸지 않는다. 파서가 읽은 내용은 추출이 게시 전에 판별한다(3.13).
 
 **`SourceFile`**
 
@@ -1825,7 +1825,7 @@ preparing → ready → committing → active → superseded → retired
 | `failure` | `{ reason: FailureReason, user_action: UserAction } \| null` | Y? | 오류 상세(`Error.details`)는 넣지 않는다 |
 | `assessment_state` | `pending` \| `running` \| `succeeded` \| `failed` | N | 소유자와 `document_approval` 권한 사용자에게만 |
 | `approval_state` | `ApprovalState` | N | 소유자와 `document_approval` 권한 사용자에게만 |
-| `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 OCR의 상태(`image_ocr: { state: read \| no_model \| unavailable \| external_denied, deferred: integer }`)를 보인다 |
+| `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 OCR의 상태(`image_ocr: { model: ModelUsage \| null, deferred: integer, reason: no_model \| unavailable \| external_denied \| null }`. `deferred`는 OCR 모델을 쓸 수 없어 읽지 못한 그림 수, `reason`은 그 이유)를 보인다 |
 | `updated_at` | `timestamp` | Y | |
 
 **변경 요청** — 수집 제어(3.14), 재처리(3.12), 태그·접근 태그, 사용자 수정, 검토 대기열 처리, 개정 관계, 영구 전환. 모델·설정 변경은 문서 변경 요청이 아니며 10.1의 설정 접근 확인을 따른다.
