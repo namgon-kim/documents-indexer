@@ -11,7 +11,9 @@ not read, never text guessed from it.
 import base64
 import io
 import json
+import math
 import re
+import time
 
 import httpx
 
@@ -38,6 +40,8 @@ DEFAULT_LAYOUT_PROMPT = (
 CATEGORIES = {"heading", "paragraph", "list", "table", "figure", "caption", "footnote", "header", "footer"}
 DEFAULT_DPI = 150
 MAX_PAGES = 100
+MAX_PIXELS = 25_000_000  # of one rendered page: a crafted page size cannot take the worker's memory
+MAX_IMAGE_BYTES = 15 * 1024 * 1024  # of one page picture sent (base64 grows it by a third)
 
 
 class _Vision:
@@ -128,12 +132,40 @@ class OpenAIVisionPageReader(_Vision):
     own (`layout_prompt`). A page whose answer is cut short is left unconfirmed (read again); one whose answer is not the
     contract's format is a failed page. The elements have no boxes: a page's elements are on the whole page."""
 
-    def parse(self, request: ParseRequest) -> ParseResult:
-        import pypdfium2
+    @staticmethod
+    def _render(page, dpi: int) -> bytes:
+        """A page as a PNG: at `dpi`, but never over `MAX_PIXELS` pixels or `MAX_IMAGE_BYTES` bytes (the resolution
+        is lowered to fit, as a page that is too large to read at the asked resolution is still a page to read)."""
         from PIL import Image
 
+        width, height = page.get_size()
+        scale = min(dpi / 72, math.sqrt(MAX_PIXELS / max(width * height, 1)))
+        while True:
+            buffer = io.BytesIO()
+            Image.Image.save(page.render(scale=scale).to_pil().convert("RGB"), buffer, format="PNG")
+            if buffer.tell() <= MAX_IMAGE_BYTES or scale < 0.3:
+                return buffer.getvalue()
+            scale *= 0.7
+
+    def parse(self, request: ParseRequest) -> ParseResult:
+        import pypdfium2
+
+        # the unit as a whole is bounded in time: a page at a time, each within what is left of it
+        deadline = time.monotonic() + float(request.timeout_seconds or self.sync_timeout)
+
+        def ask(image: bytes, image_type: str) -> tuple[str, bool]:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise IndexerError("PROVIDER_TIMEOUT", "문서 읽기가 정한 시간을 넘었습니다.", 503)
+            return self.ask(str(self.settings.get("layout_prompt") or DEFAULT_LAYOUT_PROMPT), image, image_type, left)
+
+        if request.format.lower() in IMAGE_TYPES:  # an image file is the one page
+            answer, cut = ask(request.path.read_bytes(), IMAGE_TYPES[request.format.lower()])
+            found = None if cut else page_elements(answer, 1)
+            return ParseResult(provider="openai_compatible", elements=found or [], raw={1: answer},
+                               failed={1} if found is None and not cut else set(), unavailable={1} if cut else set())
         if request.format.lower() != "pdf":
-            raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "비전 모델 문서 파서는 PDF 쪽을 읽습니다.", 415)
+            raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "비전 모델 문서 파서는 PDF와 이미지 파일을 읽습니다.", 415)
         try:
             document = pypdfium2.PdfDocument(str(request.path))
         except (pypdfium2.PdfiumError, OSError) as error:
@@ -143,11 +175,7 @@ class OpenAIVisionPageReader(_Vision):
                 raise IndexerError("PARSER_PAGE_LIMIT", "한 번에 읽을 수 있는 쪽 수를 넘었습니다.", 413)
             elements, failed, unavailable, raw = [], set(), set(), {}
             for number in range(1, len(document) + 1):
-                rendered = document[number - 1].render(scale=(request.dpi or DEFAULT_DPI) / 72).to_pil()
-                buffer = io.BytesIO()
-                Image.Image.save(rendered.convert("RGB"), buffer, format="PNG")
-                answer, cut = self.ask(str(self.settings.get("layout_prompt") or DEFAULT_LAYOUT_PROMPT),
-                                       buffer.getvalue(), "image/png", request.timeout_seconds)
+                answer, cut = ask(self._render(document[number - 1], request.dpi or DEFAULT_DPI), "image/png")
                 if cut:
                     unavailable.add(number)
                     continue

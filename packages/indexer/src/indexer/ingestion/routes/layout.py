@@ -40,7 +40,7 @@ denied`) or the model cannot be built from its settings or credential. The units
 import tempfile
 import unicodedata
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -228,9 +228,9 @@ def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], conte
     if document_format in IMAGE_FORMATS:
         return [LayoutUnit("file", (1,), ocr="force" if force_all else "auto") if whole
                 else LayoutUnit("file", (1,), reader="ocr")]
-    if document_format == DocumentFormat.TIFF:
-        return [_pages_unit([spec.ordinal], "force") for spec in sorted(specs, key=lambda spec: spec.ordinal)
-                if spec.unit_kind == SourceUnitKind.PAGE]
+    if document_format == DocumentFormat.TIFF:  # an image file, a page at a time: read by the image parser like any
+        return [replace(_pages_unit([spec.ordinal], "auto"), reader="ocr")  # other (it takes no whole-document choice)
+                for spec in sorted(specs, key=lambda spec: spec.ordinal) if spec.unit_kind == SourceUnitKind.PAGE]
     scanned = scanned_pages(specs, content, force_all)
     units: list[LayoutUnit] = []
     run: list[int] = []
@@ -681,4 +681,10 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             elements.append(_unread(whole, failed=False, scope="page"))
         elif requests and notes.get(page, {}).get("unplaced"):
             elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
+        elif not requests and not text and not drawn and page not in rotated and (
+                page in scanned or notes.get(page, {}).get("unplaced")):
+            # nothing reads this page: no page unit (the default reading) and no picture of it the image parser can be
+            # given (its picture cannot be taken out of the source), so it stays visible as a page not read — only the
+            # whole-document parser, which renders the page, can read it
+            elements.append(_unread(whole, failed=False, scope="page"))
     return Assembly(elements, failed_pages, incomplete, reader_of(done), found / words if words else None)

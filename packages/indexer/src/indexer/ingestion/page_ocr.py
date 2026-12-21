@@ -167,8 +167,8 @@ def check(gateway: Any, document: Document, applied: Applied | None) -> None:
     sends every page outside, which a data policy against external transfer forbids: that is told at once."""
     from indexer.ingestion.routes.layout import error_code
 
-    if applied is None or not applied.whole_document or (not applied.force and applied.dpi is None):
-        return  # only the whole-document parser is asked for the OCR and the dpi
+    if applied is None or not applied.whole_document:
+        return  # only the whole-document parser is asked for the OCR and the dpi, and sends every page out
     if gateway is None:
         return
     try:
@@ -180,8 +180,8 @@ def check(gateway: Any, document: Document, applied: Applied | None) -> None:
         code = error_code(error)
         if code is None:
             raise
-        if code == "EXTERNAL_PROCESSING_DISABLED" and applied.force:
-            raise IngestionError(make_error(code, "문서의 데이터 정책이 외부 전송을 막아 문서 전체 OCR을 쓸 수 없습니다.")) \
+        if code == "EXTERNAL_PROCESSING_DISABLED":
+            raise IngestionError(make_error(code, "문서의 데이터 정책이 외부 전송을 막아 문서 전체 파서를 쓸 수 없습니다.")) \
                 from error
         return
     problem = refusal(applied, gateway.page_ocr_support(decision))

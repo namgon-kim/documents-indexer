@@ -20,7 +20,7 @@ test("what is sent is only what was chosen and what the format can take, for eve
     assert.equal(sent.error, undefined);
     if (!reads) { assert.equal(sent.value, undefined, `${format}/${choice}`); continue; }
     assert.equal(sent.value?.whole_document, choice !== "default");
-    assert.equal(sent.value?.ocr, choice === "force" ? "force" : undefined);
+    assert.equal(sent.value?.ocr, choice === "force" ? "force" : choice === "whole" ? "auto" : undefined);
     assert.equal(sent.value?.dpi, dpiUsed ? Number(dpi.trim()) : undefined);  // a DPI is for the whole-document parser, never for the default reading
   }
 });

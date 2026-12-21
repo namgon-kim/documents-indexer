@@ -25,7 +25,9 @@ export const COST_WARNING = "문서 전체 파서는 모든 쪽을 파서(또는
 export function pageOcrOf(format: string | undefined, choice: ReadChoice, dpi: string): { value?: PageOcr; error?: string } {
   if (!hasPageReading(format) || choice === "" || choice === "revert") return {};
   const value: PageOcr = { whole_document: choice !== "default" };
-  if (choice === "force") value.ocr = "force";
+  // the whole-document parser is asked for with the OCR mode named too: an earlier forced-OCR setting (the document's or
+  // the operator's) is not what someone choosing "the whole-document parser" meant to pay for
+  if (COSTLY(choice)) value.ocr = choice === "force" ? "force" : "auto";
   const text = dpi.trim();
   if (COSTLY(choice) && text && hasDpi(format)) {
     if (!/^\d+$/.test(text) || Number(text) <= 0) return { error: "DPI는 양의 정수로 입력해 주세요." };

@@ -746,7 +746,7 @@ class LayoutRun:
                 done[unit_id] = json.loads(stream.read())
         # the cause that matters for the document is the reader its pages depend on: the whole-document parser when it
         # reads them, otherwise the image parser (the only reader a document read by its pictures alone has)
-        pages_by_parser = self.images is None and (self.page_ocr is None or self.page_ocr.whole_document)
+        pages_by_parser = self.images is None and self.page_ocr is not None and self.page_ocr.whole_document
         no_parser = absent.get(PARSER if pages_by_parser else OCR)
         return assemble(self.content, self.specs, self._units(), done,
                         [*self.state["failed"], *self.state.get("unreadable", {})], self.images,

@@ -429,9 +429,9 @@ def test_a_page_answer_cut_short_is_left_unconfirmed_to_be_read_again(tmp_path):
     assert result.unavailable == {2} and not result.failed and {e["page"] for e in result.elements} == {1}
 
 
-def test_the_page_reader_takes_a_pdf_only(tmp_path):
+def test_the_page_reader_takes_a_pdf_or_an_image_file_only(tmp_path):
     with pytest.raises(IndexerError) as error:
-        _vision(lambda request: _completion("{}"), "page").parse(ParseRequest(_image(tmp_path), "png"))
+        _vision(lambda request: _completion("{}"), "page").parse(ParseRequest(_image(tmp_path, "txt"), "txt"))
     assert error.value.code == "PARSER_FORMAT_UNSUPPORTED"
 
 
@@ -502,3 +502,41 @@ def test_a_model_of_the_wrong_type_is_told_as_that_before_the_page_ocr_is_judged
         models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None,
                                         page_ocr=PageOcr(ocr="force"))
     assert error.value.code == "MODEL_TYPE_MISMATCH"
+
+
+def test_a_page_is_rendered_within_the_pixel_and_byte_limits_whatever_size_it_declares(tmp_path):
+    import io
+
+    from indexer.parsing import openai_vision_adapter as vision
+    from PIL import Image
+    from pypdf import PdfWriter
+    writer = PdfWriter()
+    writer.add_blank_page(14400, 14400)  # a crafted page size: at 600 dpi its bitmap would be tens of gigabytes
+    path = tmp_path / "big.pdf"
+    with path.open("wb") as stream:
+        writer.write(stream)
+    import pypdfium2
+    with pypdfium2.PdfDocument(str(path)) as document:
+        png = vision.OpenAIVisionPageReader._render(document[0], 600)
+    with Image.open(io.BytesIO(png)) as image:
+        assert image.width * image.height <= vision.MAX_PIXELS * 1.01 and len(png) <= vision.MAX_IMAGE_BYTES
+
+
+def test_the_page_reader_stops_when_the_unit_ran_out_of_time_instead_of_asking_for_the_pages_left(tmp_path):
+    import time
+    seen = []
+
+    def slow(request):
+        seen.append(1)
+        time.sleep(0.6)
+        return _completion(PAGE_ONE)
+
+    with pytest.raises(IndexerError) as error:
+        _vision(slow, "page").parse(ParseRequest(_pdf(tmp_path, "a", "b", "c"), "pdf", page_count=3, timeout_seconds=0.5))
+    assert error.value.code == "PROVIDER_TIMEOUT" and len(seen) == 1
+
+
+def test_the_page_reader_reads_an_image_file_as_its_one_page(tmp_path):
+    result = _vision(lambda request: _completion(PAGE_ONE), "page").parse(
+        ParseRequest(_image(tmp_path), "png", page_count=1))
+    assert {element["page"] for element in result.elements} == {1} and not result.failed

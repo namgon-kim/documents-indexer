@@ -472,3 +472,81 @@ def test_ocr_and_dpi_mean_nothing_until_the_whole_document_parser_is_asked_for_a
     with pytest.raises(IngestionError) as error:
         world.upload(pdf_bytes("b"), name="b.pdf", page_ocr={"whole_document": True, "ocr": "force"})
     assert error.value.code == "CAPABILITY_UNAVAILABLE"
+
+
+def _form_scan(data: bytes, page_number: int) -> bytes:
+    """`data` with a page that is one picture inside a form XObject: its picture cannot be taken out of the source."""
+    import io
+
+    from pypdf import PdfReader, PdfWriter
+    from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, NumberObject
+
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(data)))
+    image = DecodedStreamObject()
+    image.set_data(bytes([9]) * 16)
+    image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                  NameObject("/Width"): NumberObject(4), NameObject("/Height"): NumberObject(4),
+                  NameObject("/ColorSpace"): NameObject("/DeviceGray"), NameObject("/BitsPerComponent"): NumberObject(8)})
+    form = DecodedStreamObject()
+    form.set_data(b"q 612 0 0 792 0 0 cm /Im1 Do Q")
+    form.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+                 NameObject("/BBox"): __import__("pypdf").generic.ArrayObject(
+                     [NumberObject(0), NumberObject(0), NumberObject(612), NumberObject(792)]),
+                 NameObject("/Resources"): DictionaryObject({NameObject("/XObject"): DictionaryObject(
+                     {NameObject("/Im1"): writer._add_object(image)})})})
+    page = writer.pages[page_number - 1]
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/XObject"): DictionaryObject(
+        {NameObject("/Fm1"): writer._add_object(form)})})
+    contents = DecodedStreamObject()
+    contents.set_data(b"/Fm1 Do")
+    page[NameObject("/Contents")] = writer._add_object(contents)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def test_by_default_a_scan_page_whose_picture_cannot_be_taken_out_is_a_page_not_read_not_a_missing_one(world):
+    _by_default(world)
+    document_id = _upload(world, _form_scan(pdf_bytes("typed one", "x"), 2))
+    world.run()
+    elements = world.stores.models.list_elements(document_id, 1).items
+    assert "typed one" in [element.text for element in elements]
+    sources = world.stores.models.list_source_units(document_id, 1)
+    page2 = next(unit for unit in sources if unit.ordinal == 2)
+    assert page2.evidence_coverage and any(  # the page is told as not read (deferred), not silently empty
+        "deferred" in {reason.value for reason in coverage.extracted.reasons} for coverage in page2.evidence_coverage)
+
+
+def test_a_tiff_is_read_page_by_page_by_the_image_parser_never_by_the_whole_document_parser(world):
+    from io import BytesIO
+
+    from PIL import Image
+    _by_default(world)
+    first, second = Image.new("RGB", (30, 30), (10, 0, 0)), Image.new("RGB", (30, 30), (20, 0, 0))
+    buffer = BytesIO()
+    first.save(buffer, format="TIFF", save_all=True, append_images=[second])
+    world.parser.figures = {(10, 0, 0): "first page", (20, 0, 0): "second page"}
+    document_id = world.upload(buffer.getvalue(), name="t.tiff").document_id
+    world.run()
+    assert [call.task_type for call in world.parser.calls] == [TaskType.OCR, TaskType.OCR]
+    assert sorted(world.parser.sent_images()) == [(10, 0, 0), (20, 0, 0)]
+    with pytest.raises(IngestionError):  # a TIFF takes no whole-document choice
+        world.upload(buffer.getvalue(), name="u.tiff", page_ocr={"whole_document": True}, allow_duplicate=True)
+    assert document_id
+
+
+def test_the_whole_document_parser_is_refused_for_a_document_that_forbids_external_transfer_in_every_ocr_mode(world):
+    from indexer.contract.common import DataPolicy
+
+    def refuse(call):
+        from tests.test_ingestion_publication import _Unavailable
+        raise _Unavailable("EXTERNAL_PROCESSING_DISABLED")
+
+    world.parser.decide = refuse
+    for page in ({"whole_document": True}, {"whole_document": True, "ocr": "auto"},
+                 {"whole_document": True, "ocr": "force", "dpi": 200}):
+        with pytest.raises(IngestionError) as error:
+            _upload(world, pdf_bytes("a"), page_ocr=page, document_external_transfer="denied")
+        assert error.value.code == "EXTERNAL_PROCESSING_DISABLED"
+    _upload(world, pdf_bytes("b"), page_ocr={"whole_document": False}, document_external_transfer="denied")
+    assert DataPolicy

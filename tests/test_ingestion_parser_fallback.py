@@ -4,9 +4,11 @@ the source structure or the PDF text layer only, defers what needs the parser an
 keep the retry path. Memory and PostgreSQL stores; the real gateway over a model registry with a mock transport.
 """
 
+import pytest
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.contract.model_refs import TaskType
 from indexer.contract.values import CoverageGapReason
+from indexer.ingestion.errors import IngestionError
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import (
@@ -69,12 +71,17 @@ def test_no_registered_parser_extracts_the_text_layer_and_defers_scan_pages(no_p
     assert w.models.http.requests == []
 
 
-def test_denied_policy_with_only_an_external_parser_falls_back_without_a_call(external_parser):
+def test_denied_policy_with_only_an_external_parser_refuses_the_whole_document_parser_and_makes_no_call(external_parser):
     w = external_parser
-    document_id = w.upload(pdf_bytes("Alpha page", "Beta page", "Gamma page", ""), name="r.pdf",
-                           document_external_transfer="denied", page_ocr=WHOLE).document_id
+    pages = pdf_bytes("Alpha page", "Beta page", "Gamma page", "")
+    with pytest.raises(IngestionError) as error:  # it would send every page outside: told at the request
+        w.upload(pages, name="r.pdf", document_external_transfer="denied", page_ocr=WHOLE)
+    assert error.value.code == "EXTERNAL_PROCESSING_DISABLED"
+    document_id = w.upload(pages, name="r.pdf", document_external_transfer="denied").document_id  # the default reading
     w.run()
-    _assert_text_layer_fallback(w, document_id)
+    assert w.phase(document_id) == "basic_published"
+    texts = [element.text for element in w.stores.models.list_elements(document_id, 1).items]
+    assert {"Alpha page", "Beta page", "Gamma page"} <= set(texts)  # read from the source
     assert w.models.http.requests == []  # nothing was sent to the external parser
 
 
