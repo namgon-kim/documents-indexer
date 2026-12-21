@@ -58,7 +58,8 @@ SPECS: dict[str, AdapterSpec] = {
     "upstage": AdapterSpec("upstage", {ModelType.DOCUMENT_PARSER: frozenset({Cap.LAYOUT_ANALYSIS, Cap.TEXT_RECOGNITION}),
                                        ModelType.OCR: frozenset({Cap.TEXT_RECOGNITION})},
                            {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS, ModelType.OCR: _OCR_SETTINGS},
-                           page_ocr={ModelType.DOCUMENT_PARSER: PageOcrSupport(forced_ocr=True, dpi_range=(50, 600))}),
+                           page_ocr={ModelType.DOCUMENT_PARSER: PageOcrSupport(forced_ocr=True, dpi_range=(50, 600),
+                                                                dpi_with_forced_ocr_only=True)}),
     # PaddleOCR-VL reads pages and images by itself: it takes neither a forced OCR mode nor a DPI.
     "paddle_vl": AdapterSpec("paddle_vl", {ModelType.DOCUMENT_PARSER: _PARSER_CAPS},
                              {ModelType.DOCUMENT_PARSER: _PARSER_SETTINGS}, requires_credential=False,

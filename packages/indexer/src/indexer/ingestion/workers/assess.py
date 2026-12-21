@@ -41,7 +41,6 @@ from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import EvidenceKind, SourceUnitKind
 from indexer.contract.values import Completeness, SourceRange
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
-from indexer.ingestion.formats import NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, ModelBuild, build_model
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_available
@@ -70,6 +69,15 @@ from indexer.tables.structure import analyze
 LOG = logging.getLogger("indexer.ingestion.assess")
 _HEADER = next(index for index, (name, _) in enumerate(CELL_COLUMNS) if name == "header")
 _FIGURES = {"figure", "chart", "image"}
+
+
+def _reads_pages(ctx, document) -> bool:
+    """Whether the whole-document parser is what reads this document (the one that decides if nothing can be read); the
+    image parser is, for every other document that has anything to read through a model."""
+    from indexer.ingestion import page_ocr
+
+    applied = page_ocr.effective(document, ctx.payload, page_ocr.operator_default(ctx.runtime.gateway))
+    return applied is not None and applied.whole_document
 
 
 def local_content_key(document: Document, reading: SourceReading | None = None) -> str:
@@ -289,7 +297,7 @@ def run(ctx: JobContext) -> None:
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
     ctx.checkpoint(approval_gate=False)
     if not items_have_content(items) and not parser_available(
-            ctx.runtime.gateway, record.document, ocr=record.document.format in NATIVE_FORMATS):
+            ctx.runtime.gateway, record.document, ocr=not _reads_pages(ctx, record.document)):
         _warn(ctx, [PARSER_UNAVAILABLE_WARNING])
     state = outcome.state
     if state is None:

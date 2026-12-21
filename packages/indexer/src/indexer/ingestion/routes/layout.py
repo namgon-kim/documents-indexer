@@ -139,8 +139,9 @@ class LayoutUnit:
 
 
 def _pages_unit(pages: Sequence[int], ocr: str, dpi: int | None = None) -> LayoutUnit:
-    """`dpi` is carried by forced-OCR units only: it is the resolution forced OCR renders at."""
-    return LayoutUnit(f"pages-{pages[0]}-{pages[-1]}", tuple(pages), ocr=ocr, dpi=dpi if ocr == "force" else None)
+    """`dpi` is the resolution the whole-document parser renders the pages at (a model that renders every page takes
+    it for all of them; one that renders only for forced OCR, Upstage, takes it with `ocr = force` alone)."""
+    return LayoutUnit(f"pages-{pages[0]}-{pages[-1]}", tuple(pages), ocr=ocr, dpi=dpi)
 
 
 def split(unit: LayoutUnit) -> list[LayoutUnit]:
@@ -351,8 +352,10 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
                     raise IndexerError(problem[0], problem[1], 422)
             # a model that serves both parsers (a vision model) reads an image its own way
             parser = adapter.image_parser() if by_ocr and hasattr(adapter, "image_parser") else adapter.parser()
+            # a model whose dpi is the resolution of forced OCR gets it with the pages forced to OCR and no others
+            dpi = None if support is not None and support.dpi_with_forced_ocr_only and unit.ocr != "force" else unit.dpi
             image_limit = getattr(parser, "image_timeout_seconds", None) if by_ocr else None
-            request = ParseRequest(path, suffix, ocr=unit.ocr, dpi=unit.dpi,
+            request = ParseRequest(path, suffix, ocr=unit.ocr, dpi=dpi,
                                    page_count=1 if unit.image is not None else len(unit.pages),
                                    timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds)
             call.send()
@@ -547,8 +550,13 @@ def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], k
 def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
     """A page the parser did not read: its local reading, each drawn image with what its OCR came to."""
     by_element = {id(image.element): image for image in drawn}
+    # text drawn invisibly over a picture is an earlier OCR of that picture: once the picture has been read here it is
+    # the less trusted reading of the same thing, and keeping both would index the page twice
+    superseded = any(image.outcome == "read" for image in drawn)
     elements = []
     for element in here:
+        if superseded and element.get("_ocr_layer"):
+            continue
         image = by_element.get(id(element))
         elements += image.elements(page_lost=lost) if image is not None else [element]
     return elements

@@ -83,6 +83,7 @@ class PageOcrSupport:
     be asked to read every page with forced OCR, and the range of `dpi` it takes (None: it takes none)."""
     forced_ocr: bool = False
     dpi_range: tuple[int, int] | None = None
+    dpi_with_forced_ocr_only: bool = False  # its `dpi` is the resolution of forced OCR: other pages are sent without it
 
     def problem(self, *, force: bool, dpi: int | None) -> tuple[str, str] | None:
         """(contract code, reason) of what this declaration cannot take, None when it takes it: forced OCR it does not

@@ -7,7 +7,6 @@ from types import SimpleNamespace
 
 from docx import Document as DocxDocument
 from indexer.contract.common import Actor, RequestContext
-from indexer.contract.documents import PageOcr
 from indexer.contract.model_registry import PageOcrSupport
 from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores
 from indexer.ingestion.quality import QualityPolicy
@@ -89,8 +88,8 @@ class FakeParserGateway:
         """The gray shade (or pixel) of each image sent alone."""
         return [held for kind, held in self.sent if kind == "png"]
 
-    def operator_page_ocr(self):  # the operator reads every page with the whole-document parser unless a test says not
-        return PageOcr(whole_document=True)
+    def operator_page_ocr(self):  # no operator default of how the whole-document parser reads
+        return None
 
     def page_ocr_support(self, decision):  # the parser reads every page with forced OCR at 50-600 dpi (Upstage)
         return PageOcrSupport(forced_ocr=True, dpi_range=(50, 600))
@@ -136,12 +135,18 @@ class World:
     assessor: KeywordAssessor
     parser: FakeParserGateway
     models: ModelWorld | None = None  # set when the world runs the real gateway over a model registry
+    # The fake-parser worlds test how pages are read by the whole-document parser, so their uploads ask for it unless a
+    # test says otherwise (`whole_by_default = False`: the product default, the image parser reads only images).
+    whole_by_default: bool = True
 
     @property
     def stores(self):
         return self.ingestion.runtime.stores
 
     def upload(self, data: bytes, name: str = "a.docx", actor: Actor = USER, **options):
+        pages = name.lower().endswith((".pdf", ".png", ".jpg", ".jpeg"))  # only a page document has a page reading
+        if self.models is None and self.whole_by_default and pages:  # what a test states is added to that choice
+            options["page_ocr"] = {"whole_document": True, **dict(options.get("page_ocr") or {})}
         return self.ingestion.upload.register(UploadRequest(context=context(actor), file_name=name,
                                                             stream=io.BytesIO(data), collection_id="c1", **options))
 

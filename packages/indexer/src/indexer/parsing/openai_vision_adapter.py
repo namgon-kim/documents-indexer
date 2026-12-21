@@ -85,7 +85,9 @@ class _Vision:
             content = ""
         if not isinstance(content, str):
             raise IndexerError("PARSE_RESPONSE_INVALID", "비전 모델 응답 형식을 확인할 수 없습니다.", 502)
-        return content, choice.get("finish_reason") == "length"
+        # an answer cut short, or one the provider filtered or refused, is not a reading (never an empty one)
+        refused = choice.get("finish_reason") == "content_filter" or bool(choice["message"].get("refusal"))
+        return content, choice.get("finish_reason") == "length" or refused
 
 
 class OpenAIVisionOcrReader(_Vision):

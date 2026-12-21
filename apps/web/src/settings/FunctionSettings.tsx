@@ -70,12 +70,10 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
         model && !ready(model) && <p className="settings-alert">현재 기본 모델을 실행에 사용할 수 없습니다. 모델 설정과 연결 상태를 확인하세요.</p>}
       {!candidates.length && <p className="settings-alert">이 기능에 지정할 수 있는 모델이 없습니다. 먼저 모델을 등록하세요.</p>}
       {hasPageOcr && <fieldset className="settings-fallbacks" disabled={busy || !model}>
-        <span className="field-label">읽는 방식 기본값 <small>업로드와 재처리에서 문서가 따로 고르지 않을 때 쓰는 값입니다.</small></span>
-        <label className="switch-row"><input type="checkbox" role="switch" className="switch" checked={!!pageOcr.whole_document}
-          onChange={event => editPageOcr(event.target.checked ? { ...pageOcr, whole_document: true } : { whole_document: false })}/>
-          <span><strong>문서 전체 파서를 기본으로 사용</strong><small>끄면 글자는 원본에서 읽고 이미지만 이미지 파서로 읽습니다(비용이 적음).
-            켜면 모든 문서의 모든 쪽을 이 파서로 읽어 비용이 많이 듭니다.</small></span></label>
-        {pageOcr.whole_document && <>
+        <span className="field-label">문서 전체 파서의 기본값 <small>문서가 따로 고르지 않을 때 쓰는 값입니다.</small></span>
+        <p className="hint">문서 전체 파서를 쓸지는 업로드·재처리에서 문서마다 고릅니다(비용이 많이 듭니다). 아래 값은 문서 전체 파서를
+          지정한 문서에만 적용됩니다.</p>
+        <>
         <label className="field">OCR 방식<select value={pageOcr.ocr ?? ""}
           onChange={event => editPageOcr({ ...pageOcr, ocr: event.target.value ? event.target.value as "force" : undefined })}>
           <option value="">자동 — 스캔으로 판정한 쪽만 강제 OCR</option>
@@ -86,7 +84,7 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
           onChange={event => editPageOcr({ ...pageOcr, dpi: event.target.value === "" ? undefined : Number(event.target.value) })}/>
           <small>{(() => { const range = pageOcrSupport(data, model)?.dpi_range;
             return range ? `이 파서는 ${range[0]}–${range[1]}를 받습니다. 강제 OCR로 읽는 쪽에만 적용합니다.` : "이 파서는 DPI 지정을 받지 않습니다."; })()}</small></label>
-        </>}
+        </>
         {pageOcrIssue && <p className="settings-alert" role="alert">{pageOcrIssue}</p>}
       </fieldset>}
       {task.task_type === "ocr" && !model && <p className="hint">지정하지 않으면 그림은 문서 전체 파서로 읽지 않고 미처리로 남습니다. 문서 상태에서 개수와 이유를 볼 수 있습니다.</p>}

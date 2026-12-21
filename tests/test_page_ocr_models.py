@@ -9,6 +9,7 @@ import httpx
 import pytest
 from indexer.contract.documents import PageOcr
 from indexer.contract.model_refs import TaskType
+from indexer.contract.model_registry import ModelType
 from indexer.contracts import IndexerError
 from indexer.ingestion.errors import IngestionError
 from indexer.model_registry.errors import ModelError
@@ -491,7 +492,7 @@ def test_the_vision_model_registers_for_both_tasks_with_its_declared_settings_an
     with pytest.raises(ModelError) as error:  # it always reads the picture: there is no forced OCR to ask for
         models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN,
                                         models.service.task_default(TaskType.LAYOUT_ANALYSIS).updated_at,
-                                        page_ocr=PageOcr(whole_document=True, ocr="force"))
+                                        page_ocr=PageOcr(ocr="force"))
     assert error.value.code == "CAPABILITY_UNAVAILABLE"
 
 
@@ -540,3 +541,48 @@ def test_the_page_reader_reads_an_image_file_as_its_one_page(tmp_path):
     result = _vision(lambda request: _completion(PAGE_ONE), "page").parse(
         ParseRequest(_image(tmp_path), "png", page_count=1))
     assert {element["page"] for element in result.elements} == {1} and not result.failed
+
+
+def test_a_model_whose_dpi_is_for_forced_ocr_is_given_it_only_with_the_pages_forced_to_ocr(tmp_path):
+    from types import SimpleNamespace
+
+    from indexer.contract.common import DataPolicy
+    from indexer.contract.model_registry import PageOcrSupport
+    from indexer.ingestion.routes.layout import LayoutUnit, read_unit
+    from indexer.model_gateway.adapters.catalog import SPECS
+
+    assert SPECS["upstage"].page_ocr[ModelType.DOCUMENT_PARSER].dpi_with_forced_ocr_only  # Document Parse
+    assert not SPECS["openai_compatible"].page_ocr[ModelType.VLM].dpi_with_forced_ocr_only  # renders every page itself
+    document = SimpleNamespace(document_id="d", data_policy=DataPolicy(external_transfer="allowed", policy_version="p"),
+                               model_selection=None)
+    for support, expected in ((PageOcrSupport(forced_ocr=True, dpi_range=(50, 600), dpi_with_forced_ocr_only=True),
+                               {"auto": None, "force": 200}),
+                              (PageOcrSupport(dpi_range=(50, 600)), {"auto": 200, "force": 200})):
+        for ocr, dpi in expected.items():
+            seen = []
+            adapter = SimpleNamespace(page_ocr_support=support,
+                                      parser=lambda seen=seen: SimpleNamespace(parse=lambda request: seen.append(request.dpi)))
+            gateway = SimpleNamespace(invoke=lambda call, operation, adapter=adapter: operation(adapter))
+            try:
+                read_unit(gateway, document, LayoutUnit("pages-1-1", (1,), ocr=ocr, dpi=200), b"x", "pdf",
+                          timeout_seconds=1, call=SimpleNamespace(send=lambda: None))
+            except AttributeError:
+                pass  # the fake reader answers nothing: the request was made, which is what is looked at
+            assert seen == [dpi], (support, ocr)
+
+
+def test_a_filtered_or_refused_vision_answer_is_not_a_reading_of_the_image(tmp_path):
+    for message, finish in (({"content": None, "refusal": "I cannot"}, "stop"), ({"content": ""}, "content_filter")):
+        body = {"choices": [{"message": message, "finish_reason": finish}]}
+        assert _vision(lambda request, body=body: httpx.Response(200, json=body)).parse(
+            ParseRequest(_image(tmp_path), "png")).incomplete
+
+
+def test_the_operator_default_cannot_say_whether_the_whole_document_parser_is_used(tmp_path):
+    models = make_world(tmp_path)
+    _register(models)
+    with pytest.raises(ModelError) as error:
+        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN,
+                                        models.service.task_default(TaskType.LAYOUT_ANALYSIS).updated_at,
+                                        page_ocr=PageOcr(whole_document=True))
+    assert error.value.code == "INVALID_REQUEST"

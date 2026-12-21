@@ -111,7 +111,10 @@ def resolve(document_format: DocumentFormat, *, requested: PageOcr | None, docum
         return None
 
     def pick(name: str) -> tuple[Any, str]:
-        for source, label in ((requested, "request"), (document, "document"), (operator, "operator_default")):
+        # whether the costly whole-document parser is used is the user's choice for the document, never a default of the
+        # operator's: the operator default sets how it reads (`ocr`, `dpi`) once it is asked for
+        sources = ((requested, "request"), (document, "document"), (operator, "operator_default"))
+        for source, label in sources[:2] if name == "whole_document" else sources:
             value = getattr(source, name) if source is not None else None
             if value is not None:
                 return value, label

@@ -472,6 +472,9 @@ class ModelRegistryService:
         if task_type != TaskType.LAYOUT_ANALYSIS:
             raise model_error("INVALID_REQUEST", "page_ocr belongs to the layout_analysis task default",
                               task_type=task_type.value)
+        if page_ocr.whole_document is not None:
+            raise model_error("INVALID_REQUEST", "whether the whole-document parser is used is chosen for each document, "
+                                                 "not by the operator's default")
         model = self._model(model_id)
         spec = self.catalog.spec(self._provider(model.provider_id).provider_kind)
         support = (spec.page_ocr.get(model.model_type) if spec is not None else None) or PageOcrSupport()
