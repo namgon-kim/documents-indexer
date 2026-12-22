@@ -39,6 +39,7 @@ denied`) or the model cannot be built from its settings or credential. The units
 """
 import tempfile
 import unicodedata
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -559,22 +560,51 @@ def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], k
     return elements + after.get(None, []) + list(kept)
 
 
-def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
+def _line(text: str) -> str:
+    """A line as two readings of the same text share it: Unicode compatibility form, no soft hyphen, runs of spacing
+    as one space. Spacing is kept: it tells `1 000` from `1000`."""
+    return " ".join(unicodedata.normalize("NFKC", text).replace("\u00ad", "").split())
+
+
+def _read_again_lines(layer: Sequence[Mapping[str, Any]], readings: Sequence[Mapping[str, Any]]
+                      ) -> dict[int, dict[str, Any] | None]:
+    """`layer` (paragraphs keyed `_layer`) without the lines that a whole line of `readings` is, each line of a reading
+    standing for one line: what is left of each paragraph, None when nothing is."""
+    held = Counter(_line(line) for item in readings for line in readable_text(item).split("\n") if _line(line))
+    left: dict[int, dict[str, Any] | None] = {}
+    for paragraph in layer:
+        kept = []
+        for line in (paragraph.get("content") or {}).get("text", "").split("\n"):
+            form = _line(line)
+            if held[form]:
+                held[form] -= 1
+            elif form:
+                kept.append(line)
+        left[paragraph["_layer"]] = ({**paragraph, "content": {**paragraph["content"], "text": "\n".join(kept)}}
+                                     if kept else None)
+    return left
+
+
+def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool,
+                one_picture: bool = False) -> list[dict[str, Any]]:
     """A page the parser did not read: its local reading, each drawn image with what its OCR came to.
 
-    Text drawn invisibly (`_ocr_layer`) is an earlier OCR of a picture. A new reading of the page's pictures replaces
-    only what it is seen to hold: its lines that appear in what was read now are dropped (kept once, as read now), every
-    other line stays. That a call succeeded says nothing of the rest, and the source does not say which picture or
-    which part of it a line was read from: a picture not read, a reading that came back empty or partial, or one that
-    reads a word differently loses nothing."""
+    Text drawn invisibly (`_ocr_layer`) is an earlier OCR of a picture, and the source says neither where it lies nor
+    what it was read from, so that a new reading holds the same characters does not make it the same content. It is
+    established only when one picture is all the page draws and covers it (`one_picture`) and it was read now: there a
+    whole line of the reading that is a layer line replaces it, one for one. Every other line stays: a part of a longer
+    value, a line read differently, what another picture or no reading gave."""
     by_element = {id(image.element): image for image in drawn}
-    read = [item for image in drawn if image.outcome == "read" for item in image.elements(page_lost=lost)[1:]]
     layer = [{**element, "_layer": index} for index, element in enumerate(here) if element.get("_ocr_layer")]
-    left = {item.pop("_layer"): item for item in _source_lines(layer, read)[0]}
+    readings = [item for image in drawn if one_picture and image.outcome == "read"
+                for item in image.elements(page_lost=lost)[1:]]
+    left = _read_again_lines(layer, readings) if readings else {}
     elements = []
     for index, element in enumerate(here):
-        if element.get("_ocr_layer"):
-            elements += [left[index]] if index in left else []
+        if index in left:
+            kept = left[index]
+            if kept is not None:
+                elements.append({key: value for key, value in kept.items() if key != "_layer"})
             continue
         image = by_element.get(id(element))
         elements += image.elements(page_lost=lost) if image is not None else [element]
@@ -697,7 +727,9 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             continue
         requests = asked.get(page, [])
         lost = any(unit_id in done or unit_id in failed for unit_id in requests)  # asked for, not delivered
-        kept = _local_page(here, drawn, lost=lost)
+        pictures = [element for element in here if _is_image(element)]
+        one_picture = page not in unreachable and len(pictures) == 1 and _area(pictures[0]) >= FULL_PAGE_SHARE
+        kept = _local_page(here, drawn, lost=lost, one_picture=one_picture)
         elements += kept  # whatever happened to the page, what was obtained for it stays
         whole = {"page": page, "category": "image", "content": _EMPTY, "coordinates": _WHOLE_PAGE}
         if lost and not any(has_content(element) for element in kept

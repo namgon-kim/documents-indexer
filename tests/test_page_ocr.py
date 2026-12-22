@@ -680,37 +680,58 @@ def test_a_picture_nothing_can_read_stays_visible_whatever_else_the_page_holds(w
         assert world.phase(document_id) == "held_for_review"
 
 
-# A layer line is removed only when the new reading holds it: a call that succeeded is not a text that was replaced.
-@pytest.mark.parametrize("read_a,read_b,left", [
-    ("", "", ["alpha line", "beta line"]),  # both read, nothing recognized
-    ("alpha line", "", ["beta line"]),  # part of it read
-    ("alpha line", "beta line", []),  # all of it read
-    ("alpha 1ine", "beta line", ["alpha line"]),  # read differently: which is right cannot be told, so both stay
-    (None, "beta line", ["alpha line"]),  # one picture could not be read
-])
-@pytest.mark.parametrize("scan", [False, True])
-def test_only_the_layer_lines_the_new_reading_holds_are_removed(world, scan, read_a, read_b, left):
+# A layer line is removed only when the same content was read again: nothing says where a layer line lies, so that
+# is established for a scan that is one picture, line by whole line. Characters merely contained in a reading, or read
+# from another picture, are not the same content.
+def _layer_lines(world, layer: list[str], readings: dict[int, str | None], *, scan: bool) -> list[str]:
+    """The lines indexed for a page with an invisible `layer` under one or two pictures (shade → what is read in it,
+    None: it cannot be read)."""
     _by_default(world)
-    world.parser.figures = {10: read_a or "", 20: read_b or ""}
+    world.parser.figures = {shade: text or "" for shade, text in readings.items()}
     original = world.parser._parse
 
     def parse(request):
-        if read_a is None and world.parser.held(request)[1] == 10:
+        if readings[world.parser.held(request)[1]] is None:
             raise IndexerError("PARSER_INPUT_UNSUPPORTED", "cannot be read", 422)
         return original(request)
 
     world.parser._parse = parse
-    data = _invisible_text(pdf_bytes("alpha line) Tj 0 -14 Td (beta line"), 1)
-    data = with_image(data, 1, name="/A", shade=10, box=(0, 0, 612, 792) if scan else (72, 500, 200, 100))
-    data = with_image(data, 1, name="/B", shade=20, box=(72, 100, 200, 100))
+    data = _invisible_text(pdf_bytes(") Tj 0 -14 Td (".join(layer)), 1)
+    boxes = [(0, 0, 612, 792) if scan else (72, 500, 200, 100), (72, 100, 200, 100)]
+    for number, (shade, box) in enumerate(zip(readings, boxes, strict=False), 1):
+        data = with_image(data, 1, name=f"/I{number}", shade=shade, box=box)
     document_id = _upload(world, data)
     world.run()
     elements = world.stores.models.list_elements(document_id, 1).items
-    lines = [line for element in elements for line in (element.text or "").split("\n")]
-    for line in ("alpha line", "beta line"):
-        assert lines.count(line) == 1, (line, lines)  # never lost, never twice
-    assert sorted(line for line in (read_a, read_b) if line and line not in lines) == []
-    assert set(left) <= set(lines)
+    return [line for element in elements for line in (element.text or "").split("\n") if line]
+
+
+@pytest.mark.parametrize("layer,read,expected", [
+    (["100"], "100", ["100"]),  # the same line: once
+    (["100"], "1000", ["1000", "100"]),  # a number inside a longer number is another number
+    (["100"], "2100", ["2100", "100"]),
+    (["100"], "100.5", ["100.5", "100"]),
+    (["100"], "-100", ["-100", "100"]),
+    (["100"], "total 100", ["total 100", "100"]),  # part of a line is not the line
+    (["1 000"], "1000", ["1000", "1 000"]),  # spacing tells two numbers from one
+    (["100", "100"], "100", ["100", "100"]),  # one reading replaces one line
+    (["100", "200"], "200", ["200", "100"]),
+    (["100"], "", ["100"]),
+])
+def test_on_a_scan_a_layer_line_goes_only_when_a_whole_line_of_the_reading_is_it(world, layer, read, expected):
+    assert sorted(_layer_lines(world, layer, {10: read}, scan=True)) == sorted(expected)
+
+
+@pytest.mark.parametrize("readings,scan", [
+    ({10: "100", 20: "other"}, True),  # which picture the layer line is of cannot be told
+    ({10: "other", 20: "100"}, True),
+    ({10: "100", 20: None}, True),
+    ({10: "100"}, False),  # a picture on a typed page does not place the layer on it
+    ({10: "100", 20: "other"}, False),
+])
+def test_the_layer_stays_when_the_reading_cannot_be_tied_to_it(world, readings, scan):
+    lines = _layer_lines(world, ["100"], readings, scan=scan)
+    assert lines.count("100") == 1 + sum(1 for text in readings.values() if text == "100")
 
 
 def test_a_pdf_without_pictures_still_tells_how_it_was_read_and_why(world):
