@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
 import { Pending } from "./Pending";
-import { COSTLY, COST_WARNING, formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf } from "./pageOcr";
+import { COSTLY, COST_WARNING, formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf, unplacedLabel } from "./pageOcr";
 import type { ReadChoice } from "./pageOcr";
 import { ProcessProgress, readingLabel } from "./ProcessProgress";
 import {
@@ -495,6 +495,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
           <button className="secondary" disabled={busy} onClick={() => void act(() => post(`/v1/documents/${id}/reprocess`, session,
             { reason: "user_request", scope: "unprocessed" }))}>읽지 못한 범위만 다시 읽기</button>}</p>}
       {view.reading?.page_ocr && <p className="hint">{pageOcrLabel(view.reading.page_ocr)}</p>}
+      {view.reading && unplacedLabel(view.reading.unplaced_pages) && <p className="settings-inline-notice">{unplacedLabel(view.reading.unplaced_pages)}</p>}
       {view.reading && imageOcrLabel(view.reading.image_ocr) && <p className="settings-inline-notice">{imageOcrLabel(view.reading.image_ocr)}</p>}
       {view.reading && view.reading.images.units > 0 && <p className={view.reading.images.failed || view.reading.images.waiting ? "settings-inline-notice" : "hint"}>{readingLabel(view.reading.images)}</p>}
       {view.failure && <p className="settings-inline-notice">처리에 실패했습니다. {FAILURE_REASON_LABELS[view.failure.reason] ?? ""} {failureActionLabel(view.failure)}</p>}

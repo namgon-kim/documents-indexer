@@ -171,6 +171,18 @@ def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: b
             and (spec.source_layer == SourceLayer.IMAGE or spec.ordinal in full)}
 
 
+def unplaced_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
+    """Pages holding a picture the image parser cannot be given: one the source does not place (inside a form XObject,
+    inline, a box that cannot be read), or a scan page with no picture that can be taken out. Whatever else such a
+    page holds, that picture is not read without the whole-document parser, which renders the page."""
+    notes = {item["page"] for item in content.notes.get("pdf_pages", ()) if item.get("unplaced")}
+    drawn = {element["page"] for element in content.elements if _is_image(element)
+             and not element.get("_image_suppressed")}
+    text = {element.get("page") for element in content.elements if element.get("category") == "paragraph"
+            and not element.get("_ocr_layer")}
+    return notes | (scanned_pages(specs, content) - drawn - text)
+
+
 def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: bool = False,
               scans_too: bool = False) -> set[int]:
     """Pages whose images are read alone for OCR: neither scanned (the page read is the image read) nor rotated
@@ -547,12 +559,10 @@ def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], k
     return elements + after.get(None, []) + list(kept)
 
 
-def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
+def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool,
+                superseded: bool = False) -> list[dict[str, Any]]:
     """A page the parser did not read: its local reading, each drawn image with what its OCR came to."""
     by_element = {id(image.element): image for image in drawn}
-    # text drawn invisibly over a picture is an earlier OCR of that picture: once the picture has been read here it is
-    # the less trusted reading of the same thing, and keeping both would index the page twice
-    superseded = any(image.outcome == "read" for image in drawn)
     elements = []
     for element in here:
         if superseded and element.get("_ocr_layer"):
@@ -657,6 +667,7 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
                                 done[unit.unit_id] if outcome == "read" else None))
         return found
 
+    unreachable = unplaced_pages(specs, content)
     elements: list[dict[str, Any]] = []
     failed_pages: set[int] = set()
     incomplete: set[int] = set()
@@ -677,7 +688,12 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             continue
         requests = asked.get(page, [])
         lost = any(unit_id in done or unit_id in failed for unit_id in requests)  # asked for, not delivered
-        kept = _local_page(here, drawn, lost=lost)
+        # Text drawn invisibly is an earlier OCR of the page's picture, but the source says neither where it lies nor
+        # which picture it reads: it is replaced (so the page is not indexed twice) only when the page is a scan and
+        # every picture on it was read now. One read picture of several says nothing about the others' words.
+        superseded = bool(drawn) and page in scanned and page not in unreachable \
+            and all(image.outcome == "read" for image in drawn)
+        kept = _local_page(here, drawn, lost=lost, superseded=superseded)
         elements += kept  # whatever happened to the page, what was obtained for it stays
         whole = {"page": page, "category": "image", "content": _EMPTY, "coordinates": _WHOLE_PAGE}
         if lost and not any(has_content(element) for element in kept
@@ -689,10 +705,11 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             elements.append(_unread(whole, failed=False, scope="page"))
         elif requests and notes.get(page, {}).get("unplaced"):
             elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
-        elif not requests and not text and not drawn and page not in rotated and (
-                page in scanned or notes.get(page, {}).get("unplaced")):
-            # nothing reads this page: no page unit (the default reading) and no picture of it the image parser can be
-            # given (its picture cannot be taken out of the source), so it stays visible as a page not read — only the
-            # whole-document parser, which renders the page, can read it
-            elements.append(_unread(whole, failed=False, scope="page"))
+        elif not requests and page in unreachable:
+            # no page unit (the default reading) and a picture the image parser cannot be given: it stays visible as
+            # not read, whatever else the page holds (`unplaced_pages`)
+            if text or drawn:
+                elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
+            else:
+                elements.append(_unread(whole, failed=False, scope="page"))
     return Assembly(elements, failed_pages, incomplete, reader_of(done), found / words if words else None)

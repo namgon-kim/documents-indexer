@@ -2,7 +2,7 @@
 // what the format can take, and words for what is in force.
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { COSTLY, formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf } from "./pageOcr";
+import { COSTLY, formatOf, hasDpi, hasPageReading, imageOcrLabel, pageOcrLabel, pageOcrOf, unplacedLabel } from "./pageOcr";
 import type { ReadChoice } from "./pageOcr";
 
 const FORMATS = ["pdf", "png", "jpeg", "jpg", "docx", "hwp", "txt", undefined];
@@ -50,4 +50,10 @@ test("images left unread are told with the reason, and nothing is said when none
   assert.equal(imageOcrLabel({ model: null, deferred: 0, reason: null }), "");
   assert.match(imageOcrLabel({ model: null, deferred: 2, reason: "no_model" }), /그림 2개.*이미지 파서가 없습니다/);
   assert.match(imageOcrLabel({ model: null, deferred: 1, reason: "external_denied" }), /외부 전송을 금지/);
+});
+
+test("pages with a picture that cannot be taken out say what would read it, and nothing is said when there is none", () => {
+  assert.equal(unplacedLabel(0), "");
+  assert.equal(unplacedLabel(undefined), "");
+  assert.match(unplacedLabel(2), /2곳.*문서 전체 파서/);
 });

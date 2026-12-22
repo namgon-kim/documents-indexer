@@ -57,6 +57,7 @@ export interface ReadingSummary {
   units: ReadingCounts; images: ReadingCounts;
   // Ranges a reprocess of the unprocessed ranges would read, and why it cannot be asked for (null: it can).
   unprocessed: number; reprocess_unavailable: string | null;
+  unplaced_pages?: number;
   // The page OCR in force when the extraction was planned and what decided each value, and the image OCR's state.
   page_ocr?: { whole_document: boolean; ocr: string; dpi: number | null; basis: { whole_document: string; ocr: string; dpi: string }; parser: { model: { model_id: string } } | null } | null;
   image_ocr?: { model: { model: { model_id: string } } | null; deferred: number; reason: "no_model" | "external_denied" | null } | null;

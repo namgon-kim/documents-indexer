@@ -86,6 +86,8 @@ class ReadingSummary(ContractModel):
     unprocessed: int = 0  # source units (pages and pictures) the extraction left unread
     reprocessable: int = 0  # of them, what a reprocess can read (not a picture the source could not give)
     reprocess_unavailable: str | None = None
+    # pages with a picture the image parser cannot be given: only a reprocess with the whole-document parser reads it
+    unplaced_pages: int = 0
     # The OCR of the page reading in force when the extraction was planned, each value with what decided it
     # (`request`, `document`, `operator_default`, `product_default`), and the parser that read the pages (contract 2.4)
     page_ocr: dict[str, Any] | None = None

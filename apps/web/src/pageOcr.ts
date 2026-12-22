@@ -47,6 +47,11 @@ export function pageOcrLabel(reading: ReadingSummary["page_ocr"]): string {
   return `읽는 방식: 문서 전체 파서 (${basis(reading.basis.whole_document)}) · ${mode} (${basis(reading.basis.ocr)})${dpi}`;
 }
 
+/** Pages with a picture that cannot be taken out of the source: what reads it, so the person can ask for it. */
+export function unplacedLabel(pages: number | undefined): string {
+  return pages ? `그림을 원본에서 꺼낼 수 없는 쪽 ${pages}곳의 그림은 읽지 않았습니다. 문서 전체 파서를 지정해 재처리하면 읽을 수 있습니다.` : "";
+}
+
 /** Images left unread for want of an image parser, with why; empty when nothing was left. */
 export function imageOcrLabel(reading: ReadingSummary["image_ocr"]): string {
   if (!reading || !reading.deferred) return "";

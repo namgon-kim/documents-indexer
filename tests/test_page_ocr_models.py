@@ -307,16 +307,21 @@ def test_an_image_file_goes_to_the_image_parser_and_to_the_whole_document_parser
     assert _calls(w)[1:] == [("document-parse", "force", None)]
 
 
-def test_each_reader_is_judged_on_its_own_availability(both, parser_only):
+def _availability(w):
     from indexer.ingestion.routes.layout import parser_available
-    document = both.stores.documents.get_document(
-        both.upload(pdf_bytes("a"), name="r.pdf").document_id).document
-    assert parser_available(both.ingestion.runtime.gateway, document)
-    assert parser_available(both.ingestion.runtime.gateway, document, ocr=True)
-    only = parser_only.stores.documents.get_document(
-        parser_only.upload(pdf_bytes("a"), name="r.pdf").document_id).document
-    assert parser_available(parser_only.ingestion.runtime.gateway, only)
-    assert not parser_available(parser_only.ingestion.runtime.gateway, only, ocr=True)
+
+    document = w.stores.documents.get_document(w.upload(pdf_bytes("a"), name="r.pdf").document_id).document
+    gateway = w.ingestion.runtime.gateway
+    return parser_available(gateway, document), parser_available(gateway, document, ocr=True)
+
+
+# One world each: on PostgreSQL two worlds of one test share a database.
+def test_both_readers_are_available_when_both_are_registered(both):
+    assert _availability(both) == (True, True)
+
+
+def test_each_reader_is_judged_on_its_own_availability(parser_only):
+    assert _availability(parser_only) == (True, False)
 
 
 # --- an OpenAI-compatible vision model as either parser ---------------------------------------------------------------

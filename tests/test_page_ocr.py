@@ -1,19 +1,24 @@
 """The OCR of the page reading (issue #59, contract 2.4 `PageOcr`): what is in force and where each value comes
 from, what the parser is asked (forced OCR on every page, the DPI), what a parser that cannot take it refuses, and the
 separate OCR model that reads images (never the document parser)."""
+import io
 import itertools
 
 import pytest
 from indexer.contract.documents import DocumentFormat, PageOcr
 from indexer.contract.model_refs import TaskType
 from indexer.contract.model_registry import PageOcrSupport
+from indexer.contracts import IndexerError
 from indexer.ingestion import page_ocr
 from indexer.ingestion.errors import IngestionError
 from indexer.ingestion.workers.layout_run import PROGRESS_KEY
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import ArrayObject, DecodedStreamObject, DictionaryObject, NameObject, NumberObject
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import (
     USER,
+    _append_drawing,
     context,
     memory_world,
     pdf_bytes,
@@ -613,3 +618,101 @@ def test_a_dpi_is_the_resolution_of_every_page_the_whole_document_parser_reads(w
     _upload(world, pdf_bytes("a", "b", "c"), page_ocr={"whole_document": True, "dpi": 300})
     world.run()
     assert {(r.ocr, r.dpi) for r in _pdf_requests(world)} == {("auto", 300)}
+
+
+# --- what nothing reads stays visible; what one picture's reading does not cover is not removed -----------------------
+
+
+def _unplaceable(data: bytes, kind: str) -> bytes:
+    """`data` with a picture on page 1 that cannot be placed or taken out alone: inside a form XObject, or inline."""
+    if kind == "inline":
+        return _append_drawing(data, 1, b"q 100 0 0 100 300 300 cm BI /W 2 /H 2 /CS /G /BPC 8 ID abcd EI Q")
+
+    def form(writer):
+        image = DecodedStreamObject()
+        image.set_data(bytes([9]) * 256)
+        image.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Image"),
+                      NameObject("/Width"): NumberObject(16), NameObject("/Height"): NumberObject(16),
+                      NameObject("/ColorSpace"): NameObject("/DeviceGray"),
+                      NameObject("/BitsPerComponent"): NumberObject(8)})
+        stream = DecodedStreamObject()
+        stream.set_data(b"q 100 0 0 100 0 0 cm /Im9 Do Q")
+        stream.update({NameObject("/Type"): NameObject("/XObject"), NameObject("/Subtype"): NameObject("/Form"),
+                       NameObject("/BBox"): ArrayObject([NumberObject(v) for v in (0, 0, 612, 792)]),
+                       NameObject("/Resources"): DictionaryObject({NameObject("/XObject"): DictionaryObject(
+                           {NameObject("/Im9"): writer._add_object(image)})})})
+        return writer._add_object(stream)
+
+    return _append_drawing(data, 1, b"/Fm1 Do", {"/Fm1": form})
+
+
+def _rotated(data: bytes) -> bytes:
+    writer = PdfWriter(clone_from=PdfReader(io.BytesIO(data)))
+    writer.pages[0].rotate(90)
+    buffer = io.BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+def _deferred_pages(w, document_id) -> set[int]:
+    return {unit.ordinal for unit in w.stores.models.list_source_units(document_id, 1)
+            for coverage in unit.evidence_coverage
+            if "deferred" in {reason.value for reason in coverage.extracted.reasons}}
+
+
+@pytest.mark.parametrize("kind,text,placed,rotated", list(itertools.product(
+    ("form", "inline"), (True, False), (True, False), (False, True))))
+def test_a_picture_nothing_can_read_stays_visible_whatever_else_the_page_holds(world, kind, text, placed, rotated):
+    _by_default(world)
+    world.parser.figures = {128: "stamp"}
+    data = pdf_bytes("typed words" if text else "")
+    if placed:
+        data = with_image(data, 1, box=(72, 400, 200, 100))
+    data = _unplaceable(data, kind)
+    data = _rotated(data) if rotated else data
+    document_id = _upload(world, data)
+    world.run()
+    assert _deferred_pages(world, document_id) == {1}
+    # mostly unread pages are held for review by the quality gate, which tells it too; a published one says it in status
+    if world.phase(document_id) == "basic_published":
+        assert world.ingestion.control.status(context(USER), document_id).reading.unplaced_pages == 1
+    else:
+        assert world.phase(document_id) == "held_for_review"
+
+
+@pytest.mark.parametrize("scan,fails,kept", [
+    (False, {20}, True),  # two pictures on a typed page: which one the layer reads cannot be told
+    (False, set(), True),
+    (True, {20}, True),  # a scan with a second picture that was not read
+    (True, set(), False),  # a scan with every picture read: the layer is an older reading of what was read
+])
+def test_an_invisible_layer_is_removed_only_when_every_picture_it_could_come_from_was_read(world, scan, fails, kept):
+    _by_default(world)
+    world.parser.figures = {10: "picture a", 20: "picture b"}
+    original = world.parser._parse
+
+    def parse(request):
+        if world.parser.held(request)[1] in fails:
+            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "cannot be read", 422)
+        return original(request)
+
+    world.parser._parse = parse
+    data = _invisible_text(pdf_bytes("old layer words"), 1)
+    data = with_image(data, 1, name="/A", shade=10, box=(0, 0, 612, 792) if scan else (72, 500, 200, 100))
+    data = with_image(data, 1, name="/B", shade=20, box=(72, 100, 200, 100))
+    document_id = _upload(world, data)
+    world.run()
+    texts = [element.text for element in world.stores.models.list_elements(document_id, 1).items if element.text]
+    assert "picture a" in texts
+    assert ("old layer words" in texts) is kept
+
+
+def test_a_pdf_without_pictures_still_tells_how_it_was_read_and_why(world):
+    _by_default(world)
+    document_id = _upload(world, pdf_bytes("only typed text"))
+    world.run()
+    view = world.ingestion.control.status(context(USER), document_id)
+    assert view.reading.page_ocr["whole_document"] is False
+    assert view.reading.page_ocr["basis"]["whole_document"] == "product_default"
+    assert view.reading.units.units == 0 and view.reading.unprocessed == 0 and view.reading.unplaced_pages == 0
+    assert view.reading.image_ocr is None

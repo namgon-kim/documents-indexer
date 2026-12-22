@@ -42,6 +42,7 @@ from io import BytesIO
 from typing import Any, NamedTuple
 
 from indexer.contract.access import ExtractionProgress, ReadingSummary
+from indexer.contract.documents import DocumentFormat
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.jobs import JobKind
 from indexer.contracts import IndexerError
@@ -62,6 +63,7 @@ from indexer.ingestion.routes.layout import (
     read_unit,
     split,
     unit_input,
+    unplaced_pages,
 )
 from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.routes.native_images import (
@@ -249,11 +251,11 @@ def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
 def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=None) -> ReadingSummary | None:
     """`DocumentStatusView.reading`: the calls of the extraction that made the active generation (not the latest one:
     a later reprocess that was not published says nothing of what is searched), as counts. None when that extraction
-    called no parser."""
+    had no page reading and no picture to read."""
     if generation is None:
         return None
     state = _active_extraction(jobs, generation)[1]
-    if not state or not state.get("units"):
+    if not state or not (state.get("units") or state.get("page_ocr")):
         return None
     images = [unit for unit in state["units"] if LayoutUnit.from_json(unit).reader_kind == "ocr"]
     models, absent = state.get("models", {}), state.get("no_model", {})
@@ -275,6 +277,7 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
     applied = state.get("page_ocr")
     return ReadingSummary.model_validate({
         "units": pages, "images": counts(images), "unprocessed": unprocessed, "reprocessable": readable,
+        "unplaced_pages": len(state.get("unplaced_pages", ())),
         "page_ocr": ({"whole_document": (applied.get("whole_document") or {}).get("value", False),
                       "ocr": applied["ocr"]["value"], "dpi": applied["dpi"]["value"],
                       "basis": {"whole_document": (applied.get("whole_document") or {}).get("basis", "product_default"),
@@ -326,12 +329,20 @@ class LayoutRun:
             units, identified, unidentified = self._identify(plan_units)
             self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
                           "page_ocr": self.page_ocr.to_json() if self.page_ocr is not None else None,
+                          "unplaced_pages": self._unplaced(),
                           "failures": {}, "failed": [] if identified else unidentified, "running": None,
                           "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
                           "resent_pages": 0, "image_bytes": 0, "images_sent": 0,
                           "unreadable": {unit_id: "unidentified" for unit_id in unidentified} if identified else {},
                           **({"native": [image.to_json() for image in self.images.images]}
                              if self.images is not None else {})}
+
+    def _unplaced(self) -> list[int]:
+        """Pages with a picture only the whole-document parser could read, when it is not the one reading."""
+        if self.record.document.format != DocumentFormat.PDF or (self.page_ocr is not None
+                                                                  and self.page_ocr.whole_document):
+            return []
+        return sorted(unplaced_pages(self.specs, self.content))
 
     def _check_page_ocr(self) -> None:
         """The OCR in force must be one the parser the document uses now can take (2.4): planned as it is, never turned
@@ -463,7 +474,7 @@ class LayoutRun:
                 "running": None, "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
                 "resent_pages": 0, "image_bytes": 0, "images_sent": 0, "lost_pages": [], "reused": sorted(results),
                 "unreadable": unreadable, "basis": {"job_id": basis.job_id, "generation": basis.generation},
-                "page_ocr": old.get("page_ocr"), "models": models,
+                "page_ocr": old.get("page_ocr"), "unplaced_pages": old.get("unplaced_pages", []), "models": models,
                 **({"native": native} if native is not None else {})}
 
     @property
