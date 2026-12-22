@@ -124,18 +124,29 @@ def test_configuration_catalog_matches_adapters_and_wired_tasks(api):
     assert adapters["upstage"]["requires_credential"]
     assert adapters["upstage"]["validation_kind"] == "configuration"
     models = {item["model_type"]: item for item in adapters["openai_compatible"]["model_types"]}
-    assert set(models) == {"llm", "embedding"}
+    assert set(models) == {"llm", "embedding", "vlm"}
+    assert models["vlm"]["page_ocr"] == {"forced_ocr": False, "dpi_range": [50, 600]}
     fields = {item["key"]: item for item in models["embedding"]["settings"]}
     assert fields["dimension_count"] == {"key": "dimension_count", "required": True, "types": ["int"]}
     assert fields["document_model"]["required"]
     tasks = {item["task_type"]: item for item in config["tasks"]}
     assert {key for key, item in tasks.items() if item["active"]} == {
-        "layout_analysis", "embedding", "reranking", "agent_reasoning", "answer_generation", "security_assessment",
-        "document_summarization",
+        "layout_analysis", "ocr", "embedding", "reranking", "agent_reasoning", "answer_generation",
+        "security_assessment", "document_summarization",
     }
+    # the page reader and the image reader are two model types of one adapter, each with its own declaration
+    upstage = {item["model_type"]: item for item in adapters["upstage"]["model_types"]}
+    assert set(upstage) == {"document_parser", "ocr"}
+    assert upstage["document_parser"]["page_ocr"] == {"forced_ocr": True, "dpi_range": [50, 600]}
+    assert "page_ocr" not in upstage["ocr"] and upstage["ocr"]["capabilities"] == ["text_recognition"]
+    paddle = {item["model_type"]: item for item in adapters["paddle_vl"]["model_types"]}
+    assert set(paddle) == {"document_parser"}
+    assert paddle["document_parser"]["page_ocr"] == {"forced_ocr": False, "dpi_range": None}
+    assert tasks["ocr"]["model_types"] == ["ocr", "vlm"] and tasks["layout_analysis"]["model_types"] == [
+        "document_parser", "vlm"]
     assert not tasks["embedding"]["fallback_supported"]
     assert not tasks["query_rewrite"]["active"]
-    assert set(api.get("/v1/model-options/catalog?purpose=upload", USER).json()) == {"layout_analysis", "embedding"}
+    assert set(api.get("/v1/model-options/catalog?purpose=upload", USER).json()) == {"layout_analysis", "ocr", "embedding"}
     assert set(api.get("/v1/model-options/catalog?purpose=question", USER).json()) == {
         "agent_reasoning", "answer_generation", "embedding", "reranking",
     }

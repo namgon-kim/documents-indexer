@@ -122,7 +122,7 @@ def _second_read(path: Path, document_format: DocumentFormat, wanted: Collection
     """The source read as it is: what it says of each picture by reference, and the bytes of the `wanted` ones.
     Raises `PicturesUnavailable` when the source cannot be read now."""
     found: dict[str, Mapping[str, Any]] = {}
-    extractor = NativeExtractor(None, "native_text", keep_images=True, wanted=None if wanted is None else list(wanted))
+    extractor = NativeExtractor(keep_images=True, wanted=None if wanted is None else list(wanted))
     try:
         for element in extractor.extract(path, document_format.value).elements:
             if is_image(element) and element.get("_source_ref") and element.get("_asset_id"):

@@ -251,7 +251,7 @@ class HwpStructure:
                     self.extractor.warning('HWP의 일부 구역 내용은 구조를 확인하지 못했습니다.')
         for key, asset in self.assets.items():
             if key not in self.used_assets:
-                if self.extractor.mode == 'native_text' and asset[1] not in HWP_IMAGE_EXTENSIONS:
+                if asset[1] not in HWP_IMAGE_EXTENSIONS:
                     self.extractor.unlocated_attachments = True
                     self.extractor.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
                     continue

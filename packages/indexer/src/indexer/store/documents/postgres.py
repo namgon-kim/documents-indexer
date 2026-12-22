@@ -68,6 +68,8 @@ def _meta(row: dict, tags: list[str], access_tags: list[str]) -> DocumentMeta:
         values["model_selection"] = row["model_selection"]
     if row["source_reading"] is not None:
         values["source_reading"] = row["source_reading"]
+    if row["page_ocr"] is not None:
+        values["page_ocr"] = row["page_ocr"]
     if row["conversation_id"] is not None:
         values["conversation_id"] = row["conversation_id"]
     return DocumentMeta.model_validate(values)
@@ -114,9 +116,9 @@ class PostgresDocumentStore:
             inserted = self._db.run(conn, """INSERT INTO {documents}.documents (document_id, collection_id, parent_document_id,
                 attachment_path, owner_user_id, owner_role, title, file_name, media_type, size_bytes, source_sha256,
                 source_object_key, format, category_segments, validity, effective_date, language, data_policy,
-                model_selection, source_reading, conversation_id, retention_expires_at, legal_hold, created_at)
+                model_selection, source_reading, page_ocr, conversation_id, retention_expires_at, legal_hold, created_at)
                 VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s,
-                        %s)
+                        %s, %s)
                 ON CONFLICT (document_id) DO NOTHING""",
                          (meta.document_id, meta.collection_id, meta.parent and meta.parent.document_id,
                           jsonb(meta.parent and meta.parent.attachment_path), owner.user_id,
@@ -125,7 +127,8 @@ class PostgresDocumentStore:
                           meta.format.value, jsonb(meta.category_segments), meta.validity.value, meta.effective_date,
                           meta.language, jsonb(meta.data_policy.to_contract()),
                           jsonb(meta.to_contract().get("model_selection")),
-                          jsonb(meta.to_contract().get("source_reading")), meta.conversation_id,
+                          jsonb(meta.to_contract().get("source_reading")),
+                          jsonb(meta.to_contract().get("page_ocr")), meta.conversation_id,
                           meta.retention.retention_expires_at, meta.retention.legal_hold, meta.created_at))
             if not inserted:  # a concurrent first insert won: same metadata is the same document, else conflict
                 self._same_document(conn, meta)
@@ -190,6 +193,17 @@ class PostgresDocumentStore:
                 return self._record(conn, row)
             self._db.run(conn, "UPDATE {documents}.documents SET language = %s, meta_version = meta_version + 1 "
                                "WHERE document_id = %s", (language, document_id))
+            return self._record(conn, self._row(conn, document_id))
+
+    def set_page_ocr(self, document_id: DocumentId, page_ocr) -> DocumentRecord:
+        with self._db.transaction() as conn:
+            row = self._row(conn, document_id, lock="FOR UPDATE")
+            if row is None:
+                raise store_error("DOCUMENT_NOT_FOUND", "document does not exist")
+            ensure_not_deleted(row["deleted_at"])
+            self._db.run(conn, "UPDATE {documents}.documents SET page_ocr = %s, meta_version = meta_version + 1 "
+                               "WHERE document_id = %s",
+                         (jsonb(page_ocr.to_contract() if page_ocr is not None else None), document_id))
             return self._record(conn, self._row(conn, document_id))
 
     def set_source_reading(self, document_id: DocumentId, reading) -> DocumentRecord:

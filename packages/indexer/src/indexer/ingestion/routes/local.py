@@ -72,7 +72,7 @@ class LocalContent:
 
 def _native(path: Path, document_format: DocumentFormat) -> LocalContent:
     try:
-        result = NativeExtractor(None, "native_text").extract(path, document_format.value)
+        result = NativeExtractor().extract(path, document_format.value)
     except IndexerError as error:
         if error.code == "NATIVE_EXTRACTION_EMPTY":
             return LocalContent(f"native_{document_format.value}", [], True)

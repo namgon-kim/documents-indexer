@@ -71,6 +71,15 @@ _HEADER = next(index for index, (name, _) in enumerate(CELL_COLUMNS) if name == 
 _FIGURES = {"figure", "chart", "image"}
 
 
+def _reads_pages(ctx, document) -> bool:
+    """Whether the whole-document parser is what reads this document (the one that decides if nothing can be read); the
+    image parser is, for every other document that has anything to read through a model."""
+    from indexer.ingestion import page_ocr
+
+    applied = page_ocr.effective(document, ctx.payload, page_ocr.operator_default(ctx.runtime.gateway))
+    return applied is not None and applied.whole_document
+
+
 def local_content_key(document: Document, reading: SourceReading | None = None) -> str:
     """Immutable per source, declared reading and reader version: content an earlier reader stored, or read
     another way (`ingestion.source_reading`), is not reused."""
@@ -287,7 +296,8 @@ def run(ctx: JobContext) -> None:
     if NOT_COMPLETED & set(outcome.statuses):  # another caller still runs the same unit
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
     ctx.checkpoint(approval_gate=False)
-    if not items_have_content(items) and not parser_available(ctx.runtime.gateway, record.document):
+    if not items_have_content(items) and not parser_available(
+            ctx.runtime.gateway, record.document, ocr=not _reads_pages(ctx, record.document)):
         _warn(ctx, [PARSER_UNAVAILABLE_WARNING])
     state = outcome.state
     if state is None:
