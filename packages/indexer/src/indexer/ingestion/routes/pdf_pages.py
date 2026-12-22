@@ -125,7 +125,8 @@ def _entry(resources: Any, group: str, name: Any) -> DictionaryObject | None:
     return item if isinstance(item, DictionaryObject) else None
 
 
-def _draws_picture(stream: Any, resources: Any, pdf, path: frozenset[int] = frozenset()) -> bool:
+def _draws_picture(stream: Any, resources: Any, pdf, path: frozenset[int] = frozenset(),
+                   state: dict[str, Any] | None = None) -> bool:
     """Whether a content stream (a form, a tiling pattern, an appearance) draws a picture. Its names are looked up in
     its own resources, else in `resources` (those of what draws it). A stream that cannot be read, or nested deeper
     than followed, counts as drawing one: that it draws none cannot be told."""
@@ -137,15 +138,55 @@ def _draws_picture(stream: Any, resources: Any, pdf, path: frozenset[int] = froz
     try:
         own = stream.get("/Resources")
         resources = own.get_object() if own is not None else resources
-        return _operations_draw(ContentStream(stream, pdf).operations, resources, pdf, path | {key})
+        return _operations_draw(ContentStream(stream, pdf).operations, resources, pdf, path | {key}, state=state)
     except PAGE_ERRORS:
         return True
 
 
-def _operations_draw(operations, resources: Any, pdf, path: frozenset[int], *, images: bool = True) -> bool:
+_FILLS = {b"f", b"F", b"f*"}
+_STROKES = {b"S", b"s"}
+_BOTH = {b"B", b"B*", b"b", b"b*"}
+_TEXT_SHOWS = {b"Tj", b"TJ", b"'", b'"'}
+# The colour operators that replace a pattern selected for filling (lower case) or stroking (upper case).
+_FILL_COLOURS = {b"cs", b"g", b"rg", b"k", b"sc"}
+_STROKE_COLOURS = {b"CS", b"G", b"RG", b"K", b"SC"}
+
+
+def _paints(operator: bytes, mode: int) -> tuple[bool, bool]:
+    """(fills, strokes): what an operator paints with, text by its render mode (3 and 7 paint nothing)."""
+    if operator in _TEXT_SHOWS:
+        return mode in (0, 2, 4, 6), mode in (1, 2, 5, 6)
+    return operator in _FILLS or operator in _BOTH, operator in _STROKES or operator in _BOTH
+
+
+def _operations_draw(operations, resources: Any, pdf, path: frozenset[int], *, images: bool = True,
+                     state: dict[str, Any] | None = None) -> bool:
     """Whether these operators draw a picture. `images`: whether a `Do` of an image counts (the page's own image
-    draws are placed by the reader, so they do not count at the page's level)."""
+    draws are placed by the reader, so they do not count at the page's level). `state`: the colours and text mode in
+    force, which a form inherits from where it is drawn. Selecting a pattern draws nothing: it counts when something
+    is painted with it."""
+    state = dict(state or {"fill": None, "stroke": None, "mode": 0})
+    saved: list[dict[str, Any]] = []
     for operands, operator in operations:
+        if operator == b"q":
+            saved.append(dict(state))
+        elif operator == b"Q" and saved:
+            state = saved.pop()
+        elif operator == b"Tr" and operands:
+            state["mode"] = int(operands[0])
+        elif operator in (b"scn", b"SCN"):
+            side = "fill" if operator == b"scn" else "stroke"
+            state[side] = (_entry(resources, "/Pattern", operands[-1])
+                           if operands and isinstance(operands[-1], NameObject) else None)
+        elif operator in _FILL_COLOURS:
+            state["fill"] = None
+        elif operator in _STROKE_COLOURS:
+            state["stroke"] = None
+        fills, strokes = _paints(operator, state["mode"])
+        for painted, pattern in ((fills, state["fill"]), (strokes, state["stroke"])):
+            if (painted and pattern is not None and pattern.get("/PatternType") == 1
+                    and _draws_picture(pattern, resources, pdf, path)):
+                return True
         if operator == b"INLINE IMAGE":
             return True
         if operator == b"Do" and operands:
@@ -154,11 +195,7 @@ def _operations_draw(operations, resources: Any, pdf, path: frozenset[int], *, i
                 continue
             if item.get("/Subtype") == "/Image" and images:
                 return True
-            if item.get("/Subtype") == "/Form" and _draws_picture(item, resources, pdf, path):
-                return True
-        elif operator in (b"scn", b"SCN") and operands and isinstance(operands[-1], NameObject):
-            pattern = _entry(resources, "/Pattern", operands[-1])
-            if pattern is not None and pattern.get("/PatternType") == 1 and _draws_picture(pattern, resources, pdf, path):
+            if item.get("/Subtype") == "/Form" and _draws_picture(item, resources, pdf, path, state):
                 return True
     return False
 

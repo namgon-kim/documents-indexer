@@ -39,6 +39,18 @@ def _form(writer, data: bytes, resources=None):
 
 INLINE = b"q 100 0 0 100 0 0 cm BI /W 2 /H 2 /CS /G /BPC 8 ID abcd EI Q"
 DRAW = b"q 100 0 0 100 0 0 cm /Im1 Do Q"
+SELECT, STROKE, PATH = b"/Pattern cs /P1 scn ", b"/Pattern CS /P1 SCN ", b"0 0 100 100 re "
+TEXT = b"BT /F1 12 Tf 10 10 Td (x) Tj ET"
+PATTERN_USES = {  # selecting a pattern draws nothing; painting with it does
+    "pattern_filled": SELECT + PATH + b"f", "pattern_stroked": STROKE + PATH + b"S",
+    "pattern_filled_and_stroked": STROKE + PATH + b"B", "pattern_text": SELECT + TEXT,
+    "pattern_painted_inside_a_form": SELECT + b"/Fm1 Do",
+    "pattern_selected_only": b"q " + SELECT + b"Q " + PATH + b"f",
+    "pattern_selected_then_recoloured": SELECT + b"0 0 0 rg " + PATH + b"f",
+    "pattern_path_not_painted": SELECT + PATH + b"n",
+    "pattern_for_the_other_operation": STROKE + PATH + b"f",
+    "pattern_invisible_text": SELECT + b"BT 3 Tr /F1 12 Tf 10 10 Td (x) Tj ET",
+}
 
 
 def _page(case: str, tmp_path):
@@ -66,13 +78,15 @@ def _page(case: str, tmp_path):
         xobjects, content = {"Fm1": holding(b"0 0 10 10 re f")}, b"/Fm1 Do"
     elif case == "inline":
         content = INLINE
-    elif case == "pattern":
+    elif case.startswith("pattern"):
         patterns = {"P1": _stream(writer, DRAW, Type=NameObject("/Pattern"), PatternType=NumberObject(1),
                                   PaintType=NumberObject(1), TilingType=NumberObject(1),
                                   BBox=ArrayObject([NumberObject(v) for v in (0, 0, 10, 10)]),
                                   XStep=NumberObject(10), YStep=NumberObject(10),
                                   Resources=_resources(XObject={"Im1": _image(writer)}))}
-        content = b"/Pattern cs /P1 scn 0 0 100 100 re f"
+        content = PATTERN_USES[case]
+        if case == "pattern_painted_inside_a_form":  # the form paints with what was selected outside it
+            xobjects = {"Fm1": _form(writer, b"0 0 100 100 re f")}
     elif case in {"annotation", "hidden_annotation"}:
         annotation = DictionaryObject({
             NameObject("/Type"): NameObject("/Annot"), NameObject("/Subtype"): NameObject("/Stamp"),
@@ -102,7 +116,10 @@ def _page(case: str, tmp_path):
     ("unused_form", False), ("unused_image", False), ("drawn_form", True), ("drawn_nested_form", True),
     ("drawn_form_using_page_resources", True), ("drawn_form_with_inline_picture", True),
     ("drawn_form_without_picture", False), ("drawn_form_holding_but_not_drawing", False), ("inline", True),
-    ("pattern", True), ("annotation", True), ("hidden_annotation", False),
+    ("pattern_filled", True), ("pattern_stroked", True), ("pattern_filled_and_stroked", True), ("pattern_text", True),
+    ("pattern_painted_inside_a_form", True), ("pattern_selected_only", False),
+    ("pattern_selected_then_recoloured", False), ("pattern_path_not_painted", False),
+    ("pattern_for_the_other_operation", False), ("pattern_invisible_text", False), ("annotation", True), ("hidden_annotation", False),
     ("form_draws_a_name_the_page_also_has", True),
 ])
 def test_a_page_has_an_unplaced_picture_only_when_it_draws_one_that_cannot_be_given_out(tmp_path, case, unplaced):

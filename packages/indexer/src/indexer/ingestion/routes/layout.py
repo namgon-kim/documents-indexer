@@ -559,13 +559,22 @@ def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], k
     return elements + after.get(None, []) + list(kept)
 
 
-def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool,
-                superseded: bool = False) -> list[dict[str, Any]]:
-    """A page the parser did not read: its local reading, each drawn image with what its OCR came to."""
+def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
+    """A page the parser did not read: its local reading, each drawn image with what its OCR came to.
+
+    Text drawn invisibly (`_ocr_layer`) is an earlier OCR of a picture. A new reading of the page's pictures replaces
+    only what it is seen to hold: its lines that appear in what was read now are dropped (kept once, as read now), every
+    other line stays. That a call succeeded says nothing of the rest, and the source does not say which picture or
+    which part of it a line was read from: a picture not read, a reading that came back empty or partial, or one that
+    reads a word differently loses nothing."""
     by_element = {id(image.element): image for image in drawn}
+    read = [item for image in drawn if image.outcome == "read" for item in image.elements(page_lost=lost)[1:]]
+    layer = [{**element, "_layer": index} for index, element in enumerate(here) if element.get("_ocr_layer")]
+    left = {item.pop("_layer"): item for item in _source_lines(layer, read)[0]}
     elements = []
-    for element in here:
-        if superseded and element.get("_ocr_layer"):
+    for index, element in enumerate(here):
+        if element.get("_ocr_layer"):
+            elements += [left[index]] if index in left else []
             continue
         image = by_element.get(id(element))
         elements += image.elements(page_lost=lost) if image is not None else [element]
@@ -688,13 +697,7 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             continue
         requests = asked.get(page, [])
         lost = any(unit_id in done or unit_id in failed for unit_id in requests)  # asked for, not delivered
-        # Text drawn invisibly is an earlier OCR of the page's picture, but the source says neither where it lies nor
-        # which picture it reads: it is replaced (so the page is not indexed twice) only when the page is a scan and
-        # every picture on it was read now. One read picture of several says nothing about the others' words.
-        superseded = bool(drawn) and page in scanned and page not in unreachable \
-            and all(image.outcome == "read" for image in drawn) \
-            and len(drawn) == sum(1 for element in here if _is_image(element))  # one left out of the OCR was not read
-        kept = _local_page(here, drawn, lost=lost, superseded=superseded)
+        kept = _local_page(here, drawn, lost=lost)
         elements += kept  # whatever happened to the page, what was obtained for it stays
         whole = {"page": page, "category": "image", "content": _EMPTY, "coordinates": _WHOLE_PAGE}
         if lost and not any(has_content(element) for element in kept

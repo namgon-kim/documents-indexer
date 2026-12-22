@@ -578,14 +578,14 @@ def _invisible_text(data: bytes, page_number: int) -> bytes:
     return buffer.getvalue()
 
 
-def test_by_default_the_invisible_ocr_layer_of_a_scan_is_not_indexed_beside_the_image_parsers_reading(world):
+def test_by_default_a_layer_line_the_image_parser_read_is_not_indexed_twice(world):
     _by_default(world)
     world.parser.figures = {128: "report 2024"}
-    data = with_image(_invisible_text(pdf_bytes("rep0rt 2O24"), 1), 1, box=(0, 0, 612, 792))  # a scan with a layer
+    data = with_image(_invisible_text(pdf_bytes("report 2024"), 1), 1, box=(0, 0, 612, 792))  # a scan with a layer
     document_id = _upload(world, data)
     world.run()
     texts = [element.text for element in world.stores.models.list_elements(document_id, 1).items if element.text]
-    assert texts == ["report 2024"]  # the picture was read: its older, misread layer is not a second page of text
+    assert texts == ["report 2024"]
 
 
 def test_by_default_the_invisible_layer_stays_when_the_picture_could_not_be_read(world):
@@ -680,36 +680,37 @@ def test_a_picture_nothing_can_read_stays_visible_whatever_else_the_page_holds(w
         assert world.phase(document_id) == "held_for_review"
 
 
-@pytest.mark.parametrize("scan,fails,kept", [
-    (False, {20}, True),  # two pictures on a typed page: which one the layer reads cannot be told
-    (False, set(), True),
-    (True, {20}, True),  # a scan with a second picture that was not read
-    (True, set(), False),  # a scan with every picture read: the layer is an older reading of what was read
+# A layer line is removed only when the new reading holds it: a call that succeeded is not a text that was replaced.
+@pytest.mark.parametrize("read_a,read_b,left", [
+    ("", "", ["alpha line", "beta line"]),  # both read, nothing recognized
+    ("alpha line", "", ["beta line"]),  # part of it read
+    ("alpha line", "beta line", []),  # all of it read
+    ("alpha 1ine", "beta line", ["alpha line"]),  # read differently: which is right cannot be told, so both stay
+    (None, "beta line", ["alpha line"]),  # one picture could not be read
 ])
-@pytest.mark.parametrize("small", [False, True])  # a second picture too small to be read is still one never read
-def test_an_invisible_layer_is_removed_only_when_every_picture_it_could_come_from_was_read(world, scan, fails, kept,
-                                                                                          small):
-    kept = kept or small
+@pytest.mark.parametrize("scan", [False, True])
+def test_only_the_layer_lines_the_new_reading_holds_are_removed(world, scan, read_a, read_b, left):
     _by_default(world)
-    world.parser.figures = {10: "picture a", 20: "picture b"}
+    world.parser.figures = {10: read_a or "", 20: read_b or ""}
     original = world.parser._parse
 
     def parse(request):
-        if world.parser.held(request)[1] in fails:
+        if read_a is None and world.parser.held(request)[1] == 10:
             raise IndexerError("PARSER_INPUT_UNSUPPORTED", "cannot be read", 422)
         return original(request)
 
     world.parser._parse = parse
-    data = _invisible_text(pdf_bytes("old layer words"), 1)
+    data = _invisible_text(pdf_bytes("alpha line) Tj 0 -14 Td (beta line"), 1)
     data = with_image(data, 1, name="/A", shade=10, box=(0, 0, 612, 792) if scan else (72, 500, 200, 100))
     data = with_image(data, 1, name="/B", shade=20, box=(72, 100, 200, 100))
-    if small:  # under the size the image parser is given (`MIN_IMAGE_PIXELS`)
-        data = with_image(data, 1, name="/C", shade=30, size=8, box=(400, 100, 100, 10))
     document_id = _upload(world, data)
     world.run()
-    texts = [element.text for element in world.stores.models.list_elements(document_id, 1).items if element.text]
-    assert "picture a" in texts
-    assert ("old layer words" in texts) is kept
+    elements = world.stores.models.list_elements(document_id, 1).items
+    lines = [line for element in elements for line in (element.text or "").split("\n")]
+    for line in ("alpha line", "beta line"):
+        assert lines.count(line) == 1, (line, lines)  # never lost, never twice
+    assert sorted(line for line in (read_a, read_b) if line and line not in lines) == []
+    assert set(left) <= set(lines)
 
 
 def test_a_pdf_without_pictures_still_tells_how_it_was_read_and_why(world):
