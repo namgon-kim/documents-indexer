@@ -743,3 +743,27 @@ def test_a_pdf_without_pictures_still_tells_how_it_was_read_and_why(world):
     assert view.reading.page_ocr["basis"]["whole_document"] == "product_default"
     assert view.reading.units.units == 0 and view.reading.unprocessed == 0 and view.reading.unplaced_pages == 0
     assert view.reading.image_ocr is None
+
+
+# What a removal rests on keeps every difference that can change the meaning: only two writings Unicode holds to be the
+# same text (composition), soft hyphens and runs of spacing are told as one.
+@pytest.mark.parametrize("layer,read,same", [
+    ("10\u00b2", "102", False), ("x\u2082", "x2", False), ("\u2460 item", "1 item", False), ("\u00bd", "1\u20442", False),
+    ("\uff11\uff10", "10", False), ("\u2163", "IV", False), ("\u212b", "\u00c5", True), ("\u33a1", "m2", False),
+    ("e\u0301", "\u00e9", True), ("\u1112\u1161\u11ab", "\ud55c", True), ("co\u00adop", "coop", True),
+    ("a  b\u00a0c", "a b c", True), ("Abc", "abc", False), ("1,000", "1000", False), ("\u2212 5", "- 5", False),
+])
+def test_a_line_is_the_same_only_when_nothing_that_can_change_its_meaning_differs(layer, read, same):
+    from indexer.ingestion.routes.layout import _read_again_lines
+
+    paragraph = {"category": "paragraph", "content": {"text": layer, "html": ""}, "_layer": 0}
+    reading = {"category": "paragraph", "content": {"text": read, "html": ""}}
+    left = _read_again_lines([paragraph], [reading])[0]
+    assert (left is None) is same, (layer, read)
+    if not same:
+        assert left["content"]["text"] == layer  # what stays is as the file wrote it
+
+
+def test_a_compatibility_character_of_the_layer_is_not_taken_for_the_letters_the_image_parser_read(world):
+    # byte 0xAE of the test font is the `fi` ligature (U+FB01), which only the compatibility form tells as `fi`
+    assert sorted(_layer_lines(world, ["\u00aele"], {10: "file"}, scan=True)) == sorted(["file", "\ufb01le"])

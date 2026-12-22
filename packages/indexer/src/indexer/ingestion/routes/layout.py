@@ -561,9 +561,10 @@ def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], k
 
 
 def _line(text: str) -> str:
-    """A line as two readings of the same text share it: Unicode compatibility form, no soft hyphen, runs of spacing
-    as one space. Spacing is kept: it tells `1 000` from `1000`."""
-    return " ".join(unicodedata.normalize("NFKC", text).replace("\u00ad", "").split())
+    """A line in the form that lets a removal rest on it: nothing that can change its meaning is told as the same. Only
+    the ways Unicode holds to be one text (canonical composition, never the compatibility form: `10²` is not `102`,
+    `①` not `1`), soft hyphens and runs of spacing are folded. Spacing itself is kept: it tells `1 000` from `1000`."""
+    return " ".join(unicodedata.normalize("NFC", text).replace("\u00ad", "").split())
 
 
 def _read_again_lines(layer: Sequence[Mapping[str, Any]], readings: Sequence[Mapping[str, Any]]
