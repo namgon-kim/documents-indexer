@@ -1,25 +1,29 @@
-"""Layout analysis route (contract 3.6 `layout_analysis`): the registered document parser through the model
-gateway (`TaskType.layout_analysis`, decision rules and data policy of 1.10/1.7): the pages of a page document in
-ranges, and each image a page draws alone for OCR.
+"""The reading of a document by registered models (contract 2.4 `PageOcr`, 1.10): the whole-document parser
+(`TaskType.layout_analysis`) and the image parser (`TaskType.ocr`), through the model gateway with its decision rules
+and data policy (1.7).
 
 Plan (`plan_units`, from the pre-inspection units and the local reading of `routes.pdf_pages`)
-- Every page is read by the parser as before (headings, tables, positions), in ranges of at most `range_pages`
-  consecutive pages sent as one PDF of those pages. A range that keeps failing is split into single pages (`split`).
-- A range holds pages that are all scanned or all not (`scanned_pages`): scanned ones are read with forced OCR (a
-  PDF parser reads the text layer otherwise, and a scan has none worth reading).
-- Each image a page draws is also sent alone for OCR, one unit per distinct image (`pdf_pages.image_identity`: an
-  image drawn on many pages is read once), as images of Office documents are. Not for scans (the page read is the
-  image read), rotated pages (the image box is not known), or images under the size limit.
-- PNG/JPEG documents are one unit: the file itself. A TIFF is one unit per page, each page rendered to a PNG
-  alone (`parsing.tiff_pages`) and read with forced OCR like a scan; a page that cannot be rendered is that unit's
-  failure (`PARSER_INPUT_UNSUPPORTED`), not the document's.
-Each unit is one gateway call (`read_unit`) whose result is normalized to source pages (`unit_result`): the page
-numbers of a range are mapped back to the source, an image's elements keep boxes relative to the image.
+- By default the whole-document parser is not called. The text a PDF stores as text is read from the source
+  (`routes.pdf_pages`), and the image parser reads each picture a page draws, one unit per distinct picture
+  (`pdf_pages.image_identity`: a picture drawn on many pages is read once), the page-sized picture of a scan included.
+  A PNG or JPEG file is one unit for the image parser, a TIFF one unit per page (rendered to PNG,
+  `parsing.tiff_pages`; a page that cannot be rendered is that unit's failure, not the document's). Not read:
+  pictures of rotated pages (their box is not known), pictures under the size limit, and pictures that cannot be taken
+  out of the source (`unplaced_pages`), which stay visible as not read.
+- With the whole-document parser (`page_ocr.whole_document`, chosen for the document) every page of a PDF is read by
+  it, in ranges of at most `range_pages` consecutive pages sent as one PDF. A range holds pages that are all scanned or
+  all not (`scanned_pages`); scanned ones, or every page with `ocr = force`, are read with forced OCR. A range that
+  keeps failing is split into single pages (`split`). Unless every page is forced, the pictures of pages that are not
+  scans are also read by the image parser (a page read does not read the text inside a picture). A PNG or JPEG file is
+  one unit for the parser. A TIFF takes no such choice.
+Each unit is one gateway call (`read_unit`) to the reader of its kind (`LayoutUnit.reader_kind`), whose result is
+normalized to source pages (`unit_result`): the page numbers of a range are mapped back to the source, a picture's
+elements keep boxes relative to the picture.
 
 Results are kept per page, not per request (`unit_result`): a page an answer confirms keeps its elements; a page it
 leaves unconfirmed is read again on its own. Which pages an answer accounts for is the adapter's to say.
 
-Assembly (`assemble`) tells apart, for each page, whether a parser processed it, what content that yielded and how
+Assembly (`assemble`) tells apart, for each page, whether the whole-document parser processed it, what content that yielded and how
 complete it is. A processed page keeps every element the parser returned, the OCR elements of its images as the
 elements they are (one the page's reading already holds exactly is not repeated), and the lines of its text layer
 the answer does not hold; such lines make the page's evidence incomplete (`ParserOutput.incomplete_pages`), and how
@@ -29,13 +33,14 @@ cannot be used is `_deferred`, an image whose OCR failed is `_failed`, a page as
 failed page region, and is a failed page when nothing at all was obtained for it.
 
 Office and HWP documents (DOCX, PPTX, XLSX, HWP, HWPX) have no pages to read: their structure is the local reading's,
-and the only units are their pictures, one per distinct picture (`routes.native_images`, `assemble_native`), with the
-same rules (read once, results kept, a picture that fails or is over a limit is a gap).
+and the only units are their pictures, one per distinct picture (`routes.native_images`, `assemble_native`), read by
+the image parser with the same rules (read once, results kept, a picture that fails or is over a limit is a gap).
 
-No usable parser (1.10 rule 4): no gateway, or the gateway's decision finds no model that passes rule 2 for the
+No usable reader (1.10 rule 4): no gateway, or the gateway's decision finds no model that passes rule 2 for the
 document (none registered or set as default, disabled or unfit, or an external one under `external_transfer =
-denied`) or the model cannot be built from its settings or credential. The units are then left unread
-(`PARSER_UNAVAILABLE_WARNING`). A provider that exists but fails or times out is transient, not this case.
+denied`) or the model cannot be built from its settings or credential. The two readers are decided apart and neither
+stands in for the other: the units of the one that cannot be used are left unread. A provider that exists but fails or
+times out is transient, not this case.
 """
 import tempfile
 import unicodedata

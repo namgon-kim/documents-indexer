@@ -4,8 +4,9 @@ group 1 I-09 minimal gate, plan P-02 model build).
 - Native and plain-text formats reuse the content the assessment read (`assess.load_local_content`); the pictures an
   Office or HWP document places are each sent alone for OCR through the same route (`routes.layout`, units = pictures)
   and their text follows them as elements of the structure the source gave. Page formats
-  go through the layout route (`routes.layout`): the parser reads the pages in ranges, and each image a page draws
-  (located by that local reading) is sent alone for OCR; a page the parser could not read keeps the local reading.
+  go through the layout route (`routes.layout`): by default the text is the local reading's and the image parser reads
+  the pictures; when the document asks for the whole-document parser it reads the pages in ranges, and a page it could
+  not read keeps the local reading.
   The units
   are read one at a time under the job's control and each result is confirmed in the job's `progress` under the
   lease as it arrives (`workers.layout_run`), so a retried, resumed or reclaimed job reads only what is left, and a

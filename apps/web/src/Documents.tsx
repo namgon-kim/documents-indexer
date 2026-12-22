@@ -518,7 +518,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
             <option value="whole">문서 전체 파서 (비용 많음)</option>
             <option value="force">문서 전체 파서 + 모든 쪽 강제 OCR (비용 많음)</option>
           </select>
-          {hasDpi(attributes?.format) && COSTLY(ocrChoice) && <input aria-label="재처리의 DPI" className="dpi-input" inputMode="numeric"
+          {hasDpi(attributes?.format) && COSTLY(ocrChoice) && <input aria-label="재처리의 DPI" inputMode="numeric"
             value={dpi} placeholder="DPI" disabled={busy} onChange={event => setDpi(event.target.value)}/>}
         </>}
         {REPROCESSABLE.has(view.phase) && !blocked && !reprocessing && <button className="secondary" disabled={busy || !!pageOcrOf(attributes?.format, ocrChoice, dpi).error}
