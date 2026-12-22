@@ -692,7 +692,8 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
         # which picture it reads: it is replaced (so the page is not indexed twice) only when the page is a scan and
         # every picture on it was read now. One read picture of several says nothing about the others' words.
         superseded = bool(drawn) and page in scanned and page not in unreachable \
-            and all(image.outcome == "read" for image in drawn)
+            and all(image.outcome == "read" for image in drawn) \
+            and len(drawn) == sum(1 for element in here if _is_image(element))  # one left out of the OCR was not read
         kept = _local_page(here, drawn, lost=lost, superseded=superseded)
         elements += kept  # whatever happened to the page, what was obtained for it stays
         whole = {"page": page, "category": "image", "content": _EMPTY, "coordinates": _WHOLE_PAGE}

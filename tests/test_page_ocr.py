@@ -686,7 +686,10 @@ def test_a_picture_nothing_can_read_stays_visible_whatever_else_the_page_holds(w
     (True, {20}, True),  # a scan with a second picture that was not read
     (True, set(), False),  # a scan with every picture read: the layer is an older reading of what was read
 ])
-def test_an_invisible_layer_is_removed_only_when_every_picture_it_could_come_from_was_read(world, scan, fails, kept):
+@pytest.mark.parametrize("small", [False, True])  # a second picture too small to be read is still one never read
+def test_an_invisible_layer_is_removed_only_when_every_picture_it_could_come_from_was_read(world, scan, fails, kept,
+                                                                                          small):
+    kept = kept or small
     _by_default(world)
     world.parser.figures = {10: "picture a", 20: "picture b"}
     original = world.parser._parse
@@ -700,6 +703,8 @@ def test_an_invisible_layer_is_removed_only_when_every_picture_it_could_come_fro
     data = _invisible_text(pdf_bytes("old layer words"), 1)
     data = with_image(data, 1, name="/A", shade=10, box=(0, 0, 612, 792) if scan else (72, 500, 200, 100))
     data = with_image(data, 1, name="/B", shade=20, box=(72, 100, 200, 100))
+    if small:  # under the size the image parser is given (`MIN_IMAGE_PIXELS`)
+        data = with_image(data, 1, name="/C", shade=30, size=8, box=(400, 100, 100, 10))
     document_id = _upload(world, data)
     world.run()
     texts = [element.text for element in world.stores.models.list_elements(document_id, 1).items if element.text]

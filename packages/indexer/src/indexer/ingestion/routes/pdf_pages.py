@@ -11,8 +11,9 @@ order the page draws them it gives
 - each image XObject the page draws itself: an `image` element at its box (normalized, top-left origin) with its
   identity (`_asset_id`, `image_identity`) and its XObject name (`_pdf_image`). An image under `MIN_IMAGE_PIXELS` on a
   side cannot hold readable content and is marked `_image_suppressed`.
-Per readable page `notes.pdf_pages` says which images cannot be placed (`unplaced`: drawn inside a form XObject,
-inline images, or a box that cannot be read) and whether the page is rotated. Placed images are taken only from the page's
+Per readable page `notes.pdf_pages` says whether the page draws a picture that cannot be placed (`unplaced`: drawn
+through a form XObject, a tiling pattern or an annotation appearance, an inline image, or a box that cannot be read;
+what the resources only list is not drawn) and whether the page is rotated. Placed images are taken only from the page's
 own stream: pypdf restarts the matrix inside form XObjects, so their positions would be wrong. `notes.image_pages`
 lists the pages whose resources hold image objects (their content is not assessed at upload, 3.13).
 
@@ -109,6 +110,76 @@ def image_identity(image: StreamObject) -> str:
     return hashlib.sha256(json.dumps(parts, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
+# What a picture can be drawn through besides the page's own `Do` of an image: forms, tiling patterns, annotation
+# appearances and inline images, to this depth of nesting.
+MAX_DRAWING_DEPTH = 8
+_HIDDEN_ANNOTATION = 2 | 32  # `Hidden`, `NoView`: not shown, so not drawn
+
+
+def _entry(resources: Any, group: str, name: Any) -> DictionaryObject | None:
+    """The object `name` of a resource group, None when the resources do not hold it (nothing is drawn by it)."""
+    items = resources.get(group) if isinstance(resources, DictionaryObject) else None
+    items = items.get_object() if items is not None else None
+    item = items.get(name) if isinstance(items, DictionaryObject) else None
+    item = item.get_object() if item is not None else None
+    return item if isinstance(item, DictionaryObject) else None
+
+
+def _draws_picture(stream: Any, resources: Any, pdf, path: frozenset[int] = frozenset()) -> bool:
+    """Whether a content stream (a form, a tiling pattern, an appearance) draws a picture. Its names are looked up in
+    its own resources, else in `resources` (those of what draws it). A stream that cannot be read, or nested deeper
+    than followed, counts as drawing one: that it draws none cannot be told."""
+    key = id(stream)
+    if key in path:
+        return False  # it draws itself: whatever it draws is found the first time through
+    if len(path) >= MAX_DRAWING_DEPTH:
+        return True
+    try:
+        own = stream.get("/Resources")
+        resources = own.get_object() if own is not None else resources
+        return _operations_draw(ContentStream(stream, pdf).operations, resources, pdf, path | {key})
+    except PAGE_ERRORS:
+        return True
+
+
+def _operations_draw(operations, resources: Any, pdf, path: frozenset[int], *, images: bool = True) -> bool:
+    """Whether these operators draw a picture. `images`: whether a `Do` of an image counts (the page's own image
+    draws are placed by the reader, so they do not count at the page's level)."""
+    for operands, operator in operations:
+        if operator == b"INLINE IMAGE":
+            return True
+        if operator == b"Do" and operands:
+            item = _entry(resources, "/XObject", operands[0])
+            if item is None:
+                continue
+            if item.get("/Subtype") == "/Image" and images:
+                return True
+            if item.get("/Subtype") == "/Form" and _draws_picture(item, resources, pdf, path):
+                return True
+        elif operator in (b"scn", b"SCN") and operands and isinstance(operands[-1], NameObject):
+            pattern = _entry(resources, "/Pattern", operands[-1])
+            if pattern is not None and pattern.get("/PatternType") == 1 and _draws_picture(pattern, resources, pdf, path):
+                return True
+    return False
+
+
+def _annotations_draw_picture(page, resources: Any) -> bool:
+    """Whether an annotation shown on the page draws a picture (its normal appearance, in the state it is in)."""
+    annotations = page.get("/Annots")
+    for reference in (annotations.get_object() if annotations is not None else ()):
+        annotation = reference.get_object()
+        if int(annotation.get("/F", 0)) & _HIDDEN_ANNOTATION or "/AP" not in annotation:
+            continue
+        normal = annotation["/AP"].get_object().get("/N")
+        normal = normal.get_object() if normal is not None else None
+        if isinstance(normal, DictionaryObject) and not isinstance(normal, StreamObject):  # one per state
+            normal = normal.get(annotation.get("/AS"))
+            normal = normal.get_object() if normal is not None else None
+        if isinstance(normal, StreamObject) and _draws_picture(normal, resources, page.pdf):
+            return True
+    return False
+
+
 class _PageReader:
     """One page's elements and notes (module doc). `digests` is shared by the pages of a document, so an image
     drawn on many pages is hashed once."""
@@ -117,7 +188,10 @@ class _PageReader:
         self.number, self.page, self.digests = number, page, digests
         xobjects = _xobjects(page.get("/Resources"))
         self.images = {name: item for name, item in xobjects.items() if item.get("/Subtype") == "/Image"}
-        self.unplaced = any(item.get("/Subtype") == "/Form" and _holds_images(item) for item in xobjects.values())
+        # pictures listed in the resources (drawn or not): what the upload assessment does not look into
+        self.holds = any(item.get("/Subtype") == "/Form" and _holds_images(item) for item in xobjects.values())
+        self.unplaced = False  # a picture the page draws that cannot be given out alone
+        self.depth = 0  # of the `Do` pypdf is inside: it walks forms too, whose names are their own
         self.elements: list[dict[str, Any]] = []
         self.text: list[str] = []  # visible text: what the page shows
         self.hidden: list[str] = []  # text drawn invisible (render mode 3): an OCR layer laid over a picture
@@ -158,7 +232,10 @@ class _PageReader:
             self.shown.add(self.modes[-1])
         elif operator == b"INLINE IMAGE":
             self.unplaced = True
-        elif operator == b"Do" and operands and str(operands[0]) in self.images:
+        elif operator == b"Do" and operands:
+            self.depth += 1
+            if self.depth > 1 or str(operands[0]) not in self.images:
+                return  # drawn inside a form (never placed: its matrix restarts), or not an image
             name = str(operands[0])
             image = self.images[name]
             box = _box(matrix, self.page.cropbox)
@@ -173,9 +250,20 @@ class _PageReader:
                 element["_image_suppressed"] = True
             self.elements.append(element)
 
+    def _done(self, operator: bytes, operands: list, *_) -> None:
+        if operator == b"Do" and operands:
+            self.depth -= 1
+
     def read(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        self.page.extract_text(visitor_operand_before=self._operator, visitor_text=self._text)
+        self.page.extract_text(visitor_operand_before=self._operator, visitor_operand_after=self._done,
+                               visitor_text=self._text)
         self._flush()
+        resources = self.page.get("/Resources")
+        resources = resources.get_object() if resources is not None else None
+        contents = self.page.get_contents()
+        self.unplaced = self.unplaced or _annotations_draw_picture(self.page, resources) or (
+            contents is not None and _operations_draw(ContentStream(contents, self.page.pdf).operations, resources,
+                                                      self.page.pdf, frozenset(), images=False))
         rotation = int(self.page.get("/Rotate", 0) or 0) % 360
         return self.elements, {"page": self.number, "unplaced": self.unplaced, "rotated": rotation != 0}
 
@@ -198,7 +286,7 @@ def read_pdf(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                     continue
                 elements += page_elements
                 pages.append(notes)
-                if reader.images or notes["unplaced"]:  # drawn or not: what the resources hold is not assessed
+                if reader.images or reader.holds or notes["unplaced"]:  # drawn or not: not assessed at upload
                     image_pages.append(number)
     except (PdfReadError, OSError, ValueError) as error:
         raise DocumentFailed(FailureReason.CORRUPTED,
