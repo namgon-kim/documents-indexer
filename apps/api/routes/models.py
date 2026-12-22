@@ -10,6 +10,7 @@ from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, Response
 from indexer.contract.common import Permission
+from indexer.contract.documents import PageOcr
 from indexer.contract.model_refs import TaskType
 from indexer.contract.model_registry import (
     TASK_MODEL_REQUIREMENTS,
@@ -72,6 +73,7 @@ class TaskDefaultFields(BaseModel):
     task_type: TaskType
     model_id: Identifier
     fallback_model_ids: list[Identifier] = Field(default_factory=list, max_length=10)
+    page_ocr: PageOcr | None = None  # `layout_analysis` only (contract 2.4): the operator default of the page reading
     expected_updated_at: datetime | None = None
 
 
@@ -91,9 +93,10 @@ def _outcome(outcome: ValidationOutcome) -> dict[str, Any]:
 
 
 # Presentation metadata: the currently wired model call paths, not every reserved contract task.
-# OCR is part of the layout parser today; query rewrite is part of goal analysis.
+# The page reading (layout_analysis, a document parser) and the image OCR (ocr, an OCR model) are two tasks; query
+# rewrite is part of goal analysis.
 ACTIVE_TASKS = frozenset({
-    TaskType.LAYOUT_ANALYSIS, TaskType.EMBEDDING, TaskType.RERANKING,
+    TaskType.LAYOUT_ANALYSIS, TaskType.OCR, TaskType.EMBEDDING, TaskType.RERANKING,
     TaskType.AGENT_REASONING, TaskType.ANSWER_GENERATION, TaskType.SECURITY_ASSESSMENT,
     TaskType.DOCUMENT_SUMMARIZATION,
 })
@@ -130,6 +133,11 @@ def model_configuration(s: ServicesDep):
                     "key": key, "types": [value.__name__ for value in setting.types],
                     "required": setting.required,
                 } for key, setting in spec.settings.get(model_type, {}).items()],
+                # what a document parser can be asked of its page OCR (contract 2.4): forced OCR, a dpi range
+                **({"page_ocr": {"forced_ocr": spec.page_ocr[model_type].forced_ocr,
+                                 "dpi_range": list(spec.page_ocr[model_type].dpi_range)
+                                 if spec.page_ocr[model_type].dpi_range else None}}
+                   if model_type in spec.page_ocr else {}),
             } for model_type in sorted(spec.model_types)],
         })
     providers, configured, defaults = _configuration(service)
@@ -244,7 +252,13 @@ def put_task_defaults(context: RequestContextDep, s: ServicesDep, body: TaskDefa
     """Each listed task type gets its default and fallbacks (compare-and-set on the stored `updated_at`); task
     types not listed keep theirs. All or nothing: one invalid item stores none. Returns every stored default."""
     service = registry(s)
-    service.put_task_defaults([(item.task_type, item.model_id, item.fallback_model_ids) for item in body.defaults],
+    stored = {item.task_type: item for item in service.store.get_task_defaults()}
+    # a default saved without `page_ocr` keeps the one stored (clearing it is saying `null`): a client that only changes
+    # the model never wipes the operator's reading defaults
+    service.put_task_defaults([(item.task_type, item.model_id, item.fallback_model_ids,
+                                item.page_ocr if "page_ocr" in item.model_fields_set
+                                else stored[item.task_type].page_ocr if item.task_type in stored else None)
+                               for item in body.defaults],
                               context.actor, expected={item.task_type: item.expected_updated_at
                                                        for item in body.defaults
                                                        if "expected_updated_at" in item.model_fields_set})

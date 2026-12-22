@@ -17,8 +17,9 @@ from typing import TypeVar
 import httpx
 
 from indexer.contract.common import DataPolicy, DocumentId
+from indexer.contract.documents import PageOcr
 from indexer.contract.model_refs import ModelRef, ModelSelection, ModelUsage, TaskType
-from indexer.contract.model_registry import ModelType
+from indexer.contract.model_registry import ModelType, PageOcrSupport
 from indexer.model_gateway.adapters.catalog import CONSTRUCTION_ERRORS, ProviderAdapters
 from indexer.model_gateway.decision import Decision, Phase, RegistryView, check, decide, decide_all
 from indexer.model_gateway.embedding import embedding_contract
@@ -96,6 +97,16 @@ class ModelGateway:
     def decide(self, call: ModelCall) -> Decision:
         return decide(call.task_type, policy=self.policy(call), view=self._view(), phase=call.phase,
                       request_selection=call.request_selection, document_selection=call.document_selection)
+
+    def operator_page_ocr(self) -> PageOcr | None:
+        """The operator default of the page reading, kept with the `layout_analysis` task default (contract 2.4)."""
+        default = self.registry.task_default(TaskType.LAYOUT_ANALYSIS)
+        return default.page_ocr if default is not None else None
+
+    def page_ocr_support(self, decision: Decision) -> PageOcrSupport:
+        """What the adapter declares about the page OCR of the decided model (nothing when it declares none)."""
+        spec = self.adapters.spec(decision.provider.provider_kind)
+        return (spec.page_ocr.get(decision.model.model_type) if spec is not None else None) or PageOcrSupport()
 
     def decide_embeddings(self, call: ModelCall) -> list[Decision]:
         """Rule 5: every selected embedding model (or the default one), each with its own space."""

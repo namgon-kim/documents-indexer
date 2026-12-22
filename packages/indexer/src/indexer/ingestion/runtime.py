@@ -31,6 +31,9 @@ class ModelInvoker(Protocol):
 
     def invoke(self, call: Any, operation: Callable[[Any], Any]) -> Any: ...
 
+    def page_ocr_support(self, decision: Any) -> Any:
+        """What the decided document parser declares about the OCR of its page reading (`PageOcrSupport`)."""
+
 
 @dataclass
 class IngestionStores:

@@ -4,9 +4,11 @@ the source structure or the PDF text layer only, defers what needs the parser an
 keep the retry path. Memory and PostgreSQL stores; the real gateway over a model registry with a mock transport.
 """
 
+import pytest
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.contract.model_refs import TaskType
 from indexer.contract.values import CoverageGapReason
+from indexer.ingestion.errors import IngestionError
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import (
@@ -40,6 +42,7 @@ external_parser = implementations(**dict(zip(("memory", "postgres"), registry_wo
                                              strict=True)))
 world = implementations(memory=memory_world, postgres=postgres_world)
 PARSER_UNAVAILABLE_WARNING = "parser_unavailable_text_and_tables_only"  # stable, machine-readable
+WHOLE = {"whole_document": True}  # these tests are about the whole-document parser being unusable: they ask for it
 
 
 def _deferred_units(w, document_id) -> set[int]:
@@ -61,18 +64,24 @@ def _assert_text_layer_fallback(w, document_id):
 
 def test_no_registered_parser_extracts_the_text_layer_and_defers_scan_pages(no_parser):
     w = no_parser
-    document_id = w.upload(pdf_bytes("Alpha page", "Beta page", "Gamma page", ""), name="r.pdf").document_id
+    document_id = w.upload(pdf_bytes("Alpha page", "Beta page", "Gamma page", ""), name="r.pdf",
+                           page_ocr=WHOLE).document_id
     w.run()
     _assert_text_layer_fallback(w, document_id)
     assert w.models.http.requests == []
 
 
-def test_denied_policy_with_only_an_external_parser_falls_back_without_a_call(external_parser):
+def test_denied_policy_with_only_an_external_parser_refuses_the_whole_document_parser_and_makes_no_call(external_parser):
     w = external_parser
-    document_id = w.upload(pdf_bytes("Alpha page", "Beta page", "Gamma page", ""), name="r.pdf",
-                           document_external_transfer="denied").document_id
+    pages = pdf_bytes("Alpha page", "Beta page", "Gamma page", "")
+    with pytest.raises(IngestionError) as error:  # it would send every page outside: told at the request
+        w.upload(pages, name="r.pdf", document_external_transfer="denied", page_ocr=WHOLE)
+    assert error.value.code == "EXTERNAL_PROCESSING_DISABLED"
+    document_id = w.upload(pages, name="r.pdf", document_external_transfer="denied").document_id  # the default reading
     w.run()
-    _assert_text_layer_fallback(w, document_id)
+    assert w.phase(document_id) == "basic_published"
+    texts = [element.text for element in w.stores.models.list_elements(document_id, 1).items]
+    assert {"Alpha page", "Beta page", "Gamma page"} <= set(texts)  # read from the source
     assert w.models.http.requests == []  # nothing was sent to the external parser
 
 
@@ -85,7 +94,7 @@ def test_document_policy_without_a_usable_parser_falls_back_without_retry(world)
 
     world.parser.invoke = invoke
     document_id = world.upload(pdf_bytes("Alpha page", "Beta page", "Gamma page", ""), name="p.pdf",
-                               document_external_transfer="denied").document_id
+                               document_external_transfer="denied", page_ocr=WHOLE).document_id
     world.run()
     _assert_text_layer_fallback(world, document_id)
     assert len(calls) == 1
@@ -119,7 +128,7 @@ def test_scan_only_document_waits_for_approval_and_shows_the_parser_warning(no_p
     """Nothing can be read without a parser (3.13 #51: the extraction comes first): the judgment fails, the document
     waits for approval, the quality gate holds it, and the status tells why nothing was extracted."""
     w = no_parser
-    document_id = w.upload(pdf_bytes(""), name="scan.pdf").document_id
+    document_id = w.upload(pdf_bytes(""), name="scan.pdf", page_ocr=WHOLE).document_id
     w.run()
     security = w.stores.security.get_state(document_id)
     assert security.assessment_state == "failed" and security.approval_state == "pending"
@@ -130,7 +139,7 @@ def test_scan_only_document_waits_for_approval_and_shows_the_parser_warning(no_p
 
 
 def test_scan_only_document_with_a_usable_parser_has_no_parser_warning(world):
-    document_id = world.upload(pdf_bytes(""), name="scan.pdf").document_id
+    document_id = world.upload(pdf_bytes(""), name="scan.pdf", page_ocr=WHOLE).document_id
     world.run()
     assert PARSER_UNAVAILABLE_WARNING not in world.stores.documents.get_processing_state(document_id).quality_warnings
     assert PARSER_UNAVAILABLE_WARNING not in world.ingestion.control.status(context(USER), document_id).warnings

@@ -1,11 +1,8 @@
-import hashlib
 import io
 import json
-from types import SimpleNamespace
 from zipfile import ZipFile
 
 import pytest
-from indexer.parsing.contracts import ParseResult
 from indexer.parsing.native_documents import NativeExtractor
 from openpyxl import Workbook
 from openpyxl.drawing.image import Image as XLImage
@@ -30,22 +27,10 @@ def workbook(path, image_cell='B5'):
     book.save(path)
 
 
-class ImageParser:
-    config = SimpleNamespace(provider='paddle_vl')
-
-    def __init__(self):
-        self.calls = 0
-
-    def parse(self, request):
-        self.calls += 1
-        assert request.format == 'png' and request.path.read_bytes().startswith(b'\x89PNG')
-        return ParseResult('paddle_vl', [{'category': 'paragraph', 'content': {'text': '이미지 글자'}}], {})
-
-
 def test_excel_fast_mode_marks_skipped_images_as_partial(tmp_path):
     path = tmp_path / 'example.xlsx'
     workbook(path)
-    result = NativeExtractor(None, 'native_text').extract(path, 'xlsx')
+    result = NativeExtractor().extract(path, 'xlsx')
     assert result.incomplete and result.raw['visual_count'] == 1
     assert any('이미지' in item for item in result.raw['warnings'])
 
@@ -64,7 +49,7 @@ def test_excel_text_extraction_does_not_decode_original_image(tmp_path):
                 data = data[:16] + struct.pack('>II', 14000, 14000) + data[24:]
                 data = data[:29] + struct.pack('>I', zlib.crc32(data[12:29])) + data[33:]
             output.writestr(info, data)
-    result = NativeExtractor(None, 'native_text').extract(path, 'xlsx')
+    result = NativeExtractor().extract(path, 'xlsx')
     assert result.raw['visual_count'] == 1
     assert any('개발' in element['content']['text'] for element in result.elements)
     assert any(element['category'] == 'image' for element in result.elements)
@@ -91,7 +76,7 @@ def test_office_text_package_streams_large_unread_image_parts(tmp_path, monkeypa
         return read(archive, name, *args, **kwargs)
 
     monkeypatch.setattr(ZipFile, 'read', bounded_read)
-    result = NativeExtractor(None, 'native_text').extract(path, 'docx')
+    result = NativeExtractor().extract(path, 'docx')
     assert result.raw['visual_count'] == 1
     assert any(element['content']['text'] == '본문' for element in result.elements)
 
@@ -126,7 +111,7 @@ def test_office_referenced_large_image_keeps_text_and_table(tmp_path, kind):
                 data += b'\0' * (21 * 1024 * 1024)
                 item.compress_type = ZIP_DEFLATED
             archive.writestr(item, data)
-    result = NativeExtractor(None, 'native_text').extract(path, kind)
+    result = NativeExtractor().extract(path, kind)
     assert result.raw['visual_count'] == 1
     assert any('본문' in item['content']['text'] for item in result.elements)
     assert any('표 값' in item['content']['html'] for item in result.elements)
@@ -157,10 +142,10 @@ def test_native_text_does_not_read_or_save_image_bytes():
     def fail():
         raise AssertionError('image bytes must not be read')
 
-    extractor = NativeExtractor(None, 'native_text', save_image=lambda *_: fail())
+    extractor = NativeExtractor()
     for _ in range(101):
         extractor.image(fail, 'png', None)
-    assert extractor.visual_count == 101 and extractor.visuals == []
+    assert extractor.visual_count == 101 and extractor.assets == {}
 
 
 def test_hwp_picture_with_unknown_extension_is_an_unread_image():
@@ -172,7 +157,7 @@ def test_hwp_picture_with_unknown_extension_is_an_unread_image():
         <BinDataEmbedding storage-id="BIN0001" ext="bin"/>
         </BinData></IdMappings></DocInfo></HwpDoc>''')
     picture = ET.fromstring('<ShapePicture><PictureInfo bindata-id="1"/></ShapePicture>')
-    extractor = NativeExtractor(None, 'native_text')
+    extractor = NativeExtractor()
     structure = HwpStructure(extractor, root, {'bin0001.bin': (None, 'bin')})
     structure.image(picture, {'kind': 'hwp_paragraph', 'section': 0, 'paragraph': 0}, 'p0')
     assert extractor.visual_count == 1
@@ -193,7 +178,7 @@ def test_hwp_native_text_skips_images_and_non_image_attachments(tmp_path, monkey
         stream.truncate(size)
     assert payload.stat().st_size * count == size * count
     path = Path(__file__).parent / 'fixtures/hwp/document-with-tables-images.hwp'
-    baseline = NativeExtractor(None, 'native_text').extract(path, 'hwp').raw['visual_count']
+    baseline = NativeExtractor().extract(path, 'hwp').raw['visual_count']
 
     class FakeOle:
         def __init__(self, path):
@@ -218,7 +203,7 @@ def test_hwp_native_text_skips_images_and_non_image_attachments(tmp_path, monkey
             return payload.open('rb')
 
     monkeypatch.setattr(olefile, 'OleFileIO', FakeOle)
-    result = NativeExtractor(None, 'native_text').extract(path, 'hwp')
+    result = NativeExtractor().extract(path, 'hwp')
     assert result.raw['visual_count'] == baseline + count
     assert result.raw['unlocated_attachments'] is True
     from indexer.contract.documents import DocumentFormat
@@ -258,23 +243,12 @@ def test_office_package_limits_and_invalid_structure(tmp_path, monkeypatch):
     with ZipFile(path, 'w') as archive:
         archive.writestr('../invalid', 'x')
     with pytest.raises(IndexerError) as error:
-        NativeExtractor(None, 'native_text').extract(path, 'docx')
+        NativeExtractor().extract(path, 'docx')
     assert error.value.code == 'NATIVE_EXTRACTION_FAILED'
     monkeypatch.setattr(office_text_package, 'MAX_ENTRIES', 0)
     with pytest.raises(IndexerError) as error:
-        NativeExtractor(None, 'native_text').extract(path, 'docx')
+        NativeExtractor().extract(path, 'docx')
     assert error.value.code == 'ARCHIVE_LIMIT'
-
-
-def test_visual_mode_keeps_image_limit():
-    from indexer.contracts import IndexerError
-
-    extractor = NativeExtractor(ImageParser(), 'native_visual')
-    for _ in range(100):
-        extractor.image(png(), 'png', None)
-    with pytest.raises(IndexerError) as error:
-        extractor.image(png(), 'png', None)
-    assert error.value.code == 'NATIVE_IMAGE_LIMIT'
 
 
 def test_bitmap_is_converted_for_analysis_without_changing_original(tmp_path):
@@ -300,10 +274,8 @@ def test_hwpx_text_table_and_embedded_image(tmp_path):
           <p><run><tbl><tr><tc><cellSpan rowSpan="1" colSpan="1"/><subList><p><run><t>표 값</t></run></p></subList></tc></tr></tbl>
           <pic><img binaryItemIDRef="img1"/></pic></run></p></section>''')
         archive.writestr('BinData/image1.png', png())
-    parser = ImageParser()
-    result = NativeExtractor(parser, 'native_visual').extract(path, 'hwpx')
-    assert parser.calls == 1
-    assert [item['category'] for item in result.elements] == ['paragraph', 'table', 'image', 'paragraph']
+    result = NativeExtractor().extract(path, 'hwpx')
+    assert [item['category'] for item in result.elements] == ['paragraph', 'table', 'image']
     assert '표 값' in result.elements[1]['content']['html']
     assert result.elements[2]['source_location']['section'] == 'Contents/section0.xml'
 
@@ -322,7 +294,7 @@ def test_hwpx_skips_image_payloads_without_reading_them(tmp_path, monkeypatch):
         return read(archive, name, *args, **kwargs)
 
     monkeypatch.setattr(ZipFile, 'read', read_without_image)
-    result = NativeExtractor(None, 'native_text').extract(path, 'hwpx')
+    result = NativeExtractor().extract(path, 'hwpx')
     assert result.raw['visual_count'] == 101
     assert any(item['content']['text'] == '본문' for item in result.elements)
     assert result.incomplete
@@ -331,7 +303,7 @@ def test_hwpx_skips_image_payloads_without_reading_them(tmp_path, monkeypatch):
 def test_settings_are_json_serializable(tmp_path):
     path = tmp_path / 'example.xlsx'
     workbook(path)
-    result = NativeExtractor(None, 'native_text').extract(path, 'xlsx')
+    result = NativeExtractor().extract(path, 'xlsx')
     json.dumps(result.elements, ensure_ascii=False)
 
 
@@ -349,9 +321,8 @@ def test_pptx_text_table_and_image_are_kept_in_slide(tmp_path):
     table.cell(1, 1).text = '42'
     slide.shapes.add_picture(io.BytesIO(png()), Inches(1), Inches(3))
     deck.save(path)
-    parser = ImageParser()
-    result = NativeExtractor(parser, 'native_visual').extract(path, 'pptx')
-    assert parser.calls == 1 and not result.incomplete and result.raw['limitations']
+    result = NativeExtractor().extract(path, 'pptx')
+    assert result.incomplete and result.raw['limitations']  # the picture is reported, not read here
     assert any(item['content']['text'] == '슬라이드 내용' for item in result.elements)
     assert any('개발' in item['content']['html'] and '42' in item['content']['html'] for item in result.elements)
     assert result.elements[-1]['source_location'] == {'kind': 'pptx_slide', 'slide': 1}
@@ -373,7 +344,7 @@ def test_pptx_many_images_keep_text_and_table(tmp_path, monkeypatch):
         raise AssertionError('unread images must not be decoded')
 
     monkeypatch.setattr(Image, 'open', reject_image_open)
-    result = NativeExtractor(None, 'native_text').extract(path, 'pptx')
+    result = NativeExtractor().extract(path, 'pptx')
     assert result.raw['visual_count'] == 101
     assert any(item['content']['text'] == '본문' for item in result.elements)
     assert any('표 값' in item['content']['html'] for item in result.elements)
@@ -406,21 +377,6 @@ def test_consecutive_numbered_text_lines_are_not_inferred_as_headings():
 
 
 
-def test_unknown_checkpoint_prevents_all_new_visual_requests_even_with_gaps(tmp_path):
-    path = tmp_path / 'two-images.xlsx'
-    book = Workbook()
-    book.active['A1'] = '본문'
-    book.active.add_image(XLImage(io.BytesIO(png())), 'B2')
-    book.active.add_image(XLImage(io.BytesIO(png())), 'C2')
-    book.save(path)
-    parser = ImageParser()
-    checkpoint = {'visuals': [{'index': 1, 'sha256': hashlib.sha256(png()).hexdigest(), 'status': 'started'}]}
-    result = NativeExtractor(parser, 'native_visual', checkpoint=checkpoint).extract(path, 'xlsx')
-    assert parser.calls == 0 and result.incomplete
-    assert len([item for item in result.elements if item.get('_origin') == 'native_image']) == 2
-
-
-
 def test_hwpx_table_caption_belongs_to_the_table(tmp_path):
     from indexer.tables.grid import grid_from_html
 
@@ -432,7 +388,7 @@ def test_hwpx_table_caption_belongs_to_the_table(tmp_path):
           <tr><tc header="1"><cellSpan rowSpan="1" colSpan="1"/><subList><p><run><t>학과</t></run></p></subList></tc></tr>
           <tr><tc><cellSpan rowSpan="1" colSpan="1"/><subList><p><run><t>토목</t></run></p></subList></tc></tr>
           </tbl></run></p></section>''')
-    result = NativeExtractor(None, 'native_text').extract(path, 'hwpx')
+    result = NativeExtractor().extract(path, 'hwpx')
     [table] = [item for item in result.elements if item['category'] == 'table']
     grid = grid_from_html(table['content']['html'], origin='source')
     assert grid.caption == '표 3. 학과별 인원' and [cell.text for cell in grid.cells] == ['학과', '토목']

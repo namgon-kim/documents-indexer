@@ -15,7 +15,7 @@ A retried job finds its representations, records and points and does not embed a
 """
 from indexer.contract.capabilities import RepresentationKind
 from indexer.contract.common import Actor
-from indexer.contract.documents import SourceReading
+from indexer.contract.documents import PageOcr, SourceReading
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ProcessingPhase, SecurityAssessmentMode
 from indexer.contract.jobs import JobStatus
@@ -80,6 +80,9 @@ def run(ctx: JobContext) -> None:
                 declared = ctx.payload["source_reading"]  # only when its generation is published: a reprocess that
                 stores.documents.set_source_reading(  # fails leaves the declaration and the generation as they were
                     ctx.document_id, SourceReading.model_validate(declared) if declared else None)
+            if "page_ocr" in ctx.payload:  # likewise the OCR of the page reading
+                stores.documents.set_page_ocr(ctx.document_id, PageOcr.model_validate(ctx.payload["page_ocr"])
+                                              if ctx.payload["page_ocr"] else None)
             committed = stores.publication.commit(ctx.document_id, manifest.publication_id,
                                                   manifest.base_generation, ctx.fence)
             stores.jobs.complete(ctx.fence, {"publication_id": committed.publication_id,

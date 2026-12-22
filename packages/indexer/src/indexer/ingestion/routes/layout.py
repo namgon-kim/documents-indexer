@@ -1,25 +1,29 @@
-"""Layout analysis route (contract 3.6 `layout_analysis`): the registered document parser through the model
-gateway (`TaskType.layout_analysis`, decision rules and data policy of 1.10/1.7): the pages of a page document in
-ranges, and each image a page draws alone for OCR.
+"""The reading of a document by registered models (contract 2.4 `PageOcr`, 1.10): the whole-document parser
+(`TaskType.layout_analysis`) and the image parser (`TaskType.ocr`), through the model gateway with its decision rules
+and data policy (1.7).
 
 Plan (`plan_units`, from the pre-inspection units and the local reading of `routes.pdf_pages`)
-- Every page is read by the parser as before (headings, tables, positions), in ranges of at most `range_pages`
-  consecutive pages sent as one PDF of those pages. A range that keeps failing is split into single pages (`split`).
-- A range holds pages that are all scanned or all not (`scanned_pages`): scanned ones are read with forced OCR (a
-  PDF parser reads the text layer otherwise, and a scan has none worth reading).
-- Each image a page draws is also sent alone for OCR, one unit per distinct image (`pdf_pages.image_identity`: an
-  image drawn on many pages is read once), as images of Office documents are. Not for scans (the page read is the
-  image read), rotated pages (the image box is not known), or images under the size limit.
-- PNG/JPEG documents are one unit: the file itself. A TIFF is one unit per page, each page rendered to a PNG
-  alone (`parsing.tiff_pages`) and read with forced OCR like a scan; a page that cannot be rendered is that unit's
-  failure (`PARSER_INPUT_UNSUPPORTED`), not the document's.
-Each unit is one gateway call (`read_unit`) whose result is normalized to source pages (`unit_result`): the page
-numbers of a range are mapped back to the source, an image's elements keep boxes relative to the image.
+- By default the whole-document parser is not called. The text a PDF stores as text is read from the source
+  (`routes.pdf_pages`), and the image parser reads each picture a page draws, one unit per distinct picture
+  (`pdf_pages.image_identity`: a picture drawn on many pages is read once), the page-sized picture of a scan included.
+  A PNG or JPEG file is one unit for the image parser, a TIFF one unit per page (rendered to PNG,
+  `parsing.tiff_pages`; a page that cannot be rendered is that unit's failure, not the document's). Not read:
+  pictures of rotated pages (their box is not known), pictures under the size limit, and pictures that cannot be taken
+  out of the source (`unplaced_pages`), which stay visible as not read.
+- With the whole-document parser (`page_ocr.whole_document`, chosen for the document) every page of a PDF is read by
+  it, in ranges of at most `range_pages` consecutive pages sent as one PDF. A range holds pages that are all scanned or
+  all not (`scanned_pages`); scanned ones, or every page with `ocr = force`, are read with forced OCR. A range that
+  keeps failing is split into single pages (`split`). Unless every page is forced, the pictures of pages that are not
+  scans are also read by the image parser (a page read does not read the text inside a picture). A PNG or JPEG file is
+  one unit for the parser. A TIFF takes no such choice.
+Each unit is one gateway call (`read_unit`) to the reader of its kind (`LayoutUnit.reader_kind`), whose result is
+normalized to source pages (`unit_result`): the page numbers of a range are mapped back to the source, a picture's
+elements keep boxes relative to the picture.
 
 Results are kept per page, not per request (`unit_result`): a page an answer confirms keeps its elements; a page it
 leaves unconfirmed is read again on its own. Which pages an answer accounts for is the adapter's to say.
 
-Assembly (`assemble`) tells apart, for each page, whether a parser processed it, what content that yielded and how
+Assembly (`assemble`) tells apart, for each page, whether the whole-document parser processed it, what content that yielded and how
 complete it is. A processed page keeps every element the parser returned, the OCR elements of its images as the
 elements they are (one the page's reading already holds exactly is not repeated), and the lines of its text layer
 the answer does not hold; such lines make the page's evidence incomplete (`ParserOutput.incomplete_pages`), and how
@@ -29,18 +33,20 @@ cannot be used is `_deferred`, an image whose OCR failed is `_failed`, a page as
 failed page region, and is a failed page when nothing at all was obtained for it.
 
 Office and HWP documents (DOCX, PPTX, XLSX, HWP, HWPX) have no pages to read: their structure is the local reading's,
-and the only units are their pictures, one per distinct picture (`routes.native_images`, `assemble_native`), with the
-same rules (read once, results kept, a picture that fails or is over a limit is a gap).
+and the only units are their pictures, one per distinct picture (`routes.native_images`, `assemble_native`), read by
+the image parser with the same rules (read once, results kept, a picture that fails or is over a limit is a gap).
 
-No usable parser (1.10 rule 4): no gateway, or the gateway's decision finds no model that passes rule 2 for the
+No usable reader (1.10 rule 4): no gateway, or the gateway's decision finds no model that passes rule 2 for the
 document (none registered or set as default, disabled or unfit, or an external one under `external_transfer =
-denied`) or the model cannot be built from its settings or credential. The units are then left unread
-(`PARSER_UNAVAILABLE_WARNING`). A provider that exists but fails or times out is transient, not this case.
+denied`) or the model cannot be built from its settings or credential. The two readers are decided apart and neither
+stands in for the other: the units of the one that cannot be used are left unread. A provider that exists but fails or
+times out is transient, not this case.
 """
 import tempfile
 import unicodedata
+from collections import Counter
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -51,6 +57,7 @@ from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
 from indexer.element_types.html_content import first_table, grid_cells
 from indexer.ingestion.formats import NATIVE_FORMATS
+from indexer.ingestion.page_ocr import Applied
 from indexer.ingestion.parser_output import UnitSpec, has_content, normalized_box, readable_text
 from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.routes.native_images import (
@@ -89,13 +96,14 @@ def error_code(error: Exception) -> str | None:
     return getattr(contract_error, "code", None) if contract_error is not None else None
 
 
-def parser_available(gateway: ModelInvoker | None, document: Document) -> bool:
-    """Whether the gateway can decide a parser for the document now, without calling it. A transient
-    condition (open circuit breaker) counts as available."""
+def parser_available(gateway: ModelInvoker | None, document: Document, *, ocr: bool = False) -> bool:
+    """Whether the gateway can decide the reader for the document now, without calling it: the document parser, or
+    with `ocr` the OCR model that reads images (the two are decided apart). A transient condition (open circuit
+    breaker) counts as available."""
     if gateway is None:
         return False
     try:
-        gateway.decide(layout_call(document))
+        gateway.decide((ocr_call if ocr else layout_call)(document))
     except Exception as error:  # gateway errors carry the contract `Error`
         if error_code(error) is None:
             raise
@@ -116,24 +124,35 @@ class LayoutUnit:
     source_page: int | None = None
     source_name: str | None = None
     ocr: str = "auto"
+    dpi: int | None = None  # the resolution a forced-OCR page is rendered at (contract 2.4 `PageOcr`); never an image's
+    reader: str | None = None  # `ocr`: read by the image parser (an image, or an image file); None: by its shape
+
+    @property
+    def reader_kind(self) -> str:
+        """Which registered model reads the unit: the image parser (`ocr`) reads images and image files, the
+        whole-document parser (`parser`) reads pages."""
+        return self.reader or ("ocr" if self.image is not None else "parser")
 
     def to_json(self) -> dict[str, Any]:
         return {"unit_id": self.unit_id, "pages": list(self.pages), "image": self.image,
-                "source_page": self.source_page, "source_name": self.source_name, "ocr": self.ocr}
+                "source_page": self.source_page, "source_name": self.source_name, "ocr": self.ocr,
+                "dpi": self.dpi, "reader": self.reader}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "LayoutUnit":
         return cls(data["unit_id"], tuple(data["pages"]), data.get("image"), data.get("source_page"),
-                   data.get("source_name"), data.get("ocr", "auto"))
+                   data.get("source_name"), data.get("ocr", "auto"), data.get("dpi"), data.get("reader"))
 
 
-def _pages_unit(pages: Sequence[int], ocr: str) -> LayoutUnit:
-    return LayoutUnit(f"pages-{pages[0]}-{pages[-1]}", tuple(pages), ocr=ocr)
+def _pages_unit(pages: Sequence[int], ocr: str, dpi: int | None = None) -> LayoutUnit:
+    """`dpi` is the resolution the whole-document parser renders the pages at (a model that renders every page takes
+    it for all of them; one that renders only for forced OCR, Upstage, takes it with `ocr = force` alone)."""
+    return LayoutUnit(f"pages-{pages[0]}-{pages[-1]}", tuple(pages), ocr=ocr, dpi=dpi)
 
 
 def split(unit: LayoutUnit) -> list[LayoutUnit]:
     """A range read page by page (one bad page no longer takes its neighbours with it)."""
-    return [_pages_unit([page], unit.ocr) for page in unit.pages]
+    return [_pages_unit([page], unit.ocr, unit.dpi) for page in unit.pages]
 
 
 def _area(element: Mapping[str, Any]) -> float:
@@ -145,22 +164,38 @@ def _is_image(element: Mapping[str, Any]) -> bool:
     return element.get("category") == "image" and bool(element.get("_pdf_image"))
 
 
-def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
+def scanned_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: bool = False) -> set[int]:
     """Pages that look like pictures of a page: the pre-inspection `image` layer, or an image covering
     `FULL_PAGE_SHARE` of the page. This decides how a page is read (with forced OCR, its images not sent alone), not
-    whether its text layer is trusted: that is whether the text is shown (`pdf_pages`, `_ocr_layer`)."""
+    whether its text layer is trusted: that is whether the text is shown (`pdf_pages`, `_ocr_layer`). With every page
+    forced to OCR (`force_all`, contract 2.4 `PageOcr`) every page is read that way, whatever it looks like."""
+    if force_all:
+        return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE}
     full = {element["page"] for element in content.elements
             if _is_image(element) and not element.get("_image_suppressed") and _area(element) >= FULL_PAGE_SHARE}
     return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE
             and (spec.source_layer == SourceLayer.IMAGE or spec.ordinal in full)}
 
 
-def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
+def unplaced_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]:
+    """Pages holding a picture the image parser cannot be given: one the source does not place (inside a form XObject,
+    inline, a box that cannot be read), or a scan page with no picture that can be taken out. Whatever else such a
+    page holds, that picture is not read without the whole-document parser, which renders the page."""
+    notes = {item["page"] for item in content.notes.get("pdf_pages", ()) if item.get("unplaced")}
+    drawn = {element["page"] for element in content.elements if _is_image(element)
+             and not element.get("_image_suppressed")}
+    text = {element.get("page") for element in content.elements if element.get("category") == "paragraph"
+            and not element.get("_ocr_layer")}
+    return notes | (scanned_pages(specs, content) - drawn - text)
+
+
+def ocr_pages(specs: Sequence[UnitSpec], content: LocalContent, force_all: bool = False,
+              scans_too: bool = False) -> set[int]:
     """Pages whose images are read alone for OCR: neither scanned (the page read is the image read) nor rotated
     (the image's box on the page is not known). Planning and assembly both go by this."""
     rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
-    return {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE} - scanned_pages(specs, content) \
-        - rotated
+    pages = {spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE}
+    return pages - (set() if scans_too else scanned_pages(specs, content, force_all)) - rotated
 
 
 UNIDENTIFIED = "unidentified-"  # the `image` of a unit for a picture the source could not identify (never read)
@@ -194,28 +229,38 @@ def _native_units(content: LocalContent, images: NativeImages) -> list[LayoutUni
 
 
 def plan_units(document_format: DocumentFormat, specs: Sequence[UnitSpec], content: LocalContent,
-               range_pages: int, images: NativeImages | None = None) -> list[LayoutUnit]:
+               range_pages: int, images: NativeImages | None = None, page_ocr: Applied | None = None
+               ) -> list[LayoutUnit]:
     """Ranges of consecutive pages that are all scanned or all not (at most `range_pages`), then one unit per
     distinct image drawn on a page that is neither scanned nor rotated (module doc). A document of a native format
-    has no pages to read: its units are its pictures alone (`images`: `routes.native_images`)."""
+    has no pages to read: its units are its pictures alone (`images`: `routes.native_images`). `page_ocr`: how the pages
+    are read (contract 2.4). With the whole-document parser (`whole_document`) every page is read by it: forced for
+    every page, each with forced OCR (at the `dpi` in force) and no image is sent alone, as for a scan; otherwise
+    only the scanned pages are, at that `dpi`. Without it (the default) there is no page unit: what the PDF stores
+    as text is read from the source and the image parser reads each image, the page-sized picture of a scan
+    included; an image file is one unit for the image parser."""
     if document_format in NATIVE_FORMATS:
         return _native_units(content, images) if images is not None else []
+    whole = page_ocr is not None and page_ocr.whole_document
+    force_all = whole and page_ocr.force
+    dpi = page_ocr.dpi if whole else None
     if document_format in IMAGE_FORMATS:
-        return [LayoutUnit("file", (1,))]
-    if document_format == DocumentFormat.TIFF:
-        return [_pages_unit([spec.ordinal], "force") for spec in sorted(specs, key=lambda spec: spec.ordinal)
-                if spec.unit_kind == SourceUnitKind.PAGE]
-    scanned = scanned_pages(specs, content)
+        return [LayoutUnit("file", (1,), ocr="force" if force_all else "auto") if whole
+                else LayoutUnit("file", (1,), reader="ocr")]
+    if document_format == DocumentFormat.TIFF:  # an image file, a page at a time: read by the image parser like any
+        return [replace(_pages_unit([spec.ordinal], "auto"), reader="ocr")  # other (it takes no whole-document choice)
+                for spec in sorted(specs, key=lambda spec: spec.ordinal) if spec.unit_kind == SourceUnitKind.PAGE]
+    scanned = scanned_pages(specs, content, force_all)
     units: list[LayoutUnit] = []
     run: list[int] = []
-    for page in sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE):
+    for page in sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE) if whole else ():
         if run and (page != run[-1] + 1 or len(run) >= range_pages or (page in scanned) != (run[-1] in scanned)):
-            units.append(_pages_unit(run, "force" if run[0] in scanned else "auto"))
+            units.append(_pages_unit(run, "force" if run[0] in scanned else "auto", dpi))
             run = []
         run.append(page)
     if run:
-        units.append(_pages_unit(run, "force" if run[0] in scanned else "auto"))
-    alone = ocr_pages(specs, content)
+        units.append(_pages_unit(run, "force" if run[0] in scanned else "auto", dpi))
+    alone = ocr_pages(specs, content, force_all, scans_too=not whole)
     images: dict[str, list[Mapping[str, Any]]] = {}
     for element in content.elements:
         if _is_image(element) and element["page"] in alone and not element.get("_image_suppressed"):
@@ -271,6 +316,8 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict
     Only confirmed pages keep their elements, on source page numbers. An image's elements are kept as returned
     (boxes relative to the image). An answer that confirms no page and fails none, or names pages outside the
     request, is `PARSE_RESPONSE_INVALID` (the unit is read again)."""
+    if unit.reader_kind == "ocr" and parsed.incomplete:  # a reading cut short is no reading of the image
+        raise IndexerError("PARSE_RESPONSE_INVALID", "이미지 파서가 결과를 모두 돌려주지 않았습니다.", 502)
     count = 1 if unit.image is not None else len(unit.pages)
     elements = []
     for element in parsed.elements:
@@ -295,8 +342,15 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict
             "failed_pages": sorted(failed)}
 
 
+def ocr_call(document: Document) -> ModelCall:
+    """The call of one image's OCR (`TaskType.OCR`, the registered OCR model: never the document parser)."""
+    return ModelCall(task_type=TaskType.OCR, data_policy=document.data_policy,
+                     source_document_ids=(document.document_id,), document_selection=document.model_selection,
+                     phase="processing")
+
+
 def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data: bytes, suffix: str, *,
-              timeout_seconds: float, call: Any) -> dict[str, Any]:
+              timeout_seconds: float, call: Any, page_ocr: Applied | None = None) -> dict[str, Any]:
     """One gateway call for the unit (raises the gateway's or the adapter's error). `call.send()` runs right
     before the request goes out (after the provider's concurrency cap let it through). An image is read within the
     parser's own image timeout when it has one (`image_timeout_seconds`, as for images of Office documents)."""
@@ -304,15 +358,27 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
         path = Path(folder) / f"unit.{suffix}"
         path.write_bytes(data)
 
+        by_ocr = unit.reader_kind == "ocr"
+
         def parse(adapter):
-            parser = adapter.parser()
-            image_limit = getattr(parser, "image_timeout_seconds", None) if unit.image is not None else None
-            request = ParseRequest(path, suffix, ocr=unit.ocr,
+            # the model the decision picked (a fallback, or the document's own selection, is not the one the OCR in
+            # force was checked against): it takes what is in force or the unit is refused, never read another way
+            support = getattr(adapter, "page_ocr_support", None)
+            if page_ocr is not None and not by_ocr and support is not None:
+                problem = support.problem(force=page_ocr.force, dpi=unit.dpi)
+                if problem is not None:
+                    raise IndexerError(problem[0], problem[1], 422)
+            # a model that serves both parsers (a vision model) reads an image its own way
+            parser = adapter.image_parser() if by_ocr and hasattr(adapter, "image_parser") else adapter.parser()
+            # a model whose dpi is the resolution of forced OCR gets it with the pages forced to OCR and no others
+            dpi = None if support is not None and support.dpi_with_forced_ocr_only and unit.ocr != "force" else unit.dpi
+            image_limit = getattr(parser, "image_timeout_seconds", None) if by_ocr else None
+            request = ParseRequest(path, suffix, ocr=unit.ocr, dpi=dpi,
                                    page_count=1 if unit.image is not None else len(unit.pages),
                                    timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds)
             call.send()
             return parser.parse(request)
-        result = gateway.invoke(layout_call(document), parse)
+        result = gateway.invoke((ocr_call if by_ocr else layout_call)(document), parse)
     return unit_result(unit, result.value, result.usage.to_contract())
 
 
@@ -499,11 +565,53 @@ def _parsed_page(parsed: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], k
     return elements + after.get(None, []) + list(kept)
 
 
-def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool) -> list[dict[str, Any]]:
-    """A page the parser did not read: its local reading, each drawn image with what its OCR came to."""
+def _line(text: str) -> str:
+    """A line in the form that lets a removal rest on it: nothing that can change its meaning is told as the same. Only
+    the ways Unicode holds to be one text (canonical composition, never the compatibility form: `10²` is not `102`,
+    `①` not `1`), soft hyphens and runs of spacing are folded. Spacing itself is kept: it tells `1 000` from `1000`."""
+    return " ".join(unicodedata.normalize("NFC", text).replace("\u00ad", "").split())
+
+
+def _read_again_lines(layer: Sequence[Mapping[str, Any]], readings: Sequence[Mapping[str, Any]]
+                      ) -> dict[int, dict[str, Any] | None]:
+    """`layer` (paragraphs keyed `_layer`) without the lines that a whole line of `readings` is, each line of a reading
+    standing for one line: what is left of each paragraph, None when nothing is."""
+    held = Counter(_line(line) for item in readings for line in readable_text(item).split("\n") if _line(line))
+    left: dict[int, dict[str, Any] | None] = {}
+    for paragraph in layer:
+        kept = []
+        for line in (paragraph.get("content") or {}).get("text", "").split("\n"):
+            form = _line(line)
+            if held[form]:
+                held[form] -= 1
+            elif form:
+                kept.append(line)
+        left[paragraph["_layer"]] = ({**paragraph, "content": {**paragraph["content"], "text": "\n".join(kept)}}
+                                     if kept else None)
+    return left
+
+
+def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, lost: bool,
+                one_picture: bool = False) -> list[dict[str, Any]]:
+    """A page the parser did not read: its local reading, each drawn image with what its OCR came to.
+
+    Text drawn invisibly (`_ocr_layer`) is an earlier OCR of a picture, and the source says neither where it lies nor
+    what it was read from, so that a new reading holds the same characters does not make it the same content. It is
+    established only when one picture is all the page draws and covers it (`one_picture`) and it was read now: there a
+    whole line of the reading that is a layer line replaces it, one for one. Every other line stays: a part of a longer
+    value, a line read differently, what another picture or no reading gave."""
     by_element = {id(image.element): image for image in drawn}
+    layer = [{**element, "_layer": index} for index, element in enumerate(here) if element.get("_ocr_layer")]
+    readings = [item for image in drawn if one_picture and image.outcome == "read"
+                for item in image.elements(page_lost=lost)[1:]]
+    left = _read_again_lines(layer, readings) if readings else {}
     elements = []
-    for element in here:
+    for index, element in enumerate(here):
+        if index in left:
+            kept = left[index]
+            if kept is not None:
+                elements.append({key: value for key, value in kept.items() if key != "_layer"})
+            continue
         image = by_element.get(id(element))
         elements += image.elements(page_lost=lost) if image is not None else [element]
     return elements
@@ -549,7 +657,8 @@ def assemble_native(content: LocalContent, units: Sequence[LayoutUnit], done: Ma
 
 
 def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[LayoutUnit],
-             done: Mapping[str, Mapping], failed: Collection[str], images: NativeImages | None = None) -> Assembly:
+             done: Mapping[str, Mapping], failed: Collection[str], images: NativeImages | None = None,
+             force_all: bool = False) -> Assembly:
     """The elements of the document, page by page, with three things told apart for each page: whether a parser
     processed it, what content that yielded, and how complete it is.
 
@@ -573,7 +682,7 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
     if images is not None:
         return assemble_native(content, units, done, failed, images)
     pages = sorted(spec.ordinal for spec in specs if spec.unit_kind == SourceUnitKind.PAGE) or [1]
-    scanned = scanned_pages(specs, content)
+    scanned = scanned_pages(specs, content, force_all)
     rotated = {item["page"] for item in content.notes.get("pdf_pages", ()) if item["rotated"]}
     images = {unit.image: unit for unit in units if unit.image is not None}
     asked: dict[int, list[str]] = {}
@@ -603,6 +712,7 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
                                 done[unit.unit_id] if outcome == "read" else None))
         return found
 
+    unreachable = unplaced_pages(specs, content)
     elements: list[dict[str, Any]] = []
     failed_pages: set[int] = set()
     incomplete: set[int] = set()
@@ -623,7 +733,9 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             continue
         requests = asked.get(page, [])
         lost = any(unit_id in done or unit_id in failed for unit_id in requests)  # asked for, not delivered
-        kept = _local_page(here, drawn, lost=lost)
+        pictures = [element for element in here if _is_image(element)]
+        one_picture = page not in unreachable and len(pictures) == 1 and _area(pictures[0]) >= FULL_PAGE_SHARE
+        kept = _local_page(here, drawn, lost=lost, one_picture=one_picture)
         elements += kept  # whatever happened to the page, what was obtained for it stays
         whole = {"page": page, "category": "image", "content": _EMPTY, "coordinates": _WHOLE_PAGE}
         if lost and not any(has_content(element) for element in kept
@@ -635,4 +747,11 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             elements.append(_unread(whole, failed=False, scope="page"))
         elif requests and notes.get(page, {}).get("unplaced"):
             elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
+        elif not requests and page in unreachable:
+            # no page unit (the default reading) and a picture the image parser cannot be given: it stays visible as
+            # not read, whatever else the page holds (`unplaced_pages`)
+            if text or drawn:
+                elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
+            else:
+                elements.append(_unread(whole, failed=False, scope="page"))
     return Assembly(elements, failed_pages, incomplete, reader_of(done), found / words if words else None)

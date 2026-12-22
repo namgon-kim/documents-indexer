@@ -42,10 +42,12 @@ from io import BytesIO
 from typing import Any, NamedTuple
 
 from indexer.contract.access import ExtractionProgress, ReadingSummary
+from indexer.contract.documents import DocumentFormat
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.jobs import JobKind
 from indexer.contracts import IndexerError
-from indexer.ingestion.errors import refused_error
+from indexer.ingestion import page_ocr as page_ocr_setting
+from indexer.ingestion.errors import IngestionError, refused_error
 from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, RetryLater
 from indexer.ingestion.formats import NATIVE_FORMATS
 from indexer.ingestion.parser_output import UnitSpec
@@ -61,6 +63,7 @@ from indexer.ingestion.routes.layout import (
     read_unit,
     split,
     unit_input,
+    unplaced_pages,
 )
 from indexer.ingestion.routes.local import LocalContent
 from indexer.ingestion.routes.native_images import (
@@ -82,6 +85,7 @@ PROGRESS_KEY = "layout"
 EVENT = "document.extraction"
 _KEPT_LEFT_BEHIND = 10
 _BATCH = 20  # pictures whose bytes are obtained at a time
+PARSER, OCR = "parser", "ocr"  # the two readers of a unit (`LayoutRun._reader`)
 
 
 class _NoParser(Exception):
@@ -202,6 +206,15 @@ def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source:
     return Basis(made.job_id, generation, state)
 
 
+def unread_readers(state: Mapping[str, Any], objects=None) -> set[str]:
+    """Which readers the units left unread need (`PARSER` for pages and for pages an answer reported failed, `OCR` for
+    images): what a reprocess of the unprocessed ranges asks of the gateway."""
+    results, unreadable = state.get("results", {}), state.get("unreadable", {})
+    readers = {OCR if LayoutUnit.from_json(unit).reader_kind == "ocr" else PARSER for unit in state["units"]
+               if unit["unit_id"] not in results and unit["unit_id"] not in unreadable}
+    return readers | ({PARSER} if lost_pages(state, objects) else set())
+
+
 def lost_pages(state: Mapping[str, Any], objects=None) -> list[int]:
     """Pages an answer reported failed and no answer confirmed: the stored answers are the truth, the plan's own list
     is a copy of what they say (`_read`). A plan stored without it is read from its answers (`objects`)."""
@@ -238,13 +251,14 @@ def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
 def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=None) -> ReadingSummary | None:
     """`DocumentStatusView.reading`: the calls of the extraction that made the active generation (not the latest one:
     a later reprocess that was not published says nothing of what is searched), as counts. None when that extraction
-    called no parser."""
+    had no page reading and no picture to read."""
     if generation is None:
         return None
     state = _active_extraction(jobs, generation)[1]
-    if not state or not state.get("units"):
+    if not state or not (state.get("units") or state.get("page_ocr")):
         return None
-    images = [unit for unit in state["units"] if unit.get("image") is not None]
+    images = [unit for unit in state["units"] if LayoutUnit.from_json(unit).reader_kind == "ocr"]
+    models, absent = state.get("models", {}), state.get("no_model", {})
 
     def counts(units: list[dict[str, Any]]) -> dict[str, int]:
         ids = {unit["unit_id"] for unit in units}
@@ -255,8 +269,21 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
     unprocessed, readable = unread_ranges(state, objects)
     pages = counts(state["units"])
     pages |= {"units": pages["units"] + lost, "failed": pages["failed"] + lost}
-    return ReadingSummary.model_validate({"units": pages, "images": counts(images),
-                                          "unprocessed": unprocessed, "reprocessable": readable})
+    deferred = sum(1 for unit in images if unit["unit_id"] not in state.get("results", {})
+                   and unit["unit_id"] not in state.get("failed", ()) and unit["unit_id"] not in
+                   state.get("unreadable", {})) if OCR in absent else 0
+    reason = None if not deferred else ("external_denied" if absent[OCR] == "EXTERNAL_PROCESSING_DISABLED"
+                                        else "no_model")
+    applied = state.get("page_ocr")
+    return ReadingSummary.model_validate({
+        "units": pages, "images": counts(images), "unprocessed": unprocessed, "reprocessable": readable,
+        "unplaced_pages": len(state.get("unplaced_pages", ())),
+        "page_ocr": ({"whole_document": (applied.get("whole_document") or {}).get("value", False),
+                      "ocr": applied["ocr"]["value"], "dpi": applied["dpi"]["value"],
+                      "basis": {"whole_document": (applied.get("whole_document") or {}).get("basis", "product_default"),
+                                "ocr": applied["ocr"]["basis"], "dpi": applied["dpi"]["basis"]},
+                      "parser": models.get(PARSER)} if applied else None),
+        "image_ocr": {"model": models.get(OCR), "deferred": deferred, "reason": reason} if images else None})
 
 
 def summary(state: dict[str, Any]) -> dict[str, Any]:
@@ -281,21 +308,49 @@ class LayoutRun:
         self.images: NativeImages | None = NativeImages() if record.document.format in NATIVE_FORMATS else None
         self._pictures_taken = False
         self._plan_saved = bool(found and found.get("source") == source)
+        # The OCR of the page reading in force (contract 2.4): fixed with the plan, kept in it, and the same for every
+        # read of the extraction; a reprocess of the unprocessed ranges keeps the one the plan was made under
+        gateway = ctx.runtime.gateway
+        self.page_ocr = page_ocr_setting.effective(record.document, ctx.payload,
+                                                   page_ocr_setting.operator_default(gateway))
+        if found and found.get("source") == source:
+            self.page_ocr = page_ocr_setting.Applied.from_json(found["page_ocr"]) if found.get("page_ocr") else None
+        elif (ctx.payload.get("reprocess") or {}).get("scope") != "unprocessed":
+            self._check_page_ocr()
         if found and found.get("source") == source:
             self.state = copy.deepcopy(found)  # changed here, stored only by `_save`
             if self.images is not None:
                 self.images.images = [NativeImage.from_json(item) for item in self.state.get("native", ())]
         elif (ctx.payload.get("reprocess") or {}).get("scope") == "unprocessed":
             self.state = self._take_over(source)
+            stored = self.state.get("page_ocr")
+            self.page_ocr = page_ocr_setting.Applied.from_json(stored) if stored else None
         else:
             units, identified, unidentified = self._identify(plan_units)
             self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
+                          "page_ocr": self.page_ocr.to_json() if self.page_ocr is not None else None,
+                          "unplaced_pages": self._unplaced(),
                           "failures": {}, "failed": [] if identified else unidentified, "running": None,
                           "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
                           "resent_pages": 0, "image_bytes": 0, "images_sent": 0,
                           "unreadable": {unit_id: "unidentified" for unit_id in unidentified} if identified else {},
                           **({"native": [image.to_json() for image in self.images.images]}
                              if self.images is not None else {})}
+
+    def _unplaced(self) -> list[int]:
+        """Pages with a picture only the whole-document parser could read, when it is not the one reading."""
+        if self.record.document.format != DocumentFormat.PDF or (self.page_ocr is not None
+                                                                  and self.page_ocr.whole_document):
+            return []
+        return sorted(unplaced_pages(self.specs, self.content))
+
+    def _check_page_ocr(self) -> None:
+        """The OCR in force must be one the parser the document uses now can take (2.4): planned as it is, never turned
+        into another one (a parser changed since the request is `CAPABILITY_UNAVAILABLE`)."""
+        try:
+            page_ocr_setting.check(self.ctx.runtime.gateway, self.ctx.processing_document(self.record), self.page_ocr)
+        except IngestionError as error:
+            raise IndexerError(error.error.code, error.error.message, 422) from error
 
     def _last_attempt(self) -> bool:
         return self.settings.retry.next_available_at(self.ctx.record.job.attempt_count,
@@ -319,7 +374,8 @@ class LayoutRun:
                                                 category=ErrorCategory.UNAVAILABLE)) from error
                 identified = False
                 self.images = NativeImages(self._sha_identified(content))
-        units = plan(record.document.format, self.specs, content, self.settings.layout_range_pages, self.images)
+        units = plan(record.document.format, self.specs, content, self.settings.layout_range_pages, self.images,
+                     self.page_ocr)
         return units, identified, [unit.unit_id for unit in units if is_unidentified(unit)]
 
     @staticmethod
@@ -369,6 +425,14 @@ class LayoutRun:
             results[unit_id] = ctx.put_object(
                 f"{document_prefix(ctx.document_id)}/raw/{ctx.record.job_id}/attempt-{ctx.fence.fencing_token}/"
                 f"{unit_id}.json", BytesIO(data))
+        # the models that read what is taken over are in the stored answers (each carries its `model`): what this job
+        # reads adds to them, it does not replace them
+        models = dict(old.get("models", {}))
+        for unit in old["units"]:
+            if unit["unit_id"] in results:
+                with stores.objects.get(results[unit["unit_id"]]) as stream:
+                    models[OCR if LayoutUnit.from_json(unit).reader_kind == "ocr" else PARSER] = \
+                        json.load(stream)["model"]
         units = copy.deepcopy(old["units"])
         known = {unit["unit_id"] for unit in units}
         for page in sorted(failed_pages - confirmed):  # from the answers themselves
@@ -381,7 +445,8 @@ class LayoutRun:
                 number += 1
                 unit_id = f"pages-{page}-{page}-{number}"
             known.add(unit_id)
-            units.append(LayoutUnit(unit_id, (page,), ocr=covering["ocr"] if covering else "auto").to_json())
+            units.append(LayoutUnit(unit_id, (page,), ocr=covering["ocr"] if covering else "auto",
+                                    dpi=covering.get("dpi") if covering else None).to_json())
         unreadable = {unit_id: why for unit_id, why in old.get("unreadable", {}).items()
                       if why != "unidentified"}  # of the source's own bytes: not a failure to carry or to drop
         native = None
@@ -396,7 +461,7 @@ class LayoutRun:
                 raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "원본에서 그림을 확인하지 못했습니다.",
                                             category=ErrorCategory.UNAVAILABLE)) from error
             current = plan_units(self.record.document.format, self.specs, self.content,
-                                 self.settings.layout_range_pages, self.images)
+                                 self.settings.layout_range_pages, self.images, self.page_ocr)
             units = [unit for unit in units if not str(unit.get("image") or "").startswith("unidentified-")]
             known = {unit["unit_id"] for unit in units}
             for unit in current:
@@ -409,6 +474,7 @@ class LayoutRun:
                 "running": None, "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
                 "resent_pages": 0, "image_bytes": 0, "images_sent": 0, "lost_pages": [], "reused": sorted(results),
                 "unreadable": unreadable, "basis": {"job_id": basis.job_id, "generation": basis.generation},
+                "page_ocr": old.get("page_ocr"), "unplaced_pages": old.get("unplaced_pages", []), "models": models,
                 **({"native": native} if native is not None else {})}
 
     @property
@@ -487,7 +553,8 @@ class LayoutRun:
 
         def operation(call: ExternalCall) -> dict[str, Any]:
             try:
-                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call)
+                return read_unit(gateway, document, unit, data, suffix, timeout_seconds=timeout, call=call,
+                                 page_ocr=self.page_ocr)
             except Exception as error:
                 raise _CallFailed() from error
 
@@ -543,6 +610,7 @@ class LayoutRun:
         self.state["lost_pages"] = sorted((set(self.state.get("lost_pages", ())) - set(result.get("confirmed_pages", ())))
                                           | set(result.get("failed_pages", ())))
         self.state["running"], self.state["last_progress_at"] = None, self._now()
+        self.state.setdefault("models", {})[self._reader(unit)] = result["model"]  # the model that read (ModelUsage)
         self._read_again(unit, result.get("unconfirmed_pages", ()))
         try:
             self._save()
@@ -556,7 +624,7 @@ class LayoutRun:
         known = {item["unit_id"] for item in self.state["units"]}
         position = next(index for index, item in enumerate(self.state["units"]) if item["unit_id"] == unit.unit_id)
         again = []
-        for part in split(LayoutUnit(unit.unit_id, tuple(pages), ocr=unit.ocr)):
+        for part in split(LayoutUnit(unit.unit_id, tuple(pages), ocr=unit.ocr, dpi=unit.dpi)):
             unit_id, number = part.unit_id, 1
             while unit_id in known:  # a page read once already on its own keeps that unit; this one is new
                 number += 1
@@ -613,9 +681,30 @@ class LayoutRun:
         return (unit.unit_id in self.state["results"] or unit.unit_id in self.state["failed"]
                 or unit.unit_id in self.state.get("unreadable", {}))
 
+    @staticmethod
+    def _reader(unit: LayoutUnit) -> str:
+        """Which registered model reads the unit: the document parser reads pages, the OCR model reads images (the two
+        are decided apart; one cannot be used for the other's units)."""
+        return OCR if unit.reader_kind == "ocr" else PARSER
+
+    def provenance(self) -> dict[str, Any] | None:
+        """What the generation records of how its pages and images were read (contract 2.4): the OCR in force with the
+        source of each value, and the models that read (None for a document with no page reading and no picture
+        read)."""
+        models, applied = self.state.get("models") or {}, self.state.get("page_ocr")
+        found: dict[str, Any] = {}
+        if applied:
+            found["page_ocr"] = {**applied, "parser": models.get(PARSER)}  # contract 2.4 `page_ocr` of the extract result
+        if models.get(OCR):
+            found["image_ocr"] = {"model": models[OCR]}
+        return found or None
+
     def run(self) -> tuple[Assembly, str | None]:
-        """The assembled reading of the document, and the cause when no parser could be used."""
-        no_parser = "NO_GATEWAY" if self.ctx.runtime.gateway is None else None
+        """The assembled reading of the document, and the cause when no parser could be used (for a document read by
+        its pictures alone, the cause when no OCR model could). Which reader could not be used, and why, is kept in the
+        progress (`no_model`), where the status reads it."""
+        absent: dict[str, str] = {} if self.ctx.runtime.gateway is not None else {PARSER: "NO_GATEWAY", OCR: "NO_GATEWAY"}
+        self.state["no_model"] = absent
         if not self._plan_saved:
             # the plan and what it leaves unread are kept whether or not a parser is ever called: the status and the
             # list of documents with unprocessed ranges are read from it
@@ -631,19 +720,20 @@ class LayoutRun:
                 self.state["last_error"] = "REMOTE_SUBMISSION_UNKNOWN"
             self.state["running"] = None
             self._save()
-        if no_parser is None and any(not self._settled(unit) for unit in self._units()):
+        if any(not self._settled(unit) and self._reader(unit) not in absent for unit in self._units()):
             with self.ctx.source_file(self.record) as path:
                 while (unit := next((item for item in self._units()
-                                     if not self._settled(item) and item.unit_id not in tried), None)) is not None:
+                                     if not self._settled(item) and item.unit_id not in tried
+                                     and self._reader(item) not in absent), None)) is not None:
                     tried.add(unit.unit_id)
                     self.ctx.checkpoint()
                     try:
                         self._read(unit, path)
-                    except _NoParser as stop:
-                        no_parser = stop.code
+                    except _NoParser as stop:  # that reader cannot be used: its units stay unread, the other's go on
+                        absent[self._reader(unit)] = stop.code
                         self.state["running"], self.state["last_error"] = None, stop.code
                         self._save()
-                        break
+                        continue
                     except _ProviderDown as down:  # nothing counted against the unit: the provider is the cause
                         self.state["running"], self.state["last_error"] = None, down.error.code
                         last_failure = down.error
@@ -654,8 +744,8 @@ class LayoutRun:
                     except _UnitFailed as failure:
                         last_failure = failure.error
                         self._fail(unit, failure)
-        pending = [unit for unit in self._units() if not self._settled(unit)]
-        if pending and no_parser is None:
+        pending = [unit for unit in self._units() if not self._settled(unit) and self._reader(unit) not in absent]
+        if pending:
             if not last:  # the units short of their attempts are read again after the backoff
                 raise RetryLater((last_failure or make_error("DEPENDENCY_UNAVAILABLE", "문서 일부를 읽지 못했습니다."))
                                  .model_copy(update={"retryable": True}))
@@ -665,5 +755,10 @@ class LayoutRun:
         for unit_id, key in self.state["results"].items():
             with self.ctx.runtime.stores.objects.get(key) as stream:
                 done[unit_id] = json.loads(stream.read())
+        # the cause that matters for the document is the reader its pages depend on: the whole-document parser when it
+        # reads them, otherwise the image parser (the only reader a document read by its pictures alone has)
+        pages_by_parser = self.images is None and self.page_ocr is not None and self.page_ocr.whole_document
+        no_parser = absent.get(PARSER if pages_by_parser else OCR)
         return assemble(self.content, self.specs, self._units(), done,
-                        [*self.state["failed"], *self.state.get("unreadable", {})], self.images), no_parser
+                        [*self.state["failed"], *self.state.get("unreadable", {})], self.images,
+                        self.page_ocr is not None and self.page_ocr.force), no_parser

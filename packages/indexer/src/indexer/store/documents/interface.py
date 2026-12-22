@@ -28,6 +28,7 @@ from indexer.contract.documents import (
     DocumentFormat,
     DocumentParent,
     DocumentRetention,
+    PageOcr,
     SourceFile,
     SourceReading,
     Validity,
@@ -74,6 +75,7 @@ class DocumentMeta(ContractModel):
     owner: Actor
     model_selection: ModelSelection | None = None
     source_reading: SourceReading | None = None
+    page_ocr: PageOcr | None = None
     created_at: datetime
     retention: DocumentRetention
     conversation_id: ConversationId | None = None
@@ -137,6 +139,10 @@ class DocumentStore(Protocol):
         `access_fingerprint`, plus any filter); the cursor is bound to it (`CURSOR_INVALID`, contract 1.9)."""
 
     def set_tags(self, document_id: DocumentId, tags: list[str], actor: Actor) -> DocumentRecord: ...
+
+    def set_page_ocr(self, document_id: DocumentId, page_ocr: PageOcr | None) -> DocumentRecord:
+        """Replace what was declared about the OCR of the page reading (contract 2.4 `page_ocr`; None: nothing declared)."""
+        ...
 
     def set_source_reading(self, document_id: DocumentId, reading: SourceReading | None) -> DocumentRecord:
         """Replace what the uploader declared about how the source is read (contract 2.4 `source_reading`; None: nothing

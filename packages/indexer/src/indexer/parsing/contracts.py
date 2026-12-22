@@ -65,6 +65,18 @@ def call_timeout(requested: float | None, limit: float) -> httpx.Timeout:
     return httpx.Timeout(seconds, connect=min(CONNECT_SECONDS, seconds))
 
 
+def sync_status_error(error: httpx.HTTPStatusError) -> IndexerError:
+    """A synchronous parser call the parser answered with an HTTP error status, with what to check."""
+    code = error.response.status_code
+    advice = ("파서 인증 정보를 확인해 주세요." if code in {401, 403} else
+              "파서 API 주소와 요청 경로를 확인해 주세요." if code == 404 else
+              "문서가 파서 또는 프록시의 크기 제한을 초과했는지 확인해 주세요." if code == 413 else
+              "파서 요청 한도에 도달했습니다. 잠시 후 다시 확인해 주세요." if code == 429 else
+              "파서 또는 프록시의 오류를 확인해 주세요." if code >= 500 else
+              "문서 형식과 파서 설정을 확인해 주세요.")
+    return IndexerError("PARSER_HTTP_ERROR", f"문서 읽기 요청에 오류가 발생했습니다 (HTTP {code}). {advice}", 502)
+
+
 # Transport failures before the request left this process: nothing reached the parser.
 _UNSENT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout, httpx.ProxyError, httpx.UnsupportedProtocol)
 
