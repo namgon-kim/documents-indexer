@@ -1,8 +1,12 @@
-import type { ModelProvider, RegisteredModel, Session, TaskModelDefault } from "../api";
+import type { ModelProvider, PageOcr, RegisteredModel, Session, TaskModelDefault } from "../api";
 
 export type SettingValue = string | number | boolean;
 export interface FieldSpec { key: string; types: string[]; required: boolean }
-export interface TypeSpec { model_type: string; capabilities: string[]; settings: FieldSpec[] }
+export interface TypeSpec {
+  model_type: string; capabilities: string[]; settings: FieldSpec[];
+  /** A document parser's declaration of its page OCR: forced OCR and the DPI range (null: no DPI). */
+  page_ocr?: { forced_ocr: boolean; dpi_range: [number, number] | null };
+}
 export interface AdapterSpec {
   provider_kind: string; requires_credential: boolean; validation_kind: "connection" | "configuration";
   model_types: TypeSpec[];
@@ -36,7 +40,8 @@ export const GROUPS: { label: string; pages: { page: Page; label: string }[] }[]
   { label: "보안 판별", pages: [{ page: "security", label: "판별 모델 및 지침" }] },
 ];
 export const TASKS: Record<string, { page: Page; label: string; description: string }> = {
-  layout_analysis: { page: "ingestion", label: "문서 분석 모델", description: "페이지 레이아웃 분석 및 텍스트 추출에 사용합니다. 독립 OCR 모델은 현재 호출하지 않습니다." },
+  layout_analysis: { page: "ingestion", label: "문서 전체 파서", description: "문서(쪽 전체)를 통째로 읽어 제목·표 같은 구조까지 추출합니다. 문서가 복잡하거나 여러 요소가 섞여 있을 때 쓰며 비용이 많이 듭니다. 업로드·재처리에서 문서마다 지정한 때만 호출합니다. Upstage Document Parse나 비전 모델(VLM)을 지정합니다." },
+  ocr: { page: "ingestion", label: "이미지 파서", description: "이미지 한 장씩 글자를 읽습니다. PDF의 그림과 스캔된 쪽(쪽 전체가 사진인 쪽), 이미지 파일, Office·HWP 문서의 그림이 대상입니다. 문서 전체 파서로 대신 읽지 않으므로, 지정하지 않으면 그림은 읽지 않은 채로 남고 문서 상태에 표시됩니다. Upstage OCR이나 비전 모델(VLM)을 지정합니다." },
   embedding: { page: "embedding", label: "기본 임베딩 모델", description: "신규 문서의 색인에 사용하는 기본 모델입니다. 기존 색인의 검색은 해당 공간과 호환되는 질의 인코더를 사용합니다." },
   document_summarization: { page: "embedding", label: "문서 개요 생성 모델", description: "색인할 때 문서 개요와 구역 요약을 만들어 넓은 질문의 탐색 진입점으로 씁니다. 답변의 근거로는 쓰지 않고 원문을 다시 확인합니다. 지정하지 않으면 만들지 않습니다." },
   reranking: { page: "search", label: "재순위 모델", description: "검색 후보의 관련도를 다시 평가합니다. 사용할 수 없는 경우 기존 검색 순위를 유지할 수 있습니다." },
@@ -45,8 +50,8 @@ export const TASKS: Record<string, { page: Page; label: string; description: str
   security_assessment: { page: "security", label: "보안 판별 모델", description: "문서 및 검색 근거의 보안 판별에 사용합니다. 일반 사용자가 변경할 수 없습니다." },
 };
 export const TYPE_LABELS: Record<string, string> = {
-  llm: "언어 모델 (LLM)", embedding: "임베딩 모델", document_parser: "문서 분석 모델",
-  reranker: "재순위 모델", ocr: "OCR", vlm: "비전 언어 모델",
+  llm: "언어 모델 (LLM)", embedding: "임베딩 모델", document_parser: "문서 전체 파서",
+  reranker: "재순위 모델", ocr: "이미지 파서 (OCR)", vlm: "비전 언어 모델 (VLM)",
 };
 export const ADAPTER_LABELS: Record<string, string> = {
   openai_compatible: "OpenAI 호환 API", upstage: "Upstage", paddle_vl: "PaddleOCR-VL", cohere: "Cohere",
@@ -59,7 +64,7 @@ export const FIELD_LABELS: Record<string, string> = {
   context_tokens: "컨텍스트 토큰 수", reasoning_effort: "추론 수준", temperature: "temperature",
   max_output_tokens: "최대 출력 토큰 수", document_model: "문서 인코더", query_model: "질의 인코더",
   dimension_count: "벡터 차원 수", max_input_bytes: "최대 입력 크기 (바이트)", batch_size: "배치 크기",
-  mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)",
+  mode: "처리 모드", options: "추가 파서 옵션", sync_timeout: "동기 처리 제한 시간 (초)", layout_prompt: "문서 전체 파서 지시문", ocr_prompt: "이미지 파서 지시문",
 };
 export const FIELD_HINTS: Record<string, string> = {
   context_tokens: "현재 실행에서 사용하지 않는 등록 정보입니다.",
@@ -67,6 +72,8 @@ export const FIELD_HINTS: Record<string, string> = {
   temperature: "비우면 보내지 않습니다. 추론 모델은 대개 1만 받습니다(추론 수준이 none이면 0 가능).",
   max_output_tokens: "한 번에 생성할 최대 토큰. 비우면 모델이 거부할 때 알려 준 상한을 자동으로 씁니다.",
   batch_size: "미입력 시 24", sync_timeout: "미입력 시 900초", max_input_bytes: "미입력 시 모델별 입력 제한 없음",
+  layout_prompt: "쪽 한 장을 JSON 요소(제목·문단·목록·표·그림 등)로 답하게 하는 지시문. 비우면 기본 지시문을 씁니다. 답이 JSON 형식이 아니면 그 쪽은 읽지 못한 쪽으로 남습니다.",
+  ocr_prompt: "이미지의 글자만 옮겨 적게 하는 지시문. 비우면 기본 지시문(보이는 글자만 출력, 글자가 없으면 빈 응답)을 씁니다. 읽는 순서·줄 합치기 같은 규칙을 많이 붙이면 추론 모델의 계산량만 크게 늘 수 있습니다.",
   options: "key=value;key=value 형식 (예약 키 제외)", mode: "Upstage 처리 모드 (예: standard, enhanced). 비우면 Upstage 기본값", dimension_count: "모델이 반환하는 벡터의 길이 (예: 1024)",
 };
 export const ID_PATTERN = "[A-Za-z0-9._:\\-]+";
@@ -85,6 +92,25 @@ export const usage = (data: Configuration, ids: string[]) => data.defaults.flatM
   return names.length ? [{ task: item.task_type, page: TASKS[item.task_type]?.page, label: taskName(item.task_type),
     names: names.map(id => modelName(data, id)), primary: ids.includes(item.model_id) }] : [];
 });
+/** What the model's adapter declares about the page OCR (forced OCR, DPI range): undefined when it declares none. */
+export const pageOcrSupport = (data: Pick<Configuration, "adapters" | "providers" | "models">, modelId: string) => {
+  const model = data.models.find(item => item.model_id === modelId);
+  const kind = data.providers.find(item => item.provider_id === model?.provider_id)?.provider_kind;
+  return data.adapters.find(item => item.provider_kind === kind)?.model_types
+    .find(spec => spec.model_type === model?.model_type)?.page_ocr;
+};
+/**
+ * Why a page OCR default cannot be saved with the model (the server decides the same from the adapter's declaration):
+ * the reason, or "" when it can.
+ */
+export function pageOcrProblem(page: PageOcr, support: ReturnType<typeof pageOcrSupport>): string {
+  if (page.ocr === "force" && !support?.forced_ocr) return "선택한 파서는 문서 전체 강제 OCR을 지원하지 않습니다.";
+  if (page.dpi === undefined) return "";
+  if (!Number.isInteger(page.dpi) || page.dpi <= 0) return "DPI는 양의 정수로 입력해 주세요.";
+  if (!support?.dpi_range) return "선택한 파서는 DPI 지정을 지원하지 않습니다.";
+  const [low, high] = support.dpi_range;
+  return page.dpi < low || page.dpi > high ? `DPI는 ${low}–${high} 범위여야 합니다.` : "";
+}
 export const compatible = (model: RegisteredModel, task: TaskSpec) =>
   task.model_types.includes(model.model_type) && task.capabilities.every(cap => model.capabilities.includes(cap));
 /**
@@ -143,23 +169,31 @@ export function moveFallback(ids: string[], index: number, direction: -1 | 1): s
  * which get one per adapter (Upstage Document Parse, PaddleOCR-VL) since each takes its own settings.
  */
 export interface Category { key: string; modelType: string; providerKind?: string; label: string; group: string }
-const TYPE_ORDER = ["llm", "embedding", "document_parser", "reranker"];
+const TYPE_ORDER = ["llm", "embedding", "document_parser", "ocr", "vlm", "reranker"];
 export const PARSER_LABELS: Record<string, string> = { upstage: "Upstage Document Parse", paddle_vl: "PaddleOCR-VL" };
+/** The image OCR is a model type of its own: one category per adapter, like the document parsers. */
+export const OCR_LABELS: Record<string, string> = { upstage: "Upstage OCR API" };
+/** A vision model serves both parsers (the task decides how it reads); one category per adapter that offers it. */
+export const VLM_LABELS: Record<string, string> = { openai_compatible: "OpenAI 호환 비전 모델 (VLM)" };
+/** Types whose models are registered per adapter, with the label each adapter has for the type. */
+const PER_ADAPTER: Record<string, Record<string, string>> = { document_parser: PARSER_LABELS, ocr: OCR_LABELS, vlm: VLM_LABELS };
 export const CATEGORY_DESCRIPTIONS: Record<string, string> = {
   llm: "Agent 추론, 답변 생성, 보안 판별에 쓰는 생성 모델입니다.",
   embedding: "문서 색인과 질문 검색에 쓰는 임베딩 모델입니다.",
-  document_parser: "업로드한 문서의 레이아웃 분석과 텍스트 추출에 씁니다.",
+  document_parser: "문서 전체 파서: 쪽을 통째로 읽어 레이아웃 분석과 텍스트 추출에 씁니다.",
+  ocr: "이미지 파서: 이미지 한 장씩의 글자를 읽습니다. 문서 전체 파서와 따로 등록합니다.",
+  vlm: "비전 모델: 문서 전체 파서와 이미지 파서 어느 쪽으로도 지정할 수 있습니다. 작업마다 읽는 방식과 지시문이 다릅니다.",
   reranker: "검색 후보의 관련도를 다시 매깁니다.",
 };
 export function categories(data: Configuration): Category[] {
   const types = [...new Set(data.adapters.flatMap(adapter => adapter.model_types.map(spec => spec.model_type)))]
     .sort((a, b) => rank(a) - rank(b));
-  return types.flatMap(modelType => modelType !== "document_parser"
+  return types.flatMap(modelType => !PER_ADAPTER[modelType]
     ? [{ key: modelType, modelType, label: TYPE_LABELS[modelType] ?? modelType, group: TYPE_LABELS[modelType] ?? modelType }]
     : data.adapters.filter(adapter => adapter.model_types.some(spec => spec.model_type === modelType))
       .sort((a, b) => parserRank(a.provider_kind) - parserRank(b.provider_kind)).map(adapter => ({
       key: modelType + ":" + adapter.provider_kind, modelType, providerKind: adapter.provider_kind,
-      label: PARSER_LABELS[adapter.provider_kind] ?? ADAPTER_LABELS[adapter.provider_kind] ?? adapter.provider_kind,
+      label: PER_ADAPTER[modelType][adapter.provider_kind] ?? ADAPTER_LABELS[adapter.provider_kind] ?? adapter.provider_kind,
       group: TYPE_LABELS[modelType],
     })));
 }
@@ -167,7 +201,7 @@ const parserRank = (kind: string) => (Object.keys(PARSER_LABELS).indexOf(kind) +
 const rank = (type: string) => (TYPE_ORDER.indexOf(type) + 1) || TYPE_ORDER.length + 1;
 /** The category of a registered model: its type, and for a document parser the adapter of its service. */
 export function categoryOf(data: Configuration, model: Pick<RegisteredModel, "model_type" | "provider_id">): string {
-  if (model.model_type !== "document_parser") return model.model_type;
+  if (!PER_ADAPTER[model.model_type]) return model.model_type;
   const kind = data.providers.find(item => item.provider_id === model.provider_id)?.provider_kind;
   return model.model_type + ":" + (kind ?? "unknown");
 }
@@ -184,7 +218,7 @@ export const categoriesOf = (data: Configuration, provider: ModelProvider) =>
  * APIs serve language and embedding models, Upstage and PaddleOCR-VL document parsing, Cohere reranking).
  */
 /** What a connection is for, in the services' group headings (a connection is not a model). */
-const API_WORDS: Record<string, string> = { llm: "언어", embedding: "임베딩", document_parser: "문서 분석", reranker: "재순위" };
+const API_WORDS: Record<string, string> = { llm: "언어", embedding: "임베딩", document_parser: "문서 분석", ocr: "이미지 OCR", vlm: "비전", reranker: "재순위" };
 export interface ServiceGroup { key: string; label: string; kinds: string[]; modelType: string }
 export function serviceGroups(data: Configuration): ServiceGroup[] {
   const all = categories(data);

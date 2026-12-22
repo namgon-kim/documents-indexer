@@ -239,15 +239,16 @@ class PostgresModelRegistryStore:
             current = row and TaskModelDefault.model_validate(row)
             check_task_default(current, expected_updated_at, known, default)
             stored = default.model_copy(update={"updated_at": next_updated_at(current, self._clock())})
-            values = (stored.model_id, jsonb(list(stored.fallback_model_ids)), jsonb(stored.updated_by.to_contract()),
-                      stored.updated_at, stored.task_type.value)
+            values = (stored.model_id, jsonb(list(stored.fallback_model_ids)),
+                      jsonb(stored.page_ocr.to_contract() if stored.page_ocr is not None else None),
+                      jsonb(stored.updated_by.to_contract()), stored.updated_at, stored.task_type.value)
             if expected_updated_at is None:
                 written = self._db.run(conn, """INSERT INTO {registry}.task_defaults (model_id, fallback_model_ids,
-                    updated_by, updated_at, task_type) VALUES (%s, %s, %s, %s, %s)
+                    page_ocr, updated_by, updated_at, task_type) VALUES (%s, %s, %s, %s, %s, %s)
                     ON CONFLICT (task_type) DO NOTHING""", values)
             else:
                 written = self._db.run(conn, """UPDATE {registry}.task_defaults SET model_id = %s,
-                    fallback_model_ids = %s, updated_by = %s, updated_at = %s
+                    fallback_model_ids = %s, page_ocr = %s, updated_by = %s, updated_at = %s
                     WHERE task_type = %s AND updated_at = %s""", (*values, expected_updated_at))
             if not written:
                 raise store_error("STATE_VERSION_MISMATCH", "task default changed; read it again")

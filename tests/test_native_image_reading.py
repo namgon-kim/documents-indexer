@@ -363,7 +363,7 @@ def test_a_workbook_with_a_streamed_sheet_still_reads_its_pictures(world):
 def test_chart_previews_drawn_by_the_system_take_no_picture_slot_and_are_not_rendered_again(monkeypatch):
     from indexer.parsing.native_documents import NativeExtractor
 
-    extractor = NativeExtractor(None, "native_text", keep_images=True)
+    extractor = NativeExtractor(keep_images=True)
     extractor.image(lambda: _png(LOGO), "png", None, preview=True)
     extractor.image(lambda: _png(INVOICE), "png", None)
     assert len(extractor.assets) == 1  # the preview is not a picture of the source

@@ -11,6 +11,7 @@ from indexer.parsing.contracts import (
     ParseRequest,
     ParseResult,
     call_timeout,
+    sync_status_error,
     sync_transport_error,
 )
 
@@ -53,14 +54,7 @@ class UpstageParser:
         except httpx.TransportError as error:
             raise sync_transport_error(error) from error
         except httpx.HTTPStatusError as error:
-            code = error.response.status_code
-            advice = ("파서 인증 정보를 확인해 주세요." if code in {401, 403} else
-                      "파서 API 주소와 요청 경로를 확인해 주세요." if code == 404 else
-                      "문서가 파서 또는 프록시의 크기 제한을 초과했는지 확인해 주세요." if code == 413 else
-                      "파서 요청 한도에 도달했습니다. 잠시 후 다시 확인해 주세요." if code == 429 else
-                      "파서 또는 프록시의 오류를 확인해 주세요." if code >= 500 else
-                      "문서 형식과 파서 설정을 확인해 주세요.")
-            raise IndexerError("PARSER_HTTP_ERROR", f"문서 읽기 요청에 오류가 발생했습니다 (HTTP {code}). {advice}", 502) from error
+            raise sync_status_error(error) from error
         except httpx.HTTPError as error:  # neither transport nor status: the response could not be read
             raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답을 확인할 수 없습니다.", 503) from error
         try:

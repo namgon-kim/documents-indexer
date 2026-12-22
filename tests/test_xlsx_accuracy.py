@@ -18,7 +18,7 @@ VERSION = '7db28131-ad86-4c34-8a8c-6dcd2f16d23e'
 
 
 def native(path, review=None):
-    result = NativeExtractor(None, 'native_text', xlsx_review=review).extract(path, 'xlsx')
+    result = NativeExtractor(xlsx_review=review).extract(path, 'xlsx')
     return {'parser_result': result.raw, 'elements': result.elements}
 
 
@@ -235,7 +235,7 @@ def test_oversized_sheets_are_rejected_before_loading_the_workbook(tmp_path, mon
 
     monkeypatch.setattr(native_documents, 'load_workbook', unexpected)
     with pytest.raises(IndexerError) as error:
-        NativeExtractor(None, 'native_text').extract(path, 'xlsx')
+        NativeExtractor().extract(path, 'xlsx')
     assert error.value.code == 'NATIVE_TABLE_LIMIT' and error.value.status == 413
 
 

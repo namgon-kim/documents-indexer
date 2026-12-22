@@ -8,7 +8,13 @@ from dataclasses import dataclass, field
 from typing import Protocol
 
 from indexer.contract.errors import Error
-from indexer.contract.model_registry import ModelCapability, ModelProvider, ModelType, RegisteredModel
+from indexer.contract.model_registry import (
+    ModelCapability,
+    ModelProvider,
+    ModelType,
+    PageOcrSupport,
+    RegisteredModel,
+)
 from indexer.model_registry.secrets import Secret
 
 
@@ -32,6 +38,7 @@ class AdapterSpec:
     capabilities: Mapping[ModelType, frozenset[ModelCapability]]
     settings: Mapping[ModelType, Mapping[str, Setting]] = field(default_factory=dict)
     requires_credential: bool = True
+    page_ocr: Mapping[ModelType, PageOcrSupport] = field(default_factory=dict)
 
     @property
     def model_types(self) -> frozenset[ModelType]:

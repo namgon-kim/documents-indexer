@@ -32,7 +32,7 @@ from indexer.access import (
 )
 from indexer.contract.access import DocumentStatusView, ReprocessStatus
 from indexer.contract.common import DataPolicy, DocumentId, RequestContext
-from indexer.contract.documents import SourceReading, SourceReadingChange
+from indexer.contract.documents import PageOcr, SourceReading, SourceReadingChange
 from indexer.contract.errors import Error, make_error
 from indexer.contract.ingestion import (
     DocumentControlAction,
@@ -48,6 +48,7 @@ from indexer.contract.jobs import (
     ReprocessRequest,
     ReprocessRequester,
 )
+from indexer.ingestion import page_ocr as page_ocr_setting
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.routes.layout import parser_available
 from indexer.ingestion.runtime import IngestionRuntime
@@ -65,11 +66,13 @@ from indexer.ingestion.scheduler.pipeline import (
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.source_reading import apply_change
 from indexer.ingestion.workers.layout_run import (
+    OCR,
     Basis,
     extraction_progress,
     reading_summary,
     unprocessed_basis,
     unread_ranges,
+    unread_readers,
 )
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
@@ -132,8 +135,12 @@ class IngestionControl:
         document = facts.document
         if requested is not None:
             document = document.model_copy(update={"data_policy": combined_policy(document.data_policy, requested)})
-        if not parser_available(self.runtime.gateway, document):
-            return "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 파서가 없습니다."
+        # each unread unit is read by its own reader (pages by the parser, images by the OCR model): there has to be a
+        # usable one for something that is left to read
+        readers = unread_readers(basis.state, self.runtime.stores.objects)
+        if not any(parser_available(self.runtime.gateway, document, ocr=reader == OCR) for reader in readers):
+            return ("문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 이미지 OCR 모델이 없습니다." if readers == {OCR}
+                    else "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 파서가 없습니다.")
         return None
 
     def reading(self, facts: DocumentFacts, jobs):
@@ -241,20 +248,31 @@ class IngestionControl:
         return self._controlled(context, document_id, DocumentControlAction.RESUME, apply)
 
     def retry(self, context: RequestContext, document_id: DocumentId,
-              source_reading: SourceReadingChange | dict | None = None) -> DocumentStatusView:
+              source_reading: SourceReadingChange | dict | None = None,
+              page_ocr: PageOcr | dict | str | None = None) -> DocumentStatusView:
         """Retry a failed document from its inspection. `source_reading` (contract 2.4): a change to how the source
         is read — a field left out keeps, `auto` takes a declaration back — set before the retry, so a document that
         failed because its encoding, delimiter or structure could not be decided can be read again as the person
-        says. A failed document has no published generation to keep: the declaration is the document's from here."""
+        says. A failed document has no published generation to keep: the declaration is the document's from here. The same
+        holds for `page_ocr` (2.4), the OCR of the page reading, which must be one the parser can take."""
         stores = self.runtime.stores
         settled: list[SourceReading | None] = []
+        settled_ocr: list[PageOcr | None] = []
 
         def rule(facts: DocumentFacts) -> Error | None:
             refused = self._phase_rule(DocumentControlAction.RETRY, facts)
-            if refused is not None or source_reading is None:
+            if refused is not None:
                 return refused
             try:
-                settled[:] = [apply_change(facts.document.source_reading, source_reading, facts.document.format)]
+                if source_reading is not None:
+                    settled[:] = [apply_change(facts.document.source_reading, source_reading, facts.document.format)]
+                # what is in force is checked whether or not the request changes it (the operator default or an
+                # earlier declaration may be one the parser cannot take now): the reason is told here, not by a
+                # job that fails later
+                value, asked = page_ocr_setting.settle(facts.document.page_ocr, page_ocr, facts.document.format)
+                self._check_page_ocr(facts.document, value, asked, None)
+                if page_ocr is not None:
+                    settled_ocr[:] = [value]
             except IngestionError as error:
                 return error.error
             return None
@@ -262,6 +280,8 @@ class IngestionControl:
         def apply(facts: DocumentFacts, event_id: str) -> None:
             if settled:
                 stores.documents.set_source_reading(document_id, settled[0])
+            if settled_ocr:
+                stores.documents.set_page_ocr(document_id, settled_ocr[0])
             stores.documents.transition(document_id, ProcessingPhase.INSPECTING, expected={ProcessingPhase.FAILED},
                                         exact=True)
             stores.jobs.enqueue(retry_inspect(document_id, event_id))
@@ -275,6 +295,7 @@ class IngestionControl:
                   region_ids: Sequence[str] | None = None, requested_route: str | None = None,
                   from_step: str | None = None, model_selection: dict | None = None,
                   source_reading: SourceReadingChange | dict | None = None,
+                  page_ocr: PageOcr | dict | str | None = None,
                   scope: str | None = None) -> dict[str, Any]:
         """Accept a `ReprocessRequest` (3.12) as a new `extract` of the whole document into a new generation
         that the `publish` job publishes like the first pass; the active generation stays searchable meanwhile.
@@ -291,7 +312,7 @@ class IngestionControl:
                                    reason=reason, requested_by=ReprocessRequester(actor=context.actor),
                                    data_policy=context.data_policy, requested_route=requested_route,
                                    from_step=from_step, model_selection=model_selection or None,
-                                   source_reading=source_reading or None, scope=scope)
+                                   source_reading=source_reading or None, page_ocr=page_ocr or None, scope=scope)
         # `assess_security` (3.12): the document and disabled modes judge the document version again in the
         # extraction (3.13 #51); the content mode's step-wise rerun does not exist yet
         steps = (None, "extract") if self.runtime.security.mode() == SecurityAssessmentMode.CONTENT \
@@ -299,16 +320,20 @@ class IngestionControl:
         if scope == "unprocessed":
             unsupported = (make_error("INVALID_REQUEST", "미처리 범위 재처리는 영역·경로·단계·모델 지정과 함께 쓸 수 없습니다.")
                            if request.region_ids or request.requested_route or request.model_selection
-                           or request.from_step or request.source_reading else None)
+                           or request.from_step or request.source_reading or request.page_ocr else None)
         elif request.region_ids or request.requested_route or request.model_selection or (
                 request.from_step not in steps):
             unsupported = make_error("CAPABILITY_UNAVAILABLE",
                                      "영역 단위·경로 지정·단계 지정·모델 지정 재처리는 아직 지원하지 않습니다.")
         else:
             unsupported = None
+        if request.page_ocr is not None and request.from_step not in (None, "extract", "assess_security"):
+            unsupported = make_error("INVALID_REQUEST", "page_ocr는 추출 단계부터 다시 읽는 재처리에서만 바꿀 수 있습니다.")
         key = request.model_dump(mode="json", include={"region_ids", "reason", "requested_route", "model_selection",
-                                                       "from_step", "source_reading", "scope"}, exclude_none=True)
+                                                       "from_step", "source_reading", "page_ocr", "scope"},
+                                 exclude_none=True)
         settled: list[SourceReading | None] = []  # the declaration the document has once this reprocess is published
+        settled_ocr: list[tuple[PageOcr | None, PageOcr | None]] = []  # the same for `page_ocr`, with what was asked
         stores = self.runtime.stores
         merged: list[str] = []
 
@@ -328,6 +353,15 @@ class IngestionControl:
                                                facts.document.format)]
                 except IngestionError as error:
                     return error.error
+            if scope != "unprocessed":  # that reads under the stored plan's setting, not under today's default
+                try:  # what is in force is checked whether or not this request changes it (see `retry`)
+                    value, asked = page_ocr_setting.settle(facts.document.page_ocr, request.page_ocr,
+                                                           facts.document.format)
+                    self._check_page_ocr(facts.document, value, asked, request.data_policy)
+                except IngestionError as error:
+                    return error.error
+                if request.page_ocr is not None:
+                    settled_ocr[:] = [(value, asked)]
             jobs = stores.jobs.list_for_document(document_id)
             waiting = [job for job in jobs if job.job.job_kind == JobKind.EXTRACT
                        and job.status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT)
@@ -356,10 +390,22 @@ class IngestionControl:
                     raise store_error("PHASE_MISMATCH", "the waiting reprocess started meanwhile")
             record = stores.jobs.enqueue(reprocess_extract(
                 document_id, event_id, key, request.data_policy, context.actor.to_contract(),
-                source_reading=(settled[0].to_contract() if settled[0] else {}) if settled else None))
+                source_reading=(settled[0].to_contract() if settled[0] else {}) if settled else None,
+                page_ocr=page_ocr_setting.payload_of(*settled_ocr[0]) if settled_ocr else None))
             return {"accepted": True, "job_ids": [record.job_id]}
 
         return self._control(context, document_id, "reprocess", apply, rule)
+
+    def _check_page_ocr(self, document, declared: PageOcr | None, requested: PageOcr | None,
+                        policy: DataPolicy | None) -> None:
+        """Refuse, with the reason, a page OCR the parser the document would use now cannot take (2.4), as it
+        stands once the change is published (`declared`), under the requester's policy combined with the document's."""
+        if policy is not None:
+            document = document.model_copy(update={"data_policy": combined_policy(document.data_policy, policy)})
+        gateway = self.runtime.gateway
+        page_ocr_setting.check(gateway, document, page_ocr_setting.resolve(
+            document.format, requested=requested, document=declared,
+            operator=page_ocr_setting.operator_default(gateway)))
 
     def reassess_skipped(self) -> list[str]:
         """3.13 방식 전환 (#51), `disabled` → `document`, run in the settings save's transaction: every document only

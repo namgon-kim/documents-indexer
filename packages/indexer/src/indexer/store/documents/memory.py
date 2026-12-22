@@ -128,6 +128,9 @@ class MemoryDocumentStore:
             return current
         return self._change(document_id, language=language)
 
+    def set_page_ocr(self, document_id: DocumentId, page_ocr) -> DocumentRecord:
+        return self._change(document_id, page_ocr=page_ocr)
+
     def set_source_reading(self, document_id: DocumentId, reading) -> DocumentRecord:
         return self._change(document_id, source_reading=reading)
 

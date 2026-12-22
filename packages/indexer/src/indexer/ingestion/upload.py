@@ -38,9 +38,10 @@ from indexer.contract.common import (
     RequestContext,
     combine_policies,
 )
-from indexer.contract.documents import DocumentFormat, SourceReading, Validity
+from indexer.contract.documents import DocumentFormat, PageOcr, SourceReading, Validity
 from indexer.contract.errors import make_error
 from indexer.contract.model_refs import ModelSelection
+from indexer.ingestion import page_ocr
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.formats import detect_format
 from indexer.ingestion.runtime import IngestionRuntime
@@ -65,6 +66,7 @@ class UploadRequest:
     document_external_transfer: Literal["denied"] | None = None  # 10.2 `document_policy` (only tightens)
     conversation_id: ConversationId | None = None
     allow_duplicate: bool = False
+    page_ocr: PageOcr | Mapping[str, Any] | None = None  # contract 2.4: the OCR of the page reading
     source_reading: SourceReading | Mapping[str, Any] | None = None  # contract 2.4: how a text source is read  # existing upload option (10.4): register even when a duplicate is visible
 
 
@@ -224,9 +226,15 @@ class UploadService:
             values["model_selection"] = request.model_selection
         if declared := declare(request.source_reading, document_format):
             values["source_reading"] = declared
+        if declared_ocr := page_ocr.declare(request.page_ocr, document_format):
+            values["page_ocr"] = declared_ocr
         if request.conversation_id is not None:
             values["conversation_id"] = request.conversation_id
         meta = DocumentMeta.model_validate(values)
+        # what is in force for the page reading must be something the parser the document would use can take (2.4)
+        gateway = self.runtime.gateway
+        page_ocr.check(gateway, meta, page_ocr.resolve(
+            document_format, requested=None, document=meta.page_ocr, operator=page_ocr.operator_default(gateway)))
         with stores.db.transaction():
             stores.documents.lock_source_hash(spooled.sha256)
             if not request.allow_duplicate and (visible := self._visible_duplicates(context, spooled.sha256)):
