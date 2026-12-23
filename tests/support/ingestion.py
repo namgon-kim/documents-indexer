@@ -123,7 +123,12 @@ class FakeParserGateway:
 
     def invoke(self, call, operation):
         self.calls.append(call)
-        value = operation(SimpleNamespace(parser=lambda: SimpleNamespace(parse=self._parse)))
+
+        def parse(request):  # as a parser does: cleared to go out first, then the request
+            request.before_send()
+            return self._parse(request)
+
+        value = operation(SimpleNamespace(parser=lambda: SimpleNamespace(parse=parse)))
         usage = SimpleNamespace(to_contract=lambda: {"model": "fake-parser"})
         return SimpleNamespace(value=value, usage=usage)
 

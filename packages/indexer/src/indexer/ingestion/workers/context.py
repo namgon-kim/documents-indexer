@@ -16,7 +16,8 @@
   deleted document); a pause, an approval hold or a shutdown waits for it, so its result is kept and nothing is
   sent twice, and the job stops at its next checkpoint. Its deadline runs from the send (`CallTimedOut`). A call
   left behind runs on to its own HTTP timeout, since a synchronous provider cannot be told to stop; it keeps its
-  provider slot (`ProviderLimiter`) until then, and its result is dropped.
+  provider slot (`ProviderLimiter`) until then, and its result is dropped. A call of several requests (a page at a
+  time) sends no further one once the job gave it up: each asks `send` again, which refuses.
 - `put_object()` stores an output and removes it again when the document was deleted meanwhile.
 - `finish()` changes the processing phase, enqueues the successors and completes the job in one transaction,
   in the lock order of the stores (document rows, then job rows). Every write carries the fence.
@@ -49,12 +50,13 @@ T = TypeVar("T")
 
 class ExternalCall:
     """One external call between its thread and the job waiting for it: queued; asked to send (`send()`, called by
-    the call right before its request goes out, waits for the job's answer); sent or withdrawn; done."""
+    the call right before each request of it goes out; the first waits for the job's answer); sent or withdrawn;
+    done. A call the job gave up (`withdraw`) lets no request out any more, sent before or not."""
 
     def __init__(self):
         self._state = threading.Condition()
         self.sent_at: float | None = None
-        self.withdrawn = self.asking = self.done = False
+        self.withdrawn = self.given_up = self.asking = self.done = False
 
     @property
     def sent(self) -> bool:
@@ -66,7 +68,7 @@ class ExternalCall:
             self.asking = True
             self._state.notify_all()
             self._state.wait_for(lambda: self.sent or self.withdrawn)
-            if self.withdrawn:
+            if self.given_up:
                 raise CallNotSent()
 
     def finished(self) -> None:
@@ -87,8 +89,9 @@ class ExternalCall:
             self._state.notify_all()
 
     def withdraw(self) -> bool:
-        """True when the request had not gone out (it never will)."""
+        """Give the call up. True when no request of it had gone out (none ever will)."""
         with self._state:
+            self.given_up = True
             self.withdrawn = self.sent_at is None
             self._state.notify_all()
             return self.withdrawn

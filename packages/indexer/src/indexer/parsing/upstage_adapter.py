@@ -11,6 +11,7 @@ from indexer.parsing.contracts import (
     ParseRequest,
     ParseResult,
     call_timeout,
+    send_cleared,
     sync_status_error,
     sync_transport_error,
 )
@@ -46,7 +47,8 @@ class UpstageParser:
             return self._parse_long(request, data)
         try:
             with request.path.open("rb") as stream:
-                response = self.client.post(self.config.base_url + "/document-digitization",
+                response = send_cleared(self.client, request.before_send, "POST",
+                    self.config.base_url + "/document-digitization",
                     headers={"Authorization": f"Bearer {self.config.api_key}"}, data=data,
                     files={"document": (request.path.name, stream)},
                     timeout=call_timeout(request.timeout_seconds, self.config.sync_timeout))
@@ -94,10 +96,14 @@ class UpstageParser:
         if not request_id:
             if checkpoint.get("started"):
                 raise IndexerError("REMOTE_SUBMISSION_UNKNOWN", "문서 접수 여부를 확인할 수 없습니다. 작업 내역을 확인해 주세요.", 503)
-            save("started", {})
+            def submitting():  # only a request cleared to go out is one that may have been received
+                request.before_send()
+                save("started", {})
+
             try:
                 with request.path.open("rb") as stream:
-                    response = self.client.post(self.config.base_url + "/document-digitization/async",
+                    response = send_cleared(self.client, submitting, "POST",
+                        self.config.base_url + "/document-digitization/async",
                         headers={"Authorization": f"Bearer {self.config.api_key}"}, data=data,
                         files={"document": (request.path.name, stream)}, timeout=min(self.remote_timeout, max(0.001, deadline - time.monotonic())))
                 response.raise_for_status()
@@ -138,7 +144,8 @@ class UpstageParser:
         poll_errors = 0
         while time.monotonic() < deadline:
             try:
-                response = self.client.get(self.config.base_url + "/document-digitization/requests/" + request_id,
+                response = send_cleared(self.client, request.before_send, "GET",
+                    self.config.base_url + "/document-digitization/requests/" + request_id,
                     headers={"Authorization": f"Bearer {self.config.api_key}"}, timeout=min(self.remote_timeout, max(0.001, deadline - time.monotonic())))
                 response.raise_for_status()
                 state = response.json()
@@ -205,7 +212,8 @@ class UpstageParser:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise IndexerError("PROVIDER_TIMEOUT", "문서 읽기가 오래 걸리고 있습니다. 이어서 확인할 수 있습니다.", 503)
-                    downloaded = self.client.get(url, headers=headers, timeout=min(self.remote_timeout, remaining), follow_redirects=False)
+                    downloaded = send_cleared(self.client, request.before_send, "GET", url, headers=headers,
+                        timeout=min(self.remote_timeout, remaining), follow_redirects=False)
                     downloaded.raise_for_status()
                     payload = downloaded.json()
                     rows = payload.get("elements") if isinstance(payload, dict) else None

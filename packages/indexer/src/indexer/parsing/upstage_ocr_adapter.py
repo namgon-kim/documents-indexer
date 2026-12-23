@@ -17,6 +17,7 @@ from indexer.parsing.contracts import (
     ParseRequest,
     ParseResult,
     call_timeout,
+    send_cleared,
     sync_status_error,
     sync_transport_error,
 )
@@ -38,8 +39,8 @@ class UpstageOcrReader:
             raise IndexerError("PARSER_INPUT_UNSUPPORTED", "OCR API는 PNG·JPEG 이미지만 읽습니다.", 422)
         try:
             with request.path.open("rb") as stream:
-                response = self.client.post(
-                    self.config.base_url + "/document-digitization",
+                response = send_cleared(
+                    self.client, request.before_send, "POST", self.config.base_url + "/document-digitization",
                     headers={"Authorization": f"Bearer {self.config.api_key}"}, data={"model": self.config.model},
                     files={"document": (request.path.name, stream)},
                     timeout=call_timeout(request.timeout_seconds, self.config.sync_timeout))
