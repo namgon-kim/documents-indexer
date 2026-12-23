@@ -7,11 +7,14 @@ pre-provision check, or the approval review path for `document_approval`), chang
 """
 import asyncio
 import json
+import shutil
+import tempfile
+from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, Query
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from indexer.access import (
     DocumentFacts,
     build_status_view,
@@ -26,6 +29,7 @@ from indexer.contract.common import Permission, RequestContext, access_fingerpri
 from indexer.contract.documents import Document, PageOcr, SourceReadingChange
 from indexer.contract.errors import make_error
 from indexer.contract.values import Continuation, ElementRange, Page
+from indexer.ingestion import region_image as region_images
 from indexer.ingestion.assembly import dataset_access
 from indexer.ingestion.errors import IngestionError
 from indexer.security.elements import element_check_items, unit_label_item
@@ -250,9 +254,61 @@ def regions(context: RequestContextDep, s: ServicesDep, doc: UUID, status: str |
 
 
 @router.get("/v1/documents/{doc}/regions/{region_id}/image")
-def region_image(context: RequestContextDep, s: ServicesDep, doc: UUID, region_id: str):
-    content_access(s, context, document_id(doc))
-    raise _no_region_store()
+def region_image(context: RequestContextDep, s: ServicesDep, doc: UUID, region_id: str,
+                 generation: Annotated[int | None, Query(ge=1)] = None):
+    """The original picture of the region (1.5), PNG. The picture shows more than one element's text, so on the
+    general path every element of its source unit passes the pre-provision check."""
+    target = document_id(doc)
+    facts, path = content_access(s, context, target)
+    stores = s.ingestion.runtime.stores
+    chosen = generation or _default_generation(stores, target, path)
+    elements = _all_elements(stores, target, chosen) if chosen else []
+    element = next((item for item in elements if region_id in item.region_ids), None)
+    if element is None or not region_images.offers(facts.document.format, element.quality_status):
+        raise IngestionError(not_found_error("evidence"))
+    unit = element.source_locations[0].source_unit_id
+    if path == "general":
+        items = [check for item in elements if any(at.source_unit_id == unit for at in item.source_locations)
+                 for check in element_check_items(item)]
+        check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context, generation=chosen)
+        if any(status != "provisionable" for status in check.statuses):
+            raise IngestionError(not_found_error("evidence"))
+    with tempfile.TemporaryDirectory(prefix="region-") as folder:
+        source = Path(folder) / f"source{Path(facts.document.file.file_name).suffix}"
+        with stores.objects.get(facts.document.file.object_key) as stream, source.open("wb") as copy:
+            shutil.copyfileobj(stream, copy)
+        picture = region_images.render(source, facts.document.format, element, region_id,
+                                       stores.documents.list_source_units(target), len(elements))
+    if picture is None:
+        raise IngestionError(not_found_error("evidence"))
+    if content_access(s, context, target)[1] != path:  # access with the values current right now
+        raise IngestionError(not_found_error("evidence"))
+    return Response(content=picture, media_type="image/png",
+                    headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+def region_image_available(s: Services, evidence: dict) -> bool:
+    """`Citation.region_image_available` (9.3): the evidence was not read from the source's own text and its
+    document's format has pictures to show. The caller has already judged access to the evidence."""
+    facts = [s.ingestion.control.facts(document_id(item)) for item in evidence["document_ids"]]
+    return any(item is not None and region_images.offers(item.document.format, evidence["quality_status"])
+               for item in facts)
+
+
+def _default_generation(stores, target, path: str) -> int | None:
+    """The generation a content read takes: the active one, or on the approval path else the latest."""
+    state = stores.models.generation_state(target)
+    return state and (state.active_generation or (state.latest_generation if path == "review" else None))
+
+
+def _all_elements(stores, target, generation: int) -> list:
+    elements, cursor = [], None
+    while True:
+        page = stores.models.list_elements(target, generation, cursor=cursor, limit=1000)
+        elements += page.items
+        cursor = page.continuation.next_cursor
+        if not page.continuation.has_more:
+            return elements
 
 
 @router.get("/v1/documents/{doc}/elements/{element_id}")
@@ -268,8 +324,7 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
     except ValidationError as error:
         raise IngestionError(make_error("INVALID_REQUEST", "range 값을 확인해 주세요.")) from error
     stores = s.ingestion.runtime.stores
-    state = stores.models.generation_state(target)
-    chosen = generation or (state and (state.active_generation or (path == "review" and state.latest_generation)))
+    chosen = generation or _default_generation(stores, target, path)
     if not chosen:
         raise IngestionError(not_found_error("evidence"))
     stored = stores.models.get_element(target, chosen, element_id)
@@ -289,7 +344,10 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
             raise IngestionError(not_found_error("evidence"))
         if content_access(s, context, target)[1] != "general":  # access with the values current right now
             raise IngestionError(not_found_error("evidence"))
-    return view.to_contract()
+    facts = s.ingestion.control.facts(target)
+    shown = (facts is not None and bool(stored.region_ids)
+             and region_images.offers(facts.document.format, stored.quality_status))
+    return view.model_copy(update={"region_image_available": shown}).to_contract()
 
 
 # --- changes -------------------------------------------------------------------------------------------------

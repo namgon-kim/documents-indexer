@@ -62,6 +62,11 @@ def _holds_images(xobject: DictionaryObject, depth: int = 0) -> bool:
     return False
 
 
+def _upright(matrix: list[float]) -> bool:
+    a, b, c, d = (float(value) for value in matrix[:4])
+    return a > 0 and d > 0 and abs(b) < 1e-6 and abs(c) < 1e-6
+
+
 def _box(matrix: list[float], page_box) -> list[dict[str, float]] | None:
     """The image's box on the page (the unit square through the current matrix), normalized to the crop box
     with the origin at the top left; None when it does not cover any area of the page."""
@@ -282,6 +287,8 @@ class _PageReader:
             self._flush()
             element = {"page": self.number, "category": "image", "content": {"text": "", "html": ""},
                        "coordinates": box, "_origin": "native_image", "_asset_id": self._digest(image),
+                       # drawn flipped, turned or sheared: a place inside the image is not that place on the page
+                       **({} if _upright(matrix) else {"_turned": True}),
                        "_pdf_image": name}
             if min(int(image.get("/Width", 0)), int(image.get("/Height", 0))) < MIN_IMAGE_PIXELS:
                 element["_image_suppressed"] = True

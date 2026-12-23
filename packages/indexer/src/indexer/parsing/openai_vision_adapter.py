@@ -27,6 +27,7 @@ from indexer.parsing.contracts import (
     sync_status_error,
     sync_transport_error,
 )
+from indexer.parsing.pdfium import PDFIUM_LOCK
 
 IMAGE_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg"}
 # One short sentence on purpose: a prompt that fixes the reading order, boxes or how lines are joined made a reasoning
@@ -105,7 +106,7 @@ class OpenAIVisionOcrReader(_Vision):
                              IMAGE_TYPES[request.format.lower()], request.timeout_seconds, request.before_send)
         text = text.strip()
         elements = [{"category": "paragraph", "page": 1, "content": {"text": text, "html": ""}}] if text else []
-        return ParseResult(provider="openai_compatible", elements=elements, raw={}, incomplete=cut)
+        return ParseResult(provider="openai_compatible", elements=elements, raw={}, incomplete=cut, text_only=True)
 
 
 def page_elements(answer: str, page: int) -> list[dict] | None:
@@ -175,15 +176,19 @@ class OpenAIVisionPageReader(_Vision):
         if request.format.lower() != "pdf":
             raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "비전 모델 문서 파서는 PDF와 이미지 파일을 읽습니다.", 415)
         try:
-            document = pypdfium2.PdfDocument(str(request.path))
+            with PDFIUM_LOCK:
+                document = pypdfium2.PdfDocument(str(request.path))
+                pages = len(document)
         except (pypdfium2.PdfiumError, OSError) as error:
             raise IndexerError("PARSER_INPUT_UNSUPPORTED", "PDF를 열 수 없습니다.", 422) from error
-        with document:
-            if not 1 <= len(document) <= MAX_PAGES:
+        try:
+            if not 1 <= pages <= MAX_PAGES:
                 raise IndexerError("PARSER_PAGE_LIMIT", "한 번에 읽을 수 있는 쪽 수를 넘었습니다.", 413)
             elements, failed, unavailable, raw = [], set(), set(), {}
-            for number in range(1, len(document) + 1):
-                answer, cut = ask(self._render(document[number - 1], request.dpi or DEFAULT_DPI), "image/png")
+            for number in range(1, pages + 1):
+                with PDFIUM_LOCK:  # the page is drawn under the lock, the model reads it outside
+                    image = self._render(document[number - 1], request.dpi or DEFAULT_DPI)
+                answer, cut = ask(image, "image/png")
                 if cut:
                     unavailable.add(number)
                     continue
@@ -193,5 +198,8 @@ class OpenAIVisionPageReader(_Vision):
                     continue
                 elements += found
                 raw[number] = answer
+        finally:
+            with PDFIUM_LOCK:
+                document.close()
         return ParseResult(provider="openai_compatible", elements=elements, raw=raw, failed=failed,
                            unavailable=unavailable)

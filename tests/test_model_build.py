@@ -2,14 +2,17 @@
 structural relations, EvidenceCoverage and the overview; same input → same ElementIds."""
 import copy
 import json
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from indexer.contract.documents import DocumentFormat
 from indexer.contract.enums import ElementType, FigureClass, RegionStatus, RelationType
-from indexer.contract.source_units import EvidenceKind
+from indexer.contract.source_units import EvidenceKind, SourceUnitKind
 from indexer.element_types.identity import source_unit_id
 from indexer.ingestion.model_build import BuildOptions, build_model, lineage_between
 from indexer.ingestion.parser_output import ParserOutput, UnitSpec
+from indexer.ingestion.routes.layout import _Drawn
 
 FIXTURES = Path(__file__).parent / "fixtures"
 OPTIONS = BuildOptions(generation=1, attempt_id="a1")
@@ -156,7 +159,7 @@ def test_overview_capabilities_and_model_version():
     build = build_model(pdf(), OPTIONS)
     capabilities = build.overview.capabilities
     assert capabilities.element_counts["table"] == {"degraded": 1}
-    assert capabilities.operations["enumerate"].state == "limited"
+    assert capabilities.operations["enumerate"].state == "available"
     assert capabilities.operations["aggregate"].state == "unavailable"
     assert capabilities.entity_index.state == "unavailable" and capabilities.relation_layers == ["structural"]
     assert [item.model_dump() for item in capabilities.source_units] == [{"unit_kind": "page", "count": 14}]
@@ -326,3 +329,49 @@ def test_the_context_of_a_split_table_holds_the_footnotes_of_every_part():
     found = [(group, text.to_contract()) for group, text, _ in context_elements(_Models(build), first, None)]
     assert ("linked", {"text": "* 잠정치", "relation": "footnote_of"}) in found
     assert ("linked", {"text": "자료: 내부", "relation": "footnote_of"}) in found
+
+
+@pytest.mark.parametrize("read,failed,incomplete", [(True, False, False), (False, False, False),
+                                                    (False, True, False), (True, False, True)])
+def test_a_kind_is_absent_only_from_a_page_a_layout_parser_read_whole(read, failed, incomplete):
+    """#77: a normal answer without a table is a page without one; a page nothing looked at for tables is not."""
+    output = pdf([] if failed else [upstage(1, 1, "paragraph", "본문")], page_count=1,
+                 failed_pages=frozenset({1} if failed else ()))
+    output = replace(output, layout_pages=frozenset({1} if read else ()),
+                     incomplete_pages=frozenset({1} if incomplete else ()))
+    build = build_model(output, OPTIONS)
+    [table] = [item for item in build.evidence_coverage[build.source_units[0].source_unit_id]
+               if item.evidence_kind == "table_value"]
+    assert (table.validated.state == "complete") == (read and not incomplete)
+
+
+@pytest.mark.parametrize("outcome,text_only,searched", [("read", False, True), ("read", True, False),
+                                                        ("failed", False, False), ("deferred", False, False)])
+def test_a_table_in_a_picture_of_a_native_document_is_absent_only_after_a_layout_read(outcome, text_only, searched):
+    """#77: the structure of a DOCX shows its own tables, not one drawn in a picture."""
+    picture = {"category": "image", "page": None, "content": {"text": "", "html": ""}, "_asset_id": "a1",
+               "_origin": "native_image"}
+    result = {"provider": "fake", "text_only": text_only,
+              "elements": [{"category": "paragraph", "page": 1, "content": {"text": "그림 속 글", "html": ""}}]}
+    elements = _Drawn(picture, "image-1", outcome, result if outcome == "read" else None).elements(page_lost=False)
+    body = {"category": "paragraph", "page": None, "content": {"text": "본문", "html": ""}, "_origin": "source"}
+    output = ParserOutput("d1", DocumentFormat.DOCX, "native_docx", [body, *elements],
+                          units=[UnitSpec(SourceUnitKind.WHOLE_FILE, 1, None, None)])
+    build = build_model(output, OPTIONS)
+    tables = [item for item in build.evidence_coverage[build.source_units[0].source_unit_id]
+              if item.evidence_kind in ("table_value", "table_structure")]
+    assert [item.extracted.state == item.validated.state == "complete" for item in tables] == [searched] * 2
+
+
+@pytest.mark.parametrize("outcome,text_only", [("read", False), ("read", True), ("failed", False), ("deferred", False)])
+def test_a_text_layer_page_whose_pictures_alone_were_read_has_no_confirmed_absence(outcome, text_only):
+    """#77: whatever the OCR of a picture came to, nothing looked at the page's own text for tables."""
+    picture = {"category": "image", "page": 1, "content": {"text": "", "html": ""}, "coordinates": box(.1, .5, .3, .7),
+               "_asset_id": "a1", "_origin": "native_image"}
+    result = {"provider": "fake", "text_only": text_only, "elements": []}
+    elements = _Drawn(picture, "p1-i1", outcome, result if outcome == "read" else None).elements(page_lost=False)
+    body = {**upstage(1, 1, "paragraph", "본문"), "_origin": "pdf_text_layer"}
+    build = build_model(pdf([body, *elements], page_count=1, failed_pages=frozenset()), OPTIONS)
+    tables = [item for item in build.evidence_coverage[build.source_units[0].source_unit_id]
+              if item.evidence_kind in ("table_value", "table_structure")]
+    assert [item.validated.state == "complete" for item in tables] == [False, False]

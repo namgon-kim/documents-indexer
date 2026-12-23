@@ -53,6 +53,19 @@ def test_sums_are_in_base_units_with_group_lineage(run):
         [(3, 1)], [(2, 1)], [(1, 1)]]
 
 
+@pytest.mark.parametrize("quality", list(QualityStatus))
+def test_only_unprocessed_cells_keep_a_result_from_being_confirmed(tmp_path, quality):
+    """1.5 (#77): a parser's table is read as it was extracted; an unprocessed one was never settled."""
+    objects, target = _cross_tab(tmp_path, HTML)
+    target = QueryTarget("t", target.ref, SimpleNamespace(quality_status=quality), target.dataset)
+    pool = QueryPool(1)
+    try:
+        result = QueryService(objects, pool).run([target], 'select count(*) as n from t', "test")
+    finally:
+        pool.close()
+    assert ("unprocessed_cells_used" in result.warnings) == (quality == QualityStatus.UNPROCESSED)
+
+
 def test_duplicate_result_names_keep_their_own_values(run):
     result = run('select "학과", "학과" from t1 order by _row')
     assert raw(result)[0] == ["토목공학과(3)", "토목공학과(3)"]

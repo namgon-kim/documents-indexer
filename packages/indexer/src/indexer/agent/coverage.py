@@ -121,9 +121,14 @@ def source_processing_of(source: RelevantSource | None, checks: list[Check], fac
                 if not _item_applies(item, kinds, units, unit_id):
                     continue
                 found = True
-                for completeness in (item.extracted, item.validated):
-                    if completeness.state != "complete":
-                        problems += completeness.reasons or [CoverageGapReason.UNKNOWN]
+                if item.extracted.state != "complete":
+                    problems += item.extracted.reasons or [CoverageGapReason.UNKNOWN]
+                if item.validated.state != "complete":
+                    # What was extracted counts as read (1.5): that a reading is degraded is no gap in the
+                    # processing of the source. Whatever else kept it from validating still is.
+                    reasons_left = [reason for reason in item.validated.reasons
+                                    if reason != CoverageGapReason.DEGRADED_PROPERTY]
+                    problems += reasons_left if item.validated.reasons else [CoverageGapReason.UNKNOWN]
                 if set(item.unverified_properties) & set(source.required_properties):
                     problems.append(CoverageGapReason.DEGRADED_PROPERTY)
         if not found:

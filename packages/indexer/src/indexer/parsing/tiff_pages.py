@@ -144,7 +144,7 @@ def page_png(path: Path, page: int) -> bytes:
                 raise TiffError("TIFF 파일이 아닙니다.")
             if image.width * image.height > MAX_PAGE_PIXELS:
                 raise TiffPageError("쪽 이미지가 너무 큽니다.")
-            return _png(image)
+            return png_on_white(image)
     except TiffError:
         raise
     except Image.DecompressionBombError as error:
@@ -153,7 +153,8 @@ def page_png(path: Path, page: int) -> bytes:
         raise TiffPageError("이 쪽의 이미지를 읽을 수 없습니다(지원하지 않는 압축 또는 색 형식이거나 손상).") from error
 
 
-def _png(frame: Image.Image) -> bytes:
+def png_on_white(frame: Image.Image) -> bytes:
+    """The picture as an 8-bit PNG: 16-bit and float samples scaled, what shows through drawn as paper."""
     if frame.mode in ("I", "I;16", "I;16L", "I;16B", "F"):
         frame = frame.point(lambda value: value * (1 / 256)).convert("L")
     rgba = frame.convert("RGBA")

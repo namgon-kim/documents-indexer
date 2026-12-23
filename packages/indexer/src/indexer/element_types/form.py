@@ -15,6 +15,7 @@ from indexer.contract.model import Element, FormExtension, FormField
 from indexer.contract.regions import Candidate, CandidateSchema, Region
 from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
+from indexer.contract.values import ESTABLISHING_QUALITY
 from indexer.element_types.bundle import (
     WHOLE_REGION,
     BuildContext,
@@ -29,7 +30,6 @@ from indexer.element_types.identity import ElementKey, element_ids
 from indexer.element_types.represent import RepresentContext, default_represent
 
 VERSION = "1.0.0"
-CONFIRMED = {"accepted", "user_verified"}
 
 
 def _field_text(field: FormField) -> str:
@@ -73,7 +73,7 @@ class FormBundle:
         extension = self.extension(element)
         if extension is None or not extension.fields:
             return capabilities_of(element, operations())
-        state = (CapabilityState.AVAILABLE if element.quality_status in CONFIRMED
+        state = (CapabilityState.AVAILABLE if element.quality_status in ESTABLISHING_QUALITY
                  else (CapabilityState.LIMITED, ["fields_unverified"]))
         return capabilities_of(element, operations(enumerate=state, exact_lookup=state))
 

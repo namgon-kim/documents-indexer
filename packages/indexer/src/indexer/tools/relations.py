@@ -14,7 +14,7 @@ from indexer.contract.base import canonical_hash
 from indexer.contract.enums import CheckType, RelationLayer, RelationType
 from indexer.contract.model import Relation, RelationEndpoint
 from indexer.contract.tools import GetRelationsInput, LookupEntityInput, ToolOutcome
-from indexer.contract.values import Continuation
+from indexer.contract.values import Continuation, derived_quality
 from indexer.security.elements import element_check_items
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
@@ -137,7 +137,8 @@ def relation_items(models: ModelStore, scope: RunScope,
                 kind="element", document_ids=documents, element_ref=other.element_ref,
                 snapshot_id=scope.snapshot_id, source_locations=relation.evidence_locations,
                 excerpt=f"{relation.relation_type.value}: {other.element_ref.element_id}",
-                provenance=relation.provenance, quality_status="accepted", **({"inputs": inputs} if inputs else {}))
+                provenance=relation.provenance,
+                quality_status=derived_quality(element.quality_status for element in elements.values()), **({"inputs": inputs} if inputs else {}))
         items.append(Item(evidence=evidence, content=content, assess=assess, documents=documents,
                           confidence=relation.provenance.confidence))
     return items

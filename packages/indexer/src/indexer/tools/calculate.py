@@ -36,10 +36,10 @@ from indexer.contract.values import (
     EvidenceRef,
     Origin,
     Provenance,
-    QualityStatus,
     TypedValue,
     ValueType,
     as_percent,
+    derived_quality,
 )
 from indexer.tools.common import (
     NUMBER_TOKEN,
@@ -307,9 +307,7 @@ def run_calculate(scope: RunScope, tool_call_id: str, request: CalculateInput) -
     # ratio as %), the same amounts the result is compared by.
     expression = (f"{operation}(" + ", ".join(value.amount_text() for value, _ in resolved)
                   + f") = {result.amount_text()}")
-    quality = (QualityStatus.DEGRADED if any(ref.quality_status in (QualityStatus.DEGRADED,
-                                                                      QualityStatus.UNPROCESSED) for ref in sources)
-               else QualityStatus.ACCEPTED)
+    quality = derived_quality(ref.quality_status for ref in sources)
     evidence = derived_evidence(
         "calculation", run_id=scope.run_id, tool_call_id=tool_call_id, snapshot_id=scope.snapshot_id,
         inputs=sources, excerpt=expression, values=[result],

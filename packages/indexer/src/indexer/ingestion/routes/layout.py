@@ -326,6 +326,8 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict
             raise IndexerError("PARSE_RESPONSE_INVALID", "파서 결과의 페이지가 요청한 범위를 벗어났습니다.", 502)
         elements.append(element if unit.image is not None else {**element, "page": unit.pages[page - 1]})
     result = {"unit": unit.to_json(), "provider": parsed.provider, "model": dict(usage)}
+    if parsed.text_only:
+        result["text_only"] = True
     if unit.image is not None:
         if parsed.incomplete or parsed.unavailable or parsed.terminal_unavailable:
             raise IndexerError("PARSE_RESPONSE_INVALID", "파서가 그림의 결과를 모두 돌려주지 않았습니다.", 502)
@@ -403,7 +405,7 @@ def _placed(placement: Mapping[str, Any], item: Mapping[str, Any]) -> dict[str, 
     if placement.get("page") is None:
         return {"page": None, "source_location": placement.get("source_location"),
                 "_layout": placement.get("_layout"), "_container": placement.get("_container")}
-    inner = _inside(normalized_box(placement), item)
+    inner = None if placement.get("_turned") else _inside(normalized_box(placement), item)
     if inner is not None:
         return {"page": placement["page"], "coordinates": inner}
     return {"page": placement["page"], "coordinates": placement["coordinates"], "_box_of": "image"}
@@ -487,13 +489,17 @@ class _Drawn:
         # `_picture`: an individual picture sent alone, read or not, and what was read in it (the quality gate's ratio
         # leaves these out); a picture not sent alone (a page's own scan, a rotated page's image) is the page's
         mark = {"_picture": True} if self.outcome is not None else {}
+        # Whether anything that recognizes a table looked at this picture: not when it was not read, or read as
+        # text alone. Only its own region carries it (`model_build`).
+        looked = self.outcome == "read" and not self.result.get("text_only")
+        unsearched = {"_unsearched": True} if self.outcome is not None and not looked else {}
         if self.outcome != "read":
             failed = self.outcome == "failed" or (self.outcome is None and page_lost)
-            return [{**_unread(self.element, failed=failed), **mark}]
+            return [{**_unread(self.element, failed=failed), **mark, **unsearched}]
         readings = figure_reading(self.result["elements"], visual_id=self.visual_id,
                                   asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item))
         reader = {"_reader": self.result["provider"]}  # what a reading says is the provider's, whoever read the rest
-        return [{**self.element, "_visual_id": self.visual_id, **mark},
+        return [{**self.element, "_visual_id": self.visual_id, **mark, **unsearched},
                 *[{**item, **mark, **reader} for item in readings if not any(_same_element(item, element)
                                                                    for element in parsed)]]
 
@@ -630,6 +636,7 @@ class Assembly(NamedTuple):
     incomplete_pages: set[int]  # `ParserOutput.incomplete_pages`
     provider: str | None  # the parser's provider; None when nothing was read
     text_recall: float | None  # `ParserOutput.source_text_recall`
+    layout_pages: set[int] = frozenset()  # `ParserOutput.layout_pages`
 
 
 def assemble_native(content: LocalContent, units: Sequence[LayoutUnit], done: Mapping[str, Mapping],
@@ -716,12 +723,15 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
     elements: list[dict[str, Any]] = []
     failed_pages: set[int] = set()
     incomplete: set[int] = set()
+    layout_read: set[int] = set()
     found, words = 0, 0
     for page in pages:
         result = confirmed.get(page)
         here, drawn = local.get(page, []), drawn_on(page, processed=result is not None)
         text = [element for element in here if element.get("category") == "paragraph"]
         if result is not None:
+            if not result.get("text_only"):
+                layout_read.add(page)
             parsed = [{**item, "_reader": result["provider"]} for item in result["elements"]
                       if item["page"] == page]
             shown = [element for element in text if not element.get("_ocr_layer")]  # the page's digital text
@@ -754,4 +764,5 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
                 elements.append(_unread({"page": page, "category": "image", "content": _EMPTY}, failed=False))
             else:
                 elements.append(_unread(whole, failed=False, scope="page"))
-    return Assembly(elements, failed_pages, incomplete, reader_of(done), found / words if words else None)
+    return Assembly(elements, failed_pages, incomplete, reader_of(done), found / words if words else None,
+                    layout_read)

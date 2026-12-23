@@ -1,5 +1,6 @@
 """Contract 1.2 element references, 1.3 source locations, 1.4 provenance, 1.5 quality and completeness,
 1.6 typed values and 1.9 pages. CellRange is defined in 2.5.2 and used by ElementRange."""
+from collections.abc import Iterable
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
@@ -173,6 +174,21 @@ class QualityStatus(StrEnum):
     DEGRADED = "degraded"
     UNPROCESSED = "unprocessed"
     USER_VERIFIED = "user_verified"
+
+
+def derived_quality(inputs: Iterable[QualityStatus]) -> QualityStatus:
+    """The quality of a result computed from `inputs` (1.5): no better than its worst input, so an unprocessed
+    input never becomes confirmed by being computed with."""
+    found = set(inputs)
+    for quality in (QualityStatus.UNPROCESSED, QualityStatus.DEGRADED):
+        if quality in found:
+            return quality
+    return QualityStatus.ACCEPTED
+
+
+# 1.5: the qualities that establish a result. Extracted content is taken as read correctly (`degraded` carries a
+# trust mark, it is not a doubt the judgment acts on); `unprocessed` content was never settled.
+ESTABLISHING_QUALITY = frozenset({QualityStatus.ACCEPTED, QualityStatus.DEGRADED, QualityStatus.USER_VERIFIED})
 
 
 class CoverageGapReason(StrEnum):

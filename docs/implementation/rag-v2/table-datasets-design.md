@@ -318,7 +318,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 |---|---|
 | `filter_value_not_found` | 결과가 비었거나 **집계가 0행을 읽었고**(`count(*)`가 0 한 행인 경우 포함), `col = 'lit'`, `col IN (...)`, `col LIKE/ILIKE`, `contains(col, 'lit')`, `lower(col) = 'lit'` 형태의 리터럴이 해당 열 값에 없음. 결과에 `unmatched_values`(열, 값, 비슷한 저장값 최대 10개)를 담고 교정 사유가 된다 |
 | `empty_result_unverified` | 결과가 비었고 위 형태로 판정할 수 없는 조건이 있음 |
-| `degraded_cells_used` | 사용한 행에 `_quality=degraded`(파서 셀)가 있음(계약 6.5) |
+| `unprocessed_cells_used` | 읽은 표 요소의 품질이 `unprocessed`(계약 1.5·6.5). 파서 셀(`_quality=degraded`)은 확정을 막지 않음 |
 | `truncated` | 행 상한 초과(§7.6) |
 | `mixed_units` | 단위가 다른 열을 한 식에서 더하거나 비교(AST로 판정 가능한 산술·집계만) |
 | `ambiguous_total_rows` | `uncertain_total` 행이 결과에 포함됨 |
@@ -440,7 +440,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | B-12 dataclass | `kw_only=True`(§3) |
 | C-1 배율 | 기준 단위 뷰(§7.2) |
 | C-2 숫자 문법 | §5 |
-| C-3 셀 품질 | `quality`/`_quality`, `degraded_cells_used`(§6.1, §9.3) |
+| C-3 셀 품질 | `quality`/`_quality`, `unprocessed_cells_used`(§6.1, §9.3) |
 | C-4 교차표 | 긴 형식 열 확장(§6.1) |
 | C-5 합계 기본값 | 기본 뷰·`__all`, 소계 검증(§4, §7.2) |
 | C-6 계보 | 같은 실행 AST 재작성, 형태별 수준(§8.2) |

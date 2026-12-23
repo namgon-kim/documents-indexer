@@ -55,7 +55,7 @@ class UpstageOcrReader:
             result = response.json()
         except ValueError as error:
             raise IndexerError("PARSE_RESPONSE_INVALID", "OCR 응답 형식을 확인할 수 없습니다.", 502) from error
-        return ParseResult(provider="upstage", elements=self._elements(result), raw=result)
+        return ParseResult(provider="upstage", elements=self._elements(result), raw=result, text_only=True)
 
     @staticmethod
     def _invalid() -> IndexerError:

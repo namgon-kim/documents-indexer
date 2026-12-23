@@ -316,6 +316,12 @@ export function upload(file: File, options: UploadOptions, session: Session,
   });
 }
 
+export async function blob(path: string, session: Session) {
+  const response = await fetch(appUrl(path), { headers: authHeaders(session), credentials: "same-origin" });
+  if (!response.ok) throw await failure(response, "원본 그림을 열 수 없습니다.");
+  return response.blob();
+}
+
 export async function download(path: string, session: Session, filename: string) {
   const response = await fetch(appUrl(path), { headers: authHeaders(session), credentials: "same-origin" });
   if (!response.ok) throw await failure(response, "원본 파일을 내려받을 수 없습니다.");
@@ -439,6 +445,14 @@ export const REPROCESS_LABELS: Record<ReprocessState, string> = {
 export const REPROCESS_ACTIVE = new Set<ReprocessState>(["waiting", "running", "publishing", "approval_required", "paused"]);
 
 export const COMPLETENESS_LABELS: Record<Completeness["state"], string> = { complete: "완전", partial: "일부", unknown: "알 수 없음" };
+
+// The mark of evidence that was not taken from the source's own text (1.5): it says how it was read, not that it is
+// doubted. Content read from the source, or confirmed by a user, carries none.
+export function qualityNote(quality: string) {
+  if (quality === "degraded") return "파서·OCR이 읽은 글";
+  if (quality === "unprocessed") return "처리되지 않은 내용";
+  return null;
+}
 
 export function locationLabel(location: SourceLocation) {
   if (location.page_number) return `${location.printed_page_label ?? location.page_number}쪽`;

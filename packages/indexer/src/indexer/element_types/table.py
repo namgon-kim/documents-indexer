@@ -24,10 +24,10 @@ from indexer.contract.regions import Candidate, CandidateSchema, Region
 from indexer.contract.search import Representation
 from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import (
+    ESTABLISHING_QUALITY,
     CellRange,
     Origin,
     Provenance,
-    QualityStatus,
     RowRange,
     TypedValue,
     UnitSource,
@@ -60,7 +60,6 @@ from indexer.element_types.represent import RepresentContext, table_represent
 VERSION = "1.2.0"
 _NUMBER = re.compile(r"^[+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?$")
 _PERCENT = re.compile(r"^([+-]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?)\s*%$")
-CONFIRMED = (QualityStatus.ACCEPTED, QualityStatus.USER_VERIFIED)
 
 
 def cell_value(text: str, provenance: Provenance) -> TypedValue:
@@ -227,7 +226,7 @@ class TableBundle:
         extension = self.extension(element)
         if extension is not None and extension.representation == "dataset":
             # Structured queries run on the dataset (SQL over its views, 6.5; design table-datasets §7).
-            reasons = [] if element.quality_status in CONFIRMED else ["dataset_unverified"]
+            reasons = [] if element.quality_status in ESTABLISHING_QUALITY else ["dataset_unverified"]
             if extension.dataset_structure == "inferred":
                 reasons.append("structure_inferred")  # header and totals read by rule (design table-datasets §9.4)
             elif extension.dataset_structure == "unresolved":
@@ -237,7 +236,7 @@ class TableBundle:
                 exact_lookup=state, filter=state, sort=state, aggregate=state, enumerate=state, range_scan=state))
         if extension is None or not extension.cells:
             return capabilities_of(element, operations())
-        enumerate_state = (CapabilityState.AVAILABLE if element.quality_status in CONFIRMED
+        enumerate_state = (CapabilityState.AVAILABLE if element.quality_status in ESTABLISHING_QUALITY
                            else (CapabilityState.LIMITED, ["grid_unverified"]))
         not_provided = {name: CapabilityState.UNAVAILABLE
                         for name in ("exact_lookup", "filter", "sort", "aggregate", "compare", "range_scan")}

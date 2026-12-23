@@ -1,14 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
-  ANSWER_STATUS_LABELS, ApiError, QUESTION_TASKS, RUN_STATUS_LABELS, TASK_LABELS, allPages, backoff, get, locationLabel, post, streamEvents,
+  ANSWER_STATUS_LABELS, ApiError, QUESTION_TASKS, RUN_STATUS_LABELS, TASK_LABELS, allPages, backoff, get, qualityNote, locationLabel, post, streamEvents,
 } from "./api";
-import type {
+import type { ElementRef, EvidenceRef,
   Answer, Citation, DocumentListItem, ModelOptions, RequirementCoverage, RunResult,
   RunStatus, RunView, Session, StreamCursor,
 } from "./api";
 import { AnswerBody } from "./AnswerBody";
-import { ElementView, ModelChoice, selectedModels } from "./Documents";
+import { ElementView, ModelChoice, SourcePicture, selectedModels } from "./Documents";
 import { createGeneration, createTargetOrder } from "./ordering";
 import { Pending } from "./Pending";
 import { actionLine, answerBasis, coverageGaps, stopNote } from "./answerBasis";
@@ -102,6 +102,11 @@ function Steps({ answer }: { answer: Answer }) {
 // that run started after it has written already (a later permission check is never undone by an earlier one).
 type Begin = (runId?: string) => () => boolean;
 
+// The elements an evidence rests on, however many calculations or queries lie between.
+function elementsBehind(ref: EvidenceRef): (ElementRef | null | undefined)[] {
+  return [ref.element_ref, ...(ref.inputs ?? []).flatMap(elementsBehind)];
+}
+
 function Sources({ turn, session, begin, onAnswer, onError }: {
   turn: Turn; session: Session; begin: Begin; onAnswer: (answer: Answer | null) => void; onError: (reason: unknown) => void;
 }) {
@@ -160,12 +165,16 @@ function Sources({ turn, session, begin, onAnswer, onError }: {
   const ref = shown?.citation?.evidence_ref;
   return <div className="chat-sources"><div className="chat-source-strip">
     {turn.answer.citations.map(citation => <button key={citation.citation_id} className="chat-source-chip" onClick={() => void open(citation)}>
-      <b>{citation.number}</b><span>{citation.display.document_title || "문서"} · {citation.display.location_label}</span></button>)}
+      <b>{citation.number}</b><span>{citation.display.document_title || "문서"} · {citation.display.location_label}{
+        qualityNote(citation.evidence_ref.quality_status) ? ` · ${qualityNote(citation.evidence_ref.quality_status)}` : ""}</span></button>)}
   </div>{shown && <div className="evidence">
     <p className="result-text">{shown.text}</p>
     {ref?.values?.length ? <p className="hint">값: {ref.values.map(value => `${value.normalized_text ?? value.raw ?? String(value.value ?? "")}${value.unit ? ` ${value.unit}` : ""}${value.formula ? ` (식 ${value.formula})` : ""}`).join(" · ")}</p> : null}
     {ref?.inputs?.length ? <p className="hint">계산에 쓴 근거: {ref.inputs.map(input => input.source_locations.map(locationLabel).join(", ") || input.kind).join(" / ")}</p> : null}
-    {ref && ref.quality_status !== "accepted" && <p className="hint">근거 품질: {ref.quality_status}</p>}
+    {ref && qualityNote(ref.quality_status) && <p className="hint">{qualityNote(ref.quality_status)}</p>}
+    {ref && ref.quality_status !== "accepted" && elementsBehind(ref)
+      .filter((item, index, all) => !!item && all.findIndex(other => other?.element_id === item.element_id) === index)
+      .map(item => <SourcePicture key={`${item!.document_id}:${item!.generation}:${item!.element_id}`} reference={item!} session={session}/>)}
     {ref?.element_ref && <button className="link-button" onClick={() => setOpened({ ...shown, element: !shown.element })}>
       {shown.element ? "요소 구조 닫기" : "요소 구조 보기"}</button>}
     {ref?.element_ref && shown.element && <ElementView reference={ref.element_ref} session={session}/>}
