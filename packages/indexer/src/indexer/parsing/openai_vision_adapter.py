@@ -14,6 +14,7 @@ import json
 import math
 import re
 import time
+from collections.abc import Callable
 
 import httpx
 
@@ -22,6 +23,7 @@ from indexer.parsing.contracts import (
     ParseRequest,
     ParseResult,
     call_timeout,
+    send_cleared,
     sync_status_error,
     sync_transport_error,
 )
@@ -55,7 +57,8 @@ class _Vision:
         self.sync_timeout = float(settings.get("sync_timeout", 900))
         self.image_timeout_seconds = self.sync_timeout
 
-    def ask(self, prompt: str, image: bytes, image_type: str, timeout: float | None) -> tuple[str, bool]:
+    def ask(self, prompt: str, image: bytes, image_type: str, timeout: float | None,
+            before_send: Callable[[], None]) -> tuple[str, bool]:
         """(the answer's text, whether it was cut short)."""
         body = {"model": self.model, "messages": [{"role": "user", "content": [
             {"type": "text", "text": prompt},
@@ -67,8 +70,8 @@ class _Vision:
             body["max_tokens"] = self.settings["max_output_tokens"]
         headers = {"Authorization": f"Bearer {self.api_key}"} if self.api_key else {}
         try:
-            response = self.client.post(self.base_url + "/chat/completions", headers=headers, json=body,
-                                        timeout=call_timeout(timeout, self.sync_timeout))
+            response = send_cleared(self.client, before_send, "POST", self.base_url + "/chat/completions",
+                                    headers=headers, json=body, timeout=call_timeout(timeout, self.sync_timeout))
             response.raise_for_status()
         except httpx.TransportError as error:
             raise sync_transport_error(error) from error
@@ -99,7 +102,7 @@ class OpenAIVisionOcrReader(_Vision):
         if request.format.lower() not in IMAGE_TYPES:
             raise IndexerError("PARSER_INPUT_UNSUPPORTED", "이미지 파서는 PNG·JPEG 이미지만 읽습니다.", 422)
         text, cut = self.ask(str(self.settings.get("ocr_prompt") or DEFAULT_OCR_PROMPT), request.path.read_bytes(),
-                             IMAGE_TYPES[request.format.lower()], request.timeout_seconds)
+                             IMAGE_TYPES[request.format.lower()], request.timeout_seconds, request.before_send)
         text = text.strip()
         elements = [{"category": "paragraph", "page": 1, "content": {"text": text, "html": ""}}] if text else []
         return ParseResult(provider="openai_compatible", elements=elements, raw={}, incomplete=cut)
@@ -161,7 +164,8 @@ class OpenAIVisionPageReader(_Vision):
             left = deadline - time.monotonic()
             if left <= 0:
                 raise IndexerError("PROVIDER_TIMEOUT", "문서 읽기가 정한 시간을 넘었습니다.", 503)
-            return self.ask(str(self.settings.get("layout_prompt") or DEFAULT_LAYOUT_PROMPT), image, image_type, left)
+            return self.ask(str(self.settings.get("layout_prompt") or DEFAULT_LAYOUT_PROMPT), image, image_type, left,
+                            request.before_send)
 
         if request.format.lower() in IMAGE_TYPES:  # an image file is the one page
             answer, cut = ask(request.path.read_bytes(), IMAGE_TYPES[request.format.lower()])

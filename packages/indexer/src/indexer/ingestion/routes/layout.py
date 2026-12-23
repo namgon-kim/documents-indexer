@@ -351,9 +351,9 @@ def ocr_call(document: Document) -> ModelCall:
 
 def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data: bytes, suffix: str, *,
               timeout_seconds: float, call: Any, page_ocr: Applied | None = None) -> dict[str, Any]:
-    """One gateway call for the unit (raises the gateway's or the adapter's error). `call.send()` runs right
-    before the request goes out (after the provider's concurrency cap let it through). An image is read within the
-    parser's own image timeout when it has one (`image_timeout_seconds`, as for images of Office documents)."""
+    """One gateway call for the unit (raises the gateway's or the adapter's error). The parser runs `call.send()`
+    right before each request goes out (`ParseRequest.before_send`: after the provider's concurrency cap let the call
+    through and the request is made). An image is read within the parser's own image timeout when it has one (`image_timeout_seconds`, as for images of Office documents)."""
     with tempfile.TemporaryDirectory(prefix="layout-unit-") as folder:
         path = Path(folder) / f"unit.{suffix}"
         path.write_bytes(data)
@@ -375,8 +375,8 @@ def read_unit(gateway: ModelInvoker, document: Document, unit: LayoutUnit, data:
             image_limit = getattr(parser, "image_timeout_seconds", None) if by_ocr else None
             request = ParseRequest(path, suffix, ocr=unit.ocr, dpi=dpi,
                                    page_count=1 if unit.image is not None else len(unit.pages),
-                                   timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds)
-            call.send()
+                                   timeout_seconds=min(timeout_seconds, image_limit) if image_limit else timeout_seconds,
+                                   before_send=call.send)
             return parser.parse(request)
         result = gateway.invoke((ocr_call if by_ocr else layout_call)(document), parse)
     return unit_result(unit, result.value, result.usage.to_contract())

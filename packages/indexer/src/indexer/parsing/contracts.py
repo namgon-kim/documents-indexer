@@ -27,6 +27,10 @@ class ParserConfig:
     profile_id: str | None = None
 
 
+def _cleared() -> None:
+    """A caller with nothing to decide before a request goes out."""
+
+
 @dataclass(frozen=True)
 class ParseRequest:
     path: Path
@@ -38,6 +42,9 @@ class ParseRequest:
     persist: Callable[[str, dict], None] | None = field(default=None, repr=False, compare=False)
     progress: Callable[[int, int | None], None] | None = field(default=None, repr=False, compare=False)
     timeout_seconds: float | None = None
+    # A parser runs this before each request it sends, after the request's body is made (`send_cleared`): the caller
+    # records the request as sent then, and raises when it must not go out.
+    before_send: Callable[[], None] = field(default=_cleared, repr=False, compare=False)
 
 
 @dataclass(frozen=True)
@@ -56,6 +63,17 @@ class ParseResult:
 
 class Parser(Protocol):
     def parse(self, request: ParseRequest) -> ParseResult: ...
+
+
+def send_cleared(client: httpx.Client, before_send: Callable[[], None], method: str, url: Any, *,
+                 follow_redirects: Any = httpx.USE_CLIENT_DEFAULT, **request: Any) -> httpx.Response:
+    """`client.request` with `before_send` between making the request and sending it: the whole body is made first
+    (a JSON body is encoded as the request is built, the files of a multipart one are read here), so what is left after
+    `before_send` is the transmission. Every parser sends through this."""
+    built = client.build_request(method, url, **request)
+    built.read()
+    before_send()
+    return client.send(built, follow_redirects=follow_redirects)
 
 
 def call_timeout(requested: float | None, limit: float) -> httpx.Timeout:

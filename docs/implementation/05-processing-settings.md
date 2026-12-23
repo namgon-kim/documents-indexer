@@ -26,7 +26,7 @@
 - 키는 영문자로 시작하는 영숫자·밑줄이다. 빈 값, 중복 키, 공통 필드(`model`, `mode`, `document`, `ocr`, `dpi`, `api_key`, `authorization`, `base_url`)는 거부한다.
 - 값에 세미콜론이 있으면 항목 전체를 큰따옴표로 감싸고 큰따옴표는 두 번 써서 이스케이프한다.
 - 인증 정보는 `options`가 아니라 공급자 연결에 둔다.
-- `paddle_vl`: `endpoint_path`(요청 경로), `image_timeout_seconds`(이미지 요청 제한, 1~3,600초, 기본 90, `sync_timeout` 이하로 적용)는 어댑터가 사용한다. 나머지 값은 JSON으로 읽을 수 있으면 JSON 값으로, 아니면 문자열로 요청에 넣는다. 이미지 단독 분석에서는 `useOcrForImageBlock`, `useChartRecognition`을 지정하지 않으면 `true`로 보낸다.
+- `paddle_vl`: `endpoint_path`(요청 경로), `image_timeout_seconds`(이미지 요청 제한, 1~3,600초, 기본 90, `sync_timeout` 이하로 적용)는 어댑터가 사용한다. 나머지 값은 JSON으로 읽을 수 있으면 JSON 값으로, 아니면 문자열로 요청에 넣는다. `useOcrForImageBlock`, `useChartRecognition`은 지정하지 않으면 PNG·JPEG 요청과 강제 OCR로 읽는 PDF 쪽(스캔 쪽, `ocr=force`) 요청에만 `true`로 보낸다. 이 그림들은 달리 읽는 곳이 없다. 글자 쪽(`ocr=auto`)의 그림은 이미지 파서가 읽으므로 보내지 않는다. PNG·JPEG 파일은 좌우에 너비의 10%, 위아래에 높이의 10%를 흰 여백으로 더해 보낸다(레이아웃 탐지가 화면을 꽉 채운 그림을 영역으로 잡지 못해 제목만 돌려주는 것을 피한다. 공급자가 정한 값이 아니라 측정값이다). 돌려받은 좌표와 쪽 크기는 원본 기준으로 되돌리고, 저장하는 원 응답은 여백을 더한 그림 기준이며 `inputMargin`(px)을 함께 남긴다.
 
 외부 요청 한 번의 제한 시간 90초와 비동기 작업 대기 900초는 코드의 고정값이다. 동기 요청이 시간 초과되면 접수 여부를 알 수 없으므로 자동으로 다시 보내지 않는다. 파서나 프록시 자체의 시간 제한은 별도로 확인한다.
 
