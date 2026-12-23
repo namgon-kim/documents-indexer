@@ -84,6 +84,9 @@ class ParserOutput:
     # Pages a parser processed whose answer does not hold all of their text layer: read, but not completely. Their
     # evidence is never complete (a table the answer does not show may still be there).
     incomplete_pages: frozenset[int] = frozenset()
+    # Pages a parser that recognizes layout read whole. Only there is a kind it did not return absent: a page read
+    # from its text layer, by its pictures alone or by a text-only OCR was not looked at for tables.
+    layout_pages: frozenset[int] = frozenset()
     # The parser that read parts of a document read from its source (the pictures of an Office or HWP document):
     # what it read is its reading, not the source's own statement (`ingestion.table_sources`). None when none did.
     parser_provider: str | None = None
@@ -122,6 +125,7 @@ class Block:
     # A label that names the source's structure (`_structural`: a slide's number, a sheet's name): it says where,
     # not what, so it is neither a region of evidence nor extracted content.
     structural: bool = False
+    unsearched: bool = False  # a picture nothing that recognizes a table looked at (`_unsearched`)
     # The provider that read this block (`_reader`), when a parser did; the one the document's own reading gives otherwise.
     reader: str | None = None
 
@@ -332,6 +336,7 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
             deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None,
             failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None,
             picture=bool(raw.get("_picture")), structural=bool(raw.get("_structural")),
+            unsearched=bool(raw.get("_unsearched")),
             reader=raw["_reader"] if isinstance(raw.get("_reader"), str) else None)
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",
                                            "asset": asset_id})

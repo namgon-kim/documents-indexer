@@ -26,7 +26,6 @@ from indexer.contract.model import Element
 from indexer.contract.query import (
     AMBIGUOUS_TOTAL_ROWS,
     APPROXIMATE,
-    DEGRADED_CELLS_USED,
     EMPTY_RESULT_UNVERIFIED,
     FILTER_VALUE_NOT_FOUND,
     FORMULA_CACHED,
@@ -34,6 +33,7 @@ from indexer.contract.query import (
     STRUCTURE_INFERRED,
     TRUNCATED,
     UNCONFIRMED_UNIT,
+    UNPROCESSED_CELLS_USED,
     VALUES_EXCLUDED,
     Lineage,
     ResultColumn,
@@ -42,7 +42,14 @@ from indexer.contract.query import (
     TableQueryResult,
     TableUse,
 )
-from indexer.contract.values import ElementRange, ElementRef, QualityStatus, RowRange, TypedValue, ValueType
+from indexer.contract.values import (
+    ESTABLISHING_QUALITY,
+    ElementRange,
+    ElementRef,
+    RowRange,
+    TypedValue,
+    ValueType,
+)
 from indexer.datasets import lineage as lineage_module
 from indexer.datasets.errors import SQL_NOT_ALLOWED, DatasetQueryError
 from indexer.datasets.pool import QueryPool
@@ -310,9 +317,8 @@ class QueryService:
         used = [table for table in tables if table.alias in read]
         if output.truncated:
             warnings.append(TRUNCATED)
-        if any(by_alias[table.alias].element.quality_status not in (QualityStatus.ACCEPTED,
-                                                                    QualityStatus.USER_VERIFIED) for table in used):
-            warnings.append(DEGRADED_CELLS_USED)
+        if any(by_alias[table.alias].element.quality_status not in ESTABLISHING_QUALITY for table in used):
+            warnings.append(UNPROCESSED_CELLS_USED)
         uncertain = {table.alias: set(table.dataset.uncertain_total_rows) for table in used
                      if table.dataset.uncertain_total_rows and table.alias in {
                          by_view_alias(tables, name) for name in checked.tables if not name.endswith("__all")}}

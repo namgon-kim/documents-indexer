@@ -7,7 +7,7 @@ import type { ReadChoice } from "./pageOcr";
 import { ProcessProgress, readingLabel } from "./ProcessProgress";
 import {
   APPROVAL_LABELS, ApiError, COMPLETENESS_LABELS, MULTI_MODEL_TASKS, REPROCESS_ACTIVE,
-  TASK_LABELS, UPLOAD_TASKS, WARNING_LABELS, FAILURE_REASON_LABELS, failureActionLabel, backoff, download, formatBytes, get, locationLabel, post, put,
+  TASK_LABELS, UPLOAD_TASKS, WARNING_LABELS, FAILURE_REASON_LABELS, failureActionLabel, backoff, blob, download, formatBytes, get, locationLabel, post, put,
   streamEvents, upload,
 } from "./api";
 import type {
@@ -213,11 +213,52 @@ function CoverageMeter({ label, values }: { label: string; values: Completeness[
 interface ElementData {
   element_id: string; generation: number; element_type: string; text_role?: string | null; parent_element_id: string | null; order: number;
   text: string; source_locations: SourceLocation[]; quality_status: string; provenance: { origin: string; confidence: number | null };
+  region_ids: string[];
   extension?: Record<string, unknown> | null;
 }
 interface ReadView { element: ElementData; context_elements?: ElementData[] | null; region_image_available: boolean }
 
-const QUALITY: Record<string, string> = { accepted: "검증됨", degraded: "품질 낮음", unprocessed: "처리 안 됨", user_verified: "사용자 확인" };
+const QUALITY: Record<string, string> = { accepted: "검증됨", degraded: "파서·OCR이 읽음", unprocessed: "처리 안 됨", user_verified: "사용자 확인" };
+
+// The original picture of a region (1.5), loaded when asked for.
+function OriginalImage({ documentId, regionId, generation, session }: {
+  documentId: string; regionId: string; generation: number; session: Session;
+}) {
+  const [source, setSource] = useState("");
+  const [failure, setFailure] = useState("");
+  const [asked, setAsked] = useState(false);
+  useEffect(() => {
+    if (!asked) return;
+    let current = true, url = "";
+    setFailure("");
+    void blob(`/v1/documents/${documentId}/regions/${encodeURIComponent(regionId)}/image?generation=${generation}`, session)
+      .then(value => { if (current) { url = URL.createObjectURL(value); setSource(url); } })
+      .catch(reason => { if (current) setFailure(reason instanceof Error ? reason.message : "원본 그림을 열 수 없습니다."); });
+    return () => { current = false; setSource(""); if (url) URL.revokeObjectURL(url); };
+  }, [asked, documentId, regionId, generation, session]);
+  return <div>
+    <button className="link-button" onClick={() => setAsked(!asked)}>{asked ? "원본 그림 닫기" : "원본 그림 보기"}</button>
+    {asked && failure && <p className="hint">{failure}</p>}
+    {asked && !failure && !source && <Pending compact title="원본 그림을 불러오는 중"/>}
+    {asked && source && <img src={source} alt="원본 그림" style={{ display: "block", maxWidth: "100%", marginTop: 8 }}/>}
+  </div>;
+}
+
+// The original picture of the region an element was read from, when the server can show one (1.5).
+export function SourcePicture({ reference, session }: { reference: ElementRef; session: Session }) {
+  const [regionId, setRegionId] = useState("");
+  useEffect(() => {
+    let current = true;
+    setRegionId("");
+    void get<ReadView>(`/v1/documents/${reference.document_id}/elements/${encodeURIComponent(reference.element_id)}?generation=${reference.generation}`, session)
+      .then(view => { if (current && view.region_image_available) setRegionId(view.element.region_ids[0] ?? ""); })
+      .catch(() => undefined);  // no picture is offered for what cannot be read
+    return () => { current = false; };
+  }, [reference.document_id, reference.element_id, reference.generation, session]);
+  if (!regionId) return null;
+  return <OriginalImage key={`${reference.document_id}:${reference.generation}:${regionId}`}
+    documentId={reference.document_id} regionId={regionId} generation={reference.generation} session={session}/>;
+}
 
 // One stored element (6.4 ReadView): its type, text, source locations and nearby elements.
 export function ElementView({ reference, session }: { reference: ElementRef; session: Session }) {
@@ -243,6 +284,8 @@ export function ElementView({ reference, session }: { reference: ElementRef; ses
       · 출처 {element.provenance.origin}{element.provenance.confidence !== null ? ` ${Math.round(element.provenance.confidence * 100)}%` : ""}
       · 위치 {element.source_locations.map(locationLabel).join(", ")}</p>
     <p className="result-text">{element.text || "텍스트가 없는 요소입니다."}</p>
+    {view.region_image_available && element.region_ids.length > 0 && <OriginalImage key={`${reference.document_id}:${element.generation}:${element.region_ids[0]}`}
+      documentId={reference.document_id} regionId={element.region_ids[0]} generation={element.generation} session={session}/>}
     {element.extension && <details><summary className="link-button">구조 정보</summary>
       <pre className="result-text">{JSON.stringify(element.extension, null, 2)}</pre></details>}
     {view.context_elements?.length ? <details><summary className="link-button">주변 요소 {view.context_elements.length}개</summary>

@@ -141,10 +141,10 @@ def test_table_bundle_cross_tab_caption_and_capabilities():
     assert Decimal(values[1, 2].value) == Decimal("0.125") and values[1, 2].value_type == "percent"
     assert values[0, 0].value_type == "empty" and values[0, 0].raw is None
     operations = REGISTRY[ElementType.TABLE].capabilities(element).operations
-    assert operations[Operation.ENUMERATE].state == CapabilityState.LIMITED
+    assert operations[Operation.ENUMERATE].state == CapabilityState.AVAILABLE  # a parser's grid is read (1.5)
     assert operations[Operation.AGGREGATE].state == CapabilityState.UNAVAILABLE
-    accepted = build(ElementType.TABLE, {"html": html}, quality="accepted", content_type="table")
-    assert REGISTRY[ElementType.TABLE].capabilities(accepted).operations[Operation.ENUMERATE].state == "available"
+    unread = build(ElementType.TABLE, {"html": html}, quality="unprocessed", content_type="table")
+    assert REGISTRY[ElementType.TABLE].capabilities(unread).operations[Operation.ENUMERATE].state == "limited"
 
 
 def test_table_without_placeable_grid_keeps_text_only():
@@ -185,7 +185,7 @@ def test_form_bundle_fields_keep_unknown_check_state():
     assert len({field.field_id for field in form.fields}) == 3
     assert element.text.splitlines() == ["성명: 홍길동", "동의: unknown", "동의: checked"]
     operations = REGISTRY[ElementType.FORM].capabilities(element).operations
-    assert operations[Operation.ENUMERATE].state == "limited" and operations[Operation.SORT].state == "unsupported"
+    assert operations[Operation.ENUMERATE].state == "available" and operations[Operation.SORT].state == "unsupported"
 
 
 def test_2_2_bundle_ignores_extension_versions_it_does_not_read():

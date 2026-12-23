@@ -469,7 +469,10 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
 
     @app.get("/v1/citations/{run_id}/{number}", dependencies=signed_in)
     def open_citation(context: RequestContextDep, run_id: str, number: int):
-        return agent.open_citation(context, RunId(run_id), number)
+        opened = agent.open_citation(context, RunId(run_id), number)
+        opened["citation"]["region_image_available"] = document_routes.region_image_available(
+            app.state.services, opened["citation"]["evidence_ref"])
+        return opened
 
     for module in (document_routes, security_routes, model_routes):
         app.include_router(module.router)

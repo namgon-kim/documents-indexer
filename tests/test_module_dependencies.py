@@ -63,7 +63,7 @@ ALLOWED = {
                   "indexer.access", "indexer.model_gateway", "indexer.inspection", "indexer.office_inspection",
                   "indexer.parsing.native_documents", "indexer.parsing.xlsx_stream", "indexer.parsing.xlsx_pictures", "indexer.parsing.office_text_package",
                   "indexer.parsing.contracts",
-                  "indexer.parsing.text_encoding", "indexer.parsing.delimited", "indexer.parsing.tiff_pages",
+                  "indexer.parsing.text_encoding", "indexer.parsing.delimited", "indexer.parsing.tiff_pages", "indexer.parsing.pdfium",
                   "indexer.parsing.visual",
                   "indexer.contracts",
                   "indexer.search", "indexer.xlsx_structure", "indexer.datasets", "indexer.tables"),

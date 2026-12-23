@@ -79,6 +79,7 @@ from indexer.element_types.bundle import Properties, element_ref
 from indexer.element_types.headings import number_label, resolve_hierarchy
 from indexer.element_types.html_content import column_headers, first_table, grid_cells, header_signature
 from indexer.element_types.identity import element_ids, source_unit_id
+from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.parser_output import PAGE_FORMATS, Block, ParserOutput, UnitSpec, read_blocks
 
 TEXT_ROLES = {"paragraph": TextRole.BODY, "text": TextRole.BODY, "list": TextRole.LIST_ITEM,
@@ -339,6 +340,13 @@ def _completeness(ok: int, total: int, reasons: set[CoverageGapReason], ranges: 
     return Completeness(state="partial" if ok else "unknown", reasons=ordered, unconfirmed_ranges=ranges)
 
 
+def region_identity(unit_id: SourceUnitId, position: Mapping, occurrence: int) -> tuple[str, RegionId]:
+    """The key and id of a region: its unit, its place and which of the blocks at that place it is."""
+    identity = {"unit": unit_id, "position": position}
+    region_key = "rk_" + _digest({**identity, **({"occurrence": occurrence} if occurrence else {})})
+    return region_key, RegionId("rg_" + _digest({"region_key": region_key}))
+
+
 def _read_incompletely(item: EvidenceCoverage, whole: list[SourceRange]) -> EvidenceCoverage:
     """The coverage of a kind on a page whose reading did not hold all its text (`ParserOutput.incomplete_pages`):
     what was found stays, but nothing is complete — absent from an incomplete reading is not absent from the page.
@@ -353,7 +361,7 @@ def _read_incompletely(item: EvidenceCoverage, whole: list[SourceRange]) -> Evid
 
 
 def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, regions: list[Region],
-                   kinds: list[EvidenceKind], route: RouteId, generation: Generation,
+                   kinds: list[EvidenceKind], route: RouteId, pictured: bool, generation: Generation,
                    kind_properties: Mapping[EvidenceKind, set[str]]) -> list[EvidenceCoverage]:
     whole = [SourceRange(document_id=output.document_id, source_unit_ids=[unit_id])]
     result = []
@@ -377,7 +385,13 @@ def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, 
             extracted = (Completeness(state="complete", reasons=[]) if detected else
                          Completeness(state="unknown", reasons=[CoverageGapReason.NOT_CLASSIFIED],
                                       unconfirmed_ranges=whole))
-            validated = (extracted if route == RouteId.NATIVE_EXTRACTION or not detected else
+            # A kind not found is absent (1.5) only where it was looked for: a source read by its structure, or a
+            # page a layout parser read whole. A PDF no parser or OCR was called for keeps its earlier answer; one
+            # whose pictures alone were sent (`pictured`), whatever came of it, was not looked at. A failed,
+            # deferred or incompletely read part keeps its own gap.
+            looked = (output.format in LOCAL_FORMATS or spec.ordinal in output.layout_pages
+                      or (route == RouteId.NATIVE_EXTRACTION and not pictured))
+            validated = (extracted if looked or not detected else
                          Completeness(state="unknown", reasons=[CoverageGapReason.UNPROCESSED],
                                       unconfirmed_ranges=whole))
             result.append(EvidenceCoverage(**base, may_contain="unknown", extracted=extracted, validated=validated,
@@ -478,8 +492,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         identity = {"unit": unit_id, "position": block.position}
         occurrence = keys_seen[canonical_hash(identity)]
         keys_seen[canonical_hash(identity)] += 1
-        region_key = "rk_" + _digest({**identity, **({"occurrence": occurrence} if occurrence else {})})
-        region_id = RegionId("rg_" + _digest({"region_key": region_key}))
+        region_key, region_id = region_identity(unit_id, block.position, occurrence)
         element_type = _element_type(block)
         bundle = registry[element_type]
         data = _candidate_data(block, items[block.index], page_ranges.get(block.index), block.index in split,
@@ -493,6 +506,10 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         if "page" in (block.deferred, block.failed):  # anything the layout route reads on a page may be there
             evidence += [kind for kind in EvidenceKind if kind in DETECTED_KINDS[RouteId.LAYOUT_ANALYSIS]
                          and kind not in evidence]
+        # A source read by its structure shows its own tables, not one drawn in a picture nothing looked at.
+        if output.format in NATIVE_FORMATS and block.unsearched:
+            evidence += [kind for kind in (EvidenceKind.TABLE_VALUE, EvidenceKind.TABLE_STRUCTURE)
+                         if kind not in evidence]
         regions[block.index] = _region(block, output, unit_id, region_key, region_id, bundle.properties(candidate),
                                        evidence, options)
         if not block.unread:
@@ -550,8 +567,9 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
     for spec in specs:
         unit_id = unit_ids[spec]
         unit_regions = [region for region in region_list if region.source_unit_id == unit_id]
-        coverage[unit_id] = _unit_coverage(output, spec, unit_id, unit_regions, kinds, route, options.generation,
-                                           kind_properties)
+        pictured = any(block.picture and block.unit == spec for block in all_blocks)
+        coverage[unit_id] = _unit_coverage(output, spec, unit_id, unit_regions, kinds, route, pictured,
+                                           options.generation, kind_properties)
         units.append(SourceUnit(source_unit_id=unit_id, document_id=output.document_id, unit_kind=spec.unit_kind,
                                 ordinal=spec.ordinal, source_layer=spec.source_layer,
                                 classification_state="not_classified", evidence_coverage=coverage[unit_id],

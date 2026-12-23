@@ -25,12 +25,12 @@ MAX_ROWS = 100
 # Warnings after which a successful query is still not a confirmed complete result (6.5, 7.3, 7.6).
 FILTER_VALUE_NOT_FOUND = "filter_value_not_found"
 EMPTY_RESULT_UNVERIFIED = "empty_result_unverified"
-DEGRADED_CELLS_USED = "degraded_cells_used"
+UNPROCESSED_CELLS_USED = "unprocessed_cells_used"
 TRUNCATED = "truncated"
 MIXED_UNITS = "mixed_units"
 AMBIGUOUS_TOTAL_ROWS = "ambiguous_total_rows"
 VALUES_EXCLUDED = "values_excluded"
-UNCONFIRMING_WARNINGS = frozenset({FILTER_VALUE_NOT_FOUND, EMPTY_RESULT_UNVERIFIED, DEGRADED_CELLS_USED, TRUNCATED,
+UNCONFIRMING_WARNINGS = frozenset({FILTER_VALUE_NOT_FOUND, EMPTY_RESULT_UNVERIFIED, UNPROCESSED_CELLS_USED, TRUNCATED,
                                    MIXED_UNITS, AMBIGUOUS_TOTAL_ROWS, VALUES_EXCLUDED})
 # Warnings shown with the result that do not keep it from being confirmed (design §9.4).
 UNCONFIRMED_UNIT = "unconfirmed_unit"

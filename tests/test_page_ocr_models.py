@@ -117,6 +117,7 @@ def test_the_reader_sends_the_image_to_the_ocr_model_and_places_the_text_relativ
     assert element["content"]["text"] == "stamp text" and element["page"] == 1
     assert [(p["x"], p["y"]) for p in element["coordinates"]] == [(0.1, 0.1), (0.9, 0.1), (0.9, 0.4), (0.1, 0.4)]
     assert result.provider == "upstage" and not result.incomplete and not result.unavailable
+    assert result.text_only  # no layout: a table on the image is not looked for
 
 
 @pytest.mark.parametrize("body", [
@@ -355,7 +356,7 @@ def test_the_image_reader_sends_the_image_as_a_data_url_with_its_own_prompt_and_
     assert "reasoning_effort" not in body  # sent only when the model sets it
     [element] = result.elements
     assert element["content"]["text"] == "stamp text" and "coordinates" not in element  # no place of its own
-    assert not result.incomplete
+    assert not result.incomplete and result.text_only
 
 
 def test_the_image_reader_has_a_default_prompt_and_nothing_to_read_is_an_empty_reading(tmp_path):

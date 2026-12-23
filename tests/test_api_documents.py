@@ -108,7 +108,7 @@ def test_regions_are_not_available_yet(api, world):
     error = error_of(api.get(f"/v1/documents/{document_id}/regions"), 422, "CAPABILITY_UNAVAILABLE")
     assert error["category"] == "unsupported"
     error_of(api.get(f"/v1/documents/{document_id}/regions", OTHER), 404, "DOCUMENT_NOT_FOUND")
-    error_of(api.get(f"/v1/documents/{document_id}/regions/r1/image"), 422, "CAPABILITY_UNAVAILABLE")
+    error_of(api.get(f"/v1/documents/{document_id}/regions/r1/image"), 404, "EVIDENCE_NOT_FOUND")  # no such region
 
 
 def test_reprocess_accepts_merges_and_refuses(api, world):

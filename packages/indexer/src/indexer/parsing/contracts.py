@@ -59,6 +59,8 @@ class ParseResult:
     unavailable: set[int] = field(default_factory=set)
     incomplete: bool = False
     terminal_unavailable: set[int] = field(default_factory=set)
+    # The reader returns text alone and recognizes no layout (an OCR API): a table on what it read stays unseen.
+    text_only: bool = False
 
 
 class Parser(Protocol):

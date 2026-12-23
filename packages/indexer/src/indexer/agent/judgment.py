@@ -2,8 +2,8 @@
 model's semantic judgments (`EvidenceAssessment`, `judged_by = model`) and the objective execution state.
 
 Only evidence that is valid now counts: its documents still pass the access judgment (`valid`, computed by
-the runtime from current values). Supporting evidence must be confirmed quality (`accepted`, `user_verified`);
-degraded or unprocessed content is kept but does not establish a result (8.5: a reprocess request is noted).
+the runtime from current values). Extracted content counts whatever read it (`degraded` included, contract 1.5);
+unprocessed content is kept but does not establish a result.
 """
 import unicodedata
 
@@ -22,9 +22,8 @@ from indexer.contract.agent import (
 )
 from indexer.contract.common import EvidenceId
 from indexer.contract.enums import EXHAUSTIVE_CHECK_TYPES, CheckType
-from indexer.contract.values import CoverageGapReason, QualityStatus
+from indexer.contract.values import ESTABLISHING_QUALITY, CoverageGapReason
 
-CONFIRMED_QUALITY = frozenset({QualityStatus.ACCEPTED, QualityStatus.USER_VERIFIED})
 DONE = frozenset({CheckState.COMPLETED, CheckState.SUBSTITUTED})
 OPEN = frozenset({CheckState.PENDING, CheckState.RUNNING, CheckState.AWAITING_CONTINUATION})
 
@@ -41,7 +40,7 @@ def stances(ledger: Ledger, requirement: EvidenceRequirement, valid: set[Evidenc
             stance: Stance) -> list[EvidenceId]:
     found = []
     for evidence_id, item in ledger.evidence.items():
-        if evidence_id not in valid or item.evidence_ref.quality_status not in CONFIRMED_QUALITY:
+        if evidence_id not in valid or item.evidence_ref.quality_status not in ESTABLISHING_QUALITY:
             continue
         if ledger.stance(evidence_id, requirement.requirement_id) == stance:
             found.append(evidence_id)

@@ -30,7 +30,7 @@ from indexer.contract.query import (
     TableQueryResult,
 )
 from indexer.contract.tools import ToolOutcome
-from indexer.contract.values import ElementRef
+from indexer.contract.values import ElementRef, derived_quality
 from indexer.datasets.access import MAX_NOTE_ROWS, Cells, DatasetAccess
 from indexer.datasets.errors import DatasetQueryError
 from indexer.datasets.query import QueryTarget
@@ -335,7 +335,8 @@ def query_item(models: ModelStore, targets: Sequence[QueryTarget], scope: RunSco
     evidence = derived_evidence(
         "query_result", run_id=scope.run_id, tool_call_id=tool_call_id, snapshot_id=scope.snapshot_id,
         inputs=inputs, excerpt=summary(result), values=values, provenance=first.provenance,
-        quality_status=first.quality_status,
+        quality_status=derived_quality([ref.quality_status for ref in inputs]
+                                       or [target.element.quality_status for target in targets]),
         source_locations=[target.dataset.source_location for target in by_alias.values()],
         query_plan_hash=result.query_hash, document_ids=sorted({t.element.document_id for t in targets}))
     return Item(evidence=evidence, content=view(result), assess=provided_items(models, targets, result),

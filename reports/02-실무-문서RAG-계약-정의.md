@@ -204,10 +204,11 @@
 | 값 | 뜻 | 근거 사용 |
 |---|---|---|
 | `accepted` | 해당 속성의 검증을 통과함 | 일반 근거 |
-| `degraded` | 대체 경로를 소진하고 최선의 결과를 채택함 | 근거로 쓰되 신뢰 표시와 원본 영역 이미지를 함께 제공 |
+| `degraded` | 대체 경로를 소진하고 최선의 결과를 채택함 | 일반 근거와 같이 판정에 쓰고 신뢰 표시와 원본 영역 이미지를 함께 제공 |
 | `unprocessed` | 실패·보류로 확정되지 않았으며 원천 텍스트만 있음 | 원천 텍스트로 검색은 되나 확정 근거로 쓰지 않음 |
 | `user_verified` | 사용자가 확인함 | 일반 근거 |
 
+- **추출된 내용은 맞게 읽은 것으로 본다(#77).** `degraded` 근거는 `accepted`·`user_verified`와 같이 근거 요구·목표 판정(7.2·7.3), 인용, 계산·질의 결과의 확정(6.5), 원본 처리 완전성(7.6)에 쓴다. 품질 표시는 읽은 방식을 알리는 것이며 판정을 낮추지 않는다. `unprocessed`만 확정 근거로 쓰지 않는다. 계산·질의 결과의 품질은 입력 중 가장 낮은 것을 따른다(`unprocessed` > `degraded` > `accepted`).
 - `QualityStatus`는 검증한 속성에만 적용된다. 요소의 모든 근거 종류가 확정되었다는 뜻이 아니다. 근거 종류별 범위는 `EvidenceCoverage`(3.4)가 나타낸다.
 
 **`Completeness`** — 확인 범위의 완전성. 수집의 근거 종류별 범위(3.4)와 Agent의 세 완전성(7.6)이 같이 쓴다.
@@ -1130,6 +1131,7 @@ deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단
 | `indexed` | `{ channel: SearchChannel, embedding_contract?: string, completeness: Completeness }[]` | Y | 채널별 색인 반영 범위(5.2). `dense`는 임베딩 공간(`embedding_contract`, 1.10)마다 하나씩 둔다 |
 
 - `may_contain = unknown`인 미판별·미처리 범위는 Agent의 원본 처리 완전성(7.6)에서 미확인으로 남는다(구조 방안 7.5). 검출되지 않았다는 이유로 `no`로 두지 않는다.
+- 찾아본 곳에서 나오지 않은 종류는 없는 것이 결과다(1.5, #77). 레이아웃을 인식하는 파서가 쪽 전체를 정상으로 읽은 단위와, 원본 구조에서 직접 읽는 형식의 단위에서는 그 경로가 검출하는 종류가 하나도 없어도 `extracted`·`validated`를 `complete`로 둔다(`may_contain`은 `unknown` 그대로). 글자층만 읽었거나 그림만 OCR했거나 글만 돌려주는 OCR이 읽은 쪽, 실패·보류 영역, 실패한 쪽, 일부만 읽은 쪽(`method_incomplete`), 그 경로가 검출하지 않는 종류(`not_classified`)는 빈틈으로 남는다. PDF 쪽의 그림만 OCR에 보냈으면 그 결과가 비었거나 실패·보류여도 그 쪽은 찾아본 곳이 아니다. 파서·OCR을 부르지 않고 글자층만으로 만든 PDF의 판정은 이 규칙이 바꾸지 않는다. 원본 구조에서 읽는 문서라도 그림 속 표는 구조에 없으므로, 읽지 못했거나(실패·보류) 글만 돌려주는 OCR로 읽은 그림은 그 단위의 `table_value`·`table_structure`를 빈틈으로 남긴다. 글만 돌려주는 판독기에는 OCR API와 비전 모델의 글 옮기기(`ocr_prompt`)가 있다.
 
 ### 3.5 영역과 영역 상태
 
@@ -1326,7 +1328,7 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 
 **`ElementCapabilities`** — 요소 하나의 연산 가능 여부. `read` 도구가 요소를 열 때 함께 반환한다. `{ element_ref: ElementRef, operations: map<Operation, { state: CapabilityState, limitations: string[] }> }`.
 
-- **표 요소의 능력:** 데이터셋 표(`representation = dataset`)는 `exact_lookup`·`filter`·`sort`·`aggregate`·`enumerate`·`range_scan`이 `available`이며 구조 질의(6.5)의 대상이다. 다음이면 `limited`이고 이유를 `limitations`에 적는다: 구조를 규칙으로 추론함(`structure_inferred`), 구조를 해석하지 못해 `cells` 층만 질의할 수 있음(`structure_unresolved`), 요소 품질이 `accepted`·`user_verified`가 아님(`dataset_unverified`). 데이터셋을 만들지 못한 표는 격자 표의 능력을 그대로 쓴다. 격자 표는 행 열거만 가능하고(격자 미검증이면 `limited`), 구조 질의 연산은 `unavailable`이다.
+- **표 요소의 능력:** 데이터셋 표(`representation = dataset`)는 `exact_lookup`·`filter`·`sort`·`aggregate`·`enumerate`·`range_scan`이 `available`이며 구조 질의(6.5)의 대상이다. 다음이면 `limited`이고 이유를 `limitations`에 적는다: 구조를 규칙으로 추론함(`structure_inferred`), 구조를 해석하지 못해 `cells` 층만 질의할 수 있음(`structure_unresolved`), 요소 품질이 `unprocessed`임(`dataset_unverified`, 1.5). 데이터셋을 만들지 못한 표는 격자 표의 능력을 그대로 쓴다. 격자 표는 행 열거만 가능하고(품질이 `unprocessed`면 `limited`, `grid_unverified`), 구조 질의 연산은 `unavailable`이다.
 
 - 근거 종류별 범위는 원본 단위의 `EvidenceCoverage`(3.2·3.4)로 제공하며, 능력 요약의 개수로 완전성을 판단하지 않는다.
 
@@ -2215,7 +2217,7 @@ preparing → ready → committing → active → superseded → retired
 |---|---|---|
 | `filter_value_not_found` | 확정 막음 | 결과가 비었거나 집계가 0행을 읽었고, 글자 열과 비교한 조건 리터럴(`=`, `IN`, `LIKE`·`ILIKE`, `contains`, `lower(col) =`)이 그 열의 어떤 값에도 없음. `unmatched_values`에 비슷한 저장값을 담아 교정 사유가 된다. `LIKE`·`contains`는 조건 자신의 대소문자 규칙으로 다시 확인한다 |
 | `empty_result_unverified` | 확정 막음 | 결과가 비었는데 위 방식으로 확인할 수 없는 조건(HAVING, QUALIFY, 조인 조건, 그 밖의 식)이 있음 |
-| `degraded_cells_used` | 확정 막음 | 읽은 표 요소의 품질이 `accepted`·`user_verified`가 아님(파서 셀 등) |
+| `unprocessed_cells_used` | 확정 막음 | 읽은 표 요소의 품질이 `unprocessed`(1.5) |
 | `truncated` | 확정 막음 | 결과 한도 초과 |
 | `mixed_units` | 확정 막음 | SQL이 쓴 열이 셀마다 단위가 다르거나, 단위가 다른 열을 한 식에서 더하거나 비교함(AST로 판정할 수 있는 산술·집계) |
 | `ambiguous_total_rows` | 확정 막음 | 기본 뷰에서 읽은 범위에 합계인지 확정하지 못한 행이 있음 |
@@ -2479,7 +2481,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 - 순위 검색 뒤 후보가 생기면 그 요구에 `candidate_judgment`를 `required`로 등록하거나 다시 연다. 후보가 없으면 등록하지 않는다. 대상·조건·선행 결과가 바뀌면 이전 작업 결과의 유효성을 다시 확인하고 필요한 확인 방법만 재개한다. 순위 검색의 채널별 정상 제공 여부와 장애를 구분한다.
 
 - 완료 조건은 구조 방안 7.5 확인 방법 규칙 2를 따른다. 전체 확인 방법(`exact_match_scan`, `entity_occurrence_scan`, `structured_query`, `range_scan`)은 `performed.exhaustive = true`이고 `unprocessed_ranges`가 비어야 `completed`다. `ranked_search`는 적용되는 채널·공간 모두가 정상 결과(`ok`·`empty`)를 반환하면 `completed`다. 정상적인 미제공만 미적용으로 처리하고 채널 오류·부분 결과는 재시도 또는 동등 대체 전까지 미완료다(5.2·5.5). `candidate_judgment`는 필요한 후보 판정이 모두 끝나면 `completed`다. 후보가 없으면 등록하지 않는다.
-- `structured_query`는 위 조건에 더해 실행이 성공하고(`ok`·`empty`) 결과에 확정을 막는 경고(6.5: `filter_value_not_found`, `empty_result_unverified`, `degraded_cells_used`, `truncated`, `mixed_units`, `ambiguous_total_rows`, `values_excluded`)가 없어야 `completed`다. 실행은 성공했으나 `exhaustive = false`이거나 그런 경고가 있으면 `exhausted`다. `calculation`도 결과에 확정을 막는 경고(질의 결과에서 옮긴 경고, `unconfirmed_unit`, `formula_not_calculated`)가 있으면 `exhausted`다. 정보 경고(`unconfirmed_unit`(질의), `structure_inferred`, `formula_cached`, `approximate`)는 질의의 완료를 막지 않는다.
+- `structured_query`는 위 조건에 더해 실행이 성공하고(`ok`·`empty`) 결과에 확정을 막는 경고(6.5: `filter_value_not_found`, `empty_result_unverified`, `unprocessed_cells_used`, `truncated`, `mixed_units`, `ambiguous_total_rows`, `values_excluded`)가 없어야 `completed`다. 실행은 성공했으나 `exhaustive = false`이거나 그런 경고가 있으면 `exhausted`다. `calculation`도 결과에 확정을 막는 경고(질의 결과에서 옮긴 경고, `unconfirmed_unit`, `formula_not_calculated`)가 있으면 `exhausted`다. 정보 경고(`unconfirmed_unit`(질의), `structure_inferred`, `formula_cached`, `approximate`)는 질의의 완료를 막지 않는다.
 - 복수 검색 채널의 누적 완료는 같은 채널·공간 및 조건에 대해 `ChannelExecution`별로 판단한다. 한 공간에서 완료한 범위를 다른 공간의 완료로 합치지 않는다. 정상 채널의 후보를 재사용할 수 있으나 일부 채널만 성공한 결과는 전체 순위 검색 확인을 완료시키지 않는다. 범위가 달라져 이전 결과가 유효하지 않으면 해당 채널의 누적 확인도 다시 계산한다.
 - 대체는 같은 요구·조건·범위를 보장하는 방법만 인정한다(규칙 3). 전체 범위의 의미 조건은 대체할 수 없다.
 - 엄격한 부재 확인 또는 검증된 빈 집합처럼 원문 일치 요소가 없어도 코드가 완료한 실제 확인의 조건·범위·불변 호출 참조를 `EvidenceRef(kind = check_result)`로 남길 수 있다(1.2). 단순 순위 검색의 0건이나 실패·미확인 범위는 전수 확인 근거로 등록하지 않는다. 범위의 변경으로 해당 확인 결과가 무효화되면 이 근거도 현재 판정에서 제외한다(7.6).
@@ -2512,7 +2514,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 | 축 | `complete` 조건 |
 |---|---|
 | `scope` | 대상 집합이 요청 조건·스냅샷 문서 목록(4.4, 접근 가능한 문서만)·확정 구조 범위로 고정되고, 모호한 대상 후보가 없음 |
-| `source_processing` | `relevant_source.ranges`의 모든 범위에서, 스냅샷에서 보이는 세대의 `EvidenceCoverage`(3.4, `PublicationStore.evidence_coverage`)가 `relevant_source.evidence_kinds`에 대해 `extracted`·`validated`가 `complete`이고, `unverified_properties`에 `relevant_source.required_properties`가 없으며, 확인 방법이 해당 범위에서 실제 적용하는 색인 채널(임베딩 공간 포함)의 `indexed`가 `complete`. 정상 미제공 공간 또는 색인을 사용하지 않는 구조 질의·코드 대조에는 해당 색인 완료를 요구하지 않으며, 제공하기로 한 채널의 장애·미반영은 제외하지 않는다. 범위가 영역(`SourceRange.region_ids`)으로 확정되면 그 영역의 값만 보며 같은 원본 단위의 다른 영역은 보지 않는다. 더 좁은 원본 범위가 요구되면 실제 저장된 검증 범위와 구조 위치의 대응을 확인하며, 부분 검증을 전체 범위 완료로 확대하지 않는다. 게시 전 문서는 `unknown` |
+| `source_processing` | `relevant_source.ranges`의 모든 범위에서, 스냅샷에서 보이는 세대의 `EvidenceCoverage`(3.4, `PublicationStore.evidence_coverage`)가 `relevant_source.evidence_kinds`에 대해 `extracted`·`validated`가 `complete`이고, `unverified_properties`에 `relevant_source.required_properties`가 없으며, 확인 방법이 해당 범위에서 실제 적용하는 색인 채널(임베딩 공간 포함)의 `indexed`가 `complete`. 정상 미제공 공간 또는 색인을 사용하지 않는 구조 질의·코드 대조에는 해당 색인 완료를 요구하지 않으며, 제공하기로 한 채널의 장애·미반영은 제외하지 않는다. 범위가 영역(`SourceRange.region_ids`)으로 확정되면 그 영역의 값만 보며 같은 원본 단위의 다른 영역은 보지 않는다. 더 좁은 원본 범위가 요구되면 실제 저장된 검증 범위와 구조 위치의 대응을 확인하며, 부분 검증을 전체 범위 완료로 확대하지 않는다. 게시 전 문서는 `unknown`. `validated`의 빈틈 사유가 `degraded_property`뿐이면 그 범위는 처리된 것으로 본다(1.5). |
 | `execution` | 필요한 확인 방법이 하나 이상 등록되고, `necessity = required`인 모든 `Check`가 `completed` 또는 `substituted`. 정상적으로 확정된 빈 대상 집합은 범위 확정 작업의 결과로 기록한다. 확정을 막는 경고나 결과 절단으로 `exhausted`가 된 구조 질의·계산(7.4)은 완료가 아니며 `method_incomplete`로 남는다 |
 
 **`RelevantSource`**: `{ ranges: SourceRange[], evidence_kinds: EvidenceKind[], required_properties: string[], exclusions: { range: SourceRange, reason: string }[] }`. `required_properties`는 이 요구의 판정에 필요한 속성(예: 셀 값과 축은 필요하지만 채움 색은 필요 없음)이며, 대상이 확정되기 전에는 근거 종류 전체로 본다. 제외는 `EvidenceCoverage.may_contain = no`인 범위만 허용한다. 검색 미발견이나 추출 값 없음은 제외 사유가 아니다. `ranges`는 처음부터 접근 가능한 문서만 담으므로 접근 제한은 제외 사유로 기록하지 않는다. 하위 문서로 분리된 원본 단위(`attachment`·`embedded_object`)는 상위 문서의 범위가 아니라 하위 문서의 범위로 다룬다. 하위 문서가 접근 가능하면 그 문서를 `ranges`에 넣고, 접근할 수 없으면 상위 문서의 해당 단위도 `ranges`·`exclusions`에 넣지 않는다(`attachment_pending`으로 기록하지 않음).
@@ -2840,7 +2842,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET /v1/documents/{document_id}/events` | 동일 | `text/event-stream`, 10.3 | 진행 상태 | 업로드·문서 상태 |
 | `GET /v1/documents/{document_id}/source-units` | `cursor` | `Page<SourceUnit>` | 내용 | 문서 상태 |
 | `GET /v1/documents/{document_id}/regions` | `status?`, `content_type?`, `cursor` | `Page<Region>` | 내용 | 영역 목록 |
-| `GET /v1/documents/{document_id}/regions/{region_id}/image` | — | 영역 이미지 | 내용 | 영역 목록·근거·보안 승인 |
+| `GET /v1/documents/{document_id}/regions/{region_id}/image` | `?generation=` | 영역 이미지(PNG). PDF 쪽·이미지 파일은 영역 상자만큼, Office·HWP는 그 영역을 읽은 그림(어느 그림인지 정해지지 않으면 없음). 보여 줄 그림이 없으면 `EVIDENCE_NOT_FOUND`. 일반 경로는 그 원본 단위의 모든 요소가 공통 제공 전 판별을 통과해야 한다 | 내용 | 영역 목록·근거·보안 승인 |
 | `GET /v1/documents/{document_id}/elements/{element_id}` | `generation?`, `range?` | `ReadView`(6.4) | 내용 | 표·도식 확인·보안 승인 |
 | `POST /v1/documents/{document_id}/cancel` · `/pause` · `/resume` · `/retry` | `{ context, reason? }` (`/retry`는 `source_reading?`, `page_ocr?` 추가) | `DocumentStatusView` (`cancel`은 `202`) | 변경 | 업로드·문서 상태 (3.14) |
 | `POST /v1/documents/{document_id}/reprocess` | `{ context, region_ids?, requested_route?, from_step?, model_selection?, source_reading?, page_ocr?, scope?, reason }` | `202` 3.12 응답 | 변경 | 문서 상태·영역 목록 |

@@ -119,7 +119,8 @@ def parser_output(ctx: JobContext, record: DocumentRecord
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
                         failed_pages=frozenset(assembly.failed_pages), units=specs,
                         source_text_recall=assembly.text_recall,
-                        incomplete_pages=frozenset(assembly.incomplete_pages)), no_parser, _fresh(ctx, run), \
+                        incomplete_pages=frozenset(assembly.incomplete_pages),
+                        layout_pages=frozenset(assembly.layout_pages)), no_parser, _fresh(ctx, run), \
         run.provenance()
 
 
