@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  activeUses, apiNameOf, categories, serviceGroups, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
+  activeUses, apiNameOf, categories, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
   moveFallback, pageOcrProblem, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel, withProvider, statusTone,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
@@ -113,14 +113,6 @@ test("categories follow the adapter declarations, one per document parser adapte
   assert.deepEqual(fieldsFor(parser, "paddle_vl").map(item => item.key), []);
   assert.deepEqual(fieldsFor(parser, "upstage").map(item => item.key), ["mode"]);
   assert.deepEqual(activeUses(fixture, modelB), ["Agent 추론 모델", "답변 생성 모델"]);
-});
-
-test("services are grouped by the model categories their API type serves", () => {
-  assert.deepEqual(serviceGroups(fixture).map(group => [group.label, group.kinds]), [
-    ["언어·임베딩 API", ["openai_compatible"]],
-    ["문서 분석 API", ["upstage", "paddle_vl"]],
-    ["재순위 API", ["cohere"]],
-  ]);
 });
 
 test("only an API that can be reached without data counts as verified; checks live on models", () => {
@@ -243,9 +235,11 @@ test("one dialog per category, the same from the model list and from a service",
   assert.match(services, /Existing Embedding A/);
   assert.match(services, /언어 모델 \(LLM\)/);
   assert.doesNotMatch(services.slice(services.indexOf("OpenAI-local"), services.indexOf("OpenAI-other")), /재순위 모델|Upstage Document Parse/);
-  // The same categories as the model list: the reranking service sits under 재순위 모델, not in one flat list.
-  const rerank = services.indexOf("재순위 API<");
-  assert.ok(rerank > services.indexOf("문서 분석 API<") && services.indexOf("Cohere-rank") > rerank);
+  // One list of connections with one add button; each row names its API type.
+  assert.equal(services.split("+ 연결 추가").length - 1, 1);
+  assert.doesNotMatch(services, /category-head|임베딩 API<|문서 분석 API</);
+  for (const provider of fixture.providers) assert.ok(services.includes(provider.display_name));
+  assert.match(services, /<small>Cohere · /);
   assert.match(services, /등록 모델 없음/);
   assert.doesNotMatch(services, /연결 확인|모델 서비스|서비스 식별자/);
   assert.match(services, /API 연결/);
@@ -300,7 +294,8 @@ test("the page reading notes follow the chosen model, and the API type says API 
   const list = renderToStaticMarkup(<ModelList data={{ ...fixture, adapters: [{ provider_kind: "openai_compatible",
     requires_credential: false, validation_kind: "connection", model_types: [{ model_type: "vlm", capabilities: [], settings: [] }] }] }}
     session={{ csrf: "test" }} busy={false} perform={async () => true} patch={() => {}} navigate={() => {}} openModel={() => {}}/>);
-  assert.match(list, /OpenAI 호환 API 유형의 연결로/);
+  assert.match(list, /비전 언어 모델 \(VLM\)/);  // one API type: no second heading level
+  assert.doesNotMatch(list, /category nested/);
   assert.doesNotMatch(list, /API API/);
 });
 
