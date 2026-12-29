@@ -305,3 +305,18 @@ def test_stale_reviews_do_not_fail_reparsing_and_can_be_reset(tmp_path):
     assert sheet_data['analysis_status'] == 'review_reset' and 'Sheet' not in reset_raw['xlsx_review_state']
     assert all(item['verification'] != 'user_verified' for item in sheet_data['regions'])
     assert any(item.get('_xlsx_region') for item in reset_elements)
+
+
+@pytest.mark.parametrize("limits, message", [
+    (SheetLimits(cell_elements=2), "시트 크기가 직접 추출 범위를 넘습니다. 시트를 나눠 다시 올려 주세요."),
+    (SheetLimits(workbook_cell_elements=4), "통합 문서 전체의 셀 수가 직접 추출 범위를 넘습니다. 파일을 나눠 다시 올려 주세요."),
+], ids=["sheet", "workbook"])
+def test_a_cell_limit_says_whether_to_split_the_sheet_or_the_file(tmp_path, limits, message):
+    book = Workbook()
+    for sheet in (book.active, book.create_sheet()):  # three cells each: within a sheet's four, past the book's four
+        sheet.append([1, 2, 3])
+    path = tmp_path / "two.xlsx"
+    book.save(path)
+    with pytest.raises(IndexerError) as error:
+        inspect_office(path, native_cells=True, limits=limits)
+    assert error.value.message == message

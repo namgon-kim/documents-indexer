@@ -401,8 +401,11 @@ export const APPROVAL_LABELS: Record<ApprovalState, string> = {
 };
 
 export const WARNING_LABELS: Record<string, string> = {
-  parser_unavailable_text_and_tables_only:
-    "사용할 수 있는 문서 파서가 없어 텍스트 층의 글자와 표만 추출했습니다. 이미지·스캔 쪽은 처리되지 않았습니다(재처리로 다시 시도할 수 있습니다).",
+  // A warning says only that something was left unread for want of the model: what that is differs by document.
+  layout_analysis_unavailable:
+    "사용할 수 있는 문서 분석 모델이 없어 정밀 분석으로 읽지 못한 부분이 있습니다(재처리로 다시 시도할 수 있습니다).",
+  ocr_unavailable:
+    "사용할 수 있는 이미지 분석 모델이 없어 읽지 않은 부분이 있습니다(재처리로 다시 시도할 수 있습니다).",
 };
 
 export const FAILURE_REASON_LABELS: Record<string, string> = {
@@ -449,7 +452,7 @@ export const COMPLETENESS_LABELS: Record<Completeness["state"], string> = { comp
 // The mark of evidence that was not taken from the source's own text (1.5): it says how it was read, not that it is
 // doubted. Content read from the source, or confirmed by a user, carries none.
 export function qualityNote(quality: string) {
-  if (quality === "degraded") return "파서·OCR이 읽은 글";
+  if (quality === "degraded") return "문서 분석·OCR이 읽은 글";
   if (quality === "unprocessed") return "처리되지 않은 내용";
   return null;
 }
@@ -470,7 +473,7 @@ export const ALL_TASKS = ["agent_reasoning", "answer_generation", "query_rewrite
   "table_recognition", "chart_recognition", "diagram_recognition", "formula_recognition", "image_description", "form_recognition",
   "semantic_relation_extraction", "table_structure_inference", "document_summarization", "embedding", "reranking"] as const;
 export const TASK_LABELS: Record<string, string> = {
-  layout_analysis: "문서 파서", ocr: "OCR", embedding: "임베딩", answer_generation: "답변 모델", agent_reasoning: "추론 모델",
+  layout_analysis: "정밀 분석", ocr: "이미지 분석", embedding: "임베딩", answer_generation: "답변 모델", agent_reasoning: "추론 모델",
   query_rewrite: "질의 재작성", reranking: "재순위", security_assessment: "보안 판별", table_recognition: "표 인식",
   chart_recognition: "차트 인식", diagram_recognition: "도식 인식", formula_recognition: "수식 인식",
   image_description: "이미지 설명", form_recognition: "서식 인식", semantic_relation_extraction: "의미 관계 추출",

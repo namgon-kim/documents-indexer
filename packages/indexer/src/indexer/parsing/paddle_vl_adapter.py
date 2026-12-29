@@ -78,7 +78,7 @@ class PaddleVLParser:
 
     def parse(self, request):
         if request.format.lower() not in {"pdf", "png", "jpg", "jpeg"}:
-            raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "PaddleOCR-VL은 현재 PDF만 지원합니다. 다른 형식은 다른 파서를 사용해 주세요.", 415)
+            raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "PaddleOCR-VL은 현재 PDF만 지원합니다. 다른 형식은 다른 문서 분석 모델을 사용해 주세요.", 415)
         if request.dpi is not None:
             raise IndexerError("DPI_UNSUPPORTED", "PaddleOCR-VL PDF 요청은 DPI 설정을 지원하지 않습니다. DPI를 비워 주세요.", 422)
         options = {}
@@ -86,7 +86,7 @@ class PaddleVLParser:
             if key in {"endpoint_path", "image_timeout_seconds"}:
                 continue
             if key.lower() in {"file", "filetype"}:
-                raise IndexerError("INVALID_SETTINGS", "파일과 파일 형식은 파서 옵션으로 지정할 수 없습니다.", 422)
+                raise IndexerError("INVALID_SETTINGS", "파일과 파일 형식은 추가 API 옵션으로 지정할 수 없습니다.", 422)
             try:
                 options[key] = json.loads(value)
             except (ValueError, TypeError):
@@ -105,7 +105,7 @@ class PaddleVLParser:
         headers = {"Authorization": f"Bearer {self.config.api_key}"} if self.config.api_key else {}
         endpoint_path = self.config.options.get("endpoint_path", "/ocr/vl/layout-parsing")
         if not endpoint_path.startswith("/") or endpoint_path.startswith("//") or "?" in endpoint_path or "#" in endpoint_path:
-            raise IndexerError("INVALID_SETTINGS", "파서 요청 경로를 확인해 주세요.", 422)
+            raise IndexerError("INVALID_SETTINGS", "모델 API 요청 경로를 확인해 주세요.", 422)
         try:
             response = send_cleared(self.client, request.before_send, "POST",
                                     self.config.base_url.rstrip("/") + endpoint_path, headers=headers, json=payload,
@@ -117,13 +117,13 @@ class PaddleVLParser:
         except httpx.HTTPStatusError as error:
             code = error.response.status_code
             advice = ("인증 설정을 확인해 주세요." if code in (401, 403) else
-                      "파서 API의 전체 요청 주소를 확인해 주세요. 게이트웨이 문서 주소가 아닌 파싱 경로가 필요합니다."
-                      if code in (301, 302, 303, 307, 308) else "파서 주소와 서버 상태를 확인해 주세요.")
+                      "모델 API의 전체 요청 주소를 확인해 주세요. 게이트웨이 문서 주소가 아닌 파싱 경로가 필요합니다."
+                      if code in (301, 302, 303, 307, 308) else "모델 API 주소와 서버 상태를 확인해 주세요.")
             raise IndexerError("PARSER_HTTP_ERROR", f"문서 파싱 요청에 실패했습니다 (HTTP {code}). {advice}", 502) from error
         except (ValueError, httpx.HTTPError) as error:
-            raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답 또는 연결을 확인할 수 없습니다.", 503) from error
+            raise IndexerError("PARSE_RESPONSE_INVALID", "모델 API 응답 또는 연결을 확인할 수 없습니다.", 503) from error
         if not isinstance(raw, dict) or raw.get("errorCode") != 0 or not isinstance(raw.get("result"), dict):
-            raise IndexerError("PARSE_RESPONSE_INVALID", "파서가 유효한 결과를 반환하지 않았습니다.", 502)
+            raise IndexerError("PARSE_RESPONSE_INVALID", "모델 API가 유효한 결과를 반환하지 않았습니다.", 502)
         pages = raw["result"].get("layoutParsingResults")
         if not isinstance(pages, list) or (request.page_count is not None and len(pages) > request.page_count):
             raise IndexerError("PARSE_RESPONSE_INVALID", "파싱 결과의 페이지 범위가 올바르지 않습니다.", 502)
@@ -171,5 +171,5 @@ class PaddleVLParser:
             elements = []
         textless = any(item["category"] in {"figure", "chart"} and not BeautifulSoup(item["content"]["text"], "html.parser").get_text(" ", strip=True) for item in elements)
         if textless:
-            raw = {**raw, "warnings": ["글자가 확인되지 않은 이미지가 있습니다. 그림 속 글자는 파서 설정과 인식 결과에 따라 누락될 수 있습니다."]}
+            raw = {**raw, "warnings": ["글자가 확인되지 않은 이미지가 있습니다. 그림 속 글자는 모델 설정과 인식 결과에 따라 누락될 수 있습니다."]}
         return ParseResult("paddle_vl", elements, raw, unavailable=unavailable, incomplete=bool(unavailable))

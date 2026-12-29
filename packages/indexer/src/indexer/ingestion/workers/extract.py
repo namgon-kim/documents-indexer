@@ -13,8 +13,8 @@ group 1 I-09 minimal gate, plan P-02 model build).
   result written after the lease was lost is never reused (nor kept, when the document was deleted meanwhile).
 - No usable parser for the document (no gateway, or the gateway decides none under the document's policy and
   settings; contract 1.10 rule 4): the model is built from the local reading (the text layer), the pages without
-  text and the images become `deferred` regions (3.5), and `PARSER_UNAVAILABLE_WARNING` is added to the quality
-  warnings. A
+  text and the images become `deferred` regions (3.5), and each reader that left something unread adds its own
+  warning (`layout_run.UNAVAILABLE_WARNINGS`) to the quality warnings. A
   provider that fails or times out is transient and retried as before; a page or image whose reading keeps failing
   is recorded as failed and told in the model.
 - Every attempt builds into a newly issued generation under that generation's lease (`ModelStore`), seals it
@@ -58,7 +58,6 @@ from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
-from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING
 from indexer.ingestion.routes.native_images import local_images
 from indexer.ingestion.scheduler.pipeline import publish_after
 from indexer.ingestion.source_reading import effective, fingerprint
@@ -74,7 +73,7 @@ from indexer.ingestion.workers.assess import (
 )
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
-from indexer.ingestion.workers.layout_run import LayoutRun
+from indexer.ingestion.workers.layout_run import UNAVAILABLE_WARNINGS, LayoutRun
 from indexer.search.overview import content_units, document_order
 from indexer.security import NOT_COMPLETED, AssessmentItem, coverage_of
 from indexer.security.elements import (
@@ -103,8 +102,8 @@ def _fresh(ctx: JobContext, run: LayoutRun) -> int | None:
 
 
 def parser_output(ctx: JobContext, record: DocumentRecord
-                  ) -> tuple[ParserOutput, str | None, int | None, dict | None]:
-    """The first-pass input, the gateway's cause when it was read without a parser, and — for a reprocess of the
+                  ) -> tuple[ParserOutput, dict[str, str], int | None, dict | None]:
+    """The first-pass input, the gateway's cause for each reader that had no usable model, and — for a reprocess of the
     unprocessed ranges only (3.12 `scope = unprocessed`) — how many units this job read itself, and how the pages and
     images were read (`LayoutRun.provenance`)."""
     document = record.document
@@ -115,20 +114,20 @@ def parser_output(ctx: JobContext, record: DocumentRecord
     if read_as in LOCAL_FORMATS:
         output = local_output(ctx.document_id, document.format, content, units)
         if read_as not in NATIVE_FORMATS or not local_images(content):
-            return output, None, None, None
+            return output, {}, None, None
         # the structure is read from the source as before; each picture alone is sent for OCR (`routes.layout`)
         run = LayoutRun(ctx, record, specs, content)
-        assembly, no_parser = run.run()
-        return (replace(output, elements=assembly.elements, parser_provider=assembly.provider), no_parser,
+        assembly, missing = run.run()
+        return (replace(output, elements=assembly.elements, parser_provider=assembly.provider), missing,
                 _fresh(ctx, run), run.provenance())
     run = LayoutRun(ctx, record, specs, content)
-    assembly, no_parser = run.run()
+    assembly, missing = run.run()
     return ParserOutput(ctx.document_id, document.format, assembly.provider or content.provider, assembly.elements,
                         page_count=sum(unit.unit_kind == SourceUnitKind.PAGE for unit in units),
                         failed_pages=frozenset(assembly.failed_pages), units=specs,
                         source_text_recall=assembly.text_recall,
                         incomplete_pages=frozenset(assembly.incomplete_pages),
-                        layout_pages=frozenset(assembly.layout_pages)), no_parser, _fresh(ctx, run), \
+                        layout_pages=frozenset(assembly.layout_pages)), missing, _fresh(ctx, run), \
         run.provenance()
 
 
@@ -368,12 +367,12 @@ def coverage_of_generation(document_id, build, units, covered: set[str], items, 
 
 def run(ctx: JobContext) -> None:
     record = ctx.checkpoint()
-    output, no_parser, fresh, reading = parser_output(ctx, record)
+    output, missing, fresh, reading = parser_output(ctx, record)
     ctx.checkpoint()
     if fresh == 0:
         # nothing new was read (the parser is still unusable, or every call failed): there is nothing to build, the
         # active generation stays as it is, and what the job read or failed stays in its progress
-        ctx.finish({"unchanged": True, "no_parser": no_parser} if no_parser else {"unchanged": True})
+        ctx.finish({"unchanged": True, "no_model": missing} if missing else {"unchanged": True})
         return
     models = ctx.runtime.stores.models
     generation = models.issue_generation(ctx.document_id)
@@ -409,7 +408,7 @@ def run(ctx: JobContext) -> None:
     models.seal_generation(ctx.document_id, generation, lease.fencing_token)
     models.generation_leases.release((ctx.document_id, generation), lease.fencing_token)
     report = evaluate(build, ctx.runtime.settings.quality, output.source_text_recall)
-    warnings = ([PARSER_UNAVAILABLE_WARNING] if no_parser else []) + list(report.warnings)
+    warnings = [UNAVAILABLE_WARNINGS[reader] for reader in missing] + list(report.warnings)
     if any(item.dataset.status == "failed" for item in datasets.values()):
         warnings.append(TABLE_DATASET_FAILED)  # those tables keep their grid; structured queries are unavailable
     # what the content records as not converted is said with the document's state too
@@ -418,8 +417,8 @@ def run(ctx: JobContext) -> None:
     result = {"generation": generation, "element_count": len(build.elements),
               "quality_warnings": warnings, "missing_unit_ratio": report.missing_unit_ratio,
               "failed_region_ratio": report.failed_region_ratio, "source_text_recall": report.source_text_recall}
-    if no_parser:
-        result["parser_unavailable"] = no_parser
+    if missing:
+        result["no_model"] = missing
     result.update(reading or {})  # the page OCR in force and the models that read: the generation's provenance (2.4)
     ctx.checkpoint(approval_gate=False)
     # From the dataset build on no approval-gated checkpoint: an assessment result that needs approval leaves the

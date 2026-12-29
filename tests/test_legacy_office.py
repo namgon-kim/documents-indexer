@@ -110,7 +110,7 @@ def test_a_document_that_denies_external_transfer_keeps_the_picture_unread_and_s
     assert w.phase(document_id) == "basic_published"
     assert w.models.http.requests == []
     state = w.stores.documents.get_processing_state(document_id)
-    assert "parser_unavailable_text_and_tables_only" in state.quality_warnings
+    assert "ocr_unavailable" in state.quality_warnings
     units = w.stores.models.list_source_units(document_id, 1)
     assert CoverageGapReason.DEFERRED in {reason for unit in units for coverage in unit.evidence_coverage
                                          for reason in coverage.extracted.reasons}

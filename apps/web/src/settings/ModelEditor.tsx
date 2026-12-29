@@ -5,12 +5,10 @@ import type { RegisteredModel } from "../api";
 import { Uses, askChange } from "./ModelManagement";
 import {
   ADAPTER_LABELS, CATEGORY_DESCRIPTIONS, FIELD_HINTS, FIELD_LABELS, ID_PATTERN,
-  categories, categoryOf, endpoint, fieldsFor, idValid, modelEditEndpoint, parseSettings, servicesFor, withModel,
+  categories, categoryOf, endpoint, fieldsFor, idValid, modelEditEndpoint, parseSettings, servicesFor, withModel, apiTypeName,
 } from "./configuration";
 import type { FieldSpec, ModelEditorRequest, ScreenProps, TypeSpec } from "./configuration";
 
-/** Declared settings the runtime does not read: kept as stored, never asked for. */
-const UNUSED_FIELDS = new Set(["context_tokens"]);
 const NAME_EXAMPLES: Record<string, string> = {
   llm: "예: gpt-4o-mini", embedding: "예: text-embedding-3-large", "document_parser:upstage": "예: document-parse", "document_parser:paddle_vl": "예: PaddleOCR-VL", "ocr:upstage": "예: ocr", "vlm:openai_compatible": "예: gpt-4o-mini (이미지 입력을 받는 모델)",
   reranker: "예: rerank-v3.5",
@@ -18,7 +16,7 @@ const NAME_EXAMPLES: Record<string, string> = {
 /**
  * The stored model of a save. An existing model keeps what the dialog does not show or change: its
  * `provider_model_name` when the dialog edits encoders rather than that name (embedding models, R01), and every
- * stored setting the dialog does not show (context_tokens, PaddleOCR-VL's mode, R04), so a save that changes only
+ * stored setting the dialog does not show (PaddleOCR-VL's mode, R04), so a save that changes only
  * the display name or the enabled flag leaves the settings hash as it was.
  */
 export function modelBody(input: {
@@ -84,7 +82,7 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
   const kind = provider?.provider_kind ?? (kinds.length === 1 ? kinds[0] : undefined);
   const adapter = data.adapters.find(item => item.provider_kind === kind);
   const type = adapter?.model_types.find(item => item.model_type === modelType);
-  const fields = (type ? fieldsFor(type, kind) : []).filter(field => !UNUSED_FIELDS.has(field.key));
+  const fields = type ? fieldsFor(type, kind) : [];
   // An embedding model has one API model name for documents and queries (document_model = query_model). A
   // different query model (e.g. Upstage Solar's passage/query pair) is an advanced setting.
   const ENCODERS = ["document_model", "query_model"];
@@ -152,7 +150,7 @@ export function ModelEditor({ data, session, busy, perform, patch, navigate, req
         {conflict && <p className="settings-alert">다른 변경이 먼저 반영되었습니다. 닫은 뒤 다시 수정하세요.</p>}
         {!category ? <p className="settings-alert">지원되지 않는 모델 분류입니다.</p> : !services.length ?
           <div className="settings-empty"><strong>{label}을(를) 지원하는 API 연결이 없습니다.</strong>
-            <p>{category.providerKind ? (ADAPTER_LABELS[category.providerKind] ?? category.providerKind) + " API 연결을" : "이 분류를 지원하는 API 연결을"} 먼저 등록하세요.</p>
+            <p>{category.providerKind ? apiTypeName(category.providerKind) + " 연결을" : "이 분류를 지원하는 API 연결을"} 먼저 등록하세요.</p>
             <button type="button" className="secondary" onClick={() => { onClose(); navigate("services"); }}>API 연결로 이동</button></div> :
         <fieldset disabled={busy} className="settings-fields">
           <label className="field">API 연결<select required disabled={editing !== null} value={form.provider_id}

@@ -5,7 +5,7 @@
 | 영역 | 현재 구성 | 역할과 경계 |
 |---|---|---|
 | 상태 저장 | PostgreSQL 17 | 문서, 작업 대기열, 보안 판별, 질문 실행, 모델 등록, 키워드 색인. 필수(`INDEXER_DATABASE_URL`) |
-| 문서 파서 | 공급자 종류 `upstage`(Upstage Document Parse), `paddle_vl`(PaddleOCR-VL) | `layout_analysis` 작업의 `document_parser` 모델. 없으면 텍스트와 표만 추출한다. [파서 설정](docs/implementation/05-processing-settings.md) |
+| 문서 분석 | 공급자 종류 `upstage`(Upstage Document Parse), `paddle_vl`(PaddleOCR-VL) | `layout_analysis` 작업의 `document_parser` 모델. 없으면 텍스트와 표만 추출한다. [문서 분석 모델 설정](docs/implementation/05-processing-settings.md) |
 | LLM | `openai_compatible`의 `llm` 모델, `{주소}/chat/completions` | 보안 판별(`security_assessment`), 질문 분석(`agent_reasoning`), 답변(`answer_generation`) |
 | 임베딩 | `openai_compatible`의 `embedding` 모델, `{주소}/embeddings` | 모델 설정의 `document_model`, `query_model`, `dimension_count`. Qdrant가 있을 때만 사용 |
 | 벡터 저장 | Qdrant(선택, `INDEXER_QDRANT_URL`) | 임베딩 공간마다 `rep_<해시>` 컬렉션. 인증이 필요한 Qdrant는 지원하지 않는다. 개발 Compose는 `qdrant/qdrant:v1.19.1`. 벡터만으로 문서와 게시 상태를 복원할 수 없다. |

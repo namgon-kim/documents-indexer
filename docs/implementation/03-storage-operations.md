@@ -7,7 +7,7 @@
 | 위치 | 내용 |
 |---|---|
 | PostgreSQL (`INDEXER_DATABASE_URL`) | 스키마 `documents`, `security`, `runs`, `registry`, `model`, `jobs`, `publication`, `search`와 마이그레이션 기록 `meta.schema_migrations`. 문서·처리 상태, 보안 판별과 결정, 질문 실행과 대화, 모델 등록, 작업 대기열, 추출 모델, 게시본, 키워드 색인(`search.lexical`) |
-| 객체 디렉터리 (`INDEXER_OBJECTS_DIR`, 기본 `DATA_DIR/objects`) | 문서별 `documents/<document_id>/` 아래 원본(`source/<sha256>`), 파서 원 응답(`raw/<job_id>/attempt-<n>/layout.json`), 로컬 추출 내용(`extract/...`), 추출 이미지 |
+| 객체 디렉터리 (`INDEXER_OBJECTS_DIR`, 기본 `DATA_DIR/objects`) | 문서별 `documents/<document_id>/` 아래 원본(`source/<sha256>`), 문서 분석 원 응답(`raw/<job_id>/attempt-<n>/layout.json`), 로컬 추출 내용(`extract/...`), 추출 이미지 |
 | secrets 디렉터리 (`INDEXER_SECRETS_DIR`, 기본 `DATA_DIR/secrets`) | 설정 화면에서 입력한 인증 정보. 값마다 새 파일(권한 600)이며 연결에는 `file:<이름>` 참조만 저장한다. |
 | `DATA_DIR` | `auth.sqlite3`(사용한 iframe 코드 기록), `staging/` |
 | Qdrant (`INDEXER_QDRANT_URL`, 선택) | 임베딩 공간마다 컬렉션 하나(`rep_` + 임베딩 계약 해시 앞 40자). 점마다 게시본 소속(`publication_ids`)을 기록한다. |

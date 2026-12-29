@@ -19,6 +19,7 @@ from tests.support.ingestion import (
     pdf_bytes,
     postgres_world,
     registry_worlds,
+    use_mode,
     with_image,
 )
 from tests.support.models import model, provider
@@ -41,7 +42,9 @@ no_parser = implementations(**dict(zip(("memory", "postgres"), registry_worlds(_
 external_parser = implementations(**dict(zip(("memory", "postgres"), registry_worlds(_external_parser_only),
                                              strict=True)))
 world = implementations(memory=memory_world, postgres=postgres_world)
-PARSER_UNAVAILABLE_WARNING = "parser_unavailable_text_and_tables_only"  # stable, machine-readable
+# stable, machine-readable: one per reader that had no usable model
+LAYOUT_WARNING = "layout_analysis_unavailable"
+OCR_WARNING = "ocr_unavailable"
 WHOLE = {"whole_document": True}  # these tests are about the whole-document parser being unusable: they ask for it
 
 
@@ -57,9 +60,9 @@ def _assert_text_layer_fallback(w, document_id):
     assert {"Alpha page", "Beta page", "Gamma page"} <= set(texts)
     assert _deferred_units(w, document_id) == {4}  # the page without a text layer waits for a parser
     state = w.stores.documents.get_processing_state(document_id)
-    assert PARSER_UNAVAILABLE_WARNING in state.quality_warnings
+    assert LAYOUT_WARNING in state.quality_warnings and OCR_WARNING not in state.quality_warnings
     view = w.ingestion.control.status(context(USER), document_id)
-    assert view.searchable and PARSER_UNAVAILABLE_WARNING in view.warnings
+    assert view.searchable and LAYOUT_WARNING in view.warnings
 
 
 def test_no_registered_parser_extracts_the_text_layer_and_defers_scan_pages(no_parser):
@@ -133,16 +136,18 @@ def test_scan_only_document_waits_for_approval_and_shows_the_parser_warning(no_p
     security = w.stores.security.get_state(document_id)
     assert security.assessment_state == "failed" and security.approval_state == "pending"
     assert w.phase(document_id) == "held_for_review" and _deferred_units(w, document_id) == {1}
-    assert PARSER_UNAVAILABLE_WARNING in w.stores.documents.get_processing_state(document_id).quality_warnings
+    assert LAYOUT_WARNING in w.stores.documents.get_processing_state(document_id).quality_warnings
     view = w.ingestion.control.status(context(USER), document_id)
-    assert view.approval_state == "pending" and PARSER_UNAVAILABLE_WARNING in view.warnings
+    assert view.approval_state == "pending" and LAYOUT_WARNING in view.warnings
+    assert OCR_WARNING not in view.warnings
 
 
 def test_scan_only_document_with_a_usable_parser_has_no_parser_warning(world):
     document_id = world.upload(pdf_bytes(""), name="scan.pdf", page_ocr=WHOLE).document_id
     world.run()
-    assert PARSER_UNAVAILABLE_WARNING not in world.stores.documents.get_processing_state(document_id).quality_warnings
-    assert PARSER_UNAVAILABLE_WARNING not in world.ingestion.control.status(context(USER), document_id).warnings
+    for warnings in (world.stores.documents.get_processing_state(document_id).quality_warnings,
+                     world.ingestion.control.status(context(USER), document_id).warnings):
+        assert not {LAYOUT_WARNING, OCR_WARNING} & set(warnings)
 
 
 def test_images_on_text_pages_are_deferred_without_a_parser(no_parser):
@@ -154,6 +159,55 @@ def test_images_on_text_pages_are_deferred_without_a_parser(no_parser):
     texts = {element.text for element in w.stores.models.list_elements(document_id, 1).items}
     assert {"Alpha page", "Beta page", "Gamma page", "Delta page"} <= texts
     assert _deferred_units(w, document_id) == {2}
+    warnings = w.stores.documents.get_processing_state(document_id).quality_warnings
+    assert OCR_WARNING in warnings and LAYOUT_WARNING not in warnings  # nothing asked for the document analysis
     [page_two] = [unit for unit in w.stores.models.list_source_units(document_id, 1) if unit.ordinal == 2]
     body = next(item for item in page_two.evidence_coverage if item.evidence_kind == "body_text")
     assert body.extracted.state == "complete"  # the text layer was read; only the image waits for a parser
+
+
+def test_each_reader_without_a_model_is_warned_of_by_its_own_code(no_parser):
+    w = no_parser
+    data = with_image(pdf_bytes("Alpha page", "Beta page"), 2)
+    document_id = w.upload(data, name="b.pdf", page_ocr=WHOLE).document_id
+    w.run()
+    warnings = w.stores.documents.get_processing_state(document_id).quality_warnings
+    assert {LAYOUT_WARNING, OCR_WARNING} <= set(warnings)
+    why = "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 문서 분석 모델과 이미지 분석 모델이 없습니다."
+    assert w.ingestion.control.status(context(USER), document_id).reading.reprocess_unavailable == why
+
+
+def test_a_scan_read_by_its_picture_alone_warns_of_the_image_analysis_model_only(no_parser):
+    w = no_parser
+    document_id = w.upload(with_image(pdf_bytes(""), 1), name="scan.pdf").document_id
+    w.run()
+    warnings = w.stores.documents.get_processing_state(document_id).quality_warnings
+    assert OCR_WARNING in warnings and LAYOUT_WARNING not in warnings
+
+
+def test_without_a_gateway_only_a_reader_that_left_something_unread_is_warned_of(world):
+    world.ingestion.runtime.gateway = None
+    world.whole_by_default = False
+    text = world.upload(pdf_bytes("Alpha page"), name="t.pdf").document_id
+    pictured = world.upload(with_image(pdf_bytes("Beta page"), 1), name="i.pdf").document_id
+    world.run()
+    state = world.stores.documents.get_processing_state
+    assert not {LAYOUT_WARNING, OCR_WARNING} & set(state(text).quality_warnings)
+    assert [code for code in state(pictured).quality_warnings if code.endswith("_unavailable")] == [OCR_WARNING]
+
+
+@pytest.mark.parametrize("data, name, page_ocr, expected", [
+    (pdf_bytes(""), "scan.pdf", WHOLE, [LAYOUT_WARNING]),
+    (with_image(pdf_bytes(""), 1), "scan.pdf", None, [OCR_WARNING]),
+    (pdf_bytes(""), "blank.pdf", None, []),
+    (b"\n", "empty.csv", None, []),
+], ids=["whole-document", "scan-picture", "blank-page", "empty-csv"])
+def test_the_content_mode_warns_before_extraction_only_of_what_there_is_to_read(no_parser, data, name, page_ocr,
+                                                                                expected):
+    w = no_parser
+    use_mode(w.stores, "content")
+    w.whole_by_default = False
+    document_id = w.upload(data, name=name, page_ocr=page_ocr).document_id
+    w.run()
+    assert w.phase(document_id) == "assessing_security"  # nothing was extracted: these are the assessment's warnings
+    assert w.stores.documents.get_processing_state(document_id).quality_warnings == expected

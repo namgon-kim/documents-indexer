@@ -168,15 +168,15 @@ curl -fsS http://127.0.0.1:8000/health
 
 시작 직후에는 등록된 모델이 없다. **설정** 화면에서 다음 순서로 등록한다. 설정 화면은 로그인 세션에서만 열린다(iframe 토큰 불가). 저장·검증 요청도 다른 요청처럼 앞단이 넣은 요청 문맥이 있어야 하며, 변경자는 그 문맥의 요청자로 기록된다.
 
-1. **모델 관리 → API 연결**: 모델을 호출할 API의 주소와 인증 정보를 등록한다. 화면에서는 API 유형이 하는 일(언어·임베딩 API / 문서 분석·이미지 OCR API / 재순위 API)로 묶여 있다. 해당 묶음의 **+ 연결 추가**로 연결 이름(예: 사내 AI Hub, Upstage), API 유형, API 주소, 데이터 처리 위치(기본값 외부, 필요 시 내부), 인증 정보를 입력하고 등록한다. 연결 ID는 연결 이름(한글이면 API 주소의 호스트)에서 자동으로 만들어지며 **고급 설정**에서 바꿀 수 있고, 등록 후에는 고정된다. 목록에서 연결을 펼치면 연결 정보, 분류별 등록 모델, 연결 수정·비활성화·삭제가 나온다. 접속 확인은 연결이 아니라 모델마다 **모델 검증**으로 한다.
-2. **모델 관리 → 모델 목록**: 언어 모델(LLM), 임베딩, 문서 분석(Upstage Document Parse, PaddleOCR-VL), 재순위 분류마다 있는 **추가** 버튼으로 등록한다. 등록 창은 그 분류를 지원하는 API 연결만 보여 주고, 분류에 맞는 입력 항목만 받는다. API 연결을 펼친 화면의 분류별 **+ 추가**도 같은 창을 그 연결이 선택된 상태로 연다. 창에서는 API 연결과 API 모델 이름(임베딩은 벡터 차원도)만 입력하면 된다. 임베딩은 기본적으로 문서 색인과 질문 검색에 같은 모델을 쓰고, 질의용 모델이 따로 있는 경우(예: Upstage Solar의 `solar-embedding-1-large-passage`/`solar-embedding-1-large-query`, OpenAI 호환 API 유형으로 `https://api.upstage.ai/v1`에 연결)에만 **고급 설정**의 질의용 모델 이름을 채운다. 표시 이름과 모델 ID는 비워 두면 API 모델 이름에서 만들어지고, 선택 설정(배치 크기, 파서 모드·옵션·제한 시간 등)과 모델 ID는 **고급 설정**에 있다. 등록한 뒤 모델 행을 펼쳐 **모델 검증**을 실행한다. OpenAI 호환 API는 설정과 함께 API 접속(`GET /models`)까지 확인해 "연결 확인됨"이 되고, Upstage·PaddleOCR-VL·Cohere는 문서나 질의를 보내지 않고는 시험할 수 없어 설정만 확인한 "설정 확인됨"이 된다(실제 접속은 첫 호출 때 확인된다).
+1. **모델 관리 → API 연결**: 모델을 호출할 API의 주소와 인증 정보를 등록한다. 화면에서는 API 유형이 하는 일(언어·임베딩 API / 문서 분석·이미지 분석 API / 재순위 API)로 묶여 있다. 해당 묶음의 **+ 연결 추가**로 연결 이름(예: 사내 AI Hub, Upstage), API 유형, API 주소, 데이터 처리 위치(기본값 외부, 필요 시 내부), 인증 정보를 입력하고 등록한다. 연결 ID는 연결 이름(한글이면 API 주소의 호스트)에서 자동으로 만들어지며 **고급 설정**에서 바꿀 수 있고, 등록 후에는 고정된다. 목록에서 연결을 펼치면 연결 정보, 분류별 등록 모델, 연결 수정·비활성화·삭제가 나온다. 접속 확인은 연결이 아니라 모델마다 **모델 검증**으로 한다.
+2. **모델 관리 → 모델 목록**: 언어 모델(LLM), 임베딩, 문서 분석(Upstage Document Parse, PaddleOCR-VL), 재순위 분류마다 있는 **추가** 버튼으로 등록한다. 등록 창은 그 분류를 지원하는 API 연결만 보여 주고, 분류에 맞는 입력 항목만 받는다. API 연결을 펼친 화면의 분류별 **+ 추가**도 같은 창을 그 연결이 선택된 상태로 연다. 창에서는 API 연결과 API 모델 이름(임베딩은 벡터 차원도)만 입력하면 된다. 임베딩은 기본적으로 문서 색인과 질문 검색에 같은 모델을 쓰고, 질의용 모델이 따로 있는 경우(예: Upstage Solar의 `solar-embedding-1-large-passage`/`solar-embedding-1-large-query`, OpenAI 호환 API 유형으로 `https://api.upstage.ai/v1`에 연결)에만 **고급 설정**의 질의용 모델 이름을 채운다. 표시 이름과 모델 ID는 비워 두면 API 모델 이름에서 만들어지고, 선택 설정(배치 크기, 문서 분석 모드·옵션·제한 시간 등)과 모델 ID는 **고급 설정**에 있다. 등록한 뒤 모델 행을 펼쳐 **모델 검증**을 실행한다. OpenAI 호환 API는 설정과 함께 API 접속(`GET /models`)까지 확인해 "연결 확인됨"이 되고, Upstage·PaddleOCR-VL·Cohere는 문서나 질의를 보내지 않고는 시험할 수 없어 설정만 확인한 "설정 확인됨"이 된다(실제 접속은 첫 호출 때 확인된다).
 3. **문서 처리 / 검색 및 답변 / 보안 판별**: 기능별 기본 모델과 대체 모델을 지정한 뒤 저장한다. 대체 모델은 우선순위 변경 및 개별 제거가 가능하다. 임베딩은 대체 모델을 사용하지 않는다. 기본 모델을 해제하려면 '지정 안 함'을 선택하고 저장한다. 기본 모델이 없는 작업은 사용자가 명시적으로 모델을 고르지 않는 한 모델을 쓰지 않는다.
 
 | 공급자 종류 | 모델 유형 | 모델 설정 키 | 호출 |
 |---|---|---|---|
-| `openai_compatible` | `llm` | `context_tokens`(정수, 현재 사용하지 않음), `reasoning_effort`(추론 수준 문자열), `temperature`(숫자), `max_output_tokens`(정수) | `{주소}/chat/completions` |
+| `openai_compatible` | `llm` | `context_tokens`(정수, 모델의 컨텍스트 길이. 보안 판별이 호출 크기를 나눌 때 씀), `reasoning_effort`(추론 수준 문자열), `temperature`(숫자), `max_output_tokens`(정수) | `{주소}/chat/completions` |
 | `openai_compatible` | `embedding` | `document_model`, `query_model`, `dimension_count`(필수), `max_input_bytes`, `batch_size` | `{주소}/embeddings` |
-| `upstage`, `paddle_vl` | `document_parser` | `mode`, `options`, `sync_timeout` ([파서 설정](../implementation/05-processing-settings.md)) | 각 파서 API |
+| `upstage`, `paddle_vl` | `document_parser` | `mode`, `options`, `sync_timeout` ([문서 분석 모델 설정](../implementation/05-processing-settings.md)) | 각 모델 API |
 | `cohere` | `reranker` | 없음 | `{주소}/rerank` |
 
 LLM의 `reasoning_effort`와 `temperature`는 값을 넣은 경우에만 요청에 실린다. 추론 모델(예: GPT 추론 계열)은 `temperature`를 1만 받는 경우가 많다. 추론 수준이 `none`이 아니면 0을 넣지 않는다. `max_output_tokens`를 비워 두면, 모델이 더 큰 `max_tokens`를 거부하면서 알려 준 상한으로 한 번 다시 보내고, 그 상한을 프로세스가 기억한다. 모델이 요청을 거부하면 실행 작업자 로그에 `MODEL_REQUEST_REJECTED (HTTP 400: …)`와 공급자의 거부 사유가 찍힌다.
@@ -308,9 +308,9 @@ Qdrant를 쓰면 같은 시점에 `rep_`로 시작하는 컬렉션의 스냅샷�
 | `--once` | 둘 다 | 대기열이 빌 때까지 실행하고 종료 |
 | `--quality-failure`, `--max-missing-unit-ratio`, `--max-failed-region-ratio` | `ingest-worker`, 필수 | [품질 기준](#품질-기준) |
 | `--queues` | `ingest-worker` | 실행할 작업 종류(기본 `inspect,assess_security,extract,publish,delete_document`) |
-| `--workers N` | `ingest-worker` | 한 프로세스에서 도는 작업 루프 수(기본 2). 파서 응답을 기다리는 추출이 다른 문서의 삭제·게시를 막지 않는다. |
-| `--parser-timeout-seconds N` | `ingest-worker` | 파서 호출 한 번의 읽기 제한(기본: 파서 모델의 `sync_timeout`) |
-| `--layout-call-deadline-seconds N` | `ingest-worker` | 작업이 파서 호출 한 번을 기다리는 최대 시간(기본 600) |
+| `--workers N` | `ingest-worker` | 한 프로세스에서 도는 작업 루프 수(기본 2). 모델 응답을 기다리는 추출이 다른 문서의 삭제·게시를 막지 않는다. |
+| `--parser-timeout-seconds N` | `ingest-worker` | 모델 호출 한 번의 읽기 제한(기본: 모델의 `sync_timeout`) |
+| `--layout-call-deadline-seconds N` | `ingest-worker` | 작업이 모델 호출 한 번을 기다리는 최대 시간(기본 600) |
 | `--layout-range-pages N` | `ingest-worker` | 통째로 읽는 연속 쪽을 한 번에 보내는 최대 쪽 수(기본 10) |
 
 두 워커 모두 환경 변수 `INDEXER_DATABASE_URL`이 필요하며 없으면 시작하지 않는다.

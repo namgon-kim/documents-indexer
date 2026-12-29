@@ -45,8 +45,8 @@ class SheetLimits:
 NATIVE_SHEET_LIMITS = SheetLimits()
 
 
-def table_limit_error():
-    return IndexerError('NATIVE_TABLE_LIMIT', '시트 크기가 직접 추출 범위를 넘습니다. 다른 파서를 사용해 주세요.', 413)
+def table_limit_error(message='시트 크기가 직접 추출 범위를 넘습니다. 시트를 나눠 다시 올려 주세요.'):
+    return IndexerError('NATIVE_TABLE_LIMIT', message, 413)
 
 
 def merge_lookup(boxes):
@@ -240,8 +240,10 @@ def _spreadsheet(archive, native_cells, limits=None):
         for row, col, cell in _sheet_cells(data):
             elements += 1
             workbook_elements += 1
-            if limits and (elements > limits.cell_elements or workbook_elements > limits.workbook_cell_elements):
+            if limits and elements > limits.cell_elements:
                 raise table_limit_error()
+            if limits and workbook_elements > limits.workbook_cell_elements:  # every sheet together: split the file
+                raise table_limit_error('통합 문서 전체의 셀 수가 직접 추출 범위를 넘습니다. 파일을 나눠 다시 올려 주세요.')
             address = f"{get_column_letter(col)}{row}"
             ref = owner_of(row, col)
             owner = ref if ref and anchors[ref] != (row, col) else None

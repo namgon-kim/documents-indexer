@@ -88,12 +88,12 @@ def call_timeout(requested: float | None, limit: float) -> httpx.Timeout:
 def sync_status_error(error: httpx.HTTPStatusError) -> IndexerError:
     """A synchronous parser call the parser answered with an HTTP error status, with what to check."""
     code = error.response.status_code
-    advice = ("파서 인증 정보를 확인해 주세요." if code in {401, 403} else
-              "파서 API 주소와 요청 경로를 확인해 주세요." if code == 404 else
-              "문서가 파서 또는 프록시의 크기 제한을 초과했는지 확인해 주세요." if code == 413 else
-              "파서 요청 한도에 도달했습니다. 잠시 후 다시 확인해 주세요." if code == 429 else
-              "파서 또는 프록시의 오류를 확인해 주세요." if code >= 500 else
-              "문서 형식과 파서 설정을 확인해 주세요.")
+    advice = ("모델 API 인증 정보를 확인해 주세요." if code in {401, 403} else
+              "모델 API 주소와 요청 경로를 확인해 주세요." if code == 404 else
+              "문서가 모델 API 또는 프록시의 크기 제한을 초과했는지 확인해 주세요." if code == 413 else
+              "모델 API 요청 한도에 도달했습니다. 잠시 후 다시 확인해 주세요." if code == 429 else
+              "모델 API 또는 프록시의 오류를 확인해 주세요." if code >= 500 else
+              "문서 형식과 모델 설정을 확인해 주세요.")
     return IndexerError("PARSER_HTTP_ERROR", f"문서 읽기 요청에 오류가 발생했습니다 (HTTP {code}). {advice}", 502)
 
 
@@ -108,10 +108,10 @@ def sync_transport_error(error: httpx.TransportError) -> IndexerError:
     - sent and the connection broke: `REMOTE_SUBMISSION_UNKNOWN`.
     The last two may still run at the parser: sending them again can run (and bill) the request twice."""
     if isinstance(error, _UNSENT):
-        return IndexerError("PARSER_CONNECTION_FAILED", "파서에 연결하지 못해 요청을 보내지 않았습니다. 파서 주소와 서버 상태를 "
+        return IndexerError("PARSER_CONNECTION_FAILED", "모델 API에 연결하지 못해 요청을 보내지 않았습니다. 모델 API 주소와 서버 상태를 "
                             "확인해 주세요.", 503)
     if isinstance(error, httpx.TimeoutException):
-        return IndexerError("PARSER_SYNC_TIMEOUT", "파서 응답 시간이 초과되었습니다. 접수 여부를 확인할 수 없으며 다시 요청하면 "
+        return IndexerError("PARSER_SYNC_TIMEOUT", "모델 API 응답 시간이 초과되었습니다. 접수 여부를 확인할 수 없으며 다시 요청하면 "
                             "비용이 중복될 수 있습니다.", 503)
     return IndexerError("REMOTE_SUBMISSION_UNKNOWN", "요청을 보낸 뒤 연결이 끊겨 접수 여부를 확인할 수 없습니다. 다시 요청하면 "
                         "비용이 중복될 수 있습니다.", 503)

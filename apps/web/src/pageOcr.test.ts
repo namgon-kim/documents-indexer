@@ -36,24 +36,24 @@ test("a format is told from the file name, and a DPI is a PDF's alone", () => {
 test("how the pages were read is told with what decided each value", () => {
   const basis = { whole_document: "document", ocr: "document", dpi: "operator_default" };
   assert.equal(pageOcrLabel({ whole_document: true, ocr: "force", dpi: 300, basis, parser: null }),
-    "읽는 방식: 문서 전체 파서 (문서 지정) · 모든 쪽 강제 OCR (문서 지정) · 300 DPI (운영자 기본값)");
+    "읽는 방식: 정밀 분석 (문서 지정) · 모든 쪽 강제 OCR (문서 지정) · 300 DPI (운영자 기본값)");
   assert.equal(pageOcrLabel({ whole_document: true, ocr: "auto", dpi: null, basis, parser: null }),
-    "읽는 방식: 문서 전체 파서 (문서 지정) · 스캔으로 판정한 쪽만 강제 OCR (문서 지정)");
+    "읽는 방식: 정밀 분석 (문서 지정) · 스캔으로 판정한 쪽만 강제 OCR (문서 지정)");
   assert.match(pageOcrLabel({ whole_document: false, ocr: "auto", dpi: null,
     basis: { whole_document: "product_default", ocr: "product_default", dpi: "product_default" }, parser: null }),
-    /문서 전체 파서 없이 원본에서 읽고 그림은 이미지 파서로 읽음 \(기본값\)/);
+    /정밀 분석 없이 원본에서 읽고 그림은 이미지 분석으로 읽음 \(기본값\)/);
   assert.equal(pageOcrLabel(null), "");
 });
 
 test("images left unread are told with the reason, and nothing is said when none was left", () => {
   assert.equal(imageOcrLabel(null), "");
   assert.equal(imageOcrLabel({ model: null, deferred: 0, reason: null }), "");
-  assert.match(imageOcrLabel({ model: null, deferred: 2, reason: "no_model" }), /그림 2개.*이미지 파서가 없습니다/);
+  assert.match(imageOcrLabel({ model: null, deferred: 2, reason: "no_model" }), /그림 2개.*이미지 분석 모델이 없습니다/);
   assert.match(imageOcrLabel({ model: null, deferred: 1, reason: "external_denied" }), /외부 전송을 금지/);
 });
 
 test("pages with a picture that cannot be taken out say what would read it, and nothing is said when there is none", () => {
   assert.equal(unplacedLabel(0), "");
   assert.equal(unplacedLabel(undefined), "");
-  assert.match(unplacedLabel(2), /2곳.*문서 전체 파서/);
+  assert.match(unplacedLabel(2), /2곳.*정밀 분석/);
 });
