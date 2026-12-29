@@ -82,10 +82,12 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
           <option value="force">모든 쪽 강제 OCR</option>
         </select><small>모든 쪽을 강제 OCR로 읽으면 쪽 안의 그림도 쪽 읽기가 함께 읽으므로 그림을 따로 읽지 않습니다.</small></label>
         <label className="field">DPI (PDF만)<input type="number" inputMode="numeric" min={1} value={pageOcr.dpi ?? ""} placeholder="지정 안 함"
-          disabled={!!model && pageOcr.dpi === undefined && !pageOcrSupport(data, model)?.dpi_range}
+          disabled={!!model && !pageOcrSupport(data, model)?.dpi_range}
           onChange={event => editPageOcr({ ...pageOcr, dpi: event.target.value === "" ? undefined : Number(event.target.value) })}/>
           {model && <small>{(() => { const range = pageOcrSupport(data, model)?.dpi_range;
             return range ? `이 모델은 ${range[0]}–${range[1]}를 받습니다. 강제 OCR로 읽는 쪽에만 적용합니다.` : "이 모델은 DPI 지정을 받지 않습니다."; })()}</small>}</label>
+        {!!model && pageOcr.dpi !== undefined && !pageOcrSupport(data, model)?.dpi_range &&
+          <button type="button" className="text-button" onClick={() => editPageOcr({ ...pageOcr, dpi: undefined })}>DPI 값({pageOcr.dpi}) 지우기</button>}
         {pageOcrIssue && <p className="settings-alert" role="alert">{pageOcrIssue}</p>}
       </fieldset>}
       {task.task_type === "ocr" && !model && <p className="hint">지정하지 않으면 그림은 정밀 분석으로 대신 읽지 않고 미처리로 남습니다. 문서 상태에서 개수와 이유를 볼 수 있습니다.</p>}

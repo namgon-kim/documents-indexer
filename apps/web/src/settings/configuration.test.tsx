@@ -291,6 +291,13 @@ test("the page reading notes follow the chosen model, and the API type says API 
     session={{ csrf: "test" }} busy={false} page="ingestion" refresh={0} perform={async () => true} patch={() => {}}
     navigate={() => {}} openModel={() => {}} onError={() => {}}/>);
   assert.match(mixed, /외부 모델이 있어/);
+  // A model that takes no DPI never accepts one: a stored value is shown with its own way to remove it.
+  const kept = renderToStaticMarkup(<FunctionSettings data={{ ...fixture, tasks: [layout], models: [reader],
+    defaults: [{ task_type: "layout_analysis", model_id: "p1", fallback_model_ids: [], page_ocr: { dpi: 300 } } as never] }}
+    session={{ csrf: "test" }} busy={false} page="ingestion" refresh={0} perform={async () => true} patch={() => {}}
+    navigate={() => {}} openModel={() => {}} onError={() => {}}/>);
+  assert.match(kept, /<input type="number"[^>]* disabled=""[^>]* value="300"/);
+  assert.match(kept, /DPI 값\(300\) 지우기/);
   const list = renderToStaticMarkup(<ModelList data={{ ...fixture, adapters: [{ provider_kind: "openai_compatible",
     requires_credential: false, validation_kind: "connection", model_types: [{ model_type: "vlm", capabilities: [], settings: [] }] }] }}
     session={{ csrf: "test" }} busy={false} perform={async () => true} patch={() => {}} navigate={() => {}} openModel={() => {}}/>);
