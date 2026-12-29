@@ -29,7 +29,7 @@ def model(model_id="m1", **changes) -> RegisteredModel:
     return RegisteredModel.model_validate({
         "model_id": model_id, "model_version": 0, "provider_id": "p1", "model_type": "llm",
         "provider_model_name": "gpt", "display_name": "GPT", "settings": {"context_tokens": 8192},
-        "capabilities": ["text_generation", "structured_output", "future_capability"], "enabled": True,
+        "capabilities": ["text_generation", "structured_output"], "enabled": True,
         "availability": {"state": "ready", "checked_at": None}, "settings_hash": "sha256:" + "0" * 64} | changes)
 
 

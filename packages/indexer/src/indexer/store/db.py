@@ -8,6 +8,8 @@
   `before_commit` defers a statement to the end of the transaction (document progress events).
 - Migrations are ordered `NNNN_name.sql` files in `store/migrations`, applied forward only and recorded in
   `{meta}.schema_migrations` with a checksum. Re-running applies nothing; an edited applied file is an error.
+  Until the first release there is only the baseline, edited in place (AGENTS.md): an already deployed database is
+  changed, recorded checksum included, by a one-off script provided outside the repository.
 """
 import contextvars
 import hashlib
@@ -181,7 +183,7 @@ def migrate(db: Database, migrations: list[Migration] | None = None) -> list[str
         for migration in migrations:
             if migration.version in applied:
                 if applied[migration.version]["checksum"] != migration.checksum:
-                    raise RuntimeError(f"applied migration {migration.name} was edited; add a new migration")
+                    raise RuntimeError(f"applied migration {migration.name} was edited: the database does not match this build")
                 continue
             db.run(conn, migration.sql)
             db.run(conn, "INSERT INTO {meta}.schema_migrations (version, name, checksum) VALUES (%s, %s, %s)",

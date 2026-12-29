@@ -25,6 +25,7 @@ from indexer.contract.model_registry import (
     PageOcrSupport,
     RegisteredModel,
     TaskModelDefault,
+    supports_fallback,
 )
 from indexer.model_registry.catalog import AdapterCatalog, AdapterSpec, ValidationOutcome
 from indexer.model_registry.errors import ModelError, model_error
@@ -32,6 +33,15 @@ from indexer.model_registry.secrets import NAME, Secret, SecretProvider, SecretU
 from indexer.store.base import utc_now
 from indexer.store.errors import StoreError
 from indexer.store.registry.interface import ModelRegistryStore, model_scoped_failure
+
+
+def _check_servable(spec: AdapterSpec, model: RegisteredModel) -> None:
+    """Contract 1.10: the connection's adapter serves the model's type and accepts its settings."""
+    if model.model_type not in spec.model_types:
+        raise model_error("MODEL_TYPE_MISMATCH", "the provider's adapter does not serve this model type")
+    problem = spec.settings_problem(model.model_type, model.settings)
+    if problem:
+        raise model_error("INVALID_REQUEST", problem[0], keys=",".join(problem[1]))
 
 
 class ModelReferences(Protocol):
@@ -199,9 +209,27 @@ class ModelRegistryService:
             # A new connection (address, kind, credential, data location: a new `connection_version`) is not the
             # one that was validated.
             reconnected = current is None or stored.connection_version != current.connection_version
+            if reconnected:
+                self._check_connection_serves_models(stored)
             self._refresh_provider_models(stored, reconnected=reconnected)
             replaced = current.credential_ref if current is not None and written is not None else None
         return stored, replaced
+
+    def _check_connection_serves_models(self, provider: ModelProvider) -> None:
+        """A changed connection passes the checks its models passed at registration, or the change is refused and
+        rolled back. Capabilities need no check: a new connection declares them again from the adapter
+        (`_refresh_provider_models`)."""
+        spec = self._spec(provider)
+        refused: list[tuple[ModelId, ModelError]] = []
+        for model in self._provider_models(provider.provider_id):
+            try:
+                _check_servable(spec, model)
+            except ModelError as error:
+                refused.append((model.model_id, error))
+        if refused:
+            ids = ", ".join(model_id for model_id, _ in refused)
+            raise model_error(refused[0][1].code, f"the changed connection cannot serve its registered models: {ids}",
+                              provider_id=provider.provider_id, model_ids=ids)
 
     def set_provider_enabled(self, provider_id: ProviderId, enabled: bool) -> ModelProvider:
         with self.store.transaction():
@@ -324,11 +352,7 @@ class ModelRegistryService:
     def _put_model(self, model: RegisteredModel, provider: ModelProvider, *, create_only: bool = False,
                    expected_model_version: int | None = None, expected_enabled: bool | None = None) -> RegisteredModel:
         spec = self._spec(provider)
-        if model.model_type not in spec.model_types:
-            raise model_error("MODEL_TYPE_MISMATCH", "the provider's adapter does not serve this model type")
-        problem = spec.settings_problem(model.model_type, model.settings)
-        if problem:
-            raise model_error("INVALID_REQUEST", problem[0], keys=",".join(problem[1]))
+        _check_servable(spec, model)
         declared = spec.capabilities[model.model_type]
         requested = list(model.capabilities)
         if not set(requested) <= declared:
@@ -482,9 +506,10 @@ class ModelRegistryService:
         if problem is not None:
             raise model_error(problem[0], problem[1], model_id=model_id)
 
-    def put_task_default(self, task_type: TaskType, model_id: ModelId, fallback_model_ids: list[ModelId],
-                         actor: Actor, expected_updated_at: datetime | None,
-                         page_ocr: PageOcr | None = None) -> TaskModelDefault:
+    def _check_task_default(self, task_type: TaskType, model_id: ModelId, fallback_model_ids: list[ModelId],
+                            page_ocr: PageOcr | None) -> None:
+        if fallback_model_ids and not supports_fallback(task_type):
+            raise model_error("INVALID_REQUEST", "this task type takes no fallback models", task_type=task_type.value)
         ids = [model_id, *fallback_model_ids]
         if len(set(ids)) != len(ids):
             raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
@@ -493,6 +518,11 @@ class ModelRegistryService:
                 raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
                                   model_id=item, task_type=task_type.value)
         self._check_page_ocr(task_type, model_id, page_ocr)  # after the type: a wrong model is told as that
+
+    def put_task_default(self, task_type: TaskType, model_id: ModelId, fallback_model_ids: list[ModelId],
+                         actor: Actor, expected_updated_at: datetime | None,
+                         page_ocr: PageOcr | None = None) -> TaskModelDefault:
+        self._check_task_default(task_type, model_id, fallback_model_ids, page_ocr)
         default = TaskModelDefault(task_type=task_type, model_id=model_id, fallback_model_ids=fallback_model_ids,
                                    page_ocr=page_ocr, updated_by=actor, updated_at=self.clock())
         try:
@@ -513,14 +543,7 @@ class ModelRegistryService:
         defaults = []
         for task_type, model_id, fallback_model_ids, *rest in items:
             page_ocr = rest[0] if rest else None
-            ids = [model_id, *fallback_model_ids]
-            if len(set(ids)) != len(ids):
-                raise model_error("INVALID_REQUEST", "a model appears twice in the default and fallbacks")
-            for item in ids:
-                if not meets_task(self._model(item), task_type):
-                    raise model_error("MODEL_TYPE_MISMATCH", "model type or capabilities do not fit the task type",
-                                      model_id=item, task_type=task_type.value)
-            self._check_page_ocr(task_type, model_id, page_ocr)
+            self._check_task_default(task_type, model_id, fallback_model_ids, page_ocr)
             found = current.get(task_type)
             defaults.append((TaskModelDefault(task_type=task_type, model_id=model_id,
                                               fallback_model_ids=fallback_model_ids, page_ocr=page_ocr,

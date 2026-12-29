@@ -1,10 +1,12 @@
 """Contract 1.10 model registration service (plan F-06 model_registry) and the secret provider."""
 import json
 import logging
+from dataclasses import replace
 
 import httpx
 import pytest
 from indexer.contract.model_refs import ModelRef, TaskType
+from indexer.contract.model_registry import ModelType
 from indexer.model_registry.errors import ModelError
 from indexer.model_registry.secrets import (
     EnvironmentSecretProvider,
@@ -144,6 +146,65 @@ def test_1_10_task_default_requires_matching_type(world):
     assert caught.value.code == "INVALID_REQUEST"
     default = world.service.put_task_default(TaskType.ANSWER_GENERATION, "m1", [], ADMIN, None)
     assert world.service.task_default(TaskType.ANSWER_GENERATION) == default
+
+
+def test_1_10_embedding_takes_no_fallback_models(world):
+    world.service.put_provider(provider("ext"))
+    world.service.put_model(model("e1", model_type="embedding"))
+    world.service.put_model(model("e2", model_type="embedding"))
+    for save in (lambda: world.service.put_task_default(TaskType.EMBEDDING, "e1", ["e2"], ADMIN, None),
+                 lambda: world.service.put_task_defaults([(TaskType.EMBEDDING, "e1", ["e2"])], ADMIN)):
+        with pytest.raises(ModelError) as caught:
+            save()
+        assert caught.value.code == "INVALID_REQUEST"
+    assert world.service.task_default(TaskType.EMBEDDING) is None
+
+
+def test_1_10_connection_change_must_keep_serving_its_models(stores, world):
+    service = _service_on(stores, world)
+    before = service.put_provider(provider("ext"), credential=SECRET)
+    models = [service.put_model(model("m1")), service.put_model(model("e1", model_type="embedding"))]
+    files = sorted(world.secrets_dir.rglob("*"))
+    with pytest.raises(ModelError) as caught:
+        service.put_provider(provider("ext", provider_kind="cohere"), credential="another-secret")
+    assert caught.value.code == "MODEL_TYPE_MISMATCH"
+    assert caught.value.error.details["model_ids"] == "e1, m1" and "e1, m1" in caught.value.error.message
+    assert service.provider("ext") == before
+    assert service.store.list_models() == sorted(models, key=lambda item: item.model_id)
+    assert sorted(world.secrets_dir.rglob("*")) == files  # the new credential is discarded again
+
+
+def test_1_10_provider_kind_can_change_when_the_new_adapter_serves_the_models(stores, world):
+    service = _service_on(stores, world)
+    service.put_provider(provider("ext", provider_kind="upstage"), credential=SECRET)
+    # narrowed, so that keeping the old list and declaring again differ
+    service.put_model(model("p1", model_type="document_parser", capabilities=["layout_analysis"]))
+    assert [item.value for item in service.store.get_model("p1").capabilities] == ["layout_analysis"]
+    assert service.put_provider(provider("ext", provider_kind="paddle_vl")).provider_kind == "paddle_vl"
+    assert [item.value for item in service.store.get_model("p1").capabilities] == sorted(
+        item.value for item in service.catalog.spec("paddle_vl").capabilities[ModelType.DOCUMENT_PARSER])
+
+
+class _NoParserSettings:
+    """The real adapters, except that `paddle_vl` accepts no parser settings (today both parsers accept the same)."""
+
+    def __init__(self, adapters):
+        self.adapters = adapters
+
+    def spec(self, provider_kind):
+        spec = self.adapters.spec(provider_kind)
+        return replace(spec, settings={}) if provider_kind == "paddle_vl" else spec
+
+
+def test_1_10_connection_change_must_accept_its_models_settings(stores, world):
+    service = _service_on(stores, world)
+    service.catalog = _NoParserSettings(world.adapters)
+    before = service.put_provider(provider("ext", provider_kind="upstage"), credential=SECRET)
+    stored = service.put_model(model("p1", model_type="document_parser", settings={"mode": "enhanced"}))
+    with pytest.raises(ModelError) as caught:
+        service.put_provider(provider("ext", provider_kind="paddle_vl"))
+    assert caught.value.code == "INVALID_REQUEST" and caught.value.error.details["model_ids"] == "p1"
+    assert service.provider("ext") == before and service.store.get_model("p1") == stored
 
 
 class Referenced(NoExternalReferences):

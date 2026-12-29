@@ -48,7 +48,7 @@
 |---|---|---|
 | `indexer.tables` | `TableGrid`, HTML→Grid, 구조 해석, 숫자·결측 문법, 레코드 변환, 프로파일(순수 함수) | contract |
 | `indexer.datasets` | Parquet 빌더, 카탈로그 서비스, SQL 검증기, 질의 하위 프로세스 풀·실행기, 값 연결, 계보, 카드 | contract, tables, store, duckdb, pyarrow |
-| `indexer.store.datasets` | PostgreSQL 카탈로그 저장소(마이그레이션 0010), 메모리 구현 | contract, store.base |
+| `indexer.store.datasets` | PostgreSQL 카탈로그 저장소(기준 스키마), 메모리 구현 | contract, store.base |
 
 의존 허용 목록 변경: `ingestion → tables, datasets`, `tools → datasets`, `search → datasets`, `agent → datasets`. `element_types`는 저장소·파서를 import하지 않는다(표 요소 생성은 `TableGrid`를 인자로 받는다).
 
@@ -160,7 +160,7 @@ XLSX가 아닌 표의 값은 문자열이다. `indexer.tables.values`가 정한�
 | 단위 | 저장값은 적힌 그대로(계약 1.6: scale을 미리 곱하지 않음), 열 메타에 `unit, scale, unit_state` | 뷰가 기준 단위로 노출(§7.2) |
 | 수식 | 캐시 결과를 값으로, `formula_state=cached`. 캐시 없음은 `NULL` + `not_calculated` | §9.4 |
 
-### 6.3 PostgreSQL 카탈로그 (`dataset` 스키마, 마이그레이션 0010)
+### 6.3 PostgreSQL 카탈로그 (`dataset` 스키마, 기준 스키마)
 
 ```
 dataset.datasets  (dataset_id PK, document_id, generation, element_id, status preparing|ready|failed,
@@ -178,7 +178,7 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 - `dataset_id` = `ds_` + `canonical_hash(document_id, generation, element_id)` 앞 32자. 같은 세대 안에서 결정론적(같은 세대 안 재기록이 같은 ID). 계약 1.1 변경.
 - `content_hash`: 논리 내용 해시(열 스키마 + 행을 정해진 순서로 정규 직렬화한 해시). 멱등·충돌 판정 기준. 파일 `sha256`은 무결성 확인용이다(pyarrow 버전이 바뀌면 바이트가 달라질 수 있음).
 - 값 목록 테이블은 두지 않는다. 값 연결은 질의 프로세스에서 DuckDB로 한다(§7.4). `top_values`(열당 최대 20개)는 카드용이다.
-- 기존 `model.datasets / dataset_batches / dataset_rows`는 0010에서 삭제한다.
+- 기존 `model.datasets / dataset_batches / dataset_rows`는 두지 않는다(기준 스키마).
 
 ### 6.4 쓰기 절차
 
@@ -420,7 +420,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 |---|---|---|
 | D1 | 의존성(duckdb, pyarrow 고정), 질의 하위 프로세스·잠금·허용 목록 검증기 | 거부 사례 회귀(다중 문장, COPY 덮어쓰기, ATTACH, `query()`, `read_*`, `glob`, PRAGMA, `information_schema`, `duckdb_*`, `getenv`, `error()`, 동적 PIVOT, `repeat` 메모리, 무한 CROSS JOIN 시간 초과, 오류 메시지 마스킹) |
 | D2 | `indexer.tables`(TableGrid, HTML 변환, 구조 해석, 값 문법, 레코드·긴 형식) | 단위 테스트 |
-| D3 | Parquet 빌더·카탈로그(0010)·추출 연결·게시 검증·실패 경로 | 통합 테스트(멱등, 충돌, 실패 표, 삭제) |
+| D3 | Parquet 빌더·카탈로그·추출 연결·게시 검증·실패 경로 | 통합 테스트(멱등, 충돌, 실패 표, 삭제) |
 | D4 | 질의 서비스·값 연결·계보·카드 판별 + `query` 도구 + 에이전트 | 실데이터 질의(2026-12-03 엑셀) |
 | D5 | 형식별 추출기 개선(DOCX 병합, PPTX 머리글, HWPX 캡션, Markdown, 쪽 넘김 병합) | 형식 골든 테스트 |
 | D6 | read·정확 일치·재노출·정리 작업, 문서 갱신, 계약 대조 | 관련 테스트, §13 대조 |
