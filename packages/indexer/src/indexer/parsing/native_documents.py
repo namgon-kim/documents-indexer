@@ -11,6 +11,7 @@ import tempfile
 import traceback
 import warnings
 import zlib
+from collections import Counter
 from html import escape
 from pathlib import Path
 from xml.etree import ElementTree as ET
@@ -25,10 +26,12 @@ from openpyxl.utils import get_column_letter
 from PIL import Image, UnidentifiedImageError
 from pptx import Presentation
 from pptx.enum.shapes import MSO_SHAPE_TYPE, PP_PLACEHOLDER
-from pptx.shapes.picture import Picture
+from pptx.shapes.graphfrm import GraphicFrame
+from pptx.shapes.picture import Movie, Picture
 
 from indexer.contracts import IndexerError
 from indexer.parsing.contracts import ParseResult
+from indexer.parsing.xlsx_pictures import chart_facts, sheet_charts, sheet_pictures, sheet_unread
 
 NATIVE_FORMATS = frozenset({'xlsx', 'hwpx', 'hwp', 'pptx', 'docx'})
 IMAGE_FORMATS = {'png', 'jpg', 'jpeg'}
@@ -92,6 +95,66 @@ def prepare_for_analysis(data, suffix):
     return None if prepared is None or len(prepared[0]) > MAX_IMAGE_BYTES else prepared
 
 
+UNCONVERTED_CHART_WARNING = '차트는 그림으로 변환하지 않았습니다. 차트의 값과 모양은 읽지 않았습니다.'
+_CHART_KINDS = {'bar': '막대형', 'line': '꺾은선형', 'pie': '원형', 'doughnut': '도넛형', 'area': '영역형',
+                'scatter': '분산형', 'bubble': '거품형', 'radar': '방사형', 'stock': '주식형', 'surface': '표면형'}
+
+
+def unconverted(item, what, location, *, detail=None, container=None, unread=()):
+    """What the source holds and this reading does not give, so that nothing is left out in silence: a notice saying
+    what it is and where (`_notice`: this system's words, never content or evidence) and, for what nothing else holds
+    as unread (`unread`: the evidence kinds it may hold), the region left unread. `item`: `chart`, `picture` or
+    `object` (counted in the quality warnings)."""
+    text = f'[미변환 {what}]' + (f' {detail}' if detail else '')
+    common = {'page': None, 'source_location': location, '_origin': 'native_extraction', '_container': container,
+              '_layout': None}
+    records = [{**common, 'category': 'paragraph', 'content': {'text': text, 'html': '<p>' + escape(text) + '</p>'},
+                '_unconverted': item, '_structural': True, '_notice': True}]
+    if unread:  # a picture's own element is its unread region
+        records.append({**common, 'category': 'chart' if item == 'chart' else 'figure',
+                        'content': {'text': '', 'html': ''}, '_deferred': 'image', '_unread_kinds': list(unread),
+                        '_unsupported': True})  # nothing failed: there is no reading of it
+    return records
+
+
+def unconverted_chart(kind, title, location, place=None, container=None):
+    """A chart is recorded from what the source states of it and marked as not converted: it is never drawn, so nothing
+    that depends on a renderer decides what the document holds. The notice (kind, place) is the system's; a title the
+    source states is its own content, apart from it. `kind`: the chart class or plot element name (`BarChart`,
+    `barChart`, `bar3DChart`). `place`: the sheet and cell, where the source has them."""
+    name = next((label for key, label in _CHART_KINDS.items() if str(kind).lower().startswith(key)), None)
+    records = unconverted('chart', f'{name} 차트' if name else '차트', location,
+                          detail=f'({place})' if place else None, container=container, unread=('chart_value',))
+    if title:
+        records.append({'page': None, 'category': 'paragraph',
+                        'content': {'text': title, 'html': '<p>' + escape(title) + '</p>'},
+                        'source_location': location, '_origin': 'native_extraction', '_container': container,
+                        '_layout': None})
+    return records
+
+
+def sheet_chart(sheet, cell, kind, title):
+    return unconverted_chart(kind, title, {'kind': 'xlsx_cell', 'sheet': sheet, 'cell': cell},
+                             f'{sheet}!{cell}' if cell else sheet)
+
+
+def _drawn(node):
+    """The XML below `node`, in document order, taking one of the alternatives where the source writes the same
+    object twice (`mc:AlternateContent`: the choice, not its fallback)."""
+    for child in node:
+        if not isinstance(child.tag, str):
+            continue
+        if _local(child.tag) == 'AlternateContent':
+            choice = next((item for item in child if _local(item.tag) == 'Choice'), None)
+            yield from _drawn(child if choice is None else choice)
+        else:
+            yield child
+            yield from _drawn(child)
+
+
+_R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
+
+
 class NativeExtractor:
     def __init__(self, *, xlsx_analyzer=None, xlsx_review=None, keep_images=False, wanted=None):
         # `keep_images`: the source is read as it is (no substituted image data) and each image is identified by the
@@ -120,6 +183,13 @@ class NativeExtractor:
                                   'content': {'text': str(text), 'html': html},
                                   'source_location': location, '_origin': 'native_extraction',
                                   '_layout': layout, '_container': container})
+
+    def note(self, element):
+        self.elements.append({'id': len(self.elements), **element})
+
+    def not_read(self, records):
+        for record in records:
+            self.note(record)
 
     def warning(self, message):
         if message not in self.warnings:
@@ -199,7 +269,7 @@ class NativeExtractor:
         self.assets[asset_id] = (data, suffix)
         self.assets_bytes += size
 
-    def image(self, data, suffix, location, layout=None, container=None, *, preview=False, ref=None, absent=False):
+    def image(self, data, suffix, location, layout=None, container=None, *, ref=None, absent=False):
         """`absent`: the source places a picture here and gives nothing to read (its reference is broken or the part it
         names is missing). `ref`: what the source calls the picture where the content itself does not tell (an HWP or HWPX entry);
         it is the picture's identity for whoever pairs two readings of the same source. A picture of an Office package
@@ -214,9 +284,9 @@ class NativeExtractor:
             # not the test: a text-only reading does not open the payloads either)
             self.elements.append({'_native_image_index': index, 'asset_id': None, 'size': None, 'ref': None,
                                   'suffix': suffix, 'source_location': location, '_layout': layout,
-                                  '_container': container, '_image_is_preview': preview})
+                                  '_container': container})
             return
-        if self.keep_images and not preview:  # a preview is drawn by this system: not a picture of the source
+        if self.keep_images:
             data = data() if callable(data) else data
             if data is not None:  # None: not kept (over a limit), so the picture is not identified
                 suffix = sniffed_format(data) or suffix
@@ -225,15 +295,14 @@ class NativeExtractor:
                     ref = f'sha256:{asset_id}'
             if data is not None:
                 self.retain(asset_id, size, data, suffix)
-        elif self.placeholders and not preview and ref is None:
+        elif self.placeholders and ref is None:
             from indexer.parsing.office_text_package import placeholder_identity
 
             asset_id, size = placeholder_identity(data() if callable(data) else data)
             if asset_id is not None:
                 ref = f'sha256:{asset_id}'
         self.elements.append({'_native_image_index': index, 'asset_id': asset_id, 'size': size, 'ref': ref,
-                              'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container,
-                              '_image_is_preview': preview})
+                              'suffix': suffix, 'source_location': location, '_layout': layout, '_container': container})
 
     def extract(self, path, kind):
         if not self.keep_images and kind in {'docx', 'pptx', 'xlsx'}:
@@ -276,7 +345,6 @@ class NativeExtractor:
                            '_origin': 'native_image', '_asset_id': element['asset_id'],
                            '_visual_id': f'image-{index}', '_image_format': element['suffix'],
                            '_layout': element['_layout'], '_container': element['_container'],
-                           '_image_is_preview': element.get('_image_is_preview', False),
                            **({'_image_bytes': element['size']} if element.get('size') is not None else {}),
                            **({'_source_ref': element['ref']} if element.get('ref') else {})})
         self.elements = output
@@ -293,7 +361,6 @@ class NativeExtractor:
         self.limitation('DOCX 직접 추출은 페이지 배치, 머리글·바닥글과 도형 연결을 보장하지 않습니다.')
         try:
             document = Document(path)
-            embed_attr = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}embed'
             blocks = list(document.iter_inner_content())
             has_headings = any(isinstance(block, Paragraph) and self._docx_heading_level(block) for block in blocks)
             list_indices = self._consecutive_numbered_items([block.text if isinstance(block, Paragraph) else '' for block in blocks])
@@ -314,18 +381,34 @@ class NativeExtractor:
                     if len(block.rows) > 5000 or len(block.columns) > 100 or len(block.rows) * len(block.columns) > 25000:
                         raise IndexerError('NATIVE_TABLE_LIMIT', 'DOCX 표가 직접 추출 범위를 넘습니다.', 413)
                     self.add('table', html=docx_table_html(block), location=location, container=container)
-                for node in block._element.xpath('.//*[local-name()="blip"]'):
-                    rel = node.get(embed_attr)
-                    part = document.part.related_parts.get(rel) if rel else None
-                    if part is None or not part.content_type.startswith('image/'):
-                        self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
-                        self.image(None, '', location, container=container, absent=True)  # the picture is there; its data is not
-                        continue
-                    self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, container=container)
+                for node in _drawn(block._element):
+                    self._docx_object(document.part, node, location, container)
         except (IndexerError, OSError):
             raise
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'DOCX 본문 또는 이미지를 읽을 수 없습니다.', 422) from error
+
+    def _docx_object(self, owner, node, location, container):
+        """A picture, chart, diagram or embedded object the Word body draws at this place."""
+        name = _local(node.tag)
+        if name in {'blip', 'imagedata'}:  # DrawingML and VML pictures
+            rel = node.get(_R + ('embed' if name == 'blip' else 'id'))
+            part = owner.related_parts.get(rel) if rel else None
+            if part is None or not part.content_type.startswith('image/'):
+                self.warning('DOCX 이미지 참조를 확인하지 못했습니다.')
+                self.image(None, '', location, container=container, absent=True)  # the picture is there; its data is not
+                return
+            self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, container=container)
+        elif name == 'chart' and node.get(_R + 'id'):
+            part = owner.related_parts.get(node.get(_R + 'id'))
+            kind, title = chart_facts(part.blob) if part is not None else ('chart', None)
+            self.not_read(unconverted_chart(kind, title, location, container=container))
+        elif name == 'relIds':
+            self.not_read(unconverted('object', '개체', location, detail='SmartArt 도식', container=container,
+                                  unread=('diagram_connection',)))
+        elif name == 'OLEObject':
+            self.not_read(unconverted('object', '개체', location, detail=node.get('ProgID') or '첨부 개체',
+                                  container=container, unread=('attachment_content',)))
 
     def _pptx(self, path):
         self.limitation('PPTX 직접 추출은 도형의 배치·연결 관계와 발표자 노트를 보장하지 않습니다.')
@@ -334,7 +417,7 @@ class NativeExtractor:
             for slide_number, slide in enumerate(deck.slides, 1):
                 location = {'kind': 'pptx_slide', 'slide': slide_number}
                 self.add('heading', f'슬라이드 {slide_number}', f'<h1>슬라이드 {slide_number}</h1>', location)
-                self.elements[-1]['_structural'] = True  # a label for the structure, not evidence the source holds
+                self.elements[-1].update(_structural=True, _notice=True)  # the slide's number: not the source's
 
                 def shapes(items, location=location, grouped=False):
                     for shape in items:
@@ -347,8 +430,31 @@ class NativeExtractor:
                                       'container_width': int(deck.slide_width), 'container_height': int(deck.slide_height)}
                         if shape.shape_type == MSO_SHAPE_TYPE.GROUP:
                             shapes(shape.shapes, location, True)
+                            continue
+                        if not isinstance(shape, Picture):  # a picture that fills a shape, a cell or an object
+                            self._pptx_pictures(shape.part, shape._element, location, layout)
+                        if shape.has_chart:
+                            kind, title = chart_facts(shape.chart_part.blob)
+                            self.not_read(unconverted_chart(kind, title, location, container=container))
+                        elif shape.shape_type in {MSO_SHAPE_TYPE.EMBEDDED_OLE_OBJECT, MSO_SHAPE_TYPE.LINKED_OLE_OBJECT}:
+                            self.not_read(unconverted('object', '개체', location, container=container,
+                                                  detail=shape.ole_format.prog_id or '첨부 개체',
+                                                  unread=('attachment_content',)))
+                        elif isinstance(shape, Movie):
+                            self.not_read(unconverted('object', '개체', location, detail='동영상·오디오', container=container,
+                                                  unread=('attachment_content',)))
+                        elif isinstance(shape, GraphicFrame) and not shape.has_table:
+                            uri = shape._element.graphicData.uri or ''
+                            diagram = uri.endswith('/diagram')
+                            self.not_read(unconverted(
+                                'object', '개체', location, container=container,
+                                detail='SmartArt 도식' if diagram else '그래픽 개체',
+                                unread=('diagram_connection',) if diagram else ('attachment_content',)))
                         elif isinstance(shape, Picture):  # by what the object is, not its shape type: a picture put in a
                             # placeholder (`PlaceholderPicture`) is typed as a placeholder
+                            if shape._pic.blip_rId is None:  # linked only: the package holds no data of it
+                                self.image(None, '', location, layout, absent=True)
+                                continue
                             image_part = shape.part.related_part(shape._pic.blip_rId)
                             self.image(lambda image_part=image_part: image_part.blob, Path(str(image_part.partname)).suffix, location, layout)
                         elif shape.has_table:
@@ -377,10 +483,60 @@ class NativeExtractor:
                         elif shape.shape_type != MSO_SHAPE_TYPE.PLACEHOLDER:
                             self.warning('PPTX에 추출하지 못한 도형 또는 차트가 있습니다.')
                 shapes(slide.shapes)
+                if slide._element.cSld.bg is not None:
+                    self._pptx_pictures(slide.part, slide._element.cSld.bg, location, None)
+                self._pptx_alternates(slide.part, slide._element.cSld.spTree, location)
         except (IndexerError, OSError):
             raise
         except Exception as error:
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'PPTX 슬라이드를 읽을 수 없습니다.', 422) from error
+
+    def _pptx_pictures(self, owner, element, location, layout):
+        for node in _drawn(element):
+            if _local(node.tag) != 'blip':
+                continue
+            if node.get(_R + 'embed') is None:
+                self.image(None, '', location, layout, absent=True)
+                continue
+            part = owner.related_part(node.get(_R + 'embed'))
+            self.image(lambda part=part: part.blob, Path(str(part.partname)).suffix, location, layout)
+
+    def _pptx_alternates(self, owner, tree, location):
+        """Shapes written as alternatives (newer charts, equations): the presentation reader passes over them, so each
+        is recorded as not converted."""
+        for child in tree:
+            if not isinstance(child.tag, str):
+                continue
+            if _local(child.tag) == 'grpSp':
+                self._pptx_alternates(owner, child, location)
+            elif _local(child.tag) == 'AlternateContent':
+                charts = [node for node in _drawn(child) if _local(node.tag) == 'chart' and node.get(_R + 'id')]
+                for node in charts:
+                    kind, title = chart_facts(owner.related_part(node.get(_R + 'id')).blob)
+                    self.not_read(unconverted_chart(kind, title, location))
+                if not charts:
+                    self.not_read(unconverted('object', '개체', location, detail='도형·수식 개체',
+                                          unread=('formula',)))
+
+    def _xlsx_unread(self, path, sheet, target, loaded):
+        """What the sheet holds that the workbook reader did not give: the pictures it drops (a format it cannot
+        open), linked pictures, diagrams and embedded objects. `loaded`: the digests of the pictures it did give."""
+        with ZipFile(path) as archive:
+            for picture in sheet_pictures(archive, sheet, target):
+                if loaded[picture.digest]:
+                    loaded[picture.digest] -= 1
+                    continue
+                self.image(lambda media=picture.media: archive.read(media), picture.suffix,
+                           {'kind': 'xlsx_cell', 'sheet': sheet, 'cell': picture.cell})
+            for cell, item, what in sheet_unread(archive, target):
+                location = {'kind': 'xlsx_cell', 'sheet': sheet, 'cell': cell}
+                if item == 'picture':
+                    self.image(None, '', location, absent=True)
+                else:
+                    self.not_read(unconverted('object', '개체', location,
+                                          detail=f'{what} ({sheet}!{cell})' if cell else f'{what} ({sheet})',
+                                          unread=('diagram_connection' if 'SmartArt' in what else
+                                                  'attachment_content',)))
 
     @staticmethod
     def _hwp_attachment(path, name):
@@ -529,27 +685,13 @@ class NativeExtractor:
                     self.elements[-1]['_xlsx_sheet'] = sheet.title
                     self.elements[-1]['_structural'] = True  # a sheet's name says where, not what
                     self._xlsx_regions(sheet_data)
-                    if sheet._charts:
-                        from indexer.parsing.xlsx_chart_preview import chart_preview, renderer_status
-                        for chart_index, chart in enumerate(sheet._charts):
-                            anchor = getattr(chart.anchor, '_from', None)
-                            address = f'{get_column_letter(anchor.col + 1)}{anchor.row + 1}' if anchor else None
-                            location = {'kind': 'xlsx_cell', 'sheet': sheet.title, 'cell': address}
-                            layout = ({'space': 'xlsx_anchor', 'sheet': sheet.title, 'start_row': anchor.row + 1,
-                                       'start_column': anchor.col + 1} if anchor else None)
-                            chart_record = sheet_data['charts'][chart_index]
-                            if chart_record['title']:
-                                self.add('chart', chart_record['title'], location=location, layout=layout)
-                            # the identifying read looks at the source's own pictures: no preview is drawn for it
-                            preview = None if self.keep_images else chart_preview(path, sheet.title, chart_index)
-                            if preview:
-                                self.image(preview, 'png', location, layout, preview=True)
-                                self.limitation('Excel 차트는 원본 시트에서 생성한 대략적인 미리보기로, 실제 표시와 다를 수 있습니다.')
-                            elif not self.keep_images:
-                                office, rasterizer = renderer_status()
-                                missing = ', '.join(name for name, command in [('LibreOffice', office), ('Poppler(pdftoppm)', rasterizer)] if not command)
-                                reason = f'서버에 {missing} 설치 또는 실행 경로 설정이 필요합니다.' if missing else '서버 로그에서 렌더링 실패 원인을 확인해 주세요.'
-                                self.warning(f'Excel 차트 미리보기를 만들지 못했습니다: {sheet.title} {address or "위치 미확인"}. {reason}')
+                    for chart in sheet_data['charts']:  # every chart of the sheet, the ones openpyxl cannot load included
+                        start = chart.get('start')
+                        cell = f"{get_column_letter(start['column'])}{start['row']}" if start else None
+                        self.not_read(sheet_chart(sheet.title, cell, chart['type'], chart['title']))
+                        self.warning(UNCONVERTED_CHART_WARNING)
+                    loaded = Counter(hashlib.sha256(image.ref.getvalue()).hexdigest()
+                                     for image in getattr(sheet, '_images', []) if hasattr(image.ref, 'getvalue'))
                     for image in getattr(sheet, '_images', []):
                         anchor = getattr(image.anchor, '_from', None)
                         end = getattr(image.anchor, 'to', None)
@@ -567,6 +709,17 @@ class NativeExtractor:
                         data = (lambda original=original: original.getvalue()) \
                             if self.keep_images and hasattr(original, 'getvalue') else image._data
                         self.image(data, suffix, location, layout)
+                    self._xlsx_unread(path, sheet.title, source_sheet['source_path'], loaded)
+                for sheet in book.chartsheets:  # no cells: what it draws is all it holds
+                    self.add('heading', sheet.title, '<h1>' + escape(sheet.title) + '</h1>')
+                    self.elements[-1]['_xlsx_sheet'] = sheet.title
+                    self.elements[-1]['_structural'] = True
+                    with ZipFile(path) as archive:
+                        charts = sheet_charts(archive, inspected[sheet.title]['source_path'])
+                    for chart in charts:
+                        self.not_read(sheet_chart(sheet.title, *chart))
+                        self.warning(UNCONVERTED_CHART_WARNING)
+                    self._xlsx_unread(path, sheet.title, inspected[sheet.title]['source_path'], Counter())
                 relations, complete = row_candidates(self.xlsx_sheets)
                 self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,
                                       'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),
@@ -776,6 +929,13 @@ class NativeExtractor:
                 return
             if tag in {'chart', 'rect', 'ellipse', 'line', 'polygon', 'container'}:
                 self.warning('도형 또는 차트의 관계는 직접 추출하지 않았습니다.')
+            if tag == 'chart':
+                self.not_read(unconverted_chart('chart', None, location, container=container))
+                return
+            if tag == 'ole':
+                self.not_read(unconverted('object', '개체', location, detail='첨부 개체', container=container,
+                                      unread=('attachment_content',)))
+                return
             if tag == 't':
                 self.add('paragraph', ''.join(node.itertext()), location=location, container=container)
                 return

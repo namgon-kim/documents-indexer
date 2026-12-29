@@ -42,11 +42,12 @@ from io import BytesIO
 from typing import Any, NamedTuple
 
 from indexer.contract.access import ExtractionProgress, ReadingSummary
-from indexer.contract.documents import DocumentFormat
+from indexer.contract.documents import DocumentFormat, reading_format
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.jobs import JobKind
 from indexer.contracts import IndexerError
 from indexer.ingestion import page_ocr as page_ocr_setting
+from indexer.ingestion.conversion import content_identity
 from indexer.ingestion.errors import IngestionError, refused_error
 from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, RetryLater
 from indexer.ingestion.formats import NATIVE_FORMATS
@@ -301,11 +302,11 @@ class LayoutRun:
         self.ctx, self.record, self.content = ctx, record, content
         self.settings = ctx.runtime.settings
         self.specs = specs
-        source = record.document.file.sha256
+        source = content_identity(record.document)
         found = (ctx.record.progress or {}).get(PROGRESS_KEY)
         # an Office or HWP document is read by its pictures alone: how they are identified is part of the plan, kept
         # with it (their bytes are not: they are taken from the source again when a picture is sent)
-        self.images: NativeImages | None = NativeImages() if record.document.format in NATIVE_FORMATS else None
+        self.images: NativeImages | None = NativeImages() if reading_format(record.document.format) in NATIVE_FORMATS else None
         self._pictures_taken = False
         self._plan_saved = bool(found and found.get("source") == source)
         # The OCR of the page reading in force (contract 2.4): fixed with the plan, kept in it, and the same for every
@@ -339,7 +340,7 @@ class LayoutRun:
 
     def _unplaced(self) -> list[int]:
         """Pages with a picture only the whole-document parser could read, when it is not the one reading."""
-        if self.record.document.format != DocumentFormat.PDF or (self.page_ocr is not None
+        if reading_format(self.record.document.format) != DocumentFormat.PDF or (self.page_ocr is not None
                                                                   and self.page_ocr.whole_document):
             return []
         return sorted(unplaced_pages(self.specs, self.content))
@@ -367,14 +368,14 @@ class LayoutRun:
         if self.images is not None:
             try:
                 with self.ctx.source_file(record) as path:
-                    self.images = NativeImages(identify(path, record.document.format, content))
+                    self.images = NativeImages(identify(path, reading_format(record.document.format), content))
             except PicturesUnavailable as error:
                 if not self._last_attempt():
                     raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "원본에서 그림을 확인하지 못했습니다.",
                                                 category=ErrorCategory.UNAVAILABLE)) from error
                 identified = False
                 self.images = NativeImages(self._sha_identified(content))
-        units = plan(record.document.format, self.specs, content, self.settings.layout_range_pages, self.images,
+        units = plan(reading_format(record.document.format), self.specs, content, self.settings.layout_range_pages, self.images,
                      self.page_ocr)
         return units, identified, [unit.unit_id for unit in units if is_unidentified(unit)]
 
@@ -456,11 +457,11 @@ class LayoutRun:
             # source holds now and the plan did not know becomes a unit, the unidentified ones are told afresh
             try:
                 with ctx.source_file(self.record) as path:
-                    self.images = NativeImages(identify(path, self.record.document.format, self.content))
+                    self.images = NativeImages(identify(path, reading_format(self.record.document.format), self.content))
             except PicturesUnavailable as error:
                 raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "원본에서 그림을 확인하지 못했습니다.",
                                             category=ErrorCategory.UNAVAILABLE)) from error
-            current = plan_units(self.record.document.format, self.specs, self.content,
+            current = plan_units(reading_format(self.record.document.format), self.specs, self.content,
                                  self.settings.layout_range_pages, self.images, self.page_ocr)
             units = [unit for unit in units if not str(unit.get("image") or "").startswith("unidentified-")]
             known = {unit["unit_id"] for unit in units}
@@ -517,7 +518,7 @@ class LayoutRun:
                                 and item.image != unit.image and not self._settled(item)
                                 and not is_unidentified(item)][:_BATCH - 1]
         try:
-            self.images.data, self.images.oversize = fetch(path, self.record.document.format, batch)
+            self.images.data, self.images.oversize = fetch(path, reading_format(self.record.document.format), batch)
         except PicturesUnavailable as error:
             raise IndexerError("PICTURE_BYTES_UNAVAILABLE", "원본에서 그림을 꺼내지 못했습니다.", 503,
                                retryable=True) from error
@@ -533,7 +534,7 @@ class LayoutRun:
                 self._picture_input(unit, path)
                 if unit.image in self.images.oversize:  # the source gave it; it is over the size of one picture
                     raise InputUnreadable("한 장의 크기 한도를 넘는 그림입니다.")
-            data, suffix = unit_input(path, self.record.document.format, unit, self.images)
+            data, suffix = unit_input(path, reading_format(self.record.document.format), unit, self.images)
         except InputUnreadable as error:  # a property of the source's bytes: recorded as such, no call, no failure
             self.state["unreadable"][unit.unit_id] = error.message
             self.state["running"] = None

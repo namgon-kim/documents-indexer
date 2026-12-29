@@ -38,6 +38,7 @@ from indexer.contract.values import (
     AssessmentSubject,
     BoundingBox,
     CellRange,
+    ElementPurpose,
     ElementRef,
     Provenance,
     QualityStatus,
@@ -97,6 +98,7 @@ class Element(ContractModel):
     region_ids: list[RegionId]
     provenance: Provenance
     quality_status: QualityStatus
+    purpose: ElementPurpose = ElementPurpose.CONTENT  # `notice`: the system's words, shown, never evidence
     extension: ElementExtension | None = None
 
     @model_validator(mode="before")

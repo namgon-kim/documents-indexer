@@ -27,6 +27,7 @@ from indexer.contract.common import DocumentId, ElementId, RepresentationId
 from indexer.contract.enums import ElementType, TextRole
 from indexer.contract.model import Element, TableExtension
 from indexer.contract.search import Representation
+from indexer.contract.values import ElementPurpose
 from indexer.embedding_input import (
     embedding_text,
     heading_prefix,
@@ -34,7 +35,7 @@ from indexer.embedding_input import (
     split_text_ranges,
 )
 
-REPRESENTATION_VERSION = "rep-2"
+REPRESENTATION_VERSION = "rep-3"
 CHUNK_CHARS = 1000
 CHUNK_OVERLAP = 100
 ROW_GROUP_CHARS = 1000
@@ -185,6 +186,12 @@ def table_represent(element: Element, extension: TableExtension | None, context:
     return reps
 
 
+def heading_text(section: Element) -> str:
+    """What a section says as the heading of what it holds: nothing for a notice (`Element.purpose`), which holds
+    content without naming it. Every text that carries heading paths reads titles through this."""
+    return "" if section.purpose == ElementPurpose.NOTICE else section.text or ""
+
+
 def represent_elements(elements: Sequence[Element], bundle_for: Callable[[str], object | None]
                        ) -> list[Representation]:
     """Representations of a whole generation, in element order: each element through its bundle's `represent`
@@ -203,11 +210,13 @@ def represent_elements(elements: Sequence[Element], bundle_for: Callable[[str], 
 
     result: dict[RepresentationId, Representation] = {}
     for element in elements:
+        if element.purpose == ElementPurpose.NOTICE:  # not the source's content: nothing to search
+            continue
         chain = sections(element)
         caption_id = ((element.extension.data.get("caption_element_id") if element.extension else None)
                       if element.known_type else None)
         caption = by_id[caption_id].text if caption_id in by_id else None
-        context = RepresentContext(tuple(section.text for section in chain),
+        context = RepresentContext(tuple(title for section in chain if (title := heading_text(section))),
                                    chain[-1].element_id if chain else None, caption)
         bundle = bundle_for(element.element_type) if element.known_type else None
         represent = getattr(bundle, "represent", None)

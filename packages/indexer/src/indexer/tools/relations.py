@@ -132,7 +132,8 @@ def relation_items(models: ModelStore, scope: RunScope,
                    "direction": direction, "endpoint": other.to_contract()}
         evidence = None
         if relation.usable_as_evidence and other.element_ref is not None and relation.evidence_locations:
-            inputs = [element_evidence(elements[id(start)], scope.snapshot_id)] if id(start) in elements else []
+            made = element_evidence(elements[id(start)], scope.snapshot_id) if id(start) in elements else None
+            inputs = [made] if made is not None else []
             evidence = make_evidence(
                 kind="element", document_ids=documents, element_ref=other.element_ref,
                 snapshot_id=scope.snapshot_id, source_locations=relation.evidence_locations,

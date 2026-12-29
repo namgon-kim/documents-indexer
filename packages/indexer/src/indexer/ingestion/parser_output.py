@@ -78,6 +78,9 @@ class ParserOutput:
     # Evidence kinds the source file structurally cannot hold (`routes.local.absent_kinds`): their coverage is
     # `may_contain = no` instead of undecided.
     absent_kinds: frozenset[str] = frozenset()
+    # The content was read from a converted legacy source (contract 3.6 `format_conversion`); `format` is the one
+    # it was read in.
+    converted: bool = False
     # How much of the digital text layer of the pages a parser read is in what it returned (characters, 0-1); None
     # when no such page has a digital text layer. A measure of completeness, not a condition of success (quality report).
     source_text_recall: float | None = None
@@ -125,6 +128,10 @@ class Block:
     # A label that names the source's structure (`_structural`: a slide's number, a sheet's name): it says where,
     # not what, so it is neither a region of evidence nor extracted content.
     structural: bool = False
+    notice: bool = False  # `_notice`: the system's own words (`Element.purpose`)
+    # `_unsupported`: left unread because nothing reads it, and the evidence kinds what it holds may be
+    unsupported: bool = False
+    unread_kinds: tuple[str, ...] = ()
     unsearched: bool = False  # a picture nothing that recognizes a table looked at (`_unsearched`)
     # The provider that read this block (`_reader`), when a parser did; the one the document's own reading gives otherwise.
     reader: str | None = None
@@ -312,6 +319,8 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
                                    else SourceUnitKind.WHOLE_FILE, 1)}
         kind, text, html, level, explicit = _content(raw)
         origin, route = _origin(raw)
+        if output.converted and route == RouteId.NATIVE_EXTRACTION:
+            route = RouteId.FORMAT_CONVERSION
         bbox = normalized_box(raw)
         asset_id = raw.get("_asset_id") if isinstance(raw.get("_asset_id"), str) else None
         if bbox is not None:
@@ -336,6 +345,8 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
             deferred=raw["_deferred"] if raw.get("_deferred") in DEFERRED_SCOPES else None,
             failed=raw["_failed"] if raw.get("_failed") in DEFERRED_SCOPES else None,
             picture=bool(raw.get("_picture")), structural=bool(raw.get("_structural")),
+            notice=bool(raw.get("_notice")), unread_kinds=tuple(raw.get("_unread_kinds") or ()),
+            unsupported=bool(raw.get("_unsupported")),
             unsearched=bool(raw.get("_unsearched")),
             reader=raw["_reader"] if isinstance(raw.get("_reader"), str) else None)
         block.input_hash = canonical_hash({"html": html, "text": (raw.get("content") or {}).get("text") or "",

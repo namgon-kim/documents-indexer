@@ -45,12 +45,17 @@ from indexer.contracts import IndexerError
 from indexer.ingestion.failures import DocumentFailed
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS, TABULAR_TEXT_FORMATS, TEXT_FORMATS
 from indexer.ingestion.routes.pdf_pages import read_pdf
-from indexer.parsing.native_documents import NativeExtractor
+from indexer.parsing.native_documents import (
+    UNCONVERTED_CHART_WARNING,
+    NativeExtractor,
+    sheet_chart,
+    unconverted,
+)
 from indexer.parsing.text_encoding import UndetectableEncoding, read_text
-from indexer.parsing.xlsx_pictures import sheet_pictures
+from indexer.parsing.xlsx_pictures import sheet_charts, sheet_pictures, sheet_unread
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "7"  # part of the stored key: content of another version is read again
+LOCAL_CONTENT_VERSION = "11"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
@@ -271,7 +276,7 @@ def _streamed_picture(picture, index: int) -> dict[str, Any]:
             "source_location": {"kind": "xlsx_cell", "sheet": picture.sheet, "cell": picture.cell},  # the sheet
             # is known whatever is known of the anchor (a picture may be placed by position alone)
             "_origin": "native_image", "_asset_id": picture.digest, "_visual_id": f"image-{index}",
-            "_image_format": picture.suffix, "_layout": None, "_container": None, "_image_is_preview": False,
+            "_image_format": picture.suffix, "_layout": None, "_container": None,
             "_image_bytes": picture.size, "_source_ref": f"sha256:{picture.digest}"}
 
 
@@ -288,6 +293,8 @@ def _xlsx(path: Path) -> LocalContent:
             order = [part.name for part in book.sheets]
             with zipfile.ZipFile(path) as archive:  # what a sheet draws is no matter of how its cells are read
                 drawn = {part.name: sheet_pictures(archive, part.name, part.target) for part in large}
+                charts = {part.name: sheet_charts(archive, part.target) for part in large}
+                others = {part.name: sheet_unread(archive, part.target) for part in large}
             streamed: dict[str, list[dict[str, Any]]] = {}
             for part in large:
                 ordinal = order.index(part.name) + 1
@@ -328,8 +335,20 @@ def _xlsx(path: Path) -> LocalContent:
     elements = list(leading)
     index = 1 + max((int(str(item["_visual_id"]).removeprefix("image-")) for group in native_groups.values()
                      for item in group if item.get("_origin") == "native_image"), default=-1)
-    for name in order:
+    for name in [*order, *(name for name in native_groups if name not in order)]:  # and the chart sheets
         elements += streamed.get(name) or native_groups.get(name, [])
+        elements += [record for chart in charts.get(name, ()) for record in sheet_chart(name, *chart)]
+        for cell, item, what in others.get(name, ()):
+            location = {"kind": "xlsx_cell", "sheet": name, "cell": cell}
+            if item == "picture":  # linked only: a picture nobody can identify or read
+                elements.append({"page": None, "category": "image", "content": {"text": "", "html": ""},
+                                 "source_location": location, "_origin": "native_image", "_visual_id": f"image-{index}",
+                                 "_image_format": "", "_layout": None, "_container": None})
+                index += 1
+            else:
+                place = f"{name}!{cell}" if cell else name
+                kind = "diagram_connection" if "SmartArt" in what else "attachment_content"
+                elements += unconverted("object", "개체", location, detail=f"{what} ({place})", unread=(kind,))
         for picture in drawn.get(name, ()):  # the pictures of a streamed sheet, after its table
             elements.append(_streamed_picture(picture, index))
             index += 1
@@ -337,6 +356,8 @@ def _xlsx(path: Path) -> LocalContent:
         element["id"] = index
     notes["limitations"] = [*notes.get("limitations", []), _PARTIAL_LIMITATION.replace("데이터 표", "데이터 시트")]
     notes["partial_sheets"] = list(streamed)
+    if any(charts.values()):
+        notes["warnings"] = list(dict.fromkeys([*notes.get("warnings", []), UNCONVERTED_CHART_WARNING]))
     notes["absent_kinds"] = absent_kinds(path, DocumentFormat.XLSX)
     return LocalContent("native_xlsx", elements, True, notes)
 

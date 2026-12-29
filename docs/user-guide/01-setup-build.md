@@ -12,6 +12,8 @@
 | `ingest-worker` | 마이그레이션 적용 | `inspect`, `assess_security`, `extract`, `publish`, `delete_document` 작업 실행 |
 | `run-worker` | 마이그레이션 적용 | 질문 실행(run) 처리 |
 
+운영 Compose에는 [문서 변환기](#문서-변환기) 서비스가 하나 더 있으며 데이터베이스와 객체 디렉터리를 쓰지 않는다.
+
 문서, 작업, 질문 실행, 보안 판별과 모델 등록은 PostgreSQL에 저장한다. 업로드 원본과 처리 산출물은 객체 디렉터리에, 설정 화면에서 입력한 인증 정보는 secrets 디렉터리에 파일로 저장한다. Qdrant는 선택 사항이며 없으면 키워드(lexical) 검색만 사용한다. 세 프로세스는 같은 데이터베이스, 객체 디렉터리, secrets 디렉터리, 보안 판별 기본 지침을 사용해야 한다.
 
 모델 공급자·모델·인증 정보는 환경 변수가 아니라 실행 후 **설정** 화면(모델 등록)에서 관리한다. 이전 PoC의 `PARSER_*`, `EMBEDDING_*`, `LLM_*`, `RERANKER_PROVIDER`, `ALLOW_EXTERNAL_PROCESSING`, `LLM_CONTEXT_TOKENS`, `QDRANT_URL`, `QDRANT_API_KEY`는 읽지 않는다.
@@ -20,7 +22,18 @@
 
 - 개발: Python 3.12, uv, Node.js 22.12 이상과 npm, Docker Compose v2(개발용 PostgreSQL)
 - 운영: Docker Engine과 Docker Compose v2, HTTPS를 종료하고 요청 문맥을 넣는 앞단 프록시([요청 문맥과 앞단 프록시](#요청-문맥과-앞단-프록시))
-- XLSX 차트 미리보기에는 LibreOffice(`soffice`)와 Poppler(`pdftoppm`)가 필요하다. 운영 이미지에는 설치되어 있고 로컬 실행에는 별도로 설치한다. 없으면 해당 차트를 경고로 표시한다.
+- DOC·XLS·PPT 업로드에는 [문서 변환기](#문서-변환기)가 필요하다.
+
+## 문서 변환기
+
+구형 Office 파일(DOC·XLS·PPT)은 LibreOffice로 DOCX·XLSX·PPTX로 바꿔 읽는다. 업로드 파일을 LibreOffice로 여는 곳은 변환기(`converter` 서비스, 이미지 타깃 `converter`) 하나이며, 워커와 API 프로세스에서는 실행하지 않는다.
+
+- 운영: `docker compose -f docker-compose.prod.yml up`에 함께 올라온다. 네트워크·데이터 볼륨·비밀값이 없고 파일 시스템은 읽기 전용이며, 공유 볼륨의 Unix 소켓(`INDEXER_CONVERTER_URL`)으로만 요청을 받는다. 변환기와 다른 서비스는 같은 사용자(`INDEXER_UID`/`INDEXER_GID`)로 실행한다.
+- 개발: `make dev-converter`로 `127.0.0.1:8787`에 띄우고 `.env`에 `INDEXER_CONVERTER_URL=http://127.0.0.1:8787`를 넣는다. 운영처럼 변환기에는 네트워크가 없고, 호스트의 워커는 포트를 소켓으로 넘기기만 하는 중계 컨테이너를 거친다. Ctrl-C로 둘 다 종료한다. 변환기를 네트워크가 있는 상태로 실행하지 않는다(LibreOffice는 설정과 무관하게 문서의 링크 그림을 요청한다).
+- 라이선스와 크기: 이미지는 `python:3.12-slim-bookworm`에 Debian의 LibreOffice(writer·calc·impress, MPL-2.0)와 Noto CJK 글꼴(SIL OFL 1.1)을 설치한 것이며 약 1.0GB(arm64 빌드 기준)다. 별도 프로세스로만 호출하고 코드에 링크하지 않는다.
+- 버전: 이미지를 다시 빌드해 LibreOffice 버전이나 변환 옵션이 바뀌면 `parsing/office_converter.py`의 `CONVERSION_REVISION`을 올린다. 이미 게시한 문서의 근거 그림은 게시할 때 읽은 변환본을 그대로 사용한다.
+- 설정: `CONVERTER_TIMEOUT_SECONDS`(파일 하나의 변환 시간, 기본 180), `CONVERTER_MEMORY_LIMIT`(기본 2g), `CONVERTER_TMP_SIZE`(임시 공간, 기본 1g). 변환은 한 번에 하나씩 실행한다. 워커가 순서를 기다리는 시간은 `INDEXER_CONVERTER_WAIT_SECONDS`(기본 900)다.
+- 실패: 손상된 파일은 `INVALID_DOCUMENT`, 시간 초과는 `CONVERSION_TIMEOUT`, 변환기에 연결할 수 없으면 재시도 후 `CONVERTER_UNAVAILABLE`로 그 문서만 실패한다. 원인을 해결한 뒤 문서에서 다시 시도한다. 암호가 걸린 파일은 업로드에서 거절한다.
 
 ## 개발 환경
 

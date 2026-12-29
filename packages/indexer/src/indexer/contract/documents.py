@@ -36,6 +36,17 @@ class DocumentFormat(StrEnum):
     UNKNOWN = "unknown"
 
 
+# Legacy Office formats, converted and read as these (3.6 `format_conversion`). The document keeps its own format.
+READ_AS: dict[DocumentFormat, DocumentFormat] = {DocumentFormat.DOC: DocumentFormat.DOCX,
+                                                 DocumentFormat.XLS: DocumentFormat.XLSX,
+                                                 DocumentFormat.PPT: DocumentFormat.PPTX}
+
+
+def reading_format(document_format: DocumentFormat) -> DocumentFormat:
+    """The format the content of a document is read in: its own, except for a converted one."""
+    return READ_AS.get(document_format, document_format)
+
+
 class Validity(StrEnum):
     EFFECTIVE = "effective"
     SUPERSEDED = "superseded"

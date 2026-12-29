@@ -8,6 +8,7 @@ from typing import Any, Protocol
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.ingestion.quality import QualityPolicy
 from indexer.parsing.contracts import SYNC_PAGE_LIMIT
+from indexer.parsing.office_converter import convert
 from indexer.search.indexing import SearchIndexes
 from indexer.security import SecurityService
 from indexer.store.base import Clock, Transactional, utc_now
@@ -78,6 +79,7 @@ class IngestionRuntime:
     settings: IngestionSettings
     gateway: ModelInvoker | None = None
     clock: Clock = utc_now
+    converter: Callable[[bytes, str, str], bytes] = convert  # legacy Office files (3.6 `format_conversion`)
 
     def source_key(self, document_id: DocumentId, sha256: str) -> str:
         """Immutable object key of an uploaded source (4.7: found and removed per document)."""

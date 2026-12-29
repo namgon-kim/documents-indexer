@@ -9,7 +9,9 @@ from docx import Document as DocxDocument
 from indexer.contract.capabilities import RepresentationKind
 from indexer.contract.model_refs import TaskType
 from indexer.contract.publication import PublicationStatus
+from indexer.contract.values import ElementPurpose
 from indexer.search.overview import GENERATED_KINDS, OverviewWriter
+from pptx import Presentation
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, USER, context
@@ -483,3 +485,26 @@ def test_the_overview_reused_for_an_input_is_the_first_found_not_the_oldest():
     newer = SimpleNamespace(representation_version="v", text="newer")
     older = SimpleNamespace(representation_version="v", text="older")
     assert first_by_version([newer, older])["v"] is newer
+
+
+def test_a_notice_heading_reaches_neither_a_summary_nor_the_search_text(world):
+    """A slide's number is the system's label (`Element.purpose`): its content stays under it, without its words."""
+    deck = Presentation()
+    for body in (LONG, "짧은 메모"):
+        slide = deck.slides.add_slide(deck.slide_layouts[6])
+        slide.shapes.add_textbox(0, 0, 100000, 100000).text_frame.text = body
+    buffer = io.BytesIO()
+    deck.save(buffer)
+    document_id = world.upload(buffer.getvalue(), name="deck.pptx", actor=USER).document_id
+    world.run()
+    elements = {item.element_id: item for item in world.stores.models.list_elements(document_id, 1, limit=500).items}
+    slides = [item for item in elements.values() if item.purpose == ElementPurpose.NOTICE]
+    assert len(slides) == 2 and all(item.element_type.value == "section" for item in slides)
+    assert all(elements[item.parent_element_id] in slides
+               for item in elements.values() if item.purpose == ElementPurpose.CONTENT and item.parent_element_id)
+    assert world.summarizer.inputs and not [text for text in world.summarizer.inputs if "슬라이드" in text]
+    manifest = next(item for item in world.stores.publication.list_for_document(document_id)
+                    if item.status == PublicationStatus.ACTIVE)
+    ids = [item.representation_id for item in world.stores.publication.list_memberships(manifest.publication_id)]
+    assert not [item.text for item in world.stores.publication.get_representations(ids).values()
+                if "슬라이드" in item.text]

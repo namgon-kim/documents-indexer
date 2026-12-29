@@ -33,6 +33,7 @@ from indexer.contract.tools import ReadInput, ReadView, ScanMatch, ToolOutcome, 
 from indexer.contract.values import (
     CheckedRange,
     Continuation,
+    ElementPurpose,
     ElementRange,
     ElementRef,
     Origin,
@@ -64,6 +65,7 @@ from indexer.tools.common import (
     fail,
     make_evidence,
     performed,
+    purpose_of,
     tool_error,
     unsupported,
 )
@@ -207,7 +209,7 @@ def read_view(models: ModelStore, datasets: DatasetAccess, publication: Publicat
 def view_items(datasets: DatasetAccess, scope: RunScope, view: ReadView, element: Element) -> list[Item]:
     """`element`: the stored element (the view may show a range of it)."""
     shown = view.element
-    content = {"text": shown.text[:EXCERPT_CHARS * 4]}
+    content = {"text": shown.text[:EXCERPT_CHARS * 4], **purpose_of(element)}
     structure = _structure(element, datasets)
     if structure:
         content["structure"] = structure
@@ -216,7 +218,8 @@ def view_items(datasets: DatasetAccess, scope: RunScope, view: ReadView, element
                   assess=assess, confidence=element.provenance.confidence)]
     for neighbour in view.context_elements or ():
         items.append(Item(evidence=element_evidence(neighbour, scope.snapshot_id), context_only=True,
-                          content={"text": neighbour.text[:EXCERPT_CHARS], "context_of": element.element_id},
+                          content={"text": neighbour.text[:EXCERPT_CHARS], "context_of": element.element_id,
+                                   **purpose_of(neighbour)},
                           assess=element_check_items(neighbour),
                           confidence=neighbour.provenance.confidence))
     return items
@@ -435,6 +438,8 @@ def _value(datasets: DatasetAccess, scope: RunScope, target: _Target, condition:
 
 def _evaluate(datasets: DatasetAccess, scope: RunScope, target: _Target,
               condition: ExactMatchCondition | ValueCondition) -> tuple[str | None, list[AssessmentItem]]:
+    if target.element.purpose == ElementPurpose.NOTICE:  # the system's words are matched by no condition
+        return None, element_check_items(target.element)
     if isinstance(condition, ExactMatchCondition):
         return _exact(datasets, scope, target, condition)
     return _value(datasets, scope, target, condition)
@@ -593,7 +598,7 @@ def _overview_entry(models: ModelStore, scope: RunScope, document_id: str, gener
     content = {"kind": entry["kind"], "document_id": document_id, "text": text[:EXCERPT_CHARS],
                "section": entry.get("section") or (anchor.element_id if anchor.element_type == ElementType.SECTION
                                                    else None),
-               "sources": len(entry.get("sources", []))}
+               "sources": len(entry.get("sources", [])), **({} if generated else purpose_of(anchor))}
     return Item(evidence=evidence, content=content, assess=assess, generated=generated, context_only=True,
                 key=entry_key(entry))
 
@@ -774,12 +779,13 @@ def element_items(models: ModelStore, datasets: DatasetAccess, scope: RunScope, 
         if element is None:
             continue
         shown = _ranged(element, ref.range, datasets) if ref.range is not None else element
-        content = {"text": shown.text if ref.range is not None else shown.text[:EXCERPT_CHARS * 2]}
+        content = {"text": shown.text if ref.range is not None else shown.text[:EXCERPT_CHARS * 2],
+                   **purpose_of(element)}
         structure = _structure(element, datasets)
         if structure and ref.range is None:
             content["structure"] = structure
         evidence = element_evidence(element, scope.snapshot_id, shown.text)
-        if ref.range is not None:
+        if evidence is not None and ref.range is not None:
             evidence = make_evidence(**{**evidence.model_dump(exclude={"content_hash"}),
                                         "element_ref": element_ref(element).model_copy(update={"range": ref.range})})
         items.append(Item(evidence=evidence, content=content, assess=element_check_items(element),

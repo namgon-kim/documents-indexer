@@ -149,6 +149,11 @@ class SourceLocation(ContractModel):
 # 1.4 provenance
 
 
+class ElementPurpose(StrEnum):
+    CONTENT = "content"
+    NOTICE = "notice"
+
+
 class Origin(StrEnum):
     SOURCE = "source"
     PARSER = "parser"

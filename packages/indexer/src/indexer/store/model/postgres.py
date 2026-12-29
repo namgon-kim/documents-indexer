@@ -46,7 +46,7 @@ from indexer.store.model.interface import (
 
 GENERATION_LEASES = LeaseTable("{model}.generations", ("document_id", "generation"))
 _UNIT_ORDER = [kind.value for kind in SourceUnitKind]
-_SKELETON = ("style", "source_locations", "region_ids", "provenance")
+_SKELETON = ("style", "source_locations", "region_ids", "provenance", "purpose")  # a row without one is content
 
 
 def _element_row(element: Element) -> dict[str, Any]:

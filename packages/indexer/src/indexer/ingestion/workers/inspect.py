@@ -9,12 +9,13 @@ DOCX/HWP/HWPX/plain text, the pages of a TIFF. There is no document page limit (
 import re
 import sys
 import zipfile
+from dataclasses import replace
 from pathlib import Path
 
 import olefile
 
 from indexer.contract.common import DocumentId
-from indexer.contract.documents import DocumentFormat
+from indexer.contract.documents import READ_AS, DocumentFormat, reading_format
 from indexer.contract.enums import SourceLayer
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, ProcessingPhase, SecurityAssessmentMode, UserAction
@@ -137,7 +138,9 @@ def run(ctx: JobContext) -> None:
     stores.documents.transition(ctx.document_id, ProcessingPhase.INSPECTING,
                                 expected={ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING}, fence=ctx.fence)
     with ctx.source_file(record) as path:
-        specs = unit_specs(path, record.document.format)
+        specs = unit_specs(path, reading_format(record.document.format))
+    if record.document.format in READ_AS:
+        specs = [replace(spec, source_layer=SourceLayer.CONVERTED) for spec in specs]
     units = source_units(ctx.document_id, specs)
     stores.documents.put_source_units(ctx.document_id, units, ctx.fence)
     ctx.checkpoint()

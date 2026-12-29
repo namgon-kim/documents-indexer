@@ -17,6 +17,8 @@ x-indexer: &indexer
   depends_on:
     postgres:
       condition: service_healthy
+    converter:
+      condition: service_started
 
 x-indexer-environment: &indexer-environment
   DATA_DIR: /data
@@ -25,6 +27,7 @@ x-indexer-environment: &indexer-environment
   INDEXER_SECRETS_DIR: /secrets
   INDEXER_BASE_INSTRUCTIONS_FILE: /config/security-base-instructions.md
   INDEXER_QDRANT_URL: "${INDEXER_QDRANT_URL:-}"
+  INDEXER_CONVERTER_URL: unix:///run/converter/converter.sock
 
 x-indexer-volumes: &indexer-volumes
   - type: bind
@@ -41,8 +44,38 @@ x-indexer-volumes: &indexer-volumes
     source: "${INDEXER_BASE_INSTRUCTIONS:?Set INDEXER_BASE_INSTRUCTIONS to the security assessment base instructions file}"
     target: /config/security-base-instructions.md
     read_only: true
+  - type: volume
+    source: converter_socket
+    target: /run/converter
 
 services:
+  # LibreOffice for legacy Office files (contract 3.6 변환기의 격리): no network, no data, no
+  # secrets, a read-only filesystem; the API and the workers reach it over the socket in the shared volume. It runs
+  # as their user so both sides can use the socket.
+  converter:
+    build:
+      context: .
+      target: converter
+    user: "${INDEXER_UID:-1000}:${INDEXER_GID:-1000}"
+    restart: unless-stopped
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: "${CONVERTER_MEMORY_LIMIT:-2g}"
+    pids_limit: 256
+    tmpfs:
+      - /tmp:size=${CONVERTER_TMP_SIZE:-1g}
+    environment:
+      CONVERTER_TIMEOUT_SECONDS: "${CONVERTER_TIMEOUT_SECONDS:-180}"
+    volumes:
+      - converter_socket:/run/converter
+    healthcheck:
+      test: ["CMD", "python", "-c", "import socket; s = socket.socket(socket.AF_UNIX); s.connect('/run/converter/converter.sock')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+
   postgres:
     image: postgres:17
     restart: unless-stopped
@@ -106,3 +139,6 @@ services:
       - --objects-root=/data/objects
       - --base-instructions=/config/security-base-instructions.md
       - --secrets-dir=/secrets
+
+volumes:
+  converter_socket:

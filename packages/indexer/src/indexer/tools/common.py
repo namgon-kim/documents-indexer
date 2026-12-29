@@ -20,6 +20,7 @@ from indexer.contract.tools import PerformedScope, ToolOutcome
 from indexer.contract.values import (
     CheckedRange,
     Continuation,
+    ElementPurpose,
     EvidenceRef,
     Provenance,
     QualityStatus,
@@ -176,8 +177,16 @@ def make_evidence(**fields) -> EvidenceRef:
     return EvidenceRef.model_validate({**data, "content_hash": _hashed(data)})
 
 
+def purpose_of(element: Element) -> dict[str, str]:
+    """What a shown item says of itself to the model when it is not the source's content (it carries no evidence)."""
+    return {"purpose": element.purpose.value} if element.purpose == ElementPurpose.NOTICE else {}
+
+
 def element_evidence(element: Element, snapshot_id: SnapshotId, excerpt: str | None = None,
-                     values: list[TypedValue] | None = None) -> EvidenceRef:
+                     values: list[TypedValue] | None = None) -> EvidenceRef | None:
+    """None for a notice (`Element.purpose`): it is shown, never evidence."""
+    if element.purpose == ElementPurpose.NOTICE:
+        return None
     text = element.text if excerpt is None else excerpt
     return make_evidence(kind="element", document_ids=[element.document_id], element_ref=element_ref(element),
                          snapshot_id=snapshot_id, source_locations=list(element.source_locations),

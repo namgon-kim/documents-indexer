@@ -70,7 +70,7 @@ from indexer.ingestion.routes.pdf_pages import PAGE_ERRORS, page_image, pages_pd
 from indexer.ingestion.runtime import ModelInvoker
 from indexer.model_gateway import ModelCall
 from indexer.parsing.contracts import ParseRequest
-from indexer.parsing.native_documents import MAX_IMAGE_BYTES, prepare_for_analysis
+from indexer.parsing.native_documents import MAX_IMAGE_BYTES, prepare_for_analysis, unconverted
 from indexer.parsing.tiff_pages import TiffError, page_png
 from indexer.parsing.visual import figure_reading
 
@@ -639,8 +639,16 @@ class Assembly(NamedTuple):
     layout_pages: set[int] = frozenset()  # `ParserOutput.layout_pages`
 
 
+def _unread_picture_note(element: Mapping[str, Any], found) -> list[dict[str, Any]]:
+    location = element.get("source_location") or {}
+    suffix = (found.suffix if found is not None else "") or element.get("_image_format") or ""
+    place = f"({location['sheet']}!{location['cell']})" if location.get("sheet") and location.get("cell") else ""
+    return unconverted("picture", "그림", element.get("source_location"), container=element.get("_container"),
+                       detail=" ".join(part for part in (str(suffix).upper(), place) if part) or None)
+
+
 def assemble_native(content: LocalContent, units: Sequence[LayoutUnit], done: Mapping[str, Mapping],
-                    failed: Collection[str], images: NativeImages) -> Assembly:
+failed: Collection[str], images: NativeImages) -> Assembly:
     """The local reading of an Office or HWP document with what the OCR read in each of its pictures, right after the
     picture, where the source places it (`_Drawn.elements`; a heading in a picture is a paragraph). Every other
     element is the local reading's, unchanged. A picture whose unit was read has its readings; one whose unit failed,
@@ -660,6 +668,8 @@ def assemble_native(content: LocalContent, units: Sequence[LayoutUnit], done: Ma
         picture = {**element, "_asset_id": found.digest} if found is not None else element
         elements += _Drawn(picture, element["_visual_id"], outcome,
                            done[unit.unit_id] if outcome == "read" else None).elements(page_lost=False)
+        if outcome != "read":  # said in the content too, whatever kept it from being read
+            elements += _unread_picture_note(element, found)
     return Assembly(elements, set(), set(), reader_of(done), None)
 
 

@@ -39,7 +39,7 @@ LOG = logging.getLogger("indexer.ingestion.native_images")
 
 def is_image(element: Mapping[str, Any]) -> bool:
     """A picture of the source (an XLSX chart preview is drawn by this system, not a picture of the source)."""
-    return element.get("_origin") == "native_image" and not element.get("_image_is_preview")
+    return element.get("_origin") == "native_image"
 
 
 def image_index(element: Mapping[str, Any]) -> int:

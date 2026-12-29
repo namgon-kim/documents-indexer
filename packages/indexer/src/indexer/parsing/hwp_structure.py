@@ -6,6 +6,7 @@ Locations describe source section/paragraph references, not rendered pages.
 from html import escape
 
 from indexer.contracts import IndexerError
+from indexer.parsing.native_documents import unconverted
 
 HWP_NESTED_TABLE_LIMITATION = 'HWP 중첩 표는 별도 표로 추출되어 원래의 상위 셀 관계가 보존되지 않습니다.'
 HWP_IMAGE_EXTENSIONS = frozenset({'png', 'jpg', 'jpeg', 'bmp', 'gif', 'webp', 'tif', 'tiff', 'jp2', 'jpx', 'emf', 'wmf'})
@@ -254,6 +255,8 @@ class HwpStructure:
                 if asset[1] not in HWP_IMAGE_EXTENSIONS:
                     self.extractor.unlocated_attachments = True
                     self.extractor.warning('형식을 확인할 수 없는 HWP 첨부 요소는 분석하지 않았습니다.')
+                    self.extractor.not_read(unconverted('object', '개체', None, detail=f'첨부 개체 ({asset[1] or "형식 미상"})',
+                                                    unread=('attachment_content',)))
                     continue
                 self.extractor.image(asset[0], asset[1], None, ref=f'hwp:{key}')
                 self.extractor.warning('본문과의 위치를 확인하지 못한 HWP 이미지가 있습니다.')
