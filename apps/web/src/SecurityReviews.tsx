@@ -108,8 +108,8 @@ export function SecurityReviews({ session, onError }: { session: Session; onErro
   useEffect(() => { void load().catch(onError); }, [state, session]);
 
   return <section className="card" aria-labelledby="reviews-title">
-    <div className="section-heading"><div><span className="section-kicker">SECURITY</span>
-      <h2 id="reviews-title">보안 승인 <span className="count-pill">{items.length}</span></h2></div>
+    <div className="section-heading"><div>
+      <h2 id="reviews-title">검토 목록 <span className="count-pill">{items.length}</span></h2></div>
       <label className="sr-only" htmlFor="approval-filter">승인 상태</label>
       <select id="approval-filter" className="select-inline" value={state} onChange={event => setState(event.target.value as ApprovalState)}>
         {(["pending", "approved", "rejected"] as const).map(value => <option key={value} value={value}>{APPROVAL_LABELS[value]}</option>)}

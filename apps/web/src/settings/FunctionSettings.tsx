@@ -57,11 +57,9 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
     })) setDraft(undefined);
   }
   const addable = categories(data).filter(category => task.model_types.includes(category.modelType));
-  const current = data.models.find(item => item.model_id === stored?.model_id);
   return <form className="settings-panel" data-dirty={!!draft} onSubmit={save}>
     <header className="settings-panel-head">
       <div><h3>{meta.label}</h3><p>{meta.description}</p></div>
-      <span className={"badge " + (stored ? "completed" : "")}>{stored ? current?.display_name ?? stored.model_id : "미지정"}</span>
     </header>
     <div className="settings-panel-body">
       <label className="field">기본 모델<select value={model} disabled={busy}
@@ -69,7 +67,9 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
         <option value="">지정 안 함</option>
         {model && !valid(model) && <option value={model}>{optionName(model)} · 작업 요건 불충족</option>}
         {candidates.map(item => <option key={item.model_id} value={item.model_id}>{optionName(item.model_id)}</option>)}
-      </select><small>필요한 지원 기능: {task.capabilities.map(cap => CAPABILITY_LABELS[cap] ?? cap).join(", ")}</small></label>
+      </select>
+        {hasPageOcr && external && <small>지정한 모델 중에 외부 모델이 있어 문서 전체를 밖으로 보낼 수 있습니다. 외부 전송을 금지한 문서는 외부 모델로 읽지 않습니다.</small>}
+        {!candidates.length && <small>필요한 지원 기능: {task.capabilities.map(cap => CAPABILITY_LABELS[cap] ?? cap).join(", ")}</small>}</label>
       {model && data.models.some(item => item.model_id === model && isUnconfirmed(data, item)) ?
         <p className="settings-alert">기본 모델의 API 연결을 바꾼 뒤 최신 상태를 불러오지 못했습니다. 새로 고침으로 사용 가능 여부를 확인하세요.</p> :
         model && !ready(model) && <p className="settings-alert">현재 기본 모델을 실행에 사용할 수 없습니다. 모델 설정과 연결 상태를 확인하세요.</p>}
@@ -80,12 +80,14 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
           onChange={event => editPageOcr({ ...pageOcr, ocr: event.target.value ? event.target.value as "force" : undefined })}>
           <option value="">자동 — 스캔으로 판정한 쪽만 강제 OCR</option>
           <option value="force">모든 쪽 강제 OCR</option>
-        </select><small>모든 쪽을 강제 OCR로 읽으면 쪽 안의 그림도 쪽 읽기가 함께 읽으므로 그림을 따로 읽지 않습니다.
-          {external && " 지정한 모델 중에 외부 모델이 있어 문서 전체를 밖으로 보낼 수 있습니다. 외부 전송을 금지한 문서는 외부 모델로 읽지 않습니다."}</small></label>
+        </select><small>모든 쪽을 강제 OCR로 읽으면 쪽 안의 그림도 쪽 읽기가 함께 읽으므로 그림을 따로 읽지 않습니다.</small></label>
         <label className="field">DPI (PDF만)<input type="number" inputMode="numeric" min={1} value={pageOcr.dpi ?? ""} placeholder="지정 안 함"
+          disabled={!!model && !pageOcrSupport(data, model)?.dpi_range}
           onChange={event => editPageOcr({ ...pageOcr, dpi: event.target.value === "" ? undefined : Number(event.target.value) })}/>
           {model && <small>{(() => { const range = pageOcrSupport(data, model)?.dpi_range;
             return range ? `이 모델은 ${range[0]}–${range[1]}를 받습니다. 강제 OCR로 읽는 쪽에만 적용합니다.` : "이 모델은 DPI 지정을 받지 않습니다."; })()}</small>}</label>
+        {!!model && pageOcr.dpi !== undefined && !pageOcrSupport(data, model)?.dpi_range &&
+          <button type="button" className="text-button" onClick={() => editPageOcr({ ...pageOcr, dpi: undefined })}>DPI 값({pageOcr.dpi}) 지우기</button>}
         {pageOcrIssue && <p className="settings-alert" role="alert">{pageOcrIssue}</p>}
       </fieldset>}
       {task.task_type === "ocr" && !model && <p className="hint">지정하지 않으면 그림은 정밀 분석으로 대신 읽지 않고 미처리로 남습니다. 문서 상태에서 개수와 이유를 볼 수 있습니다.</p>}
@@ -176,8 +178,8 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
     <div className="settings-panel-body">
     {settings ? <>
       <dl className="facts">
-        <div><dt>기본 지침</dt><dd className="mono">{settings.base_instructions_version} (시스템 관리)</dd></div>
-        <div><dt>추가 지침</dt><dd>{settings.additional_instructions_version ?? "없음"}{settings.updated_at ?
+        <div><dt>기본 지침</dt><dd>시스템 관리</dd></div>
+        <div><dt>추가 지침</dt><dd>{settings.additional_instructions_version ? "버전 " + settings.additional_instructions_version : "없음"}{settings.updated_at ?
           " · " + (settings.updated_by?.user_id ?? "") + " · " + new Date(settings.updated_at).toLocaleString("ko-KR") : ""}</dd></div>
       </dl>
       <label className="field">판별 방식<select disabled={busy} value={mode}
@@ -208,19 +210,13 @@ const TITLES: Partial<Record<Page, string>> = {
   ingestion: "문서 분석 및 텍스트 추출", embedding: "임베딩 및 색인",
   search: "검색 및 재순위", agent: "Agent 및 답변 생성", security: "판별 모델 및 지침",
 };
-const DESCRIPTIONS: Partial<Record<Page, string>> = {
-  ingestion: "정밀 분석과 이미지 분석에 쓸 모델을 지정합니다.",
-  embedding: "문서 색인과 질문 검색에 함께 쓰는 기본 임베딩 모델을 지정합니다.",
-  search: "검색 후보의 순위를 다시 매기는 모델을 지정합니다.",
-  agent: "질문을 분석해 근거를 찾고 답변을 작성하는 모델을 지정합니다.",
-  security: "문서와 검색 근거의 보안 등급을 판별하는 모델과 기준을 관리합니다.",
-};
 export function FunctionSettings(props: ScreenProps & { page: Page; onError: (reason: unknown) => void; refresh: number }) {
-  const tasks = props.data.tasks.filter(item => item.active && TASKS[item.task_type]?.page === props.page);
+  const order = Object.keys(TASKS);
+  const tasks = props.data.tasks.filter(item => item.active && TASKS[item.task_type]?.page === props.page)
+    .sort((a, b) => order.indexOf(a.task_type) - order.indexOf(b.task_type));
   return <section className="settings-page">
-    <header className="settings-page-head"><div><h2>{TITLES[props.page]}</h2><p>{DESCRIPTIONS[props.page]}</p></div></header>
-    {props.page === "embedding" && <p className="settings-note">모델을 바꿔도 기존 문서는 자동으로 다시 색인하지 않습니다. 업로드와 질문에서 지원되는 경우 여러 모델을 직접 고를 수 있습니다.</p>}
-    {props.page === "agent" && <p className="settings-note">검색어 생성은 Agent 목표 분석에 포함되어 별도 모델을 지정하지 않습니다.</p>}
+    <header className="settings-page-head"><div><h2>{TITLES[props.page]}</h2></div></header>
+    {props.page === "embedding" && <p className="settings-note">모델을 바꿔도 기존 문서는 자동으로 다시 색인하지 않습니다. 업로드와 질문에서는 다른 임베딩 모델을 직접 고를 수 있습니다.</p>}
     {tasks.map(task => <TaskModelSelector key={task.task_type} {...props} task={task}/>)}
     {props.page === "security" && <AssessmentSettings session={props.session} busy={props.busy} perform={props.perform} onError={props.onError} refresh={props.refresh}/>}
   </section>;

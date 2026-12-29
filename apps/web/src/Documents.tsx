@@ -303,7 +303,7 @@ function parseTags(text: string) {
 
 // Model choices of the upload, grouped by what they do to the document. Every upload task type is in one group.
 const MODEL_GROUPS: { label: string; hint: string; tasks: readonly (typeof UPLOAD_TASKS)[number][] }[] = [
-  { label: "문서 읽기", hint: "쪽 배치를 나누고 글자를 읽습니다", tasks: ["layout_analysis", "ocr"] },
+  { label: "읽기 모델", hint: "문서를 읽는 데 쓸 모델입니다", tasks: ["layout_analysis", "ocr"] },
   { label: "요소 인식", hint: "표·차트·도식·수식·서식과 이미지를 이해합니다",
     tasks: ["table_recognition", "chart_recognition", "diagram_recognition", "formula_recognition", "form_recognition", "image_description"] },
   { label: "검색 준비", hint: "검색에 쓸 임베딩을 만듭니다", tasks: ["embedding"] },
@@ -365,7 +365,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
     .filter(group => group.tasks.length);
   const chosen = Object.keys(selectedModels(selection)).length;
   return <section className="card upload-card" aria-labelledby="upload-title">
-    <div className="section-heading"><div><span className="section-kicker">UPLOAD</span><h2 id="upload-title">문서 등록</h2></div></div>
+    <div className="section-heading"><div><h2 id="upload-title">문서 등록</h2></div></div>
     <form onSubmit={event => void submit(event)}>
       <label className={"file-drop" + (file ? " has-file" : "")}>
         <input type="file" onChange={event => setFile(event.target.files?.[0])} aria-label="업로드할 파일"/>
@@ -424,7 +424,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
       <fieldset className="form-section">
         <legend>보안</legend>
         <label className="switch-row"><input type="checkbox" role="switch" className="switch" checked={deny} onChange={event => setDeny(event.target.checked)}/>
-          <span><strong>외부 모델 전송 금지</strong><small>켜면 데이터 위치가 내부(local)인 모델만 사용합니다.</small></span></label>
+          <span><strong>외부 모델 전송 금지</strong><small>켜면 내부 처리 연결의 모델만 사용합니다.</small></span></label>
       </fieldset>
       <p className="apply-summary" aria-live="polite"><span className="apply-label">적용값</span>
         <span>{collection || "컬렉션 미지정"}</span><span>{tagList.length ? `태그 ${tagList.length}개` : "태그 없음"}</span>
@@ -640,7 +640,7 @@ export function Documents({ session, requester, onError }: {
     {canUpload ? <UploadCard session={session} requester={requester} onUploaded={() => void load().catch(onError)} onError={onError}/>
       : <section className="card"><p className="hint">문서 등록 권한이 없습니다.</p></section>}
     <section className="card documents-card" aria-labelledby="documents-title">
-      <div className="section-heading"><div><span className="section-kicker">DOCUMENTS</span>
+      <div className="section-heading"><div>
         <h2 id="documents-title">문서 <span className="count-pill">{items.length}</span></h2></div>
         <button className="text-button" onClick={() => void load().catch(onError)}>새로 고침</button></div>
       {!items.length && <div className="empty-state"><strong>등록된 문서가 없습니다</strong><p>문서를 등록하면 처리 상태가 여기에 표시됩니다.</p></div>}

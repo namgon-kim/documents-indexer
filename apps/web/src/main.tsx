@@ -16,9 +16,9 @@ const page = route === "chat" ? "chat" : route === "reviews" ? "reviews" : route
 const framed = window.parent !== window;
 
 const INTRO = {
-  documents: ["DOCUMENT WORKSPACE", "문서 관리", "문서를 등록하고 처리·승인 상태를 확인하세요."],
-  chat: ["DOCUMENT CHAT", "문서와 대화하기", "문서를 바탕으로 질문하고, 답변의 근거까지 확인하세요."],
-  reviews: ["SECURITY REVIEW", "보안 승인", "승인이 필요한 문서의 판별 결과를 확인하고 결정하세요."],
+  documents: ["문서 관리", "문서를 등록하고 처리·승인 상태를 확인하세요."],
+  chat: ["문서와 대화하기", "문서를 바탕으로 질문하고, 답변의 근거까지 확인하세요."],
+  reviews: ["보안 승인", "승인이 필요한 문서의 판별 결과를 확인하고 결정하세요."],
 } as const;
 
 const ICONS = {
@@ -154,7 +154,7 @@ function App() {
     </aside>}
     <main className="shell">
       {session && intro && <div className="page-intro">
-        <span className="eyebrow">{intro[0]}</span><h1>{intro[1]}</h1><p>{intro[2]}</p>
+        <h1>{intro[0]}</h1><p>{intro[1]}</p>
       </div>}
       {error && <div className="alert" role="alert">{error}<button onClick={() => setError("")} aria-label="닫기">×</button></div>}
       {!session ? <section className="card login">

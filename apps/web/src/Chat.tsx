@@ -434,7 +434,7 @@ export function Chat({ session, documents, collections, onError }: {
   const chosenModels = Object.values(selectedModels(selection)).length;
 
   return <section className="chat" aria-label="문서 대화">
-    <div className="chat-top"><div className="chat-title"><h2>문서와 대화하기</h2></div>
+    <div className="chat-top"><div className="chat-title"/>
       <button className="text-button" disabled={running} onClick={() => {
         const next = crypto.randomUUID();
         try { sessionStorage.setItem(CONVERSATION_KEY, next); } catch { /* storage may be unavailable */ }
