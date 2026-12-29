@@ -187,9 +187,9 @@ test("one dialog per category, the same from the model list and from a service",
   const paddle = render({ category: "document_parser:paddle_vl" });
   assert.match(paddle, /PaddleOCR-VL 추가/);
   assert.doesNotMatch(paddle, /처리 모드|Upstage-doc/);
-  // Only what identifies the model is asked up front; unused settings are not asked; optional ones are advanced.
+  // Only what identifies the model is asked up front; optional ones are advanced.
   const llmDialog = render({ category: "llm" });
-  assert.doesNotMatch(llmDialog, /컨텍스트 토큰/);
+  assert.ok(llmDialog.indexOf("컨텍스트 토큰 수") > llmDialog.indexOf("고급 설정"));
   assert.ok(llmDialog.indexOf("API 모델 이름") < llmDialog.indexOf("고급 설정"));
   assert.ok(llmDialog.indexOf("모델 ID") > llmDialog.indexOf("고급 설정"));
   assert.ok(embeddingFromList.indexOf("배치 크기") > embeddingFromList.indexOf("고급 설정"));
@@ -255,6 +255,55 @@ test("one dialog per category, the same from the model list and from a service",
 const vlm: TypeSpec = { model_type: "vlm", capabilities: ["image_input", "layout_analysis", "text_recognition"],
   settings: [{ key: "layout_prompt", types: ["str"], required: false }, { key: "ocr_prompt", types: ["str"], required: false }] };
 
+test("the context length is registered, edited and kept: the security assessment sizes its calls by it", async () => {
+  const { ModelEditor, modelBody } = await import("./ModelEditor");
+  const save = (values: Record<string, string>, original?: typeof modelB) =>
+    modelBody({ spec: llm, fields: llm.settings, embedding: false, apiName: "m", original, values }).settings;
+  assert.deepEqual(save({ context_tokens: "128000" }), { context_tokens: 128000 });
+  const stored = { ...modelB, settings: { context_tokens: 128000 } };
+  const markup = renderToStaticMarkup(<ModelEditor data={{ ...fixture, models: [stored] }} session={{ csrf: "test" }} busy={false}
+    perform={async () => true} patch={() => {}} navigate={() => {}} openModel={() => {}} saving={false}
+    onClose={() => {}} onSaved={() => {}} request={{ model: stored }}/>);
+  assert.match(markup, /value="128000"/);
+  assert.deepEqual(save({ context_tokens: "128000" }, stored), { context_tokens: 128000 });
+  assert.deepEqual(save({ context_tokens: "64000" }, stored), { context_tokens: 64000 });
+  assert.deepEqual(save({}, stored), {});  // cleared in the dialog
+  assert.throws(() => save({ context_tokens: "0" }), /컨텍스트 토큰 수/);
+});
+
+test("the page reading notes follow the chosen model, and the API type says API once", async () => {
+  Object.assign(globalThis, { document: { baseURI: "https://test.example/" }, location: { pathname: "/" } });
+  const { FunctionSettings } = await import("./FunctionSettings");
+  const { ModelList } = await import("./ModelManagement");
+  const layout = { task_type: "layout_analysis", active: true, model_types: ["document_parser"],
+    capabilities: ["layout_analysis"], fallback_supported: true };
+  const reader = { ...modelA, model_id: "p1", provider_id: "Paddle-doc", model_type: "document_parser",
+    capabilities: ["layout_analysis"] };
+  const render = (location: "local" | "external", chosen: boolean) => renderToStaticMarkup(<FunctionSettings
+    data={{ ...fixture, tasks: [layout], models: [reader],
+      providers: fixture.providers.map(item => ({ ...item, data_location: location })),
+      defaults: chosen ? [{ task_type: "layout_analysis", model_id: "p1", fallback_model_ids: [] } as never] : [] }}
+    session={{ csrf: "test" }} busy={false} page="ingestion" refresh={0} perform={async () => true} patch={() => {}}
+    navigate={() => {}} openModel={() => {}} onError={() => {}}/>);
+  assert.doesNotMatch(render("external", false), /DPI 지정을|외부 모델이 있어/);
+  assert.match(render("external", true), /DPI 지정을 받지 않습니다/);
+  assert.match(render("external", true), /외부 모델이 있어/);
+  assert.doesNotMatch(render("local", true), /외부 모델이 있어/);
+  // A local default with an external fallback can still send the document out.
+  const spare = { ...reader, model_id: "p2", provider_id: "Upstage-doc" };
+  const mixed = renderToStaticMarkup(<FunctionSettings data={{ ...fixture, tasks: [layout], models: [reader, spare],
+    providers: fixture.providers.map(item => ({ ...item, data_location: item.provider_id === "Upstage-doc" ? "external" as const : "local" as const })),
+    defaults: [{ task_type: "layout_analysis", model_id: "p1", fallback_model_ids: ["p2"] } as never] }}
+    session={{ csrf: "test" }} busy={false} page="ingestion" refresh={0} perform={async () => true} patch={() => {}}
+    navigate={() => {}} openModel={() => {}} onError={() => {}}/>);
+  assert.match(mixed, /외부 모델이 있어/);
+  const list = renderToStaticMarkup(<ModelList data={{ ...fixture, adapters: [{ provider_kind: "openai_compatible",
+    requires_credential: false, validation_kind: "connection", model_types: [{ model_type: "vlm", capabilities: [], settings: [] }] }] }}
+    session={{ csrf: "test" }} busy={false} perform={async () => true} patch={() => {}} navigate={() => {}} openModel={() => {}}/>);
+  assert.match(list, /OpenAI 호환 API 유형의 연결로/);
+  assert.doesNotMatch(list, /API API/);
+});
+
 test("a vision model is one category that serves the whole-document parser and the image parser alike", () => {
   const withVlm: Configuration = { ...fixture, adapters: fixture.adapters.map(item => item.provider_kind === "openai_compatible"
     ? { ...item, model_types: [...item.model_types, vlm] } : item) };
@@ -293,4 +342,13 @@ test("a page OCR default is refused where the model's parser declares it cannot 
           || dpi < support.dpi_range[0] || dpi > support.dpi_range[1]));
       assert.equal(!!problem, expected, `${support?.forced_ocr}/${ocr}/${dpi}`);
     }
+});
+
+test("a missing-model warning says only that something was left unread", async () => {
+  Object.assign(globalThis, { document: { baseURI: "https://test.example/" }, location: { pathname: "/" } });
+  const { WARNING_LABELS } = await import("../api");
+  assert.deepEqual(WARNING_LABELS, {
+    layout_analysis_unavailable: "사용할 수 있는 문서 분석 모델이 없어 정밀 분석으로 읽지 못한 부분이 있습니다(재처리로 다시 시도할 수 있습니다).",
+    ocr_unavailable: "사용할 수 있는 이미지 분석 모델이 없어 읽지 않은 부분이 있습니다(재처리로 다시 시도할 수 있습니다).",
+  });
 });

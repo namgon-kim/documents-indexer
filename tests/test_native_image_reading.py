@@ -160,7 +160,7 @@ def test_a_document_without_a_picture_is_read_as_before_and_calls_no_parser(worl
     world.run()
     assert world.phase(document_id) == "basic_published"
     assert world.parser.calls == [] and world.parser.sent == []
-    assert "parser_unavailable_text_and_tables_only" not in world.stores.documents.get_processing_state(
+    assert "ocr_unavailable" not in world.stores.documents.get_processing_state(
         document_id).quality_warnings
 
 
@@ -230,7 +230,7 @@ def test_a_document_that_denies_external_transfer_sends_no_picture(external_pars
     w.run()
     assert w.phase(document_id) == "basic_published"
     assert w.models.http.requests == []  # nothing was sent to the external parser
-    assert "parser_unavailable_text_and_tables_only" in w.stores.documents.get_processing_state(
+    assert "ocr_unavailable" in w.stores.documents.get_processing_state(
         document_id).quality_warnings
     assert CoverageGapReason.DEFERRED in _gap_reasons(w, document_id)
 

@@ -5,7 +5,7 @@ import type { ModelProvider, RegisteredModel, Validation } from "../api";
 import {
   ADAPTER_LABELS, CAPABILITY_LABELS, FIELD_LABELS, ID_PATTERN,
   activeUses, apiNameOf, categories, categoriesOf, categoryOf, withModel, withProvider, endpoint, filterModels, isUnconfirmed, idValid, serviceEditEndpoint, serviceName,
-  serviceGroups, servicesFor, statusLabel, statusTone, usage, CATEGORY_DESCRIPTIONS,
+  serviceGroups, servicesFor, statusLabel, statusTone, usage, CATEGORY_DESCRIPTIONS, apiTypeName,
 } from "./configuration";
 import type { Category, Configuration, ScreenProps } from "./configuration";
 
@@ -300,7 +300,7 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
     return <section key={item.key} className={nested ? "category nested" : "category"} id={"category-" + item.key}>
       <header className="category-head">
         <div><h3>{item.label}<span className="count">{data.models.filter(model => categoryOf(data, model) === item.key).length}</span></h3>
-          <p>{nested ? (item.providerKind ? (ADAPTER_LABELS[item.providerKind] ?? item.providerKind) + " API 유형의 연결로 등록합니다." : "") :
+          <p>{nested ? (item.providerKind ? apiTypeName(item.providerKind) + " 유형의 연결로 등록합니다." : "") :
             CATEGORY_DESCRIPTIONS[item.modelType] ?? ""}</p></div>
         <button type="button" className="secondary add" disabled={busy || !services.length}
           title={services.length ? "" : "이 분류를 지원하는 API 연결이 없습니다."}
@@ -334,7 +334,7 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
       const modelType = members[0].modelType;
       return <section key={group} className="category">
         <header className="category-head"><div><h3>{group}<span className="count">{data.models.filter(model => model.model_type === modelType).length}</span></h3>
-          <p>{CATEGORY_DESCRIPTIONS[modelType] ?? ""} 파서마다 입력 항목이 달라 따로 등록합니다.</p></div></header>
+          <p>{CATEGORY_DESCRIPTIONS[modelType] ?? ""}{modelType === "vlm" ? "" : " API 유형마다 입력 항목이 달라 따로 등록합니다."}</p></div></header>
         {members.map(member => category(member, true))}
       </section>;
     })}

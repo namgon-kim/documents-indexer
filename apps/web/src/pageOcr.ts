@@ -14,7 +14,7 @@ export const formatOf = (name: string) => (name.includes(".") ? name.split(".").
  */
 export type ReadChoice = "" | "default" | "whole" | "force" | "revert";
 export const COSTLY = (choice: ReadChoice) => choice === "whole" || choice === "force";
-export const COST_WARNING = "문서 전체 파서는 모든 쪽을 파서(또는 VLM)로 읽어 비용이 많이 듭니다. 문서가 복잡하거나 여러 요소가 섞여 있을 때만 쓰세요. 계속할까요?";
+export const COST_WARNING = "정밀 분석은 모든 쪽을 문서 분석 모델(또는 VLM)로 읽어 비용이 많이 듭니다. 문서가 복잡하거나 여러 요소가 섞여 있을 때만 쓰세요. 계속할까요?";
 
 /**
  * What a choice sends: only what the person chose, and only what the format can take (a DPI is a PDF's; the reading of
@@ -41,21 +41,21 @@ const BASIS: Record<string, string> = { request: "이번 요청", document: "문
 export function pageOcrLabel(reading: ReadingSummary["page_ocr"]): string {
   if (!reading) return "";
   const basis = (value: string) => BASIS[value] ?? value;
-  if (!reading.whole_document) return `읽는 방식: 문서 전체 파서 없이 원본에서 읽고 그림은 이미지 파서로 읽음 (${basis(reading.basis.whole_document)})`;
+  if (!reading.whole_document) return `읽는 방식: 정밀 분석 없이 원본에서 읽고 그림은 이미지 분석으로 읽음 (${basis(reading.basis.whole_document)})`;
   const mode = reading.ocr === "force" ? "모든 쪽 강제 OCR" : "스캔으로 판정한 쪽만 강제 OCR";
   const dpi = reading.dpi ? ` · ${reading.dpi} DPI (${basis(reading.basis.dpi)})` : "";
-  return `읽는 방식: 문서 전체 파서 (${basis(reading.basis.whole_document)}) · ${mode} (${basis(reading.basis.ocr)})${dpi}`;
+  return `읽는 방식: 정밀 분석 (${basis(reading.basis.whole_document)}) · ${mode} (${basis(reading.basis.ocr)})${dpi}`;
 }
 
 /** Pages with a picture that cannot be taken out of the source: what reads it, so the person can ask for it. */
 export function unplacedLabel(pages: number | undefined): string {
-  return pages ? `그림을 원본에서 꺼낼 수 없는 쪽 ${pages}곳의 그림은 읽지 않았습니다. 문서 전체 파서를 지정해 재처리하면 읽을 수 있습니다.` : "";
+  return pages ? `그림을 원본에서 꺼낼 수 없는 쪽 ${pages}곳의 그림은 읽지 않았습니다. 정밀 분석을 지정해 재처리하면 읽을 수 있습니다.` : "";
 }
 
 /** Images left unread for want of an image parser, with why; empty when nothing was left. */
 export function imageOcrLabel(reading: ReadingSummary["image_ocr"]): string {
   if (!reading || !reading.deferred) return "";
-  const why = reading.reason === "external_denied" ? "문서가 외부 전송을 금지해 이미지 파서를 쓸 수 없습니다."
-    : "쓸 수 있는 이미지 파서가 없습니다. 설정의 이미지 파서를 지정하면 읽지 못한 범위만 다시 읽을 수 있습니다.";
+  const why = reading.reason === "external_denied" ? "문서가 외부 전송을 금지해 이미지 분석 모델을 쓸 수 없습니다."
+    : "쓸 수 있는 이미지 분석 모델이 없습니다. 설정에서 이미지 분석 모델을 지정하면 읽지 못한 범위만 다시 읽을 수 있습니다.";
   return `그림 ${reading.deferred}개를 읽지 않았습니다. ${why}`;
 }

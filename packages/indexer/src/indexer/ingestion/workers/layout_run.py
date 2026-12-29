@@ -25,7 +25,8 @@ Per unit
   record that it may have been received, and given back only when the call says it never reached the parser;
 - the provider cannot be reached (or the call waited its whole deadline for its turn): the attempt stops and the job
   retries later (`RetryLater`); nothing is counted against the unit;
-- no parser can be used: the units not read stay unread (`PARSER_UNAVAILABLE_WARNING`).
+- no model can be used for a reader: its units stay unread, and each such reader is warned of by its own code
+  (`UNAVAILABLE_WARNINGS`).
 Units short of their attempts make the job retry once the other units ran. The job's last attempt does not retry,
 whether units failed or the provider was down: it records what is left as failed and builds from what was read,
 so the quality gate decides, not the provider's state.
@@ -53,7 +54,9 @@ from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped, Re
 from indexer.ingestion.formats import NATIVE_FORMATS
 from indexer.ingestion.parser_output import UnitSpec
 from indexer.ingestion.routes.layout import (
+    LAYOUT_UNAVAILABLE_WARNING,
     NO_PARSER_CODES,
+    OCR_UNAVAILABLE_WARNING,
     Assembly,
     InputUnreadable,
     LayoutUnit,
@@ -87,6 +90,8 @@ EVENT = "document.extraction"
 _KEPT_LEFT_BEHIND = 10
 _BATCH = 20  # pictures whose bytes are obtained at a time
 PARSER, OCR = "parser", "ocr"  # the two readers of a unit (`LayoutRun._reader`)
+# The warning of a reader whose units stay unread because no model of it can be used.
+UNAVAILABLE_WARNINGS = {PARSER: LAYOUT_UNAVAILABLE_WARNING, OCR: OCR_UNAVAILABLE_WARNING}
 
 
 class _NoParser(Exception):
@@ -583,10 +588,10 @@ class LayoutRun:
         except CallNotSent:  # it waited its whole deadline for its turn: sent again later, nothing counted
             self.state["running"] = None
             raise _ProviderDown(make_error("DEPENDENCY_UNAVAILABLE",
-                                           "파서가 다른 요청을 처리하고 있어 보내지 못했습니다.")) from None
+                                           "모델 API가 다른 요청을 처리하고 있어 보내지 못했습니다.")) from None
         except CallTimedOut:
             self._left_behind(unit, "deadline")
-            raise _UnitFailed(make_error("DEADLINE_EXCEEDED", "파서가 정한 시간 안에 응답하지 않았습니다."),
+            raise _UnitFailed(make_error("DEADLINE_EXCEEDED", "모델 API가 정한 시간 안에 응답하지 않았습니다."),
                               final=True, unconfirmed=True) from None
         except _CallFailed as failed:  # the call ended with its own error
             error = failed.__cause__
@@ -700,10 +705,10 @@ class LayoutRun:
             found["image_ocr"] = {"model": models[OCR]}
         return found or None
 
-    def run(self) -> tuple[Assembly, str | None]:
-        """The assembled reading of the document, and the cause when no parser could be used (for a document read by
-        its pictures alone, the cause when no OCR model could). Which reader could not be used, and why, is kept in the
-        progress (`no_model`), where the status reads it."""
+    def run(self) -> tuple[Assembly, dict[str, str]]:
+        """The assembled reading of the document, and, for each reader that left units unread because no model of it
+        could be used, the cause. Which reader could not be used, and why, is kept in the progress (`no_model`),
+        where the status reads it."""
         absent: dict[str, str] = {} if self.ctx.runtime.gateway is not None else {PARSER: "NO_GATEWAY", OCR: "NO_GATEWAY"}
         self.state["no_model"] = absent
         if not self._plan_saved:
@@ -756,10 +761,8 @@ class LayoutRun:
         for unit_id, key in self.state["results"].items():
             with self.ctx.runtime.stores.objects.get(key) as stream:
                 done[unit_id] = json.loads(stream.read())
-        # the cause that matters for the document is the reader its pages depend on: the whole-document parser when it
-        # reads them, otherwise the image parser (the only reader a document read by its pictures alone has)
-        pages_by_parser = self.images is None and self.page_ocr is not None and self.page_ocr.whole_document
-        no_parser = absent.get(PARSER if pages_by_parser else OCR)
+        waiting = {self._reader(unit) for unit in self._units() if not self._settled(unit)}
+        missing = {reader: absent[reader] for reader in UNAVAILABLE_WARNINGS if reader in waiting and reader in absent}
         return assemble(self.content, self.specs, self._units(), done,
                         [*self.state["failed"], *self.state.get("unreadable", {})], self.images,
-                        self.page_ocr is not None and self.page_ocr.force), no_parser
+                        self.page_ocr is not None and self.page_ocr.force), missing

@@ -13,7 +13,7 @@
 | 표 데이터 | Parquet 파일(객체 저장소, 불변)에 저장하고 DuckDB로 질의한다. |
 | 메타데이터 | 문서·세대·요소와의 연결, 열 정보, 상태, 파일 목록은 PostgreSQL `dataset` 스키마에 둔다. |
 | 질의 | LLM이 SQL을 쓰고, 코드가 허용 목록으로 검증한 뒤 **격리된 하위 프로세스의 잠긴 인메모리 DuckDB**에서 실행한다. MCP는 쓰지 않는다. |
-| 형식 | XLSX, DOCX, PPTX, HWP, HWPX, PDF(레이아웃 파서), Markdown 표를 같은 경로로 처리한다. |
+| 형식 | XLSX, DOCX, PPTX, HWP, HWPX, PDF(문서 분석), Markdown 표를 같은 경로로 처리한다. |
 | 기존 데이터 | 이전하지 않는다. 기존 데이터셋 코드(JSONB 행 저장, QueryPlan DSL)는 제거하고 재작성한다. |
 | 유지하는 정책 | 보안 판별(업로드 판별 범위, 제공 전 판별, 승인), 접근 판정, 스냅샷 기준 읽기, 세대·게시 수명주기, 펜싱, 구조 질의 결과의 모델 지지 판정(R05-1), 보존 정책(4.6). |
 
@@ -38,7 +38,7 @@
 ```
 [형식별 표 추출기] ─TableGrid─▶ [구조 해석] ─TableStructure─▶ [값 해석·프로파일(1차 통과)] ─▶ [Parquet 빌더(2차 통과)]
    XLSX·DOCX·PPTX·HWP(X)·                                                                   │ cells / records 층
-   레이아웃 파서·Markdown                                                                     ▼
+   레이아웃 분석·Markdown                                                                     ▼
                                                                     객체 저장소 + PostgreSQL dataset.* 카탈로그
 질문 ─▶ 카드 검색 ─▶ 값 연결 ─▶ [제공 전 판별] ─▶ SQL 생성(LLM) ─▶ 허용 목록 검증 ─▶ 질의 하위 프로세스(잠긴 DuckDB)
                                                                                          └▶ 결과·계보 ─▶ 제공 전 판별 ─▶ 모델 판정·답변
@@ -67,7 +67,7 @@ class GridCell:
     header: bool | None = None            # 원본 머리글 표시(th, tblHeader, tc@header, firstRow, Excel 표 머리글)
     hidden: bool = False                  # 숨김 행·열
     source: CellSource                    # {sheet, a1} | {page, bbox?} | {block, tr, tc} | {slide, r, c} | {section, ...}
-    quality: QualityStatus = "accepted"   # 파서 셀은 degraded(계약 2.5.2)
+    quality: QualityStatus = "accepted"   # 문서 분석 셀은 degraded(계약 2.5.2)
     note: str | None = None               # 병합 안 숨은 값, 수식 원문 등
 
 @dataclass(frozen=True, kw_only=True)
@@ -92,7 +92,7 @@ class TableGrid:
 | PPTX | 병합 기준 셀(현행), 표 `firstRow` 플래그를 머리글 표시로 | 머리글 |
 | HWPX | `cellAddr`/`cellSpan`(현행), `tc@header`, 캡션 읽기, 중첩 표 분리 | 캡션·중첩 |
 | HWP | `TableCell`(현행), 캡션(현행) | – |
-| 레이아웃 파서 | `html_content.grid_cells` 일반화: HTML → `TableGrid`(쪽·bbox, `quality=degraded`) | – |
+| 문서 분석 | `html_content.grid_cells` 일반화: HTML → `TableGrid`(쪽·bbox, `quality=degraded`) | – |
 | Markdown | 파이프 표(머리글 구분선 필수) | 표 미인식 |
 
 ### 3.2 크기
@@ -318,7 +318,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 |---|---|
 | `filter_value_not_found` | 결과가 비었거나 **집계가 0행을 읽었고**(`count(*)`가 0 한 행인 경우 포함), `col = 'lit'`, `col IN (...)`, `col LIKE/ILIKE`, `contains(col, 'lit')`, `lower(col) = 'lit'` 형태의 리터럴이 해당 열 값에 없음. 결과에 `unmatched_values`(열, 값, 비슷한 저장값 최대 10개)를 담고 교정 사유가 된다 |
 | `empty_result_unverified` | 결과가 비었고 위 형태로 판정할 수 없는 조건이 있음 |
-| `unprocessed_cells_used` | 읽은 표 요소의 품질이 `unprocessed`(계약 1.5·6.5). 파서 셀(`_quality=degraded`)은 확정을 막지 않음 |
+| `unprocessed_cells_used` | 읽은 표 요소의 품질이 `unprocessed`(계약 1.5·6.5). 문서 분석 셀(`_quality=degraded`)은 확정을 막지 않음 |
 | `truncated` | 행 상한 초과(§7.6) |
 | `mixed_units` | 단위가 다른 열을 한 식에서 더하거나 비교(AST로 판정 가능한 산술·집계만) |
 | `ambiguous_total_rows` | `uncertain_total` 행이 결과에 포함됨 |
@@ -358,7 +358,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 |---|---|
 | 접근 | `tables`의 각 `element_ref`를 스냅샷 가시성 + `can_access`로 판정한 뒤에만 적재한다. |
 | 실행 | §7.1 격리 + §7.3 허용 목록 |
-| 업로드 판별 | 데이터셋이 만들어질 격자의 셀(표시 문자열·저장값)을 50행 블록으로 판별한다(`ingestion.table_sources`, #61). 블록은 기록 대상이고, 모델은 행 하나를 판별 단위로 받는다: 그 행의 셀이 차지하는 열(병합 범위 포함) 위의 열 머리글 띠와, 앞 행에서 내려오는 병합 셀(행 머리글·병합 값)이 함께 간다(보안 판별 작업서 §12). 대형 스트리밍 표는 머리글 + 표본만 읽어 시트를 미확인으로 두고, 추출이 데이터셋을 쓰면서 모든 블록을 판별한다. 레이아웃 파서 표는 추출의 수집 단계 판별을 따른다. |
+| 업로드 판별 | 데이터셋이 만들어질 격자의 셀(표시 문자열·저장값)을 50행 블록으로 판별한다(`ingestion.table_sources`, #61). 블록은 기록 대상이고, 모델은 행 하나를 판별 단위로 받는다: 그 행의 셀이 차지하는 열(병합 범위 포함) 위의 열 머리글 띠와, 앞 행에서 내려오는 병합 셀(행 머리글·병합 값)이 함께 간다(보안 판별 작업서 §12). 대형 스트리밍 표는 머리글 + 표본만 읽어 시트를 미확인으로 두고, 추출이 데이터셋을 쓰면서 모든 블록을 판별한다. 문서 분석 표는 추출의 수집 단계 판별을 따른다. |
 | 모델 입력 판별 | 카드·값 연결 값은 제공 전 판별 후 전달(§7.4). |
 | 결과 판별 | 결과는 사용한 표에서 파생되므로 각 표의 `check_items`(수집 때 판별된 모든 행 블록과 캡션)로 확인하고, 결과 보기 자체를 판별 항목으로 만들지 않는다(#61, 2026-12-03 결정 대체). 저장 출력의 `tables[]`로 재노출 시 같은 항목을 쓴다. |
 | 오류·로그 | 오류 메시지 마스킹(§8.1). 로그에는 SQL의 구조(표·열·함수 목록)만, 리터럴 없음 |
@@ -518,7 +518,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | 7.3·7.6 | 확정 불가 경고가 있으면 `exhausted` | |
 | 9.4·9.5 | 결과 행 대조, SQL 조건 리터럴은 조건으로만 | |
 
-남은 일(이번 범위 밖): HWPX 중첩 표 분리, 레이아웃 파서 표의 `ColumnarGrid`(현재 HTML 격자 상한 내 처리). 01·02 계약 문서 본문 갱신은 `docs/rag-implementation-plan` 브랜치에서 진행한다. HWPX 표 캡션과 위쪽 합계 행 검증은 구현했다(2026-12-04). 활성 세대가 바뀐 뒤 이전 봉인 세대의 데이터셋 정리는 하지 않는다(사용자 결정 2026-12-04: 기존 데이터 이전이 없어 불필요).
+남은 일(이번 범위 밖): HWPX 중첩 표 분리, 문서 분석 표의 `ColumnarGrid`(현재 HTML 격자 상한 내 처리). 01·02 계약 문서 본문 갱신은 `docs/rag-implementation-plan` 브랜치에서 진행한다. HWPX 표 캡션과 위쪽 합계 행 검증은 구현했다(2026-12-04). 활성 세대가 바뀐 뒤 이전 봉인 세대의 데이터셋 정리는 하지 않는다(사용자 결정 2026-12-04: 기존 데이터 이전이 없어 불필요).
 
 ## 20. 독립 검토(구현) 대응 (2026-12-04)
 

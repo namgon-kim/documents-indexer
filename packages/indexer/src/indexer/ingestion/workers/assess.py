@@ -18,9 +18,10 @@
   assessed). When nothing at all can
   be read, one empty item per document is passed; the assessor reports it as a failed assessment, which needs
   approval (3.13 승인 필요 판정 "실패").
-- Nothing readable and no parser the document can use (`routes.layout.parser_available`): the approval rule above
-  is unchanged, and `PARSER_UNAVAILABLE_WARNING` is set on the processing state so the status shows why nothing
-  will be extracted after the decision (the `extract` job sets the warnings again).
+- Nothing readable, something for a reader to read (`_needed_readers`) and no model of that reader the document can
+  use (`routes.layout.parser_available`): the approval rule above is unchanged, and the warning of each such reader
+  (`layout_run.UNAVAILABLE_WARNINGS`) is set on the processing state so the status shows why it will not be read
+  after the decision (the `extract` job sets the warnings again).
 - A transient provider error is retried by the job (3.13, 3.12); only the job's last attempt records the final
   assessment failure, which needs approval. Units recorded by an earlier attempt are not assessed again.
 - After the assessment: `not_required`/`approved` → `extract` is enqueued; `pending`/`rejected` → the job ends
@@ -42,16 +43,19 @@ from indexer.contract.source_units import EvidenceKind, SourceUnitKind
 from indexer.contract.values import Completeness, SourceRange
 from indexer.ingestion.conversion import content_identity
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
+from indexer.ingestion.formats import NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, ModelBuild, build_model
 from indexer.ingestion.parser_output import ParserOutput
-from indexer.ingestion.routes.layout import PARSER_UNAVAILABLE_WARNING, parser_available
+from indexer.ingestion.routes.layout import parser_available, plan_units
 from indexer.ingestion.routes.local import LOCAL_CONTENT_VERSION, LocalContent, read_local
+from indexer.ingestion.routes.native_images import local_images
 from indexer.ingestion.runtime import IngestionRuntime, document_prefix
 from indexer.ingestion.scheduler.pipeline import extract_after
 from indexer.ingestion.source_reading import effective, fingerprint
 from indexer.ingestion.table_sources import table_sources
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.inspect import specs_of
+from indexer.ingestion.workers.layout_run import OCR, PARSER, UNAVAILABLE_WARNINGS
 from indexer.security import NOT_COMPLETED, AssessmentItem, assessment_value, coverage_of, make_item
 from indexer.security.elements import (
     TableCell,
@@ -72,13 +76,17 @@ _HEADER = next(index for index, (name, _) in enumerate(CELL_COLUMNS) if name == 
 _FIGURES = {"figure", "chart", "image"}
 
 
-def _reads_pages(ctx, document) -> bool:
-    """Whether the whole-document parser is what reads this document (the one that decides if nothing can be read); the
-    image parser is, for every other document that has anything to read through a model."""
+def _needed_readers(ctx, document, units: list[SourceUnit], content: LocalContent) -> set[str]:
+    """The readers (`layout_run.PARSER`, `OCR`) the extraction has something for: those of the units it plans from
+    this content, or the pictures of an Office or HWP document. A blank page or an empty text has none."""
     from indexer.ingestion import page_ocr
 
+    read_as = reading_format(document.format)
+    if read_as in NATIVE_FORMATS:
+        return {OCR} if local_images(content) else set()
     applied = page_ocr.effective(document, ctx.payload, page_ocr.operator_default(ctx.runtime.gateway))
-    return applied is not None and applied.whole_document
+    planned = plan_units(read_as, specs_of(units), content, ctx.runtime.settings.layout_range_pages, None, applied)
+    return {OCR if unit.reader_kind == "ocr" else PARSER for unit in planned}
 
 
 def local_content_key(document: Document, reading: SourceReading | None = None) -> str:
@@ -298,9 +306,12 @@ def run(ctx: JobContext) -> None:
     if NOT_COMPLETED & set(outcome.statuses):  # another caller still runs the same unit
         raise RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "같은 범위의 보안 판별이 진행 중입니다."))
     ctx.checkpoint(approval_gate=False)
-    if not items_have_content(items) and not parser_available(
-            ctx.runtime.gateway, record.document, ocr=not _reads_pages(ctx, record.document)):
-        _warn(ctx, [PARSER_UNAVAILABLE_WARNING])
+    if not items_have_content(items):
+        needed = _needed_readers(ctx, record.document, units, content)
+        missing = [warning for reader, warning in UNAVAILABLE_WARNINGS.items() if reader in needed
+                   and not parser_available(ctx.runtime.gateway, record.document, ocr=reader == OCR)]
+        if missing:
+            _warn(ctx, missing)
     state = outcome.state
     if state is None:
         raise JobStopped(JobStatus.CANCELLED)

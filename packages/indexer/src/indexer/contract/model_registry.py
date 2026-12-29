@@ -80,11 +80,11 @@ class PageOcrSupport:
         """(contract code, reason) of what this declaration cannot take, None when it takes it: forced OCR it does not
         offer or a `dpi` it does not take (`CAPABILITY_UNAVAILABLE`), a `dpi` outside its range (`INVALID_REQUEST`)."""
         if force and not self.forced_ocr:
-            return "CAPABILITY_UNAVAILABLE", "선택한 파서는 문서 전체 강제 OCR을 지원하지 않습니다."
+            return "CAPABILITY_UNAVAILABLE", "선택한 모델은 문서 전체 강제 OCR을 지원하지 않습니다."
         if dpi is None:
             return None
         if self.dpi_range is None:
-            return "CAPABILITY_UNAVAILABLE", "선택한 파서는 DPI 지정을 지원하지 않습니다."
+            return "CAPABILITY_UNAVAILABLE", "선택한 모델은 DPI 지정을 지원하지 않습니다."
         low, high = self.dpi_range
         return None if low <= dpi <= high else ("INVALID_REQUEST", f"DPI는 {low}–{high} 범위여야 합니다.")
 

@@ -101,7 +101,7 @@ class OpenAIVisionOcrReader(_Vision):
 
     def parse(self, request: ParseRequest) -> ParseResult:
         if request.format.lower() not in IMAGE_TYPES:
-            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "이미지 파서는 PNG·JPEG 이미지만 읽습니다.", 422)
+            raise IndexerError("PARSER_INPUT_UNSUPPORTED", "이미지 분석은 PNG·JPEG 이미지만 읽습니다.", 422)
         text, cut = self.ask(str(self.settings.get("ocr_prompt") or DEFAULT_OCR_PROMPT), request.path.read_bytes(),
                              IMAGE_TYPES[request.format.lower()], request.timeout_seconds, request.before_send)
         text = text.strip()
@@ -174,7 +174,7 @@ class OpenAIVisionPageReader(_Vision):
             return ParseResult(provider="openai_compatible", elements=found or [], raw={1: answer},
                                failed={1} if found is None and not cut else set(), unavailable={1} if cut else set())
         if request.format.lower() != "pdf":
-            raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "비전 모델 문서 파서는 PDF와 이미지 파일을 읽습니다.", 415)
+            raise IndexerError("PARSER_FORMAT_UNSUPPORTED", "비전 모델을 쓰는 정밀 분석은 PDF와 이미지 파일을 읽습니다.", 415)
         try:
             with PDFIUM_LOCK:
                 document = pypdfium2.PdfDocument(str(request.path))

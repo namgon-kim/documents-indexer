@@ -75,7 +75,8 @@ from indexer.parsing.tiff_pages import TiffError, page_png
 from indexer.parsing.visual import figure_reading
 
 # Stable, machine-readable warning in `DocumentProcessingState.quality_warnings` and `DocumentStatusView.warnings`.
-PARSER_UNAVAILABLE_WARNING = "parser_unavailable_text_and_tables_only"
+LAYOUT_UNAVAILABLE_WARNING = "layout_analysis_unavailable"  # no usable whole-document analysis model
+OCR_UNAVAILABLE_WARNING = "ocr_unavailable"  # no usable image analysis (OCR) model
 # Gateway error codes of a parser that cannot be used for the document (decision rules 2-4, model construction).
 NO_PARSER_CODES = frozenset({"MODEL_UNAVAILABLE", "MODEL_NOT_FOUND", "MODEL_TYPE_MISMATCH",
                              "EXTERNAL_PROCESSING_DISABLED"})
@@ -316,21 +317,22 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict
     Only confirmed pages keep their elements, on source page numbers. An image's elements are kept as returned
     (boxes relative to the image). An answer that confirms no page and fails none, or names pages outside the
     request, is `PARSE_RESPONSE_INVALID` (the unit is read again)."""
+    reading = "이미지 분석 결과" if unit.reader_kind == "ocr" else "문서 분석 결과"
     if unit.reader_kind == "ocr" and parsed.incomplete:  # a reading cut short is no reading of the image
-        raise IndexerError("PARSE_RESPONSE_INVALID", "이미지 파서가 결과를 모두 돌려주지 않았습니다.", 502)
+        raise IndexerError("PARSE_RESPONSE_INVALID", "이미지 분석 모델이 결과를 모두 돌려주지 않았습니다.", 502)
     count = 1 if unit.image is not None else len(unit.pages)
     elements = []
     for element in parsed.elements:
         page = element.get("page", 1)
         if type(page) is not int or not 1 <= page <= count:
-            raise IndexerError("PARSE_RESPONSE_INVALID", "파서 결과의 페이지가 요청한 범위를 벗어났습니다.", 502)
+            raise IndexerError("PARSE_RESPONSE_INVALID", f"{reading}의 페이지가 요청한 범위를 벗어났습니다.", 502)
         elements.append(element if unit.image is not None else {**element, "page": unit.pages[page - 1]})
     result = {"unit": unit.to_json(), "provider": parsed.provider, "model": dict(usage)}
     if parsed.text_only:
         result["text_only"] = True
     if unit.image is not None:
         if parsed.incomplete or parsed.unavailable or parsed.terminal_unavailable:
-            raise IndexerError("PARSE_RESPONSE_INVALID", "파서가 그림의 결과를 모두 돌려주지 않았습니다.", 502)
+            raise IndexerError("PARSE_RESPONSE_INVALID", "모델이 그림의 결과를 모두 돌려주지 않았습니다.", 502)
         return {**result, "elements": elements, "confirmed_pages": [], "unconfirmed_pages": [], "failed_pages": []}
     source = {number: page for number, page in enumerate(unit.pages, 1)}
     failed = {source[page] for page in parsed.failed if page in source}
@@ -338,7 +340,7 @@ def unit_result(unit: LayoutUnit, parsed: Any, usage: Mapping[str, Any]) -> dict
                    if page in source} - failed
     confirmed = set(unit.pages) - unconfirmed - failed
     if not confirmed and not failed:
-        raise IndexerError("PARSE_RESPONSE_INVALID", "파서 결과로 확인된 쪽이 없습니다.", 502)
+        raise IndexerError("PARSE_RESPONSE_INVALID", f"{reading}로 확인된 쪽이 없습니다.", 502)
     return {**result, "elements": [element for element in elements if element["page"] in confirmed],
             "confirmed_pages": sorted(confirmed), "unconfirmed_pages": sorted(unconfirmed),
             "failed_pages": sorted(failed)}

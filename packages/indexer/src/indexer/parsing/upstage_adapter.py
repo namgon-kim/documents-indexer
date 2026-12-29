@@ -35,7 +35,7 @@ class UpstageParser:
         if request.ocr not in {"auto", "force"} or (request.dpi is not None and not 50 <= request.dpi <= 600):
             raise ValueError("OCR 또는 DPI 설정을 확인해 주세요")
         if request.format.lower() == "pdf" and request.page_count and request.page_count > self.max_pdf_pages:
-            raise ValueError("문서 페이지가 파서의 처리 범위를 초과했습니다")
+            raise ValueError("문서 페이지가 문서 분석 모델의 처리 범위를 초과했습니다")
         # The operator's options add to the request; they never replace what processing depends on: the model and
         # mode of the registered parser, the OCR the request asks for (forced for scanned pages), and the outputs
         # and coordinates the result is normalized from.
@@ -58,13 +58,13 @@ class UpstageParser:
         except httpx.HTTPStatusError as error:
             raise sync_status_error(error) from error
         except httpx.HTTPError as error:  # neither transport nor status: the response could not be read
-            raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답을 확인할 수 없습니다.", 503) from error
+            raise IndexerError("PARSE_RESPONSE_INVALID", "모델 API 응답을 확인할 수 없습니다.", 503) from error
         try:
             result = response.json()
         except ValueError as error:
-            raise IndexerError("PARSE_RESPONSE_INVALID", "파서 응답 형식을 확인할 수 없습니다. 파서와 프록시 설정을 확인해 주세요.", 502) from error
+            raise IndexerError("PARSE_RESPONSE_INVALID", "모델 API 응답 형식을 확인할 수 없습니다. 모델 API와 프록시 설정을 확인해 주세요.", 502) from error
         if not isinstance(result, dict) or not isinstance(result.get("elements"), list):
-            raise IndexerError("PARSE_RESPONSE_INVALID", "파싱 응답에 문서 요소가 없습니다. 파서와 프록시 설정을 확인해 주세요.", 502)
+            raise IndexerError("PARSE_RESPONSE_INVALID", "파싱 응답에 문서 요소가 없습니다. 모델 API와 프록시 설정을 확인해 주세요.", 502)
         return ParseResult(provider="upstage", elements=result["elements"], raw=result,
                            unavailable=self._unconfirmed(request, result))
 
@@ -111,14 +111,14 @@ class UpstageParser:
             except httpx.HTTPStatusError as error:
                 if error.response.status_code in {400, 401, 403, 413, 415, 422, 429}:
                     code = error.response.status_code
-                    message = ("파서 인증 정보를 확인해 주세요." if code in {401, 403} else
-                               "파서 또는 프록시의 요청 크기 제한을 확인해 주세요." if code == 413 else
-                               "파서 요청 한도에 도달했습니다. 잠시 후 다시 요청해 주세요." if code == 429 else
-                               "파서가 문서 또는 설정을 거절했습니다. 파일과 설정을 확인해 주세요.")
+                    message = ("모델 API 인증 정보를 확인해 주세요." if code in {401, 403} else
+                               "모델 API 또는 프록시의 요청 크기 제한을 확인해 주세요." if code == 413 else
+                               "모델 API 요청 한도에 도달했습니다. 잠시 후 다시 요청해 주세요." if code == 429 else
+                               "모델 API가 문서 또는 설정을 거절했습니다. 파일과 설정을 확인해 주세요.")
                     raise IndexerError("PARSER_REQUEST_REJECTED", message, 503) from error
                 raise IndexerError("REMOTE_SUBMISSION_UNKNOWN", "문서 접수 여부를 확인할 수 없습니다. 작업 내역을 확인해 주세요.", 503) from error
             except (httpx.ConnectError, httpx.ConnectTimeout) as error:
-                raise IndexerError("PARSER_CONNECTION_FAILED", "파서에 연결하지 못했습니다. 연결 설정을 확인한 후 다시 요청해 주세요.", 503) from error
+                raise IndexerError("PARSER_CONNECTION_FAILED", "모델 API에 연결하지 못했습니다. 연결 설정을 확인한 후 다시 요청해 주세요.", 503) from error
             except (httpx.HTTPError, ValueError, AttributeError) as error:
                 raise IndexerError("REMOTE_SUBMISSION_UNKNOWN", "문서 접수 여부를 확인할 수 없습니다. 작업 내역을 확인해 주세요.", 503) from error
             if not isinstance(request_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", request_id):
@@ -158,7 +158,7 @@ class UpstageParser:
                 if transient and poll_errors <= 3 and time.monotonic() < deadline:
                     time.sleep(min(2 ** (poll_errors - 1), max(0, deadline - time.monotonic())))
                     continue
-                message = "파서 인증 정보를 확인해 주세요." if code in {401, 403} else "문서 처리 결과를 확인하지 못했습니다. 이어서 확인할 수 있습니다."
+                message = "모델 API 인증 정보를 확인해 주세요." if code in {401, 403} else "문서 처리 결과를 확인하지 못했습니다. 이어서 확인할 수 있습니다."
                 raise IndexerError("PARSE_RESULTS_UNAVAILABLE", message, 503) from error
             except ValueError as error:
                 raise IndexerError("PARSE_RESPONSE_INVALID", "문서 처리 상태 응답을 확인할 수 없습니다.", 503) from error
@@ -168,7 +168,7 @@ class UpstageParser:
             provider_pages = state.get("total_pages")
             if provider_pages not in (None, 0):
                 if type(provider_pages) is not int or not 1 <= provider_pages <= self.max_pdf_pages:
-                    raise IndexerError("PARSER_PAGE_LIMIT", "파서가 처리 가능한 페이지 범위를 초과했습니다.", 413)
+                    raise IndexerError("PARSER_PAGE_LIMIT", "모델 API가 처리 가능한 페이지 범위를 초과했습니다.", 413)
                 if expected_pages is not None and provider_pages != expected_pages:
                     raise IndexerError("PARSE_RESPONSE_INVALID", "원격 페이지 수가 원본 또는 이전 결과와 일치하지 않습니다.", 503)
                 expected_pages = provider_pages
@@ -238,7 +238,7 @@ class UpstageParser:
         failed = {page for start, end, batch in records if batch["status"] == "failed" for page in range(start, end + 1)} - downloaded_pages
         if expected_pages is None:
             if state["status"] in {"failed", "cancelled", "canceled"} and not batches:
-                raise IndexerError("PARSE_REQUEST_TERMINATED", "원격 처리가 종료되어 문서 결과를 받을 수 없습니다. 파일과 파서 설정을 확인해 주세요.", 410)
+                raise IndexerError("PARSE_REQUEST_TERMINATED", "원격 처리가 종료되어 문서 결과를 받을 수 없습니다. 파일과 모델 설정을 확인해 주세요.", 410)
             raise IndexerError("PARSE_RESULTS_UNAVAILABLE", "문서 페이지 수를 확인하지 못했습니다. 이어서 확인할 수 있습니다.", 503)
         unavailable = set(range(1, expected_pages + 1)) - downloaded_pages - failed
         rows = [row for span in sorted(batches) for row in batches[span]["elements"]]

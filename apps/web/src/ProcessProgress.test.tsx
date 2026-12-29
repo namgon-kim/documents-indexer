@@ -73,7 +73,7 @@ test("a searchable document is one compact line; warnings keep it a partial resu
   assert.equal(done.percent, null);
   assert.equal(done.tone, "done");
   assert.equal(done.label, "검색 가능");
-  const warned = describeProgress(status({ phase: "basic_published", searchable: true, warnings: ["parser_unavailable_text_and_tables_only"] }));
+  const warned = describeProgress(status({ phase: "basic_published", searchable: true, warnings: ["ocr_unavailable"] }));
   assert.equal(warned.tone, "warn");
   assert.equal(warned.label, "일부 처리 완료");
   // Published but not searchable is not called done.
@@ -137,7 +137,7 @@ test("an extraction tells its parser calls as counts, and the wait of the call i
   const extraction = { units: 5, done: 2, failed: 1, waiting: 2, calling_since: "2026-12-04T00:01:00Z",
     last_progress_at: "2026-12-04T00:00:50Z", last_error: null };
   const view = describeProgress(status({ phase: "extracting", approval_state: "not_required", extraction }));
-  assert.equal(view.steps[3].detail, "파서 2/5");
+  assert.equal(view.steps[3].detail, "읽기 2/5");
   assert.match(view.activity, /5건 중 2건/);
   assert.match(view.activity, /1건은 읽지 못해/);
   assert.match(view.activity, /응답을 기다리고/);
@@ -169,5 +169,5 @@ test("the pictures read, failed and left unread are told apart", () => {
   const text = readingLabel({ units: 5, done: 2, failed: 1, waiting: 2 });
   assert.match(text, /5개 중 2개의 글자를 읽었어요/);
   assert.match(text, /1개는 읽지 못했어요/);
-  assert.match(text, /2개는 쓸 수 있는 파서가 없어 읽지 않았어요/);
+  assert.match(text, /2개는 쓸 수 있는 이미지 분석 모델이 없어 읽지 않았어요/);
 });

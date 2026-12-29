@@ -184,7 +184,7 @@ def check(gateway: Any, document: Document, applied: Applied | None) -> None:
         if code is None:
             raise
         if code == "EXTERNAL_PROCESSING_DISABLED":
-            raise IngestionError(make_error(code, "문서의 데이터 정책이 외부 전송을 막아 문서 전체 파서를 쓸 수 없습니다.")) \
+            raise IngestionError(make_error(code, "문서의 데이터 정책이 외부 전송을 막아 정밀 분석을 쓸 수 없습니다.")) \
                 from error
         return
     problem = refusal(applied, gateway.page_ocr_support(decision))
