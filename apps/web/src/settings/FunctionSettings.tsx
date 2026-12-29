@@ -108,8 +108,6 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
             <option key={item.model_id} value={item.model_id}>{optionName(item.model_id)}</option>)}
         </select>
       </div>}
-      {!task.fallback_supported && !!stored?.fallback_model_ids.length && <p className="hint">이전에 저장된 대체 모델은 임베딩 실행에 사용되지 않습니다.
-        설정을 다시 저장하면 이 작업의 대체 모델 목록을 비웁니다.</p>}
       {conflict && <p className="settings-alert">다른 변경이 반영되었습니다. 취소 후 최신 설정에서 다시 편집하세요.</p>}
       <div className="panel-links">
         {data.models.some(item => item.model_id === model) && <button type="button" className="text-button"

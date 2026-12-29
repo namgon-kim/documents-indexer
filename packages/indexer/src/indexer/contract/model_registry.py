@@ -4,8 +4,6 @@ from datetime import datetime
 from enum import StrEnum
 from typing import Literal
 
-from pydantic import field_validator
-
 from indexer.contract.base import ContractModel
 from indexer.contract.common import Actor, ModelId, ProviderId
 from indexer.contract.documents import PageOcr
@@ -69,13 +67,6 @@ class RegisteredModel(ContractModel):
     availability: ModelAvailability
     settings_hash: str
 
-    @field_validator("capabilities", mode="before")
-    @classmethod
-    def _ignore_unknown_capabilities(cls, value):
-        """Unknown capability values are ignored (contract 1.10, 0.4 stored-record fallback)."""
-        known = {item.value for item in ModelCapability}
-        return [item for item in value if str(item) in known] if isinstance(value, list) else value
-
 
 @dataclass(frozen=True)
 class PageOcrSupport:
@@ -105,6 +96,11 @@ class TaskModelDefault(ContractModel):
     page_ocr: PageOcr | None = None  # `layout_analysis` only: the operator default of the page reading (2.4)
     updated_by: Actor
     updated_at: datetime
+
+
+def supports_fallback(task_type: TaskType) -> bool:
+    """Contract 1.10: embedding spaces do not substitute for each other, so `embedding` has no fallback models."""
+    return task_type != TaskType.EMBEDDING
 
 
 # Task type → accepted model types and required capabilities (contract 1.10 TaskType table).

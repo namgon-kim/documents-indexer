@@ -227,7 +227,7 @@ API의 업무 요청은 모두 요청 문맥(`RequestContext`)을 받는다. 웹
 
 ### 시작과 종료
 
-세 프로세스는 시작할 때마다 대기 중인 마이그레이션을 적용한다. 마이그레이션은 앞으로만 적용되고 PostgreSQL advisory lock으로 한 번에 하나씩 실행된다. 이미 적용된 마이그레이션 파일이 바뀌면 시작에 실패한다. 되돌리는 마이그레이션은 없다.
+세 프로세스는 시작할 때마다 대기 중인 마이그레이션을 적용한다. 마이그레이션은 앞으로만 적용되고 PostgreSQL advisory lock으로 한 번에 하나씩 실행된다. 이미 적용된 마이그레이션 파일이 바뀌면 시작에 실패한다. 되돌리는 마이그레이션은 없다. 첫 릴리즈 전에는 기준 스키마를 직접 고치므로, 이미 배포한 DB에는 저장소 밖에서 제공하는 1회성 변경 스크립트를 적용한 뒤 시작한다.
 
 워커는 SIGTERM을 받으면 진행 중인 처리를 마친 뒤 종료한다. 대기 시간(`*_STOP_GRACE_PERIOD`)을 넘겨 강제 종료된 문서 작업은 임대(10분)가 만료된 뒤 다시 실행되고, 중단된 질문 실행은 다음 `run-worker`가 이어받는다.
 
@@ -244,6 +244,18 @@ docker compose --env-file .env.production -f docker-compose.prod.yml up -d --bui
 ```
 
 마이그레이션은 재시작하면서 자동으로 적용된다. 되돌릴 수 없으므로 업그레이드 전에 백업한다. 이전 버전으로 돌아가려면 업그레이드 전 백업으로 복원한다.
+
+첫 릴리즈 전에는 기준 스키마를 직접 고치므로, 스키마가 바뀐 업그레이드는 마이그레이션이 자동으로 적용되지 않아 새 버전이 시작하지 않는다. 이미 배포한 DB에는 저장소 밖에서 1회성 변경 스크립트를 제공받아, `up` 전에 앱 서비스를 멈추고 백업한 뒤 적용한다.
+
+```sh
+git pull
+docker compose --env-file .env.production -f docker-compose.prod.yml stop pipeline ingest-worker run-worker
+# 여기서 백업한다(아래 "백업"). postgres 서비스는 계속 실행한다.
+docker compose --env-file .env.production -f docker-compose.prod.yml exec -T postgres psql -U indexer -d indexer < <제공받은 스크립트.sql>
+docker compose --env-file .env.production -f docker-compose.prod.yml up -d --build --wait
+```
+
+스크립트는 직전 체크섬이 기록된 DB에만 적용하며, 그 밖에는 아무것도 바꾸지 않고 실패한다.
 
 ### 백업
 

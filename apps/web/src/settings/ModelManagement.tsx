@@ -73,7 +73,6 @@ export function ModelServices({ data, session, busy, perform, patch, navigate, o
   const old = data.providers.find(item => item.provider_id === editing);
   const adapter = data.adapters.find(item => item.provider_kind === form.provider_kind);
   const groups = serviceGroups(data);
-  const grouped = new Set(groups.flatMap(group => group.kinds));
   function open(item?: ModelProvider, allowed: string[] = data.adapters.map(adapter => adapter.provider_kind)) {
     setNotice("");
     setKinds(allowed);
@@ -122,7 +121,6 @@ export function ModelServices({ data, session, busy, perform, patch, navigate, o
           <label>연결 이름<input required value={form.display_name} placeholder="예: 사내 AI Hub, Upstage"
             onChange={event => setForm({ ...form, display_name: event.target.value })}/></label>
           <label>API 유형<select required disabled={editing !== null} value={form.provider_kind} onChange={event => setForm({ ...form, provider_kind: event.target.value })}>
-            {!adapter && <option value={form.provider_kind}>지원되지 않는 API 유형</option>}
             {(editing !== null ? data.adapters : kinds.flatMap(kind => data.adapters.filter(item => item.provider_kind === kind))).map(item => <option key={item.provider_kind} value={item.provider_kind}>{ADAPTER_LABELS[item.provider_kind] ?? item.provider_kind}</option>)}
           </select><small>{adapter ? "등록 가능한 모델: " + categories(data).filter(category => category.providerKind ? category.providerKind === adapter.provider_kind :
             adapter.model_types.some(spec => spec.model_type === category.modelType)).map(category => category.label).join(", ") : ""}</small></label>
@@ -202,7 +200,6 @@ export function ModelServices({ data, session, busy, perform, patch, navigate, o
         </article>;
   }
   const formKind = editing === null ? kinds[0] : old?.provider_kind;
-  const others = data.providers.filter(item => !grouped.has(item.provider_kind));
   return <section className="settings-page">
     <header className="settings-page-head">
       <div><h2>API 연결</h2><p>모델을 호출할 API의 주소와 인증 정보입니다. 외부 업체와 사내 모델 서버를 모두 여기에 등록하고, 실제 모델은 모델 목록에서 이 연결을 골라 등록합니다.</p></div>
@@ -221,9 +218,6 @@ export function ModelServices({ data, session, busy, perform, patch, navigate, o
           !(form_ && formKind && group.kinds.includes(formKind)) && <p className="category-note">등록된 연결이 없습니다.</p>}
       </section>;
     })}
-    {others.length > 0 && <section className="category"><header className="category-head"><div><h3>지원되지 않는 API 유형</h3>
-      <p>현재 어댑터가 없는 연결입니다. 모델을 등록할 수 없고 비활성화나 삭제만 할 수 있습니다.</p></div></header>
-      <div className="resource-list">{others.map(item => row(item, true))}</div></section>}
   </section>;
 }
 
@@ -239,8 +233,6 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
   // A model just saved that the filters leave out is shown on its own, without changing the filters (R02).
   const hiddenSave = data.models.find(item => item.model_id === saved && !visibleModels.includes(item));
   const all = categories(data);
-  const known = new Set(all.map(category => category.key));
-  const others = visibleModels.filter(model => !known.has(categoryOf(data, model)));
   const groups = [...new Set(all.map(category => category.group))];
   async function validate(item: RegisteredModel) {
     const service = data.providers.find(value => value.provider_id === item.provider_id);
@@ -346,8 +338,5 @@ export function ModelList({ data, session, busy, perform, patch, navigate, openM
         {members.map(member => category(member, true))}
       </section>;
     })}
-    {others.length > 0 && <section className="category"><header className="category-head"><div><h3>지원되지 않는 분류</h3>
-      <p>현재 어댑터가 선언하지 않는 유형입니다. 수정할 수 없고 비활성화나 삭제만 할 수 있습니다.</p></div></header>
-      <ul className="model-rows">{others.map(row)}</ul></section>}
   </section>;
 }

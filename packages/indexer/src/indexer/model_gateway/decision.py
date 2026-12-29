@@ -24,7 +24,12 @@ from typing import Literal
 
 from indexer.contract.common import DataPolicy, ModelId
 from indexer.contract.model_refs import ModelRef, ModelSelection, ModelUsage, TaskType
-from indexer.contract.model_registry import ModelProvider, RegisteredModel, TaskModelDefault
+from indexer.contract.model_registry import (
+    ModelProvider,
+    RegisteredModel,
+    TaskModelDefault,
+    supports_fallback,
+)
 from indexer.model_registry.catalog import AdapterSpec
 from indexer.model_registry.errors import ModelError, model_error
 from indexer.model_registry.service import effective_availability, meets_task
@@ -113,7 +118,7 @@ def _candidates(task_type: TaskType, request_selection: ModelSelection | None,
     default = view.task_default(task_type)
     if default is None:
         return [], False
-    fallbacks = [] if task_type == TaskType.EMBEDDING else default.fallback_model_ids
+    fallbacks = default.fallback_model_ids if supports_fallback(task_type) else []
     return [(default.model_id, "task_default"), *((model_id, "fallback") for model_id in fallbacks)], False
 
 

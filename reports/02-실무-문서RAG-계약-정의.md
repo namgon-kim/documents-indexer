@@ -45,7 +45,7 @@
 
 - 계약 전체에 `contract_version`(유의적 버전 `major.minor.patch`)을 둔다. 필드 추가·선택 열거값 추가는 minor, 필드 삭제·의미 변경·필수화는 major다.
 - **전달 경계:** 외부 HTTP API는 응답 헤더 `X-Contract-Version`으로 현재 버전을 알리고, 요청이 같은 헤더로 보낸 major 버전을 지원하지 않으면 `UNSUPPORTED_CONTRACT_VERSION`으로 거부한다. 저장되는 실행 기록에는 만들 때의 `contract_version`을 `Run.contract_version`(8.1)으로 기록하며, 그 실행의 도구 결과·답변은 이 값을 따른다. 같은 배포 안의 모듈 호출에는 따로 싣지 않는다.
-- 수신자는 모르는 필드를 무시한다. 요청 입력의 모르는 열거값은 `INVALID_REQUEST`로 거부한다. 저장된 기록이나 응답을 읽을 때 모르는 열거값은 다음 타입만 대체값으로 해석하고, 그 외에는 오류로 처리한다: `ElementType`(공통 골격만 해석), `RelationType`(`semantic`처럼 근거로 쓰지 않음), `CoverageGapReason`(`unknown`), `ModelCapability`(무시), 질의 결과의 경고(`TableQueryResult.warnings`, 6.5: 표시 후 무시), `CapabilityState`(`unsupported`로 취급).
+- 수신자는 모르는 필드를 무시한다. 요청 입력의 모르는 열거값은 `INVALID_REQUEST`로 거부한다. 저장된 기록이나 응답을 읽을 때 모르는 열거값은 다음 타입만 대체값으로 해석하고, 그 외에는 오류로 처리한다: `ElementType`(공통 골격만 해석), `RelationType`(`semantic`처럼 근거로 쓰지 않음), `CoverageGapReason`(`unknown`), 질의 결과의 경고(`TableQueryResult.warnings`, 6.5: 표시 후 무시), `CapabilityState`(`unsupported`로 취급).
 - 문서 모델의 버전(2.2)과 정책 버전(3.9)은 계약 버전과 별개로 관리한다.
 
 ---
@@ -413,6 +413,8 @@
 | `connection_version` | `integer` | Y | 연결 설정이 바뀔 때마다 1 증가 |
 | `updated_at` | `timestamp` | Y | |
 
+**연결과 모델:** 등록 모델은 언제나 그 연결의 어댑터가 제공할 수 있어야 한다(모델 유형, `settings` 키와 값 형식, 선언 범위 안의 `capabilities`). 등록과 연결 설정 변경(`provider_kind` 변경 포함)에 같은 검사를 적용한다. 등록 모델 중 하나라도 통과하지 못하는 연결 변경은 그 `model_id`들을 알려 거부하며(`MODEL_TYPE_MISMATCH` 또는 `INVALID_REQUEST`), 새로 받은 인증 정보를 포함해 아무것도 바꾸지 않는다. 연결이 바뀌면 `capabilities`는 어댑터 선언으로 다시 정한다.
+
 **`ModelType`** 열거값: `llm`, `embedding`, `reranker`, `document_parser`, `ocr`, `vlm`.
 
 **`RegisteredModel`** — 등록 모델. 설정이 바뀌면 `model_version`이 증가하고 이전 버전은 이력으로 보존한다.
@@ -431,7 +433,7 @@
 | `availability` | `ModelAvailability` | Y | |
 | `settings_hash` | `string` | Y | `provider_kind`·`base_url`·`provider_model_name`·`settings`의 정규화 해시. 비밀값을 포함하지 않는다 |
 
-**`ModelCapability`** 열거값: `text_generation`, `structured_output`, `image_input`, `document_embedding`, `query_embedding`, `reranking`, `layout_analysis`, `table_recognition`, `text_recognition`, `chart_recognition`, `diagram_recognition`, `formula_recognition`, `image_description`. 모르는 값은 무시한다.
+**`ModelCapability`** 열거값: `text_generation`, `structured_output`, `image_input`, `document_embedding`, `query_embedding`, `reranking`, `layout_analysis`, `table_recognition`, `text_recognition`, `chart_recognition`, `diagram_recognition`, `formula_recognition`, `image_description`.
 
 **`ModelAvailability`**: `{ state: ready | disabled | misconfigured, checked_at: timestamp | null, error?: Error }`. `disabled`는 모델 또는 연결의 `enabled = false`, `misconfigured`는 연결 검증 실패·인증 정보 누락·어댑터 미등록이다. 일시적인 공급자 장애는 이 값이 아니라 호출 오류(`DEPENDENCY_UNAVAILABLE`)와 차단기로 다룬다(3.10과 같은 원칙).
 
@@ -458,7 +460,7 @@
 | `embedding` | 표현 임베딩 | `embedding` | `document_embedding`, `query_embedding` |
 | `reranking` | 검색 재순위 | `reranker` | `reranking` |
 
-**`TaskModelDefault`** — 작업 유형별 기본 모델: `{ task_type: TaskType, model_id: ModelId, fallback_model_ids: ModelId[], page_ocr?: PageOcr, updated_by: Actor, updated_at: timestamp }`. 대체 목록은 순서대로 쓴다(구조 방안 3.6 공급자·모델 축). `page_ocr`는 `layout_analysis`에만 둘 수 있는 운영자 기본값이며(2.4 `PageOcr`), 다른 작업 유형에 넣으면 `INVALID_REQUEST`다. 운영자 기본값은 `ocr`·`dpi`만 정한다. 문서 전체 파서를 쓸지(`whole_document`)는 문서마다 사용자가 정하므로 넣으면 `INVALID_REQUEST`다. `PUT`에서 `page_ocr`를 생략하면 저장된 값을 그대로 두고 `null`이면 지운다. 저장할 때 기본 모델의 어댑터 선언으로 검사한다(2.4).
+**`TaskModelDefault`** — 작업 유형별 기본 모델: `{ task_type: TaskType, model_id: ModelId, fallback_model_ids: ModelId[], page_ocr?: PageOcr, updated_by: Actor, updated_at: timestamp }`. 대체 목록은 순서대로 쓴다(구조 방안 3.6 공급자·모델 축). `embedding`은 임베딩 공간이 서로 대체되지 않으므로 대체 목록을 둘 수 없으며, 비어 있지 않은 `fallback_model_ids`는 `INVALID_REQUEST`다. `page_ocr`는 `layout_analysis`에만 둘 수 있는 운영자 기본값이며(2.4 `PageOcr`), 다른 작업 유형에 넣으면 `INVALID_REQUEST`다. 운영자 기본값은 `ocr`·`dpi`만 정한다. 문서 전체 파서를 쓸지(`whole_document`)는 문서마다 사용자가 정하므로 넣으면 `INVALID_REQUEST`다. `PUT`에서 `page_ocr`를 생략하면 저장된 값을 그대로 두고 `null`이면 지운다. 저장할 때 기본 모델의 어댑터 선언으로 검사한다(2.4).
 
 **문서 전체 파서와 이미지 파서의 분리:** 쪽을 통째로 읽는 **문서 전체 파서**(`layout_analysis`)와 이미지 한 장을 읽는 **이미지 파서**(`ocr`)는 다른 작업이다. 문서 전체 파서는 문서가 복잡하거나 요소가 섞여 있을 때 쓰며 비용이 크므로 사용자가 문서마다 지정한 때만 호출한다(2.4 `PageOcr.whole_document`). 문서 전체 파서가 될 수 있는 모델은 `document_parser`(Upstage Document Parse, PaddleOCR-VL)와 `vlm`, 이미지 파서가 될 수 있는 모델은 `ocr`(Upstage OCR API)와 `vlm`이다. `vlm` 하나를 두 작업에 모두 고를 수 있으나 작업마다 읽는 방식(아래)과 지시문(설정 `layout_prompt`·`ocr_prompt`)이 따로다. 같은 연결(예: 같은 Upstage 인증 정보)을 쓸 수는 있으나 모델은 따로 등록하고 따로 검증하며, 작업이 받지 않는 유형의 모델은 고를 수 없다(`MODEL_TYPE_MISMATCH`). 이미지 파서는 이미지 하나를 한 번 호출하고(같은 이미지는 한 번만) 결과를 글자 요소로 바꿔 `figure_reading`으로 이미지에 묶는다. 같은 이미지의 결과 저장·재사용, 호출 임대·차단 토큰, 동시 실행 제한은 문서 파서 쪽 단위와 같은 규칙을 따른다. `ocr` 작업에 쓸 수 있는 모델이 없으면(기본값 미지정 포함, 결정 규칙 2 통과 모델 없음) 문서 전체 파서로 대신 읽지 않는다. 그 이미지는 `deferred`(3.5, 규칙 4)인 미처리 빈틈으로 남고, 문서 상태가 그 이유(쓸 수 있는 이미지 파서 없음·외부 전송 거부)와 개수를 보인다. 미처리 범위 재처리(3.12 `scope = unprocessed`)로 나중에 읽을 수 있다.
 

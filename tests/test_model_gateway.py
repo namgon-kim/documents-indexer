@@ -35,7 +35,7 @@ def world(tmp_path):
     s.put_model(model("emb-ext", "ext", "embedding"))
     s.put_model(model("emb-loc", "loc", "embedding"))
     s.put_task_default(A, "ext-1", ["ext-2", "loc-1"], ADMIN, None)
-    s.put_task_default(E, "emb-ext", ["emb-loc"], ADMIN, None)
+    s.put_task_default(E, "emb-ext", [], ADMIN, None)
     return w
 
 
@@ -132,6 +132,10 @@ def test_1_10_rule5_embedding_explicit_models_each_checked_and_default_has_no_fa
     with pytest.raises(ModelError) as caught:
         gateway.decide_embeddings(call(E, DENIED, request_selection={E: ["emb-ext", "emb-loc"]}))
     assert caught.value.code == "EXTERNAL_PROCESSING_DISABLED"
+    # The service refuses such a list, so it is put into the store directly: the gateway must not use it either.
+    stored = world.service.task_default(E)
+    world.service.store.put_task_defaults(stored.model_copy(update={"fallback_model_ids": ["emb-loc"]}),
+                                          stored.updated_at)
     with pytest.raises(ModelError) as caught:  # the fallback would be another embedding space
         gateway.decide_embeddings(call(E, DENIED))
     assert caught.value.code == "EXTERNAL_PROCESSING_DISABLED"

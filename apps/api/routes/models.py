@@ -18,6 +18,7 @@ from indexer.contract.model_registry import (
     ModelProvider,
     ModelType,
     RegisteredModel,
+    supports_fallback,
 )
 from indexer.model_gateway.adapters import SPECS
 from indexer.model_gateway.decision import QUESTION_TASKS, UPLOAD_TASKS
@@ -148,7 +149,7 @@ def model_configuration(s: ServicesDep):
             "task_type": task.value, "active": task in ACTIVE_TASKS,
             "model_types": sorted(item.value for item in types),
             "capabilities": sorted(item.value for item in caps),
-            "fallback_supported": task != TaskType.EMBEDDING,
+            "fallback_supported": supports_fallback(task),
         } for task, (types, caps) in TASK_MODEL_REQUIREMENTS.items()],
         "providers": [item.to_contract() for item in providers],
         "models": models,

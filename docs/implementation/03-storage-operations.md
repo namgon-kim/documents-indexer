@@ -14,9 +14,11 @@
 
 운영 Compose에서는 `INDEXER_STATE_DIR`의 `pipeline/`이 `DATA_DIR`(`/data`), `secrets/`가 `/secrets`, `postgres/`가 PostgreSQL 데이터다. 이전 PoC의 `server-settings.json`, `pipeline/*.json`, `ingestion/` 디렉터리와 SQLite BM25 파일은 사용하지 않는다.
 
-## 마이그레이션
+## 스키마와 마이그레이션
 
-`store/migrations`의 `NNNN_name.sql` 파일을 번호 순서로 적용하고 `meta.schema_migrations`에 체크섬과 함께 기록한다. API, `ingest-worker`, `run-worker`가 시작할 때마다 실행하며 PostgreSQL advisory lock으로 직렬화한다. 이미 적용된 파일이 바뀌면 시작을 거부하므로 변경은 새 파일로 추가한다. 되돌리는 마이그레이션은 없다.
+`store/migrations`의 `NNNN_name.sql` 파일을 번호 순서로 적용하고 `meta.schema_migrations`에 체크섬과 함께 기록한다. API, `ingest-worker`, `run-worker`가 시작할 때마다 실행하며 PostgreSQL advisory lock으로 직렬화한다. 이미 적용된 파일이 바뀌면 시작을 거부한다. 되돌리는 마이그레이션은 없다.
+
+첫 릴리즈 전에는 기준 스키마 `0001_baseline.sql` 하나만 두고 직접 고친다. 이미 배포한 DB에는 1회성 변경 스크립트를 저장소 밖에서 제공한다. 스크립트는 `ALTER`와 기록된 체크섬 갱신을 한 트랜잭션에 담고, 직전 체크섬이 기록된 DB에만 적용한다. 릴리즈 사이의 마이그레이션(`0002_*.sql` 이후)과 그 테스트는 릴리즈 시점에 작성한다.
 
 ## 색인과 검색
 
