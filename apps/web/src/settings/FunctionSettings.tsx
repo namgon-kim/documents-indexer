@@ -12,10 +12,15 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
   const [draft, setDraft] = useState<{ model: string; fallbacks: string[]; revision: string | null; pageOcr: PageOcr }>();
   const model = draft?.model ?? stored?.model_id ?? "";
   const fallbacks = draft?.fallbacks ?? stored?.fallback_model_ids ?? [];
-  // The operator default of the page reading belongs to the layout parser alone; saved with it, so it is read from
+  // The operator default of the page reading belongs to the layout analysis alone; saved with it, so it is read from
   // the same stored default and never overwritten by a stale one (the save is compare-and-set on `updated_at`).
   const hasPageOcr = task.task_type === "layout_analysis";
   const pageOcr: PageOcr = draft?.pageOcr ?? stored?.page_ocr ?? {};
+  // A fallback reads the document when the default cannot: any of them being external can send it out.
+  const external = [model, ...fallbacks].some(id => {
+    const provider = data.models.find(item => item.model_id === id)?.provider_id;
+    return data.providers.find(item => item.provider_id === provider)?.data_location === "external";
+  });
   const pageOcrIssue = hasPageOcr && model ? pageOcrProblem(pageOcr, pageOcrSupport(data, model)) : "";
   const revision = draft ? draft.revision : stored?.updated_at ?? null;
   const conflict = !!draft && revision !== (stored?.updated_at ?? null);
@@ -70,24 +75,20 @@ function TaskModelSelector({ task, data, session, busy, perform, patch, navigate
         model && !ready(model) && <p className="settings-alert">현재 기본 모델을 실행에 사용할 수 없습니다. 모델 설정과 연결 상태를 확인하세요.</p>}
       {!candidates.length && <p className="settings-alert">이 기능에 지정할 수 있는 모델이 없습니다. 먼저 모델을 등록하세요.</p>}
       {hasPageOcr && <fieldset className="settings-fallbacks" disabled={busy || !model}>
-        <span className="field-label">문서 전체 파서의 기본값 <small>문서가 따로 고르지 않을 때 쓰는 값입니다.</small></span>
-        <p className="hint">문서 전체 파서를 쓸지는 업로드·재처리에서 문서마다 고릅니다(비용이 많이 듭니다). 아래 값은 문서 전체 파서를
-          지정한 문서에만 적용됩니다.</p>
-        <>
+        <span className="field-label">정밀 분석의 기본값 <small>정밀 분석을 지정한 문서가 따로 고르지 않을 때 쓰는 값입니다.</small></span>
         <label className="field">OCR 방식<select value={pageOcr.ocr ?? ""}
           onChange={event => editPageOcr({ ...pageOcr, ocr: event.target.value ? event.target.value as "force" : undefined })}>
           <option value="">자동 — 스캔으로 판정한 쪽만 강제 OCR</option>
-          <option value="force">모든 쪽 강제 OCR (문서 페이지 전체 OCR)</option>
-        </select><small>모든 쪽을 강제 OCR로 읽으면 쪽 안의 그림도 쪽 읽기가 함께 읽으므로 그림을 따로 읽지 않습니다. 문서 전체를 외부 파서로 보내므로
-          외부 전송을 금지한 문서에는 쓸 수 없습니다.</small></label>
+          <option value="force">모든 쪽 강제 OCR</option>
+        </select><small>모든 쪽을 강제 OCR로 읽으면 쪽 안의 그림도 쪽 읽기가 함께 읽으므로 그림을 따로 읽지 않습니다.
+          {external && " 지정한 모델 중에 외부 모델이 있어 문서 전체를 밖으로 보낼 수 있습니다. 외부 전송을 금지한 문서는 외부 모델로 읽지 않습니다."}</small></label>
         <label className="field">DPI (PDF만)<input type="number" inputMode="numeric" min={1} value={pageOcr.dpi ?? ""} placeholder="지정 안 함"
           onChange={event => editPageOcr({ ...pageOcr, dpi: event.target.value === "" ? undefined : Number(event.target.value) })}/>
-          <small>{(() => { const range = pageOcrSupport(data, model)?.dpi_range;
-            return range ? `이 파서는 ${range[0]}–${range[1]}를 받습니다. 강제 OCR로 읽는 쪽에만 적용합니다.` : "이 파서는 DPI 지정을 받지 않습니다."; })()}</small></label>
-        </>
+          {model && <small>{(() => { const range = pageOcrSupport(data, model)?.dpi_range;
+            return range ? `이 모델은 ${range[0]}–${range[1]}를 받습니다. 강제 OCR로 읽는 쪽에만 적용합니다.` : "이 모델은 DPI 지정을 받지 않습니다."; })()}</small>}</label>
         {pageOcrIssue && <p className="settings-alert" role="alert">{pageOcrIssue}</p>}
       </fieldset>}
-      {task.task_type === "ocr" && !model && <p className="hint">지정하지 않으면 그림은 문서 전체 파서로 읽지 않고 미처리로 남습니다. 문서 상태에서 개수와 이유를 볼 수 있습니다.</p>}
+      {task.task_type === "ocr" && !model && <p className="hint">지정하지 않으면 그림은 정밀 분석으로 대신 읽지 않고 미처리로 남습니다. 문서 상태에서 개수와 이유를 볼 수 있습니다.</p>}
       {task.fallback_supported && model && <div className="settings-fallbacks">
         <span className="field-label">대체 모델 <small>기본 모델을 쓸 수 없을 때 위에서부터 순서대로 검토합니다.</small></span>
         {fallbacks.length > 0 && <ol>{fallbacks.map((id, index) => <li className="settings-fallback" key={id}>
@@ -210,7 +211,7 @@ const TITLES: Partial<Record<Page, string>> = {
   search: "검색 및 재순위", agent: "Agent 및 답변 생성", security: "판별 모델 및 지침",
 };
 const DESCRIPTIONS: Partial<Record<Page, string>> = {
-  ingestion: "문서 전체를 읽는 문서 전체 파서와, 이미지 한 장씩 읽는 이미지 파서를 따로 지정합니다. 둘 다 비전 모델(VLM)을 쓸 수 있습니다.",
+  ingestion: "정밀 분석과 이미지 분석에 쓸 모델을 지정합니다.",
   embedding: "문서 색인과 질문 검색에 함께 쓰는 기본 임베딩 모델을 지정합니다.",
   search: "검색 후보의 순위를 다시 매기는 모델을 지정합니다.",
   agent: "질문을 분석해 근거를 찾고 답변을 작성하는 모델을 지정합니다.",

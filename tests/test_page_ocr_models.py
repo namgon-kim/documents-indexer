@@ -256,7 +256,7 @@ def test_without_an_ocr_model_the_image_stays_unread_and_the_status_says_why(par
     assert view.reading.image_ocr.model is None
     # nothing is left that the document parser could read: the images are the OCR model's, and there is none
     assert view.reading.unprocessed == 1 and view.reading.reprocess_unavailable is not None
-    assert "OCR" in view.reading.reprocess_unavailable
+    assert view.reading.reprocess_unavailable == "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 이미지 분석 모델이 없습니다."
     elements = w.stores.models.list_elements(document_id, 1).items
     assert "one" in [element.text for element in elements]  # the page's own text is there
 

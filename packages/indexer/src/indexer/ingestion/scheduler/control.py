@@ -68,6 +68,7 @@ from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.ingestion.source_reading import apply_change
 from indexer.ingestion.workers.layout_run import (
     OCR,
+    PARSER,
     Basis,
     extraction_progress,
     reading_summary,
@@ -140,8 +141,9 @@ class IngestionControl:
         # usable one for something that is left to read
         readers = unread_readers(basis.state, self.runtime.stores.objects)
         if not any(parser_available(self.runtime.gateway, document, ocr=reader == OCR) for reader in readers):
-            return ("문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 이미지 OCR 모델이 없습니다." if readers == {OCR}
-                    else "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 파서가 없습니다.")
+            missing = ("이미지 분석 모델이" if readers == {OCR} else "문서 분석 모델이" if readers == {PARSER}
+                       else "문서 분석 모델과 이미지 분석 모델이")
+            return f"문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 {missing} 없습니다."
         return None
 
     def reading(self, facts: DocumentFacts, jobs):

@@ -123,10 +123,11 @@ def test_without_a_parser_the_policy_allows_the_request_is_refused_and_the_statu
     document_id = _upload_with_a_page_the_parser_failed(world)
     _no_parser(world)
     reading = world.ingestion.control.status(context(USER), document_id).reading
-    assert reading.unprocessed == 1 and "파서" in reading.reprocess_unavailable
+    why = "문서의 데이터 정책을 만족하면서 지금 쓸 수 있는 문서 분석 모델이 없습니다."
+    assert reading.unprocessed == 1 and reading.reprocess_unavailable == why
     with pytest.raises(IngestionError) as refused:
         _reprocess(world, document_id)
-    assert refused.value.error.code == "CAPABILITY_UNAVAILABLE" and "파서" in refused.value.error.message
+    assert refused.value.error.code == "CAPABILITY_UNAVAILABLE" and refused.value.error.message == "미처리 범위를 다시 처리할 수 없습니다: " + why
     assert len(_extracts(world, document_id)) == 1  # nothing was enqueued, and it is not turned into a full run
 
 

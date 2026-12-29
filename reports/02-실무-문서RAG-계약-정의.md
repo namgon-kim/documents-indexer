@@ -179,7 +179,7 @@
 | 값 | 뜻 |
 |---|---|
 | `source` | 원본 형식의 구조나 값에서 직접 얻음 |
-| `parser` | 레이아웃 파서·OCR 등 인식 처리의 출력 |
+| `parser` | 문서 분석·이미지 분석 등 인식 처리의 출력 |
 | `inferred` | 규칙·기하 계산으로 추정 |
 | `model_generated` | 생성 모델(VLM·LLM)의 출력 |
 | `user_verified` | 사용자가 확인하거나 수정함 |
@@ -425,7 +425,7 @@
 | `model_type` | `ModelType` | Y | |
 | `provider_model_name` | `string` | Y | 공급자가 쓰는 모델 이름 |
 | `display_name` | `string` | Y | 선택 화면에 보일 이름 |
-| `settings` | `map<string, string \| number \| boolean>` | Y | 비밀이 아닌 모델별 설정(예: 임베딩 `document_model`·`query_model`·`dimension_count`·`max_input_bytes`·`batch_size`, LLM `context_tokens`, 파서 `mode`·`options`). 허용 키는 어댑터가 정한다 |
+| `settings` | `map<string, string \| number \| boolean>` | Y | 비밀이 아닌 모델별 설정(예: 임베딩 `document_model`·`query_model`·`dimension_count`·`max_input_bytes`·`batch_size`, LLM `context_tokens`, 문서 분석·OCR 모델 `mode`·`options`). 허용 키는 어댑터가 정한다 |
 | `capabilities` | `ModelCapability[]` | Y | 어댑터 선언과 연결 검증으로 확인한 능력 |
 | `enabled` | `boolean` | Y | |
 | `availability` | `ModelAvailability` | Y | |
@@ -445,8 +445,8 @@
 | `answer_generation` | 답변 조립, 주장 검증 | `llm` | `text_generation` |
 | `query_rewrite` | 질의 재작성 | `llm` | `text_generation` |
 | `security_assessment` | 보안 판별(3.13) | `llm` | `text_generation`, `structured_output` |
-| `layout_analysis` | `layout_analysis` 경로(문서 전체 파서, 사용자가 지정한 문서만. 2.4 `PageOcr.whole_document`) | `document_parser`, `vlm` | `layout_analysis` |
-| `ocr` | 이미지 파서(PDF에 그려진 그림·사진 쪽, 이미지 파일, Office·HWP 그림, `high_res_ocr` 경로) | `ocr`, `vlm` | `text_recognition` |
+| `layout_analysis` | `layout_analysis` 경로(정밀 분석, 사용자가 지정한 문서만. 2.4 `PageOcr.whole_document`) | `document_parser`, `vlm` | `layout_analysis` |
+| `ocr` | 이미지 분석(PDF에 그려진 그림·사진 쪽, 이미지 파일, Office·HWP 그림, `high_res_ocr` 경로) | `ocr`, `vlm` | `text_recognition` |
 | `table_recognition` | `table_vlm` 경로 | `vlm` | `table_recognition` |
 | `chart_recognition` | `chart_vlm` 경로 | `vlm` | `chart_recognition` |
 | `diagram_recognition` | `diagram_vlm` 경로 | `vlm` | `diagram_recognition` |
@@ -458,11 +458,11 @@
 | `embedding` | 표현 임베딩 | `embedding` | `document_embedding`, `query_embedding` |
 | `reranking` | 검색 재순위 | `reranker` | `reranking` |
 
-**`TaskModelDefault`** — 작업 유형별 기본 모델: `{ task_type: TaskType, model_id: ModelId, fallback_model_ids: ModelId[], page_ocr?: PageOcr, updated_by: Actor, updated_at: timestamp }`. 대체 목록은 순서대로 쓴다(구조 방안 3.6 공급자·모델 축). `page_ocr`는 `layout_analysis`에만 둘 수 있는 운영자 기본값이며(2.4 `PageOcr`), 다른 작업 유형에 넣으면 `INVALID_REQUEST`다. 운영자 기본값은 `ocr`·`dpi`만 정한다. 문서 전체 파서를 쓸지(`whole_document`)는 문서마다 사용자가 정하므로 넣으면 `INVALID_REQUEST`다. `PUT`에서 `page_ocr`를 생략하면 저장된 값을 그대로 두고 `null`이면 지운다. 저장할 때 기본 모델의 어댑터 선언으로 검사한다(2.4).
+**`TaskModelDefault`** — 작업 유형별 기본 모델: `{ task_type: TaskType, model_id: ModelId, fallback_model_ids: ModelId[], page_ocr?: PageOcr, updated_by: Actor, updated_at: timestamp }`. 대체 목록은 순서대로 쓴다(구조 방안 3.6 공급자·모델 축). `page_ocr`는 `layout_analysis`에만 둘 수 있는 운영자 기본값이며(2.4 `PageOcr`), 다른 작업 유형에 넣으면 `INVALID_REQUEST`다. 운영자 기본값은 `ocr`·`dpi`만 정한다. 정밀 분석을 쓸지(`whole_document`)는 문서마다 사용자가 정하므로 넣으면 `INVALID_REQUEST`다. `PUT`에서 `page_ocr`를 생략하면 저장된 값을 그대로 두고 `null`이면 지운다. 저장할 때 기본 모델의 어댑터 선언으로 검사한다(2.4).
 
-**문서 전체 파서와 이미지 파서의 분리:** 쪽을 통째로 읽는 **문서 전체 파서**(`layout_analysis`)와 이미지 한 장을 읽는 **이미지 파서**(`ocr`)는 다른 작업이다. 문서 전체 파서는 문서가 복잡하거나 요소가 섞여 있을 때 쓰며 비용이 크므로 사용자가 문서마다 지정한 때만 호출한다(2.4 `PageOcr.whole_document`). 문서 전체 파서가 될 수 있는 모델은 `document_parser`(Upstage Document Parse, PaddleOCR-VL)와 `vlm`, 이미지 파서가 될 수 있는 모델은 `ocr`(Upstage OCR API)와 `vlm`이다. `vlm` 하나를 두 작업에 모두 고를 수 있으나 작업마다 읽는 방식(아래)과 지시문(설정 `layout_prompt`·`ocr_prompt`)이 따로다. 같은 연결(예: 같은 Upstage 인증 정보)을 쓸 수는 있으나 모델은 따로 등록하고 따로 검증하며, 작업이 받지 않는 유형의 모델은 고를 수 없다(`MODEL_TYPE_MISMATCH`). 이미지 파서는 이미지 하나를 한 번 호출하고(같은 이미지는 한 번만) 결과를 글자 요소로 바꿔 `figure_reading`으로 이미지에 묶는다. 같은 이미지의 결과 저장·재사용, 호출 임대·차단 토큰, 동시 실행 제한은 문서 파서 쪽 단위와 같은 규칙을 따른다. `ocr` 작업에 쓸 수 있는 모델이 없으면(기본값 미지정 포함, 결정 규칙 2 통과 모델 없음) 문서 전체 파서로 대신 읽지 않는다. 그 이미지는 `deferred`(3.5, 규칙 4)인 미처리 빈틈으로 남고, 문서 상태가 그 이유(쓸 수 있는 이미지 파서 없음·외부 전송 거부)와 개수를 보인다. 미처리 범위 재처리(3.12 `scope = unprocessed`)로 나중에 읽을 수 있다.
+**정밀 분석과 이미지 분석의 분리:** 쪽을 통째로 읽는 **정밀 분석**(`layout_analysis`)과 이미지 한 장을 읽는 **이미지 분석**(`ocr`)은 다른 작업이다. 정밀 분석은 문서가 복잡하거나 요소가 섞여 있을 때 쓰며 비용이 크므로 사용자가 문서마다 지정한 때만 호출한다(2.4 `PageOcr.whole_document`). 정밀 분석에 지정할 수 있는 모델은 `document_parser`(Upstage Document Parse, PaddleOCR-VL)와 `vlm`, 이미지 분석에 지정할 수 있는 모델은 `ocr`(Upstage OCR API)와 `vlm`이다. `vlm` 하나를 두 작업에 모두 고를 수 있으나 작업마다 읽는 방식(아래)과 지시문(설정 `layout_prompt`·`ocr_prompt`)이 따로다. 같은 연결(예: 같은 Upstage 인증 정보)을 쓸 수는 있으나 모델은 따로 등록하고 따로 검증하며, 작업이 받지 않는 유형의 모델은 고를 수 없다(`MODEL_TYPE_MISMATCH`). 이미지 분석은 이미지 하나를 한 번 호출하고(같은 이미지는 한 번만) 결과를 글자 요소로 바꿔 `figure_reading`으로 이미지에 묶는다. 같은 이미지의 결과 저장·재사용, 호출 임대·차단 토큰, 동시 실행 제한은 문서 분석 쪽 단위와 같은 규칙을 따른다. `ocr` 작업에 쓸 수 있는 모델이 없으면(기본값 미지정 포함, 결정 규칙 2 통과 모델 없음) 정밀 분석으로 대신 읽지 않는다. 그 이미지는 `deferred`(3.5, 규칙 4)인 미처리 빈틈으로 남고, 문서 상태가 그 이유(쓸 수 있는 이미지 분석 모델 없음·외부 전송 거부)와 개수를 보인다. 미처리 범위 재처리(3.12 `scope = unprocessed`)로 나중에 읽을 수 있다.
 
-**`vlm`이 읽는 방식:** 모델은 비전 언어 모델이고 좌표를 정확히 주지 못한다. (1) 이미지 파서(`ocr`)일 때: 이미지 한 장을 보내 글자만 받는다(`ocr_prompt`). 글자가 없으면 빈 읽기이고, 길이 제한으로 잘린 응답은 읽은 결과가 아니다(미완료: 다시 읽거나 실패로 기록). 글자는 이미지 전체 위치에 놓는다. (2) 문서 전체 파서(`layout_analysis`)일 때: 쪽을 이미지로 렌더링해(`dpi` 적용) 한 쪽씩 보내고(`layout_prompt`), 응답은 JSON `{ elements: [{ category, text, html? }] }`여야 한다. `category`는 `heading`·`paragraph`·`list`·`table`·`figure`·`caption`·`footnote`·`header`·`footer` 중 하나이고 `table`은 `html`이 필요하다. 형식이 틀리거나 `category`가 이 목록에 없으면 그 쪽은 읽지 못한 쪽이다. 글자를 추측해 채우지 않는다. 요소의 위치는 쪽 전체이며 좌표 근거는 없다(`source_text_recall`·근거 표시의 정밀도가 문서 파서보다 낮다). 이미지 파일은 그 한 장이 한 쪽이다. 렌더링은 쪽 한 장이 화소 수·바이트 상한을 넘지 않게 해상도를 낮춘다. 한 단위의 호출은 정한 시간 안에 끝나야 한다. 어댑터가 선언하는 `PageOcrSupport`: `forced_ocr`는 없음(쪽을 항상 이미지로 읽으므로 `ocr`은 뜻이 없다), `dpi`는 모든 쪽의 렌더링 해상도다.
+**`vlm`이 읽는 방식:** 모델은 비전 언어 모델이고 좌표를 정확히 주지 못한다. (1) 이미지 분석(`ocr`)일 때: 이미지 한 장을 보내 글자만 받는다(`ocr_prompt`). 글자가 없으면 빈 읽기이고, 길이 제한으로 잘린 응답은 읽은 결과가 아니다(미완료: 다시 읽거나 실패로 기록). 글자는 이미지 전체 위치에 놓는다. (2) 정밀 분석(`layout_analysis`)일 때: 쪽을 이미지로 렌더링해(`dpi` 적용) 한 쪽씩 보내고(`layout_prompt`), 응답은 JSON `{ elements: [{ category, text, html? }] }`여야 한다. `category`는 `heading`·`paragraph`·`list`·`table`·`figure`·`caption`·`footnote`·`header`·`footer` 중 하나이고 `table`은 `html`이 필요하다. 형식이 틀리거나 `category`가 이 목록에 없으면 그 쪽은 읽지 못한 쪽이다. 글자를 추측해 채우지 않는다. 요소의 위치는 쪽 전체이며 좌표 근거는 없다(`source_text_recall`·근거 표시의 정밀도가 문서 분석 모델(`document_parser`)보다 낮다). 이미지 파일은 그 한 장이 한 쪽이다. 렌더링은 쪽 한 장이 화소 수·바이트 상한을 넘지 않게 해상도를 낮춘다. 한 단위의 호출은 정한 시간 안에 끝나야 한다. 어댑터가 선언하는 `PageOcrSupport`: `forced_ocr`는 없음(쪽을 항상 이미지로 읽으므로 `ocr`은 뜻이 없다), `dpi`는 모든 쪽의 렌더링 해상도다.
 
 **`ModelSelection`**: `map<TaskType, ModelId[]>`. 업로드·재처리·질문 요청에서 사용자가 고른 모델이다. `embedding`만 여러 개를 받고 나머지는 1개다. 업로드 때 받은 값은 문서에 저장한다(2.4). 화면과 API가 받는 작업 유형은 같다.
 
@@ -590,7 +590,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `security` | `DocumentSecurityState` (3.13) | Y | 현재 보안 분류·판별·승인 상태 |
 | `model_selection` | `ModelSelection` (1.10) | N | 업로드 때 사용자가 고른 모델. 재처리 요청의 선택이 이보다 우선한다 |
 | `source_reading` | `SourceReading` | N | 텍스트 원본(`txt`·`md`·`csv`·`tsv`)을 어떻게 읽을지 사용자가 **지정한** 값. 없으면 파일에서 판별한 값으로 읽는다. 아래 "`SourceReading`" |
-| `page_ocr` | `PageOcr` | N | 쪽 문서(`pdf`·`png`·`jpeg`)를 어떻게 읽을지 사용자가 **지정한** 값(문서 전체 파서를 쓸지, 쓰면 OCR 옵션). 없으면 운영자 기본값은 `whole_document`를 정하지 못하므로(`ocr`·`dpi`만) 지정이 없으면 문서 전체 파서를 쓰지 않는다. 아래 "`PageOcr`" |
+| `page_ocr` | `PageOcr` | N | 쪽 문서(`pdf`·`png`·`jpeg`)를 어떻게 읽을지 사용자가 **지정한** 값(정밀 분석을 쓸지, 쓰면 OCR 옵션). 없으면 운영자 기본값은 `whole_document`를 정하지 못하므로(`ocr`·`dpi`만) 지정이 없으면 정밀 분석을 쓰지 않는다. 아래 "`PageOcr`" |
 | `created_at` | `timestamp` | Y | 업로드 시각 |
 | `retention` | `{ retention_expires_at: timestamp \| null, legal_hold: boolean }` | Y | 보존 정책(4.6) |
 | `conversation_id` | `ConversationId` | N | 대화 중 올린 임시 문서일 때. 대화가 끝나면 삭제하거나 영구 문서로 전환한다(구조 방안 4.4) |
@@ -613,20 +613,20 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 
 | 필드 | 타입 | 설명 |
 |---|---|---|
-| `whole_document` | `boolean` | `true`: 문서 전체 파서(`layout_analysis`)로 모든 쪽을 읽는다. 복잡하거나 요소가 섞인 문서용이며 비용이 크다(화면은 지정할 때 경고한다). 기본 `false` |
-| `ocr` | `auto` \| `force` | `whole_document`일 때만 뜻이 있다. `auto`(기본): 스캔으로 판정한 쪽(쪽 전체가 사진인 쪽)만 강제 OCR로 읽고 나머지는 파서가 원본 텍스트 계층과 함께 읽는다. `force`: 모든 쪽을 강제 OCR로 보낸다. 어휘는 `auto\|force` 하나다(`automatic`은 쓰지 않는다, 12.2) |
-| `dpi` | `integer` | `whole_document`일 때만 뜻이 있다. 문서 전체 파서가 쪽을 렌더링하는 해상도. `pdf`만. 모델(어댑터)이 선언한 범위(Upstage 50–600) 안이어야 한다 |
+| `whole_document` | `boolean` | `true`: 정밀 분석(`layout_analysis`)으로 모든 쪽을 읽는다. 복잡하거나 요소가 섞인 문서용이며 비용이 크다(화면은 지정할 때 경고한다). 기본 `false` |
+| `ocr` | `auto` \| `force` | `whole_document`일 때만 뜻이 있다. `auto`(기본): 스캔으로 판정한 쪽(쪽 전체가 사진인 쪽)만 강제 OCR로 읽고 나머지는 문서 분석 모델이 원본 텍스트 계층과 함께 읽는다. `force`: 모든 쪽을 강제 OCR로 보낸다. 어휘는 `auto\|force` 하나다(`automatic`은 쓰지 않는다, 12.2) |
+| `dpi` | `integer` | `whole_document`일 때만 뜻이 있다. 정밀 분석 모델이 쪽을 렌더링하는 해상도. `pdf`만. 모델(어댑터)이 선언한 범위(Upstage 50–600) 안이어야 한다 |
 
-- **기본 읽기(`whole_document = false`):** 문서 전체 파서를 부르지 않는다. 쪽이 실제로 그리는 그림 중 원본에서 꺼낼 수 없는 것(Form XObject·타일 패턴·주석 모양을 거쳐 그린 그림, 인라인 이미지, 위치를 알 수 없는 그림, 사진을 꺼낼 수 없는 스캔 쪽. 리소스에만 있고 그리지 않는 것은 그림이 아니다)이 있는 쪽은 그 쪽에 다른 글자나 그림이 있어도 읽지 않은 범위(`deferred`)로 남고, 문서 상태가 그런 쪽의 수(`reading.unplaced_pages`)를 보인다(문서 전체 파서가 쪽을 렌더링해 읽을 수 있다). 글자로 저장된 쪽의 글자와 구조는 원본에서 직접 읽고(텍스트 계층), 그림으로 된 부분은 이미지 파서(`ocr` 작업)가 이미지 한 장씩 읽는다. 이미지 파일(`png`·`jpeg`)은 파일 한 장을 이미지 파서로 읽는다. PDF에서 이미지 파서가 읽는 것은 (1) 글자가 저장된 쪽 안에 그려진 그림과 (2) 쪽 전체가 사진인 쪽(스캔 쪽: 글자가 문자 데이터로 저장되지 않고 쪽이 사진 한 장인 쪽)의 사진이다. 스캔 쪽은 제목·표 같은 구조 없이 글자만 읽힌다. 회전된 쪽의 그림은 위치를 몰라 읽지 않는다(미처리). 쪽 위에 보이지 않게 얹힌 OCR 글자층은 어느 그림의 어느 부분을 읽은 것인지 원본이 알려 주지 않는다. 호출이 성공했다는 사실도, 같은 글자가 새 결과에 들어 있다는 사실도 그 글자층이 대체됐다는 근거가 아니다. 쪽이 그리는 그림이 한 장이고 그 그림이 쪽을 덮으며(스캔 판정과 같은 비율) 이미지 파서가 그것을 읽었을 때만, 읽은 결과의 **한 줄 전체**와 같은 글자층 줄을 한 줄당 한 번 지운다(이중 색인 방지). 그 밖에는 모두 둔다: 더 긴 값의 일부(`100`과 `1000`), 다르게 읽은 줄, 의미를 바꿀 수 있는 문자 차이(`10²`와 `102`, `①`과 `1`: 같음은 유니코드 정준 조합·연결 하이픈·연속 공백 차이까지만 인정하고 호환 정규화는 쓰지 않는다), 띄어쓰기가 다른 줄, 그림이 둘 이상이거나 글자 쪽의 그림인 경우, 읽지 못한 경우. 이 때문에 같은 내용이 두 번 색인될 수 있다. 이 경로는 쪽 단위 호출이 없으므로 `ocr`·`dpi`는 쓰이지 않는다.
-- **문서 전체 파서(`whole_document = true`):** 아래 `force`의 계획과 어댑터 선언 검사, 데이터 정책이 적용된다. 쪽 안의 그림은 `force`이면 쪽 읽기가 그림까지 읽으므로 따로 읽지 않고, `auto`이면 글자가 저장된 쪽에 그려진 그림을 이미지 파서가 따로 읽는다(쪽 읽기는 그림 안의 글자를 읽지 않기 때문). 스캔으로 판정한 쪽은 쪽 읽기가 읽는다.
+- **기본 읽기(`whole_document = false`):** 정밀 분석을 부르지 않는다. 쪽이 실제로 그리는 그림 중 원본에서 꺼낼 수 없는 것(Form XObject·타일 패턴·주석 모양을 거쳐 그린 그림, 인라인 이미지, 위치를 알 수 없는 그림, 사진을 꺼낼 수 없는 스캔 쪽. 리소스에만 있고 그리지 않는 것은 그림이 아니다)이 있는 쪽은 그 쪽에 다른 글자나 그림이 있어도 읽지 않은 범위(`deferred`)로 남고, 문서 상태가 그런 쪽의 수(`reading.unplaced_pages`)를 보인다(정밀 분석이 쪽을 렌더링해 읽을 수 있다). 글자로 저장된 쪽의 글자와 구조는 원본에서 직접 읽고(텍스트 계층), 그림으로 된 부분은 이미지 분석(`ocr` 작업)이 이미지 한 장씩 읽는다. 이미지 파일(`png`·`jpeg`)은 파일 한 장을 이미지 분석으로 읽는다. PDF에서 이미지 분석이 읽는 것은 (1) 글자가 저장된 쪽 안에 그려진 그림과 (2) 쪽 전체가 사진인 쪽(스캔 쪽: 글자가 문자 데이터로 저장되지 않고 쪽이 사진 한 장인 쪽)의 사진이다. 스캔 쪽은 제목·표 같은 구조 없이 글자만 읽힌다. 회전된 쪽의 그림은 위치를 몰라 읽지 않는다(미처리). 쪽 위에 보이지 않게 얹힌 OCR 글자층은 어느 그림의 어느 부분을 읽은 것인지 원본이 알려 주지 않는다. 호출이 성공했다는 사실도, 같은 글자가 새 결과에 들어 있다는 사실도 그 글자층이 대체됐다는 근거가 아니다. 쪽이 그리는 그림이 한 장이고 그 그림이 쪽을 덮으며(스캔 판정과 같은 비율) 이미지 분석이 그것을 읽었을 때만, 읽은 결과의 **한 줄 전체**와 같은 글자층 줄을 한 줄당 한 번 지운다(이중 색인 방지). 그 밖에는 모두 둔다: 더 긴 값의 일부(`100`과 `1000`), 다르게 읽은 줄, 의미를 바꿀 수 있는 문자 차이(`10²`와 `102`, `①`과 `1`: 같음은 유니코드 정준 조합·연결 하이픈·연속 공백 차이까지만 인정하고 호환 정규화는 쓰지 않는다), 띄어쓰기가 다른 줄, 그림이 둘 이상이거나 글자 쪽의 그림인 경우, 읽지 못한 경우. 이 때문에 같은 내용이 두 번 색인될 수 있다. 이 경로는 쪽 단위 호출이 없으므로 `ocr`·`dpi`는 쓰이지 않는다.
+- **정밀 분석(`whole_document = true`):** 아래 `force`의 계획과 어댑터 선언 검사, 데이터 정책이 적용된다. 쪽 안의 그림은 `force`이면 쪽 읽기가 그림까지 읽으므로 따로 읽지 않고, `auto`이면 글자가 저장된 쪽에 그려진 그림을 이미지 분석이 따로 읽는다(쪽 읽기는 그림 안의 글자를 읽지 않기 때문). 스캔으로 판정한 쪽은 쪽 읽기가 읽는다.
 - **적용 순서:** 필드마다 요청 선택(재처리·재시도의 `page_ocr`) → 문서의 지정값(`Document.page_ocr`, 업로드 선택) → 운영자 기본값(`TaskModelDefault(layout_analysis).page_ocr`, `whole_document` 제외) → 제품 기본값(`whole_document = false`, `ocr = auto`, `dpi` 없음) 중 먼저 값을 가진 쪽을 쓴다. 이 값을 합친 결과가 **유효 설정**이며 업로드·재처리·재시도의 검사와 추출이 모두 같은 유효 설정을 쓴다.
-- **대상:** `pdf`·`png`·`jpeg`만 지정할 수 있다. 다른 형식에 지정하면 `INVALID_REQUEST`다(`tiff`는 이미지 파일처럼 쪽마다 이미지로 렌더링해 이미지 파서가 읽으며 문서 전체 파서 선택은 받지 않는다). `dpi`는 `pdf`에만 지정할 수 있다. `png`·`jpeg`는 `ocr = force`만 뜻이 있다(파일 자체가 한 쪽).
-- **`force`의 계획:** 모든 쪽 단위를 `ocr = force`로 만들고 스캔 판정과 쪽 안 그림의 개별 OCR을 하지 않는다(파서가 쪽을 읽으며 그림까지 읽는다. 스캔 쪽 처리와 같은 규칙). `dpi`는 문서 전체 파서의 모든 쪽 요청에 싣는다. 쪽을 강제 OCR일 때만 렌더링하는 모델(Upstage Document Parse)은 `ocr = force`인 요청에서만 받는다.
-- **어댑터 선언 검사(`whole_document`일 때만):** 문서 전체 파서 어댑터는 강제 OCR 지원 여부와 `dpi` 범위를 선언한다. 지정(또는 합친 유효 설정)이 결정 규칙(1.10)이 고른 파서의 선언을 넘으면 거부하고 이유를 밝힌다: 강제 OCR·DPI를 지원하지 않으면 `CAPABILITY_UNAVAILABLE`, 범위를 벗어난 `dpi`는 `INVALID_REQUEST`. 요청·저장 시점의 검사와 추출이 쪽을 계획할 때의 검사는 같은 규칙이며, 계획 시점에 파서가 바뀌어 맞지 않으면 `auto`로 조용히 바꾸지 않고 그 추출이 `CAPABILITY_UNAVAILABLE`로 실패한다.
-- **데이터 정책:** `whole_document`는 모델이 외부(`data_location = external`)이면 문서의 모든 쪽을 밖으로 보낸다. 결합한 `DataPolicy`(1.7)가 외부 전송을 거부하면 외부 모델로는 쓸 수 없다. 거부하는 정책에서 쓸 수 있는 문서 전체 파서가 없으면 요청에서 `EXTERNAL_PROCESSING_DISABLED`로 이유를 보이고 대체 모델이나 기본 읽기로 바꾸지 않는다. 기본 읽기의 이미지 파서도 같은 정책을 따르며, 막히면 그림은 `deferred`로 남는다.
-- **지정값과 적용값:** `Document.page_ocr`와 운영자 기본값은 말한 값이고, 실제 **적용한** 값은 처리 세대의 `extract` 결과 `page_ocr`에 `{ whole_document: { value, basis }, ocr: { value, basis }, dpi: { value, basis }, parser: ModelUsage \| null }`로 남고, 이미지 OCR 모델이 읽었으면 `image_ocr: { model: ModelUsage }`가 함께 남는다. 미처리 범위 재처리는 이어받은 결과의 모델도 그대로 남긴다. 결정 규칙이 대체 모델이나 문서의 모델 선택으로 다른 모델을 고르면, 그 모델의 어댑터 선언이 유효 설정을 받지 못하는 단위는 읽지 않고 그 이유로 실패한다(다른 방식으로 읽지 않는다). `basis`는 `request`·`document`·`operator_default`·`product_default`다. 같은 값을 쪽 읽기 시도 `ProcessingAttempt.parameters`(3.8)의 `ocr`·`dpi`에 남기고, 문서 상태(`DocumentStatusView.reading.page_ocr`, 4.9)가 활성 세대의 적용값을 보인다.
+- **대상:** `pdf`·`png`·`jpeg`만 지정할 수 있다. 다른 형식에 지정하면 `INVALID_REQUEST`다(`tiff`는 이미지 파일처럼 쪽마다 이미지로 렌더링해 이미지 분석이 읽으며 정밀 분석 선택은 받지 않는다). `dpi`는 `pdf`에만 지정할 수 있다. `png`·`jpeg`는 `ocr = force`만 뜻이 있다(파일 자체가 한 쪽).
+- **`force`의 계획:** 모든 쪽 단위를 `ocr = force`로 만들고 스캔 판정과 쪽 안 그림의 개별 OCR을 하지 않는다(문서 분석 모델이 쪽을 읽으며 그림까지 읽는다. 스캔 쪽 처리와 같은 규칙). `dpi`는 정밀 분석의 모든 쪽 요청에 싣는다. 쪽을 강제 OCR일 때만 렌더링하는 모델(Upstage Document Parse)은 `ocr = force`인 요청에서만 받는다.
+- **어댑터 선언 검사(`whole_document`일 때만):** 정밀 분석 모델의 어댑터는 강제 OCR 지원 여부와 `dpi` 범위를 선언한다. 지정(또는 합친 유효 설정)이 결정 규칙(1.10)이 고른 모델의 선언을 넘으면 거부하고 이유를 밝힌다: 강제 OCR·DPI를 지원하지 않으면 `CAPABILITY_UNAVAILABLE`, 범위를 벗어난 `dpi`는 `INVALID_REQUEST`. 요청·저장 시점의 검사와 추출이 쪽을 계획할 때의 검사는 같은 규칙이며, 계획 시점에 모델이 바뀌어 맞지 않으면 `auto`로 조용히 바꾸지 않고 그 추출이 `CAPABILITY_UNAVAILABLE`로 실패한다.
+- **데이터 정책:** `whole_document`는 모델이 외부(`data_location = external`)이면 문서의 모든 쪽을 밖으로 보낸다. 결합한 `DataPolicy`(1.7)가 외부 전송을 거부하면 외부 모델로는 쓸 수 없다. 거부하는 정책에서 쓸 수 있는 정밀 분석 모델이 없으면 요청에서 `EXTERNAL_PROCESSING_DISABLED`로 이유를 보이고 대체 모델이나 기본 읽기로 바꾸지 않는다. 기본 읽기의 이미지 분석도 같은 정책을 따르며, 막히면 그림은 `deferred`로 남는다.
+- **지정값과 적용값:** `Document.page_ocr`와 운영자 기본값은 말한 값이고, 실제 **적용한** 값은 처리 세대의 `extract` 결과 `page_ocr`에 `{ whole_document: { value, basis }, ocr: { value, basis }, dpi: { value, basis }, parser: ModelUsage \| null }`로 남고, 이미지 분석 모델이 읽었으면 `image_ocr: { model: ModelUsage }`가 함께 남는다. 미처리 범위 재처리는 이어받은 결과의 모델도 그대로 남긴다. 결정 규칙이 대체 모델이나 문서의 모델 선택으로 다른 모델을 고르면, 그 모델의 어댑터 선언이 유효 설정을 받지 못하는 단위는 읽지 않고 그 이유로 실패한다(다른 방식으로 읽지 않는다). `basis`는 `request`·`document`·`operator_default`·`product_default`다. 같은 값을 쪽 읽기 시도 `ProcessingAttempt.parameters`(3.8)의 `ocr`·`dpi`에 남기고, 문서 상태(`DocumentStatusView.reading.page_ocr`, 4.9)가 활성 세대의 적용값을 보인다.
 - **재처리·재시도:** `ReprocessRequest.page_ocr`(`PageOcr`, 필드를 생략하면 기존 유지, `"auto"`는 문서의 지정을 취소)는 기존 판독 결과에 영향을 주므로 `scope = all`로만 받으며 `from_step`은 생략하거나 `assess_security`·`extract`여야 한다(`scope = unprocessed`이거나 더 뒤 단계를 지정하면 `INVALID_REQUEST`). 요청 시점에 합성해 작업 `payload.page_ocr`에 싣고 문서의 지정값은 그 재처리가 **게시된 때** 바뀐다(`source_reading`과 같다). 실패한 재처리는 기존 세대와 지정값을 그대로 둔다. 다른 조건에서 읽은 결과는 재사용하지 않는다. `retry`도 같은 필드를 받으며, 실패 문서에는 게시된 세대가 없으므로 지정값이 바로 문서의 값이 된다.
-- **보안 판별:** 업로드 판별은 원본 구조와 텍스트 계층(로컬 읽기)만 보므로 `page_ocr`는 판별 내용과 재사용 키를 바꾸지 않는다. 파서가 읽은 내용은 추출이 게시 전에 판별한다(3.13).
+- **보안 판별:** 업로드 판별은 원본 구조와 텍스트 계층(로컬 읽기)만 보므로 `page_ocr`는 판별 내용과 재사용 키를 바꾸지 않는다. 문서 분석 모델이 읽은 내용은 추출이 게시 전에 판별한다(3.13).
 
 **`SourceFile`**
 
@@ -804,7 +804,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 
 **`DatasetExtension`**: `{ dataset_id: DatasetId }`. 데이터셋 진입 요소의 `text`는 열 구성과 요약이다. 이 요소 유형은 계약에 남아 있으나 현재 수집은 만들지 않는다. 표 데이터셋은 아래와 같이 `table` 요소가 가리킨다.
 
-**표 데이터셋** — 형식(XLSX, DOCX, PPTX, HWP, HWPX, PDF 레이아웃 파서, Markdown)과 관계없이 추출 단계에서 표로 인식한 요소마다 하나를 만든다. 형식별 추출기가 공통 격자를 내고, 구조 해석(머리글 띠, 행 머리 열, 모양, 합계 행·열 검증, 단위)과 값 해석(결측 토큰, 숫자 문법, 날짜)은 모델 호출 없이 결정적으로 한다. 결과는 객체 저장소의 Parquet 파일 두 층과 PostgreSQL 카탈로그(`TableDataset`)로 저장한다. 파일은 바뀌지 않으며 데이터셋은 한 세대에 속한다(재처리는 새 세대에 새 데이터셋을 만든다).
+**표 데이터셋** — 형식(XLSX, DOCX, PPTX, HWP, HWPX, PDF 문서 분석, Markdown)과 관계없이 추출 단계에서 표로 인식한 요소마다 하나를 만든다. 형식별 추출기가 공통 격자를 내고, 구조 해석(머리글 띠, 행 머리 열, 모양, 합계 행·열 검증, 단위)과 값 해석(결측 토큰, 숫자 문법, 날짜)은 모델 호출 없이 결정적으로 한다. 결과는 객체 저장소의 Parquet 파일 두 층과 PostgreSQL 카탈로그(`TableDataset`)로 저장한다. 파일은 바뀌지 않으며 데이터셋은 한 세대에 속한다(재처리는 새 세대에 새 데이터셋을 만든다).
 
 | 층 | 내용 | 용도 |
 |---|---|---|
@@ -969,7 +969,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 
 - 개체 등장은 `Mention`(2.8)에만 저장하고 관계로 중복 저장하지 않는다.
 - `diagram_edge`는 `DiagramEdge`(2.5.5)를 관계 조회에서 보여 주는 파생 보기이며 따로 저장하지 않는다.
-- 표의 `footnote_of`는 구조 규칙으로만 만든다. 같은 원본 단위에서 표 바로 뒤에 이어지는 파서 각주 블록은 그 표의 각주다. 같은 단위의 다른 각주는 그것을 여는 표시(`*`, `주1)`, `1)` 등)가 그 단위의 표 하나의 셀 끝에만 있을 때 그 표의 각주다. 나머지 각주는 연결하지 않는다(표 주변의 참고 문맥, 6.5 `TableContext`). 각주 블록은 쪽 단위 파서 경로에서만 생긴다.
+- 표의 `footnote_of`는 구조 규칙으로만 만든다. 같은 원본 단위에서 표 바로 뒤에 이어지는 문서 분석 각주 블록은 그 표의 각주다. 같은 단위의 다른 각주는 그것을 여는 표시(`*`, `주1)`, `1)` 등)가 그 단위의 표 하나의 셀 끝에만 있을 때 그 표의 각주다. 나머지 각주는 연결하지 않는다(표 주변의 참고 문맥, 6.5 `TableContext`). 각주 블록은 쪽 단위 문서 분석 경로에서만 생긴다.
 
 - `semantic` 관계는 `semantic_label: string`을 추가로 가진다(문서 유형별로 고정된 관계 종류, 구조 방안 6.4).
 
@@ -1016,7 +1016,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `phase` | `ProcessingPhase` | Y | |
 | `refinement_progress` | `number \| null` | Y? | 정밀 처리 대상 영역 중 완료 비율(0–1). 대상이 없으면 `null` |
 | `region_status_counts` | `map<RegionStatus, integer>` | Y | |
-| `quality_warnings` | `string[]` | Y | 품질 게이트가 경고와 함께 게시한 경우의 경고(구조 방안 4.4). 없으면 빈 목록 |
+| `quality_warnings` | `string[]` | Y | 품질 게이트가 경고와 함께 게시한 경우의 경고(구조 방안 4.4)와 읽지 않은 것의 안내. 쓸 모델이 없어 읽지 않은 것이 있으면 `layout_analysis_unavailable`(정밀 분석에 쓸 문서 분석 모델 없음), `ocr_unavailable`(이미지 분석 모델 없음)을 각각 넣는다. 없으면 빈 목록 |
 | `failure` | `DocumentFailure` | N | `phase = failed`일 때 필수 |
 | `pause` | `{ requested_by: Actor, requested_at: timestamp } \| null` | Y? | 일시 중단 중이면 값이 있다(3.14). 단계(`phase`)와 독립이며 재개하면 `null` |
 | `updated_at` | `timestamp` | Y | |
@@ -1140,7 +1140,7 @@ deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단
 | `indexed` | `{ channel: SearchChannel, embedding_contract?: string, completeness: Completeness }[]` | Y | 채널별 색인 반영 범위(5.2). `dense`는 임베딩 공간(`embedding_contract`, 1.10)마다 하나씩 둔다 |
 
 - `may_contain = unknown`인 미판별·미처리 범위는 Agent의 원본 처리 완전성(7.6)에서 미확인으로 남는다(구조 방안 7.5). 검출되지 않았다는 이유로 `no`로 두지 않는다.
-- 찾아본 곳에서 나오지 않은 종류는 없는 것이 결과다(1.5, #77). 레이아웃을 인식하는 파서가 쪽 전체를 정상으로 읽은 단위와, 원본 구조에서 직접 읽는 형식의 단위에서는 그 경로가 검출하는 종류가 하나도 없어도 `extracted`·`validated`를 `complete`로 둔다(`may_contain`은 `unknown` 그대로). 글자층만 읽었거나 그림만 OCR했거나 글만 돌려주는 OCR이 읽은 쪽, 실패·보류 영역, 실패한 쪽, 일부만 읽은 쪽(`method_incomplete`), 그 경로가 검출하지 않는 종류(`not_classified`)는 빈틈으로 남는다. PDF 쪽의 그림만 OCR에 보냈으면 그 결과가 비었거나 실패·보류여도 그 쪽은 찾아본 곳이 아니다. 파서·OCR을 부르지 않고 글자층만으로 만든 PDF의 판정은 이 규칙이 바꾸지 않는다. 원본 구조에서 읽는 문서라도 그림 속 표는 구조에 없으므로, 읽지 못했거나(실패·보류) 글만 돌려주는 OCR로 읽은 그림은 그 단위의 `table_value`·`table_structure`를 빈틈으로 남긴다. 글만 돌려주는 판독기에는 OCR API와 비전 모델의 글 옮기기(`ocr_prompt`)가 있다.
+- 찾아본 곳에서 나오지 않은 종류는 없는 것이 결과다(1.5, #77). 레이아웃을 인식하는 문서 분석 모델이 쪽 전체를 정상으로 읽은 단위와, 원본 구조에서 직접 읽는 형식의 단위에서는 그 경로가 검출하는 종류가 하나도 없어도 `extracted`·`validated`를 `complete`로 둔다(`may_contain`은 `unknown` 그대로). 글자층만 읽었거나 그림만 OCR했거나 글만 돌려주는 OCR이 읽은 쪽, 실패·보류 영역, 실패한 쪽, 일부만 읽은 쪽(`method_incomplete`), 그 경로가 검출하지 않는 종류(`not_classified`)는 빈틈으로 남는다. PDF 쪽의 그림만 OCR에 보냈으면 그 결과가 비었거나 실패·보류여도 그 쪽은 찾아본 곳이 아니다. 문서 분석 모델·OCR을 부르지 않고 글자층만으로 만든 PDF의 판정은 이 규칙이 바꾸지 않는다. 원본 구조에서 읽는 문서라도 그림 속 표는 구조에 없으므로, 읽지 못했거나(실패·보류) 글만 돌려주는 OCR로 읽은 그림은 그 단위의 `table_value`·`table_structure`를 빈틈으로 남긴다. 글만 돌려주는 판독기에는 OCR API와 비전 모델의 글 옮기기(`ocr_prompt`)가 있다.
 
 ### 3.5 영역과 영역 상태
 
@@ -1206,7 +1206,7 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `format_conversion` | 구형 형식 변환 후 원본 구조 추출 | `source` (`converted = true`) |
 | `pdf_tag_extraction` | PDF 태그 구조 추출 | `source` |
 | `container_extraction` | 첨부·포함 개체를 하위 문서로 분리 | — |
-| `layout_analysis` | 레이아웃 파서 | `parser` |
+| `layout_analysis` | 문서 분석 (레이아웃) | `parser` |
 | `table_geometry` | 글자 좌표·괘선으로 격자 재구성 | `inferred` |
 | `table_vlm` | VLM 표 구조화 | `model_generated` |
 | `high_res_ocr` | 고해상도 재렌더링·타일 OCR | `parser` |
@@ -1228,17 +1228,17 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 
 - **형식 구분:** `Document.format`과 `Document.file`(해시·크기·원본 제공)은 업로드한 원본 그대로다. 변환 형식은 내용을 읽을 때만 쓴다. 이 계약에서 `docx`·`xlsx`·`pptx`의 읽기·표 데이터셋·구조 질의·그림 처리 규칙은 변환해 읽는 원본에도 같이 적용한다.
 - **파생 파일:** 변환 결과는 그 문서의 내부 파생 파일이다. 별도 `Document`가 아니고, 목록·검색·원본 제공에 나타나지 않으며, 문서와 함께 삭제한다. 접근 권한·데이터 정책·보안 판별은 원본 문서의 것이다(3.13의 재사용 기준은 원본 파일 해시 그대로다). 같은 원본을 같은 변환기 버전으로 변환한 결과는 다시 만들지 않고 재사용하며, 변환기 버전이 바뀌면 다음에 원본을 읽는 작업이 다시 변환한다.
-- **출처:** 변환해 읽은 결과의 `Provenance`는 `route = format_conversion`, `origin = source`, `converted = true`이고, 원본 단위의 `source_layer`는 `converted`다(그림을 파서가 읽은 결과의 `route`·`origin`은 그 파서의 것이며 `converted = true`만 더한다).
+- **출처:** 변환해 읽은 결과의 `Provenance`는 `route = format_conversion`, `origin = source`, `converted = true`이고, 원본 단위의 `source_layer`는 `converted`다(그림을 이미지 분석이 읽은 결과의 `route`·`origin`은 그 읽기의 것이며 `converted = true`만 더한다).
 - **원본 위치:** `xls`의 시트·셀과 `ppt`의 슬라이드 번호는 원본의 좌표다. `doc`의 본문 블록 번호는 원본에 없는 좌표이며 **변환본 기준**이다(`converted = true`로 구분한다).
-- **그림:** 이미지 파서(`ocr`)로만 읽고 문서 전체 파서에는 보내지 않는다. 이미지 파서가 받지 못하는 그림(EMF·WMF 등)과 읽지 못한 그림은 미처리로 남고 아래 "읽지 않은 것의 표시"를 따른다.
-- **변환 품질:** 변환 전후를 대조하지 않고, 문서 전체 파서로 대체하지 않는다. 원천 글자 회수율은 측정하지 않은 값(`null`)이다.
+- **그림:** 이미지 분석(`ocr`)으로만 읽고 정밀 분석에는 보내지 않는다. 이미지 분석이 받지 못하는 그림(EMF·WMF 등)과 읽지 못한 그림은 미처리로 남고 아래 "읽지 않은 것의 표시"를 따른다.
+- **변환 품질:** 변환 전후를 대조하지 않고, 정밀 분석으로 대체하지 않는다. 원천 글자 회수율은 측정하지 않은 값(`null`)이다.
 - **변환기의 격리:** 변환기는 외부 네트워크, 다른 문서, 저장소, 비밀값에 접근할 수 없어야 한다. 매크로를 실행하지 않고 문서 안 링크를 갱신하거나 따라가지 않으며, 원본을 바꾸지 않는다. 처리 시간과 메모리에 상한을 두고 임시 파일은 변환마다 지운다.
 - **업로드 검사:** 서명(OLE)만으로는 형식을 구분할 수 없으므로 내부 구조가 확장자의 형식인지 확인하고(`INVALID_FORMAT`), 암호가 걸린 파일은 `ENCRYPTED_FILE`로 거부한다. 업로드 검사에서 드러나지 않고 변환에서 읽지 못한 파일은 문서 실패다(3.15).
 - **차트:** 변환기는 원본을 읽는 데 필요한 변환(위 `format_conversion`)만 하며 응답이 없으면 재시도 후 실패한다. 차트 처리에는 관여하지 않는다.
 
 **읽지 않은 것의 표시** — 원본 직접 읽기(DOCX·PPTX·XLSX·HWP·HWPX와 변환해 읽는 DOC·PPT·XLS)는 원본에 있는 그림·차트·개체를 읽지 않으면 이유와 관계없이 내용과 문서 상태에 남긴다.
 
-- **대상:** 읽지 못한 그림(받지 못하는 형식(EMF·WMF 등), 손상·크기 초과, 연결만 되고 자료가 없는 그림, 읽기 실패, 쓸 파서가 없거나 데이터 정책이 보내기를 막은 그림), 차트(원본 직접 읽기는 차트를 그리거나 값을 읽지 않는다), 개체(첨부·OLE 개체, SmartArt 도식, 동영상·오디오, 읽기 도구가 다루지 않는 도형·수식 개체).
+- **대상:** 읽지 못한 그림(받지 못하는 형식(EMF·WMF 등), 손상·크기 초과, 연결만 되고 자료가 없는 그림, 읽기 실패, 쓸 모델이 없거나 데이터 정책이 보내기를 막은 그림), 차트(원본 직접 읽기는 차트를 그리거나 값을 읽지 않는다), 개체(첨부·OLE 개체, SmartArt 도식, 동영상·오디오, 읽기 도구가 다루지 않는 도형·수식 개체).
 - **내용:** 원본 위치에 `[미변환 …]` 줄을 안내 요소(`Element.purpose = notice`, 2.3)로 둔다. 종류와 위치·형식은 원본이 알려 주는 만큼만 적는다. 차트에 원본 제목이 있으면 제목만 담은 원본 내용 요소를 따로 둔다.
 - **대상의 상태:** 읽지 않은 차트·개체는 안내와 별개로 해당 근거 종류의 `EvidenceCoverage`를 공백(`deferred`)으로 남긴다. 이 영역은 처리에 실패한 것이 아니므로 품질 게이트의 영역 비율(3.12)에서 분자와 분모 모두 뺀다.
 - **문서 상태:** `quality_warnings`에 차트·그림·개체별 개수를 표시한다. 읽지 못한 그림의 미처리 영역은 그대로 두며, 다시 처리해 읽히면 표시와 경고가 없어진다.
@@ -1435,15 +1435,15 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `model_selection` | `ModelSelection` (1.10) | N | 이 재처리에 쓸 모델. `embedding`을 고르면 그 모델의 임베딩 공간 색인을 추가하며 기존 공간을 지우지 않는다(구조 방안 5.1 신규 모델 추가) |
 | `page_ocr` | `PageOcr \| "auto"` | N | 쪽 읽기의 OCR 지정 변경(2.4 `PageOcr`). `scope = all`일 때만 |
 | `source_reading` | `SourceReadingChange` | N | 텍스트 원본을 읽는 방식의 변경(2.4 `SourceReading`). 생략한 필드는 기존 지정을 유지하고 `"auto"`는 지정을 취소한다 |
-| `scope` | `all` \| `unprocessed` | N | 생략하면 `all`(문서 전체). `unprocessed`는 활성 세대를 만든 추출의 파싱 계획에서 읽지 못했거나(`failed`) 읽지 않은(`deferred`) 쪽·이미지만 파서로 다시 읽는다(아래 "미처리 범위 재처리"). `region_ids`·`requested_route`·`model_selection`·`from_step`과 함께 쓸 수 없다 |
+| `scope` | `all` \| `unprocessed` | N | 생략하면 `all`(문서 전체). `unprocessed`는 활성 세대를 만든 추출의 파싱 계획에서 읽지 못했거나(`failed`) 읽지 않은(`deferred`) 쪽·이미지만 모델로 다시 읽는다(아래 "미처리 범위 재처리"). `region_ids`·`requested_route`·`model_selection`·`from_step`과 함께 쓸 수 없다 |
 
 - 대상 영역·사유·`requested_route`·`model_selection`·`from_step`·`source_reading`이 모두 같은 대기 중 요청만 합친다. 응답은 `{ accepted: boolean, job_ids: JobId[], merged_into?: JobId }`다. 질문 경로는 결과를 기다리지 않는다.
 - 재처리 요청을 하나의 작업으로 합쳐 새 모델 호출을 수행할 때는 결합 정책을 만족하고 실제 처리 조건이 같아야 한다. 이미 적법하게 생성된 불변 결과는 새 외부 전송이 발생하지 않고 현재 접근·보존·처리 조건을 만족하면 기존 재사용 규칙으로 활용할 수 있다. 재사용으로 새로운 외부 전송 금지를 우회하지 않는다.
-- **미처리 범위 재처리 (`scope = unprocessed`, #57):** 파서 호출만 부분적으로 하고, 문서 모델 생성과 게시는 문서 전체 재처리와 같은 완전한 새 세대 방식이다. 임의의 영역 단위 재처리(`region_ids`)는 이 규칙에 들어 있지 않으며 계속 `CAPABILITY_UNAVAILABLE`이다.
+- **미처리 범위 재처리 (`scope = unprocessed`, #57):** 모델 호출만 부분적으로 하고, 문서 모델 생성과 게시는 문서 전체 재처리와 같은 완전한 새 세대 방식이다. 임의의 영역 단위 재처리(`region_ids`)는 이 규칙에 들어 있지 않으며 계속 `CAPABILITY_UNAVAILABLE`이다.
   - **기준 세대:** 요청을 받을 때의 활성 세대와 그 세대를 만든 추출이 기록한 파싱 계획·단위 결과다. 마지막으로 실행한 작업이 아니다. 작업은 이 기준 세대를 고정해 쓰며, 그 사이 활성 세대가 바뀌면 새 활성 세대 기준으로 다시 판단한다.
-  - **재사용:** 파서가 실제로 처리했다고 확인한 쪽·이미지의 결과만 재사용한다. 한 요청이 여러 쪽을 담았어도 확인된 쪽만 재사용하고 나머지는 다시 읽는다. 이전 작업의 실패 횟수·실패 확정 상태는 새 작업에 넘기지 않는다. 기존 성공 결과와 새로 성공한 결과는 이후 재처리에서도 함께 재사용된다. 같은 원본(`Document.file.sha256`)의 결과만 쓴다. 파서가 바뀐 것은 재사용을 막는 사유가 아니다. 전체 OCR 모드·DPI처럼 기존 판독 결과에 영향을 주는 조건을 바꾸는 요청은 `scope = all`로 받는다.
+  - **재사용:** 모델이 실제로 처리했다고 확인한 쪽·이미지의 결과만 재사용한다. 한 요청이 여러 쪽을 담았어도 확인된 쪽만 재사용하고 나머지는 다시 읽는다. 이전 작업의 실패 횟수·실패 확정 상태는 새 작업에 넘기지 않는다. 기존 성공 결과와 새로 성공한 결과는 이후 재처리에서도 함께 재사용된다. 같은 원본(`Document.file.sha256`)의 결과만 쓴다. 모델이 바뀐 것은 재사용을 막는 사유가 아니다. 전체 OCR 모드·DPI처럼 기존 판독 결과에 영향을 주는 조건을 바꾸는 요청은 `scope = all`로 받는다.
   - **재사용할 수 없을 때:** 요청을 받을 때는 기준 세대를 만든 추출의 작업 기록, 그 기록이 남긴 파싱 계획, 같은 원본인지만 확인하고, 없거나 다르면 `CAPABILITY_UNAVAILABLE`로 거부하며 사유를 오류 메시지에 밝힌다. 계획이 가리키는 저장된 판독 결과의 실제 존재는 요청 때 읽어 확인하지 않는다(결과마다 저장소를 읽는 일이 되고, 읽은 뒤에도 실행 전에 사라질 수 있다). 결과를 이어받는 실행 단계에서 없거나 읽을 수 없으면 그 작업이 같은 `CAPABILITY_UNAVAILABLE`로 실패하고, 활성 세대는 그대로 남는다. 어느 쪽이든 문서 전체 재처리로 바꿔 실행하지 않는다.
-  - **대상 판정:** 미처리 범위가 남아 있고, 문서의 데이터 정책(1.7)을 만족하는 파서를 지금 쓸 수 있을 때만 대상이다. 외부 전송 거부 자체가 아니라 그 정책을 만족하는 파서의 유무로 정하며, 대상이 아니면 이유를 보인다.
+  - **대상 판정:** 미처리 범위가 남아 있고, 문서의 데이터 정책(1.7)을 만족하는 모델을 지금 쓸 수 있을 때만 대상이다. 외부 전송 거부 자체가 아니라 그 정책을 만족하는 모델의 유무로 정하며, 대상이 아니면 이유를 보인다.
   - **게시:** 일부만 성공해도 기존 성공 결과를 유지해 새 세대를 만들고 품질 게이트와 3.13의 보안 판별·승인을 그대로 따른다. 새로 확인된 범위가 하나도 없으면 새 세대를 게시하지 않고 기존 활성 세대를 유지한다. 재처리가 실패해도 기존 활성 세대가 계속 검색된다.
   - **병합·우선순위:** 기존 재처리와 같이 우선순위 100, 같은 요청 병합이며 병합 키에 `scope`가 들어간다.
   - **조회·일괄:** 미처리 범위와 수는 현재 활성 세대의 파싱 결과를 기준으로 문서 상태(`DocumentStatusView.reading`)와 문서 목록 필터로 보인다. 일괄 재처리는 운영자가 대상 문서를 고르면 문서별 `ReprocessRequest`(`reason = operator`, `scope = unprocessed`)를 등록하는 수동 동작이며, 자동 실행은 이 계약에 없다.
@@ -1607,7 +1607,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 - **재처리(`content` 방식):** 재처리로 이미 판별한 범위의 내용 해시가 바뀌면 바뀐 내용을 판별한다. 그 세대의 게시 목록은 이 판별이 끝나고 승인 상태가 `not_required`·`approved`일 때만 확정한다(4.2).
 - **판별되지 않은 내용의 제공 전 판별(`content` 방식):** 일반 검색·직접 열람·인용 및 모델 입력(재순위 5.5, Agent 판정, 답변 생성 등)은 4.9의 공통 제공 전 판별을 적용한다. 실제 제공하려는 내용 및 파생 결과의 원본 의존 내용에 대해 `is_assessed`로 확인하고 필요한 저장된 내용만 `trigger = query` 또는 `direct_read`로 판별한다. 문서 접근 판정(4.9)을 먼저 통과해야 하며 질문 중 원본을 재파싱하지 않는다. 결과는 위 "분류 결합과 승인 유지"를 따른다.
 - **하위 문서:** 하위 문서마다 따로 판별·승인한다. 상위 문서의 승인 상태를 상속하지 않는다.
-- **표 데이터셋(`content` 방식):** 업로드 판별 범위는 표 데이터셋 도입으로 바뀌지 않는다. 원본에서 직접 추출한 표는 표 전체를, 스트리밍으로 읽는 큰 시트는 머리글과 표본을 판별하며, 레이아웃 파서의 표는 업로드 시점에 없으므로 기존 범위 갱신 경로를 따른다. 표 데이터셋에서 모델이나 사용자에게 가는 값은 모두 제공 전 판별(4.9)을 거친다. 표 카드의 대표값·질문과 일치하는 저장값·각주 표시(6.5), 질의 결과 보기(6.5), 큰 표의 머리글 셀, 큰 표의 범위 열람 셀과 대조로 찾은 셀(6.4)은 그 표의 원본 단위의 `table_value` 항목으로, 카드와 결과에 붙는 주변 문맥(캡션·연결된 각주·주변 글)은 그 요소 단위로 판별한다. 통과하지 못한 카드 값은 빼고 카드에 `values_withheld`만 표시하며, 통과하지 못한 문맥 요소는 뺀다. 큰 표의 전체 행을 판별하려고 읽지 않는다.
+- **표 데이터셋(`content` 방식):** 업로드 판별 범위는 표 데이터셋 도입으로 바뀌지 않는다. 원본에서 직접 추출한 표는 표 전체를, 스트리밍으로 읽는 큰 시트는 머리글과 표본을 판별하며, 문서 분석 모델이 읽은 표는 업로드 시점에 없으므로 기존 범위 갱신 경로를 따른다. 표 데이터셋에서 모델이나 사용자에게 가는 값은 모두 제공 전 판별(4.9)을 거친다. 표 카드의 대표값·질문과 일치하는 저장값·각주 표시(6.5), 질의 결과 보기(6.5), 큰 표의 머리글 셀, 큰 표의 범위 열람 셀과 대조로 찾은 셀(6.4)은 그 표의 원본 단위의 `table_value` 항목으로, 카드와 결과에 붙는 주변 문맥(캡션·연결된 각주·주변 글)은 그 요소 단위로 판별한다. 통과하지 못한 카드 값은 빼고 카드에 `values_withheld`만 표시하며, 통과하지 못한 문맥 요소는 뺀다. 큰 표의 전체 행을 판별하려고 읽지 않는다.
 
 **판별 결과의 열람:** `SecurityAssessment`·`SecurityDecision`은 `document_approval` 권한 사용자만 관리 경로(4.9)로 본다. 문서 소유자는 보안 판별 정보 중 자기 문서의 `assessment_state`·`approval_state`만 본다. 원본 자체의 열람·다운로드는 4.9의 별도 원본 제공 규칙을 따른다. 일반 검색 경로는 이 정보를 쓰지 않는다.
 
@@ -1864,7 +1864,7 @@ preparing → ready → committing → active → superseded → retired
 | `failure` | `{ reason: FailureReason, user_action: UserAction } \| null` | Y? | 오류 상세(`Error.details`)는 넣지 않는다 |
 | `assessment_state` | `pending` \| `running` \| `succeeded` \| `failed` | N | 소유자와 `document_approval` 권한 사용자에게만 |
 | `approval_state` | `ApprovalState` | N | 소유자와 `document_approval` 권한 사용자에게만 |
-| `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약(쪽 읽기나 읽을 그림이 있었던 문서는 호출이 없어도 있다). `unplaced_pages`는 꺼낼 수 없는 그림이 있는 쪽의 수. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { whole_document, ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 OCR의 상태(`image_ocr: { model: ModelUsage \| null, deferred: integer, reason: no_model \| external_denied \| null }`. `deferred`는 OCR 모델을 쓸 수 없어 읽지 못한 그림 수, `reason`은 그 이유: `no_model`은 쓸 수 있는 OCR 모델이 없음(미지정·미등록·비활성·부적합), `external_denied`는 문서의 데이터 정책이 외부 전송을 금지함)를 보인다 |
+| `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약(쪽 읽기나 읽을 그림이 있었던 문서는 호출이 없어도 있다). `unplaced_pages`는 꺼낼 수 없는 그림이 있는 쪽의 수. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { whole_document, ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 분석의 상태(`image_ocr: { model: ModelUsage \| null, deferred: integer, reason: no_model \| external_denied \| null }`. `deferred`는 OCR 모델을 쓸 수 없어 읽지 못한 그림 수, `reason`은 그 이유: `no_model`은 쓸 수 있는 OCR 모델이 없음(미지정·미등록·비활성·부적합), `external_denied`는 문서의 데이터 정책이 외부 전송을 금지함)를 보인다 |
 | `updated_at` | `timestamp` | Y | |
 
 **변경 요청** — 수집 제어(3.14), 재처리(3.12), 태그·접근 태그, 사용자 수정, 검토 대기열 처리, 개정 관계, 영구 전환. 모델·설정 변경은 문서 변경 요청이 아니며 10.1의 설정 접근 확인을 따른다.
@@ -3116,7 +3116,7 @@ api, tools, search ──> access ──> store.documents, store.security
 | 성능 병목과 최적화 | 실제 측정과 구현 |
 | 게시 스냅샷 필터 방식(구조 방안 5.2 후보 A·B) | 두 후보 실측 비교 후(단계 1-B) |
 | 어휘 색인 제품 | 제품 검토 후 |
-| LLM·OCR·VLM·파서·임베딩·재순위 모델 선정 | 해당 기능 구현 시 |
+| LLM·OCR·VLM·문서 분석·임베딩·재순위 모델 선정 | 해당 기능 구현 시 |
 | 판별 임계값·검증 기준값·시도 한도 수치 | 실제 문서 처리 시 |
 | `ExecutionLimits` 수치, 보존 기간 수치 | 운영 설정과 구현 |
 | 보안 판별의 기본 지침(프롬프트)과 세부 판별 기준(`SecurityFinding.category` 목록) | 보안 판별 구현 (단계 1-A 착수 시). 버전은 `SecurityAssessment.criteria`로 기록 |
@@ -3163,7 +3163,7 @@ v0.1에서 확인이 필요하다고 남긴 쟁점 6개와 이후 원본 제공�
 |---|---|
 | 핸들(논리 요소 ID / 요소 버전 ID) | `LogicalElementRef` / `ElementRef` |
 | 근거 참조 | `EvidenceRef` |
-| 출처(원본·파서·추정·모델 생성·사용자 확인) | `Origin`(`source`·`parser`·`inferred`·`model_generated`·`user_verified`) |
+| 출처(원본·인식 처리·추정·모델 생성·사용자 확인) | `Origin`(`source`·`parser`·`inferred`·`model_generated`·`user_verified`) |
 | 확실성 | `Provenance.confidence` |
 | 문서 카드 | `DocumentOverview` |
 | 능력 정보 | `DocumentCapabilities` / `ElementCapabilities` |

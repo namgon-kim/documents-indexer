@@ -45,7 +45,7 @@ const REPROCESS_ACTIVITY: Record<string, string> = {
 // Why a parser call of the extraction last failed, in a few words (codes from the server).
 const CALL_ERRORS: Record<string, string> = {
   DEADLINE_EXCEEDED: "응답이 제한 시간을 넘어", PARSER_SYNC_TIMEOUT: "응답이 제한 시간을 넘어",
-  PARSER_CONNECTION_FAILED: "파서에 연결하지 못해", DEPENDENCY_UNAVAILABLE: "파서가 응답하지 않아",
+  PARSER_CONNECTION_FAILED: "모델 API에 연결하지 못해", DEPENDENCY_UNAVAILABLE: "모델 API가 응답하지 않아",
 };
 
 // What the extraction tells of its parser calls (page ranges, and images read alone for OCR), counted as they
@@ -53,12 +53,12 @@ const CALL_ERRORS: Record<string, string> = {
 function extractionActivity(status: DocumentStatusView): { detail: string; activity: string } | null {
   const progress = status.extraction;
   if (!progress || progress.units === 0) return null;
-  const parts = [`페이지와 그림을 나눠 파서로 읽고 있어요. ${progress.units}건 중 ${progress.done}건을 읽었어요.`];
+  const parts = [`페이지와 그림을 나눠 읽고 있어요. ${progress.units}건 중 ${progress.done}건을 읽었어요.`];
   if (progress.failed) parts.push(`${progress.failed}건은 읽지 못해 결과에 빠진 부분으로 남겨요.`);
   if (progress.last_error && progress.waiting && !progress.calling_since)
-    parts.push(`${CALL_ERRORS[progress.last_error] ?? "파서 오류로"} 남은 곳을 잠시 후 다시 읽어요.`);
-  else if (progress.calling_since) parts.push("파서의 응답을 기다리고 있어요.");
-  return { detail: `파서 ${progress.done}/${progress.units}`, activity: parts.join(" ") };
+    parts.push(`${CALL_ERRORS[progress.last_error] ?? "모델 API 오류로"} 남은 곳을 잠시 후 다시 읽어요.`);
+  else if (progress.calling_since) parts.push("모델 API의 응답을 기다리고 있어요.");
+  return { detail: `읽기 ${progress.done}/${progress.units}`, activity: parts.join(" ") };
 }
 
 // How many pictures of the document were read for their text, and how many were not (failed, or left unread
@@ -66,7 +66,7 @@ function extractionActivity(status: DocumentStatusView): { detail: string; activ
 export function readingLabel(images: { units: number; done: number; failed: number; waiting: number }): string {
   const parts = [`그림 ${images.units}개 중 ${images.done}개의 글자를 읽었어요.`];
   if (images.failed) parts.push(`${images.failed}개는 읽지 못했어요.`);
-  if (images.waiting) parts.push(`${images.waiting}개는 쓸 수 있는 파서가 없어 읽지 않았어요.`);
+  if (images.waiting) parts.push(`${images.waiting}개는 쓸 수 있는 이미지 분석 모델이 없어 읽지 않았어요.`);
   return parts.join(" ");
 }
 
@@ -250,7 +250,7 @@ export function ProcessProgress({ status, children }: { status: DocumentStatusVi
       <ProgressDial fraction={fraction} running={view.running}
         text={view.percent !== null ? <>{view.percent}<small>%</small></> : view.stage !== null ? <>{view.stage}<small>/{STEPS.length}</small></> : undefined}/>
       <div className="pp-say"><span className="pp-stage" role="status">{view.label}</span><span className="pp-activity">{view.activity}</span></div>
-      {waited ? <span className="pp-elapsed" title="파서에 보낸 요청의 응답을 기다린 시간">응답 대기 {waited}째</span>
+      {waited ? <span className="pp-elapsed" title="모델 API에 보낸 요청의 응답을 기다린 시간">응답 대기 {waited}째</span>
         : elapsed && moving && <span className="pp-elapsed" title="지금 상태가 된 뒤 지난 시간">{elapsed}째</span>}
     </div>
     <div className="pp-track"><span className="pp-line" aria-hidden="true" style={{ "--f": reached / (STEPS.length - 1) } as CSSProperties}/>

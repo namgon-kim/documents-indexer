@@ -218,7 +218,7 @@ interface ElementData {
 }
 interface ReadView { element: ElementData; context_elements?: ElementData[] | null; region_image_available: boolean }
 
-const QUALITY: Record<string, string> = { accepted: "검증됨", degraded: "파서·OCR이 읽음", unprocessed: "처리 안 됨", user_verified: "사용자 확인" };
+const QUALITY: Record<string, string> = { accepted: "검증됨", degraded: "문서 분석·OCR이 읽음", unprocessed: "처리 안 됨", user_verified: "사용자 확인" };
 
 // The original picture of a region (1.5), loaded when asked for.
 function OriginalImage({ documentId, regionId, generation, session }: {
@@ -401,19 +401,19 @@ function UploadCard({ session, requester, onUploaded, onError }: {
       </details>
       <details className="form-section is-collapsible">
         <summary><span className="form-section-title">문서 읽기 방식</span>
-          <span className="form-section-value">{ocrChoice === "force" ? "문서 전체 파서 · 모든 쪽 강제 OCR" : ocrChoice === "whole" ? "문서 전체 파서"
-            : ocrChoice === "default" ? "원본 + 이미지 파서" : "설정의 기본값"}</span></summary>
-        <p className="form-section-hint">PDF·이미지 문서에만 적용됩니다. 기본은 글자를 원본에서 읽고 그림·스캔된 쪽만 이미지 파서로 읽습니다.
-          문서가 복잡하거나 여러 요소가 섞여 있을 때만 문서 전체 파서를 고르세요. 모든 쪽을 파서로 읽어 비용이 많이 들고, 문서를 외부 파서로 보내므로
-          외부 전송 금지와 함께 쓸 수 없습니다.</p>
+          <span className="form-section-value">{ocrChoice === "force" ? "정밀 분석 · 모든 쪽 강제 OCR" : ocrChoice === "whole" ? "정밀 분석"
+            : ocrChoice === "default" ? "원본 + 이미지 분석" : "설정의 기본값"}</span></summary>
+        <p className="form-section-hint">PDF·이미지 문서에만 적용됩니다. 기본은 글자를 원본에서 읽고 그림·스캔된 쪽만 이미지 분석으로 읽습니다.
+          문서가 복잡하거나 여러 요소가 섞여 있을 때만 정밀 분석을 고르세요. 모든 쪽을 모델로 읽어 비용이 많이 들고, 외부 전송을 금지한 문서는
+          외부 모델로 읽지 않습니다.</p>
         <div className="field-pair">
           <label className="field">읽는 방식<select value={ocrChoice} disabled={!!file && !hasPageReading(format)}
             onChange={event => { const next = event.target.value as ReadChoice;
               if (COSTLY(next) && !window.confirm(COST_WARNING)) return; setOcrChoice(next); }}>
             <option value="">설정의 기본값 사용</option>
-            <option value="default">원본에서 읽고 이미지만 이미지 파서로</option>
-            <option value="whole">문서 전체 파서 (비용 많음)</option>
-            <option value="force">문서 전체 파서 + 모든 쪽 강제 OCR (비용 많음)</option>
+            <option value="default">원본에서 읽고 그림만 이미지 분석으로</option>
+            <option value="whole">정밀 분석 (비용 많음)</option>
+            <option value="force">정밀 분석 + 모든 쪽 강제 OCR (비용 많음)</option>
           </select></label>
           <label className="field">DPI<input inputMode="numeric" value={dpi} placeholder="기본값"
             disabled={!COSTLY(ocrChoice) || (!!file && !hasDpi(format))} onChange={event => setDpi(event.target.value)}/></label>
@@ -557,9 +557,9 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
               if (COSTLY(next) && !window.confirm(COST_WARNING)) return; setOcrChoice(next); }}>
             <option value="">현재 방식 유지</option>
             <option value="revert">문서 지정 취소 (설정의 기본값으로)</option>
-            <option value="default">원본에서 읽고 이미지만 이미지 파서로</option>
-            <option value="whole">문서 전체 파서 (비용 많음)</option>
-            <option value="force">문서 전체 파서 + 모든 쪽 강제 OCR (비용 많음)</option>
+            <option value="default">원본에서 읽고 그림만 이미지 분석으로</option>
+            <option value="whole">정밀 분석 (비용 많음)</option>
+            <option value="force">정밀 분석 + 모든 쪽 강제 OCR (비용 많음)</option>
           </select>
           {hasDpi(attributes?.format) && COSTLY(ocrChoice) && <input aria-label="재처리의 DPI" inputMode="numeric"
             value={dpi} placeholder="DPI" disabled={busy} onChange={event => setDpi(event.target.value)}/>}
