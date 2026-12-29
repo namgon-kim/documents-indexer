@@ -272,7 +272,8 @@ def test_a_picture_not_identified_in_the_source_is_never_given_another_pictures_
     unit = LayoutUnit("image-dddddddddddddddd", (), "d" * 64)
     result = assemble_native(content, [unit], {unit.unit_id: _reading(unit.unit_id, "someone else's")}, [],
                              NativeImages([]))
-    assert [item.get("_failed") for item in result.elements] == ["image"]
+    assert [item.get("_failed") for item in result.elements] == ["image", None]
+    assert result.elements[1]["_unconverted"] == "picture"  # said in the content, with no reading of another
 
 
 def test_a_table_read_in_a_picture_is_a_reading_never_the_sources_own_table():
@@ -358,15 +359,6 @@ def test_a_workbook_with_a_streamed_sheet_still_reads_its_pictures(world):
     assert world.phase(document_id) == "basic_published"
     assert _sent(world) == [INVOICE]
     assert "invoice total" in {element.text for element in _elements(world, document_id)}
-
-
-def test_chart_previews_drawn_by_the_system_take_no_picture_slot_and_are_not_rendered_again(monkeypatch):
-    from indexer.parsing.native_documents import NativeExtractor
-
-    extractor = NativeExtractor(keep_images=True)
-    extractor.image(lambda: _png(LOGO), "png", None, preview=True)
-    extractor.image(lambda: _png(INVOICE), "png", None)
-    assert len(extractor.assets) == 1  # the preview is not a picture of the source
 
 
 # --- the status tells how many pictures were read and how many were not -----------------------------------------

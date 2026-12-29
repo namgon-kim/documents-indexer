@@ -371,7 +371,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
         <input type="file" onChange={event => setFile(event.target.files?.[0])} aria-label="업로드할 파일"/>
         <span className="upload-symbol" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M6 3h8l4 4v14H6z"/><path className="open" d="M14 3v4h4M12 17v-6M9.5 13.5 12 11l2.5 2.5"/></svg></span>
         <strong>{file ? file.name : "파일을 선택하거나 끌어다 놓으세요"}</strong>
-        <span>{file ? formatBytes(file.size) : "PDF · DOCX · HWP(X) · XLSX · PPTX · 이미지 · 텍스트, 200MB 이하"}</span>
+        <span>{file ? formatBytes(file.size) : "PDF · DOC(X) · HWP(X) · XLS(X) · PPT(X) · 이미지 · 텍스트, 200MB 이하"}</span>
       </label>
       <fieldset className="form-section">
         <legend>문서 정보</legend>

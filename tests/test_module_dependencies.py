@@ -45,6 +45,7 @@ ALLOWED = {
     "model_gateway": ("indexer.contract", "indexer.model_registry", "indexer.parsing", "indexer.embedding_input",
                       "indexer.contracts", "indexer.deadline"),
     "observability": ("indexer.contract",),
+    "converter": (),  # runs alone in its image: the standard library only
     # Contract 11.2 security → store.security, model_gateway; plus access (document_approval, plan I-02), the
     # owner and data policy of the document (store.documents).
     "security": ("indexer.contract", "indexer.access", "indexer.model_gateway",
@@ -65,6 +66,7 @@ ALLOWED = {
                   "indexer.parsing.contracts",
                   "indexer.parsing.text_encoding", "indexer.parsing.delimited", "indexer.parsing.tiff_pages", "indexer.parsing.pdfium",
                   "indexer.parsing.visual",
+                  "indexer.parsing.office_converter",  # the client of the isolated converter (contract 3.6)
                   "indexer.contracts",
                   "indexer.search", "indexer.xlsx_structure", "indexer.datasets", "indexer.tables"),
     # Contract 11.2 search → store.publication, store.model, access; model_gateway (query encoders, reranking,

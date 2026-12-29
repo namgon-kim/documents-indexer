@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from typing import Literal
 
 from indexer.contract.enums import ElementType, RegionStatus
-from indexer.contract.values import CoverageGapReason
+from indexer.contract.values import (
+    CoverageGapReason,
+)
 from indexer.ingestion.model_build import ModelBuild
 
 _MISSING = frozenset({CoverageGapReason.FAILED, CoverageGapReason.UNPROCESSED})
@@ -75,7 +77,8 @@ def evaluate(build: ModelBuild, policy: QualityPolicy, source_text_recall: float
     structural = {region.region_id for region in build.regions if region.region_id in build.structural_regions}
     # a label the system made for the structure is no region of the source: neither a share of it nor content
     regions = [region for region in build.regions if region.status != RegionStatus.EXCLUDED
-               and region.region_id not in build.structural_regions]
+               and region.region_id not in build.structural_regions
+               and region.region_id not in build.unsupported_regions]  # nothing failed: never read
     if _has_content(build):  # the pictures' readings are a supplement to content the document has (module doc)
         regions = [region for region in regions if region.region_id not in build.picture_regions]
     failed = sum(region.status in (RegionStatus.FAILED, RegionStatus.DEFERRED) for region in regions)

@@ -56,7 +56,7 @@ from indexer.contract.common import (
     RequestContext,
     access_fingerprint,
 )
-from indexer.contract.documents import DocumentFormat, Validity
+from indexer.contract.documents import DocumentFormat, Validity, reading_format
 from indexer.contract.enums import ElementType
 from indexer.contract.errors import Error, make_error
 from indexer.contract.model import Element
@@ -80,6 +80,7 @@ from indexer.contract.values import (
     Completeness,
     Continuation,
     CoverageGapReason,
+    ElementPurpose,
     ElementRange,
     Page,
     SourceRange,
@@ -324,7 +325,7 @@ class SearchService:
 
     def _limits(self, request: SearchRequest, targets: list[Target]) -> tuple[int, int]:
         ids = request.filter.document_ids if request.filter else None
-        if ids and len(ids) == 1 and len(targets) == 1 and targets[0].format == DocumentFormat.XLSX:
+        if ids and len(ids) == 1 and len(targets) == 1 and reading_format(targets[0].format) == DocumentFormat.XLSX:
             return XLSX_RETRIEVAL_TOP_N, XLSX_RERANK_TOP_N
         return DEFAULT_RETRIEVAL_TOP_N, DEFAULT_RERANK_TOP_N
 
@@ -757,7 +758,7 @@ def _row_key(element: Element, unit: str) -> tuple:
 def _in_scope(element: Element, scope: Scope, by_id: dict[str, Element]) -> bool:
     """The element conditions of the scope on the element itself (the representation rules of 5.1: page furniture
     is never content, a table of contents only with `include_excluded`; representation kinds do not apply)."""
-    if element.text_role in NOT_REPRESENTED_ROLES:
+    if element.purpose == ElementPurpose.NOTICE or element.text_role in NOT_REPRESENTED_ROLES:
         return False
     if element.text_role in NOT_FACT_ROLES and not scope.include_excluded:
         return False

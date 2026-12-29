@@ -31,9 +31,11 @@ from indexer.contract.errors import make_error
 from indexer.contract.values import Continuation, ElementRange, Page
 from indexer.ingestion import region_image as region_images
 from indexer.ingestion.assembly import dataset_access
+from indexer.ingestion.conversion import generation_object
 from indexer.ingestion.errors import IngestionError
 from indexer.security.elements import element_check_items, unit_label_item
 from indexer.store.base import cursor_binding, decode_cursor, encode_cursor
+from indexer.store.errors import StoreError
 from indexer.tools.common import ToolFailure
 from indexer.tools.read import element_view
 from pydantic import Field, TypeAdapter, ValidationError
@@ -274,9 +276,16 @@ def region_image(context: RequestContextDep, s: ServicesDep, doc: UUID, region_i
         if any(status != "provisionable" for status in check.statuses):
             raise IngestionError(not_found_error("evidence"))
     with tempfile.TemporaryDirectory(prefix="region-") as folder:
-        source = Path(folder) / f"source{Path(facts.document.file.file_name).suffix}"
-        with stores.objects.get(facts.document.file.object_key) as stream, source.open("wb") as copy:
-            shutil.copyfileobj(stream, copy)
+        try:
+            key = generation_object(stores.objects, facts.document, chosen)
+            name = facts.document.file.file_name if key == facts.document.file.object_key else key
+            source = Path(folder) / f"source{Path(name).suffix}"
+            with stores.objects.get(key) as stream, source.open("wb") as copy:
+                shutil.copyfileobj(stream, copy)
+        except StoreError as error:
+            if error.code != "RESOURCE_NOT_FOUND":  # no file to take the picture from
+                raise
+            raise IngestionError(not_found_error("evidence")) from None
         picture = region_images.render(source, facts.document.format, element, region_id,
                                        stores.documents.list_source_units(target), len(elements))
     if picture is None:

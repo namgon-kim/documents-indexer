@@ -11,7 +11,7 @@
 | 벡터 저장 | Qdrant(선택, `INDEXER_QDRANT_URL`) | 임베딩 공간마다 `rep_<해시>` 컬렉션. 인증이 필요한 Qdrant는 지원하지 않는다. 개발 Compose는 `qdrant/qdrant:v1.19.1`. 벡터만으로 문서와 게시 상태를 복원할 수 없다. |
 | 키워드 검색 | PostgreSQL `tsvector`(`search.lexical`) | 게시본의 표현을 색인한다. 한국어 형태소 분석의 품질은 별도 평가 대상이다. |
 | 재순위 | 공급자 종류 `cohere`, `{주소}/rerank` | `reranking` 기본 모델이 없으면 생략 |
-| 직접 추출 | pyhwp(`hwp5proc`), openpyxl, python-docx, python-pptx, pypdf, LibreOffice·Poppler(XLSX 차트 미리보기) | 운영 이미지에 포함. 로컬 실행에는 LibreOffice와 Poppler를 별도로 설치한다. |
+| 직접 추출 | pyhwp(`hwp5proc`), openpyxl, python-docx, python-pptx, pypdf, LibreOffice(DOC·XLS·PPT 변환) | 직접 추출 라이브러리는 운영 이미지에 포함. LibreOffice는 격리된 `converter` 이미지에만 설치하며 로컬에서는 `make dev-converter`로 실행한다. |
 | 프레임워크 | FastAPI, LangGraph | API, 질문 실행 그래프 |
 | 웹 | React, TypeScript, Vite | 독립 화면과 iframe 경로. 운영 이미지에서는 빌드된 정적 파일을 API가 제공한다. |
 | 앞단 프록시 | 미포함(D-01) | 사용자 인증, 요청 문맥 주입, HTTPS 종료. [요구 사항](docs/user-guide/01-setup-build.md#요청-문맥과-앞단-프록시) |

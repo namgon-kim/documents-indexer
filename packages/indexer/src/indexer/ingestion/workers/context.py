@@ -30,6 +30,7 @@ import time
 from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
+from io import BytesIO
 from pathlib import Path
 from typing import Any, BinaryIO, TypeVar
 
@@ -37,6 +38,7 @@ from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.documents import Document
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobStatus
+from indexer.ingestion.conversion import convert_source, readable_object
 from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
@@ -257,12 +259,33 @@ class JobContext:
 
     @contextmanager
     def source_file(self, record: DocumentRecord) -> Iterator[Path]:
-        """The stored source as a local file for libraries that need a path (deleted after use)."""
-        source = record.document.file
-        suffix = Path(source.file_name).suffix
+        """The source as it is read, as a local file for libraries that need a path (deleted after use): the stored
+        source, or what a legacy Office source was converted to (`ingestion.conversion`), made here the first time.
+        Its format is `formats.reading_format`."""
+        document = record.document
+        key = readable_object(document)
+        if key != document.file.object_key:
+            self._ensure_converted(document, key)
+        suffix = Path(key).suffix if key != document.file.object_key else Path(document.file.file_name).suffix
         with tempfile.TemporaryDirectory(prefix="ingest-") as folder:
             path = Path(folder) / f"source{suffix}"
-            with self.runtime.stores.objects.get(source.object_key) as stream, path.open("wb") as target:
+            with self.runtime.stores.objects.get(key) as stream, path.open("wb") as target:
                 while chunk := stream.read(CHUNK_SIZE):
                     target.write(chunk)
             yield path
+
+    def _ensure_converted(self, document: Document, key: str) -> None:
+        try:
+            with self.runtime.stores.objects.get(key):
+                return
+        except StoreError as error:
+            if error.code != "RESOURCE_NOT_FOUND":
+                raise
+        with self.runtime.stores.objects.get(document.file.object_key) as stream:
+            source = stream.read()
+        converted = convert_source(self.runtime.converter, document, source)
+        try:
+            self.put_object(key, BytesIO(converted))
+        except StoreError as error:
+            if error.code != "OBJECT_IMMUTABLE":  # converted meanwhile by another job of the document: that one is read
+                raise

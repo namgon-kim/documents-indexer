@@ -2,6 +2,7 @@
 to whoever may read the content, and nothing else does."""
 import io
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -9,7 +10,7 @@ from docx import Document
 from indexer.config import Config
 from indexer.contract.documents import DocumentFormat
 from indexer.contract.values import BoundingBox, QualityStatus
-from indexer.ingestion import region_image
+from indexer.ingestion import conversion, region_image
 from indexer.ingestion.routes import layout, pdf_pages
 from PIL import Image
 
@@ -196,3 +197,16 @@ def test_an_oriented_tiff_is_cut_to_its_region(tmp_path):
         page_number=None, bbox=BoundingBox(x0=0, y0=0, x1=0.5, y1=0.5))])
     shown = region_image.render(tmp_path / "o.tif", DocumentFormat.TIFF, element, "rg", [], 1)
     assert Image.open(io.BytesIO(shown)).size == (10, 20)
+
+
+def test_a_converter_upgrade_does_not_take_the_pictures_from_what_was_read_before_it(api, world, monkeypatch):
+    world.ingestion.runtime.converter = lambda data, source, target: _docx(SHADE)
+    world.parser.figures = {SHADE: TEXT}
+    original = (Path(__file__).parent / "fixtures" / "legacy_office" / "sample.doc").read_bytes()
+    document_id = world.upload(original, name="a.doc").document_id
+    world.run()
+    read = next(item for item in elements(world, document_id) if item.text == TEXT)
+    monkeypatch.setattr("indexer.ingestion.conversion.CONVERSION_REVISION", conversion.CONVERSION_REVISION + 1)
+    picture = api.get(f"/v1/documents/{document_id}/regions/{read.region_ids[0]}/image?generation={read.generation}")
+    assert picture.status_code == 200, picture.text
+    assert Image.open(io.BytesIO(picture.content)).convert("L").getpixel((0, 0)) == SHADE

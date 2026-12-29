@@ -37,13 +37,13 @@ CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-
 # the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text) and the
 # state of the latest reprocess apart from the searchable active generation (3.12). The security assessment modes
 # (#51), `source_reading` (#56, 2.4 and 3.12), `scope` (#57, 3.12) and `page_ocr` (#59, 2.4 and 3.12) are in the contract text of the working tree (reports/02), not yet
-# in that branch.
+# in that branch. So is `Element.purpose` (#78, 2.3).
 ACCEPTED_DIFFERENCES = ["Document: extra page_ocr, source_reading", "ReprocessRequest: extra page_ocr, scope, source_reading",
                         "RepresentationMembership: extra language",
                         "Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reading, reprocess, warnings",
                         "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra check_error, rerank_error, unchecked_ranges",
                         "SecurityAssessment: extra mode", "SecurityAssessmentSettings: extra mode",
-                        "TableExtension: extra check_items"]
+                        "TableExtension: extra check_items", "Element: extra purpose"]
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": 0.9}

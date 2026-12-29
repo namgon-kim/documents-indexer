@@ -36,13 +36,14 @@ group 1 I-09 minimal gate, plan P-02 model build).
   publishes with `quality_warnings`, as the operator's policy says.
 """
 import logging
+from collections import Counter
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import replace
 
 from indexer.contract.common import Actor, AttemptId
 from indexer.contract.datasets import DatasetGeneration
-from indexer.contract.documents import DocumentFormat
+from indexer.contract.documents import DocumentFormat, reading_format
 from indexer.contract.enums import ElementType
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase, SecurityAssessmentMode
@@ -51,6 +52,7 @@ from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Completeness, CoverageGapReason, ElementRange, ElementRef, RowRange
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
+from indexer.ingestion.conversion import record_generation_source
 from indexer.ingestion.failures import RetryLater
 from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
@@ -89,6 +91,11 @@ from indexer.tables.sources import a1
 LOG = logging.getLogger("indexer.ingestion.extract")
 
 TABLE_DATASET_FAILED = "table_dataset_failed"  # quality warning: a table's dataset could not be built
+UNCONVERTED_WARNINGS = {  # quality warnings, by what the content records as not converted (`_unconverted`)
+    "chart": "차트 {}개는 변환하지 않았습니다. 차트의 값과 모양은 읽지 않았습니다.",
+    "picture": "그림 {}개는 읽지 못했습니다.",
+    "object": "개체 {}개(첨부·도식 등)는 읽지 않았습니다.",
+}
 
 
 def _fresh(ctx: JobContext, run: LayoutRun) -> int | None:
@@ -104,9 +111,10 @@ def parser_output(ctx: JobContext, record: DocumentRecord
     units = ctx.runtime.stores.documents.list_source_units(ctx.document_id)
     specs = specs_of(units)
     content = load_local_content(ctx, record)
-    if document.format in LOCAL_FORMATS:
+    read_as = reading_format(document.format)
+    if read_as in LOCAL_FORMATS:
         output = local_output(ctx.document_id, document.format, content, units)
-        if document.format not in NATIVE_FORMATS or not local_images(content):
+        if read_as not in NATIVE_FORMATS or not local_images(content):
             return output, None, None, None
         # the structure is read from the source as before; each picture alone is sent for OCR (`routes.layout`)
         run = LayoutRun(ctx, record, specs, content)
@@ -373,6 +381,7 @@ def run(ctx: JobContext) -> None:
                                              ctx.runtime.settings.lease_ttl)
     if lease is None:
         raise RetryLater(make_error("INTERNAL_ERROR", "새 세대의 임대를 얻지 못했습니다."))
+    record_generation_source(ctx.put_object, record.document, generation)
     options = BuildOptions(generation=generation, attempt_id=AttemptId(new_uuid7()), title=record.document.title,
                            validity=record.document.validity, effective_date=record.document.effective_date,
                            phase=ProcessingPhase.BASIC_PUBLISHED)
@@ -403,6 +412,9 @@ def run(ctx: JobContext) -> None:
     warnings = ([PARSER_UNAVAILABLE_WARNING] if no_parser else []) + list(report.warnings)
     if any(item.dataset.status == "failed" for item in datasets.values()):
         warnings.append(TABLE_DATASET_FAILED)  # those tables keep their grid; structured queries are unavailable
+    # what the content records as not converted is said with the document's state too
+    missed = Counter(element["_unconverted"] for element in output.elements if element.get("_unconverted"))
+    warnings += [message.format(missed[item]) for item, message in UNCONVERTED_WARNINGS.items() if missed[item]]
     result = {"generation": generation, "element_count": len(build.elements),
               "quality_warnings": warnings, "missing_unit_ratio": report.missing_unit_ratio,
               "failed_region_ratio": report.failed_region_ratio, "source_text_recall": report.source_text_recall}

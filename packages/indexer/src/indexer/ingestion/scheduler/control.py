@@ -49,6 +49,7 @@ from indexer.contract.jobs import (
     ReprocessRequester,
 )
 from indexer.ingestion import page_ocr as page_ocr_setting
+from indexer.ingestion.conversion import content_identity
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.routes.layout import parser_available
 from indexer.ingestion.runtime import IngestionRuntime
@@ -124,7 +125,7 @@ class IngestionControl:
         when they can: nothing reusable from the extraction that made the active generation, nothing left unread, or no
         parser the document's data policy (combined with the requester's) lets it use. Never decided by whether
         external transfer is denied, but by whether a parser that satisfies the policy exists."""
-        basis = unprocessed_basis(jobs, facts.active_generation, facts.document.file.sha256)
+        basis = unprocessed_basis(jobs, facts.active_generation, content_identity(facts.document))
         if not isinstance(basis, Basis):
             return basis
         unread, readable = unread_ranges(basis.state, self.runtime.stores.objects)

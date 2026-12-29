@@ -20,7 +20,13 @@ from indexer.contract.enums import (
     TableTrait,
 )
 from indexer.contract.source_units import EvidenceKind, SourceUnitKind
-from indexer.contract.values import BoundingBox, Completeness, CoverageGapReason, QualityStatus, SourceRange
+from indexer.contract.values import (
+    BoundingBox,
+    Completeness,
+    CoverageGapReason,
+    QualityStatus,
+    SourceRange,
+)
 
 # 3.4 EvidenceCoverage
 

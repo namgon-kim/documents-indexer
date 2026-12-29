@@ -659,7 +659,16 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `region_ids` | `RegionId[]` | Y | 요소를 만든 영역. 사용자 생성 요소는 빈 목록 |
 | `provenance` | `Provenance` | Y | |
 | `quality_status` | `QualityStatus` | Y | |
+| `purpose` | `ElementPurpose` | N | `content`(기본, 원본 내용) \| `notice`(원본 내용이 아니라 시스템이 붙인 안내: 읽지 않은 것의 표시, 슬라이드 번호 라벨) |
 | `extension` | `ElementExtension` | N | 유형별 확장 |
+
+**안내 요소(`purpose = notice`)** — 원본 위치에 연결해 문서 열람과 상태 표시에 제공하고, 원본 내용이나 근거로 쓰지 않는다. 공통 골격 1.1.0에서 추가했다.
+
+- 검색 표현(5.1)을 만들지 않고, 검색 범위의 요소 조건과 정확 일치 검색(5.4)에서 제외한다. 안내인 섹션(슬라이드 번호)은 아래 요소의 부모로 남지만, 그 글은 검색 표현의 섹션 경로와 요약 모델 입력(제목 경로, 소제목 줄, 목차)에 넣지 않는다.
+- 직접 열람해도 도구는 근거(`EvidenceRef`)를 만들지 않는다. 모델에 보이는 항목에는 `content.purpose = notice`를 붙여 원본 내용과 구별한다.
+- 문서 제목, 개요·요약의 본문, 캡션·각주 연결에 쓰지 않는다.
+- 원본 추출 성공으로 집계하지 않는다(`EvidenceCoverage` 3.4의 근거 종류를 갖지 않는다). 원본의 미처리 여부는 기존 커버리지와 처리 상태에 따라 유지하며, 안내 요소나 영역별 사유로 따로 보존하지 않는다.
+- 근거 여부는 `purpose`로만 판단하며 글자 내용으로 추정하지 않는다.
 
 **`TextStyle`**: `{ bold?: boolean, italic?: boolean, underline?: boolean, strikethrough?: boolean, font_size_pt?: number, color?: string, fill?: string }`. 색은 `#RRGGBB`. 의미가 범례·주석에 정의되어 있으면 관계(`describes`, 2.9)로 연결한다.
 
@@ -1215,6 +1224,26 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `exclusion` | 검색 제외 | — |
 | `manual_review` | 사용자 확인·수정 | `user_verified` |
 
+**구형 Office 형식의 변환(`format_conversion`)** — `doc`·`xls`·`ppt`는 각각 `docx`·`xlsx`·`pptx`로 변환한 뒤 그 형식의 원본 직접 읽기로 처리한다.
+
+- **형식 구분:** `Document.format`과 `Document.file`(해시·크기·원본 제공)은 업로드한 원본 그대로다. 변환 형식은 내용을 읽을 때만 쓴다. 이 계약에서 `docx`·`xlsx`·`pptx`의 읽기·표 데이터셋·구조 질의·그림 처리 규칙은 변환해 읽는 원본에도 같이 적용한다.
+- **파생 파일:** 변환 결과는 그 문서의 내부 파생 파일이다. 별도 `Document`가 아니고, 목록·검색·원본 제공에 나타나지 않으며, 문서와 함께 삭제한다. 접근 권한·데이터 정책·보안 판별은 원본 문서의 것이다(3.13의 재사용 기준은 원본 파일 해시 그대로다). 같은 원본을 같은 변환기 버전으로 변환한 결과는 다시 만들지 않고 재사용하며, 변환기 버전이 바뀌면 다음에 원본을 읽는 작업이 다시 변환한다.
+- **출처:** 변환해 읽은 결과의 `Provenance`는 `route = format_conversion`, `origin = source`, `converted = true`이고, 원본 단위의 `source_layer`는 `converted`다(그림을 파서가 읽은 결과의 `route`·`origin`은 그 파서의 것이며 `converted = true`만 더한다).
+- **원본 위치:** `xls`의 시트·셀과 `ppt`의 슬라이드 번호는 원본의 좌표다. `doc`의 본문 블록 번호는 원본에 없는 좌표이며 **변환본 기준**이다(`converted = true`로 구분한다).
+- **그림:** 이미지 파서(`ocr`)로만 읽고 문서 전체 파서에는 보내지 않는다. 이미지 파서가 받지 못하는 그림(EMF·WMF 등)과 읽지 못한 그림은 미처리로 남고 아래 "읽지 않은 것의 표시"를 따른다.
+- **변환 품질:** 변환 전후를 대조하지 않고, 문서 전체 파서로 대체하지 않는다. 원천 글자 회수율은 측정하지 않은 값(`null`)이다.
+- **변환기의 격리:** 변환기는 외부 네트워크, 다른 문서, 저장소, 비밀값에 접근할 수 없어야 한다. 매크로를 실행하지 않고 문서 안 링크를 갱신하거나 따라가지 않으며, 원본을 바꾸지 않는다. 처리 시간과 메모리에 상한을 두고 임시 파일은 변환마다 지운다.
+- **업로드 검사:** 서명(OLE)만으로는 형식을 구분할 수 없으므로 내부 구조가 확장자의 형식인지 확인하고(`INVALID_FORMAT`), 암호가 걸린 파일은 `ENCRYPTED_FILE`로 거부한다. 업로드 검사에서 드러나지 않고 변환에서 읽지 못한 파일은 문서 실패다(3.15).
+- **차트:** 변환기는 원본을 읽는 데 필요한 변환(위 `format_conversion`)만 하며 응답이 없으면 재시도 후 실패한다. 차트 처리에는 관여하지 않는다.
+
+**읽지 않은 것의 표시** — 원본 직접 읽기(DOCX·PPTX·XLSX·HWP·HWPX와 변환해 읽는 DOC·PPT·XLS)는 원본에 있는 그림·차트·개체를 읽지 않으면 이유와 관계없이 내용과 문서 상태에 남긴다.
+
+- **대상:** 읽지 못한 그림(받지 못하는 형식(EMF·WMF 등), 손상·크기 초과, 연결만 되고 자료가 없는 그림, 읽기 실패, 쓸 파서가 없거나 데이터 정책이 보내기를 막은 그림), 차트(원본 직접 읽기는 차트를 그리거나 값을 읽지 않는다), 개체(첨부·OLE 개체, SmartArt 도식, 동영상·오디오, 읽기 도구가 다루지 않는 도형·수식 개체).
+- **내용:** 원본 위치에 `[미변환 …]` 줄을 안내 요소(`Element.purpose = notice`, 2.3)로 둔다. 종류와 위치·형식은 원본이 알려 주는 만큼만 적는다. 차트에 원본 제목이 있으면 제목만 담은 원본 내용 요소를 따로 둔다.
+- **대상의 상태:** 읽지 않은 차트·개체는 안내와 별개로 해당 근거 종류의 `EvidenceCoverage`를 공백(`deferred`)으로 남긴다. 이 영역은 처리에 실패한 것이 아니므로 품질 게이트의 영역 비율(3.12)에서 분자와 분모 모두 뺀다.
+- **문서 상태:** `quality_warnings`에 차트·그림·개체별 개수를 표시한다. 읽지 못한 그림의 미처리 영역은 그대로 두며, 다시 처리해 읽히면 표시와 경고가 없어진다.
+- **적용 범위 밖:** PDF와 이미지 파일의 쪽 읽기, 머리글·바닥글처럼 직접 읽기가 다루지 않는다고 제한으로 밝힌 글자 영역은 이 규칙의 대상이 아니다.
+
 ### 3.7 후보와 검증 결과
 
 **`Candidate`** — 처리 경로의 출력. 경로는 유형별 후보 형태로만 결과를 낸다(구조 방안 3.5).
@@ -1610,6 +1639,8 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `INVALID_FORMAT` | `invalid_request` | 형식 판별 실패·미지원 형식(기존 코드) |
 | `UPLOAD_LIMIT`, `ARCHIVE_LIMIT` | `limit_exceeded` | 업로드·압축 해제 상한(기존 코드) |
 | `DISTRIBUTION_RESTRICTED` | `unsupported` | HWP 배포용 문서 |
+| `CONVERSION_TIMEOUT` | `timeout` | 구형 형식 변환이 시간 상한을 넘김(3.6). 문서 실패(`extraction_limit_exceeded`), 다시 시도할 수 있다 |
+| `CONVERTER_UNAVAILABLE` | `unavailable` | 변환기에 연결할 수 없거나 변환기가 결과 없이 중단됨(3.6). 작업을 백오프로 재시도하고, 시도를 다 쓰면 문서 실패(`provider_unavailable`) |
 | `POLICY_INVALID` | `invalid_request` | 라우팅 정책 적재 검사 실패 |
 | `STALE_WORKER` | `conflict` | 임대가 회수된 작업자의 늦은 결과 |
 | `TYPE_BUNDLE_INVALID` | `invalid_request` | 유형 묶음 등록 검사 실패 |
@@ -1617,6 +1648,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `SECURITY_DECISION_STALE` | `conflict` | 승인 대기가 아니거나 현재 기준 판별이 아닌 판별 결과에 대한 결정 |
 | `CONTROL_NOT_ALLOWED` | `conflict` | 현재 단계에서 받을 수 없는 수집 제어, 또는 처리 중인 문서의 접근 권한 변경(4.9 처리 중 접근 권한 변경) |
 
+- 변환기가 결과를 만들지 못한 파일은 기존 `INVALID_DOCUMENT`(`corrupted`)이다. 변환기는 암호와 손상을 구분하지 못한다. 암호는 업로드 검사에서 `ENCRYPTED_FILE`로 거부한다.
 - 기존 공급자 오류 코드(`PARSER_*`, `VISUAL_*`, `EMBED_*`)는 유지하고, 구현의 오류 등록표에서 코드마다 범주를 하나씩 부여한다.
 
 ---
@@ -2864,6 +2896,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET`·`PUT /v1/security-assessment-settings` | `PUT`: `{ context, additional_instructions: string \| null }` | `SecurityAssessmentSettings`(3.13) | 설정 | 보안 판별 설정. 판별 모델은 `task-model-defaults`의 `security_assessment`로 지정 |
 
 - **실행의 끝 상태와 답변:** `POST /v1/runs`(`wait = true`), `GET /v1/runs/{run_id}`, `POST .../cancel`이 돌려주는 값은 다음과 같다. `queued`·`running`·`answering`이면 `answer = null`이다. `completed`면 실행 결과로 `answer`가 만들어진다(모든 `AnswerStatus`). 끝난 실행을 다시 조회할 때는 9.5에 따라 `answer = null`일 수 있다. `cancelled`면 8.5의 조건을 만족할 때만 `answer`가 있다. `failed`면 `answer = null`이고 `run.stop_reason = internal_error`다. `wait = false`는 `202 { run_id }`만 돌려주고 결과는 조회·이벤트로 받는다. 모든 외부 실행 조회 및 응답에 9.5의 접근 판정을 적용한다.
+- 업로드가 받는 형식에는 구형 Office(`doc`·`xls`·`ppt`, 3.6 `format_conversion`)를 포함한다.
 - 업로드(`POST /v1/ingest`)는 기존 경로를 유지하고 `context` 파트, `collection_id`, `tags`, `model_selection`, `document_policy: { external_transfer?: denied }`(문서별 정책을 금지로만 강화, 1.7), `source_reading`(JSON `SourceReading`, 2.4), `page_ocr`(JSON `PageOcr`, 2.4), 임시 문서용 `conversation_id` 필드를 추가한다. 권한에 `document_upload`가 있어야 한다. 파일마다 별도 `Document`와 승인 상태를 만든다(3.13). 본문은 객체 저장소로 스트리밍하며 상한은 200MB다(구조 방안 1.1).
 - 문서 삭제는 기존 `DELETE /v1/ingest/{document_id}`를 유지하며 `POST .../cancel`과 같은 처리(3.14, 4.6)다. 접근은 변경이다.
 - 개별 원본 제공(기존 `GET /v1/ingest/{document_id}/source`)은 4.9의 원본 열람·다운로드 규칙을 따른다. 업로더 및 Admin·팀장은 승인 대기 중에도 동일 경로에서 원본 자체를 열거나 다운로드할 수 있다. 승인 검토 화면에서도 같은 경로를 사용하며 판별 상세는 검토 API로 조회한다. 하위 원본 포함 여부는 같은 원본 제공 조건으로 확인하고, 접근할 수 없는 내용을 분리할 수 없으면 원본 제공만 미발견으로 처리한다. 원본 파일의 자동 재작성 기능은 추가하지 않는다. 객체 저장소의 직접 접근 URL 등으로 권한 판정을 우회할 수 없어야 한다.

@@ -10,7 +10,7 @@ from indexer.element_types.section import SectionBundle
 from indexer.element_types.table import TableBundle
 from indexer.element_types.text import TextBundle
 
-MODEL_CORE_VERSION = "1.0.0"
+MODEL_CORE_VERSION = "1.1.0"
 
 
 def default_registry() -> BundleRegistry:

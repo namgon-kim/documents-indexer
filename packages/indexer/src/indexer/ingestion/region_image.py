@@ -12,7 +12,7 @@ from pathlib import Path
 
 from PIL import Image, ImageOps
 
-from indexer.contract.documents import DocumentFormat
+from indexer.contract.documents import DocumentFormat, reading_format
 from indexer.contract.model import Element
 from indexer.contract.regions import SourceUnit
 from indexer.contract.values import BoundingBox, QualityStatus
@@ -32,7 +32,8 @@ MAX_PIXELS = 12_000_000
 
 
 def may_show(document_format: DocumentFormat) -> bool:
-    return document_format == DocumentFormat.PDF or document_format in IMAGE_FORMATS | NATIVE_FORMATS
+    return (document_format == DocumentFormat.PDF
+            or reading_format(document_format) in IMAGE_FORMATS | NATIVE_FORMATS)
 
 
 def offers(document_format: DocumentFormat, quality: str) -> bool:
@@ -44,7 +45,9 @@ def offers(document_format: DocumentFormat, quality: str) -> bool:
 def render(path: Path, document_format: DocumentFormat, element: Element, region_id: str,
            units: Sequence[SourceUnit], occurrences: int) -> bytes | None:
     """The region as a PNG; None when the source holds no picture for it that can be drawn. `occurrences` bounds how
-    many regions of one picture there can be (the elements of the generation)."""
+    many regions of one picture there can be (the elements of the generation). `path` is the file that is read
+    (`conversion.readable_object`)."""
+    document_format = reading_format(document_format)
     location = element.source_locations[0]
     try:
         if document_format == DocumentFormat.PDF:

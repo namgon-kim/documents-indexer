@@ -13,11 +13,23 @@ COPY pyproject.toml uv.lock ./
 COPY packages/indexer/ packages/indexer/
 RUN uv sync --locked --no-dev --no-editable
 
+# The office converter (contract 3.6): LibreOffice and one standard-library script, nothing else. Compose runs it
+# with no network and no data volume; workers reach it over a shared Unix socket.
+FROM python:3.12-slim-bookworm AS converter
+ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
+RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-writer libreoffice-calc \
+    libreoffice-impress fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /run/converter && chmod 1777 /run/converter
+COPY packages/indexer/src/indexer/converter/server.py /app/server.py
+CMD ["python", "-I", "/app/server.py"]
+
 FROM python:3.12-slim-bookworm AS pipeline
 WORKDIR /app
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
-RUN apt-get update && apt-get install -y --no-install-recommends libreoffice-calc poppler-utils fonts-noto-cjk \
-    && rm -rf /var/lib/apt/lists/*
+RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /run/converter && chmod 1777 /run/converter  # the converter's socket volume
 COPY --from=pipeline-build /app/.venv /app/.venv
 COPY apps/api/ apps/api/
 COPY --from=web-build /build/web/dist/ apps/web/dist/

@@ -68,6 +68,7 @@ from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import (
     Completeness,
     CoverageGapReason,
+    ElementPurpose,
     Origin,
     Provenance,
     QualityStatus,
@@ -95,7 +96,9 @@ DETECTED_KINDS = {
     RouteId.LAYOUT_ANALYSIS: {EvidenceKind.BODY_TEXT, EvidenceKind.TABLE_VALUE, EvidenceKind.TABLE_STRUCTURE,
                               EvidenceKind.IMAGE_TEXT},
     RouteId.NATIVE_EXTRACTION: {EvidenceKind.BODY_TEXT, EvidenceKind.TABLE_VALUE, EvidenceKind.TABLE_STRUCTURE},
+    RouteId.FORMAT_CONVERSION: {EvidenceKind.BODY_TEXT, EvidenceKind.TABLE_VALUE, EvidenceKind.TABLE_STRUCTURE},
 }
+SOURCE_ROUTES = frozenset({RouteId.NATIVE_EXTRACTION, RouteId.FORMAT_CONVERSION})  # read from the source itself
 # What must have been produced (and verified) for each evidence kind of a region; other unverified properties
 # are reported in `EvidenceCoverage.unverified_properties`.
 REQUIRED_PROPERTIES = {EvidenceKind.BODY_TEXT: ("text",), EvidenceKind.TABLE_VALUE: ("cell_values",),
@@ -142,6 +145,7 @@ class ModelBuild:
     structural_regions: frozenset[RegionId] = frozenset()
     # The provider that read an element, for the elements a parser read (`Block.reader`).
     readers: dict[ElementId, str] = field(default_factory=dict)
+    unsupported_regions: frozenset[RegionId] = frozenset()  # left unread for want of a reading (`Block.unsupported`)
 
 
 def _digest(value) -> str:
@@ -390,7 +394,7 @@ def _unit_coverage(output: ParserOutput, spec: UnitSpec, unit_id: SourceUnitId, 
             # whose pictures alone were sent (`pictured`), whatever came of it, was not looked at. A failed,
             # deferred or incompletely read part keeps its own gap.
             looked = (output.format in LOCAL_FORMATS or spec.ordinal in output.layout_pages
-                      or (route == RouteId.NATIVE_EXTRACTION and not pictured))
+                      or (route in SOURCE_ROUTES and not pictured))
             validated = (extracted if looked or not detected else
                          Completeness(state="unknown", reasons=[CoverageGapReason.UNPROCESSED],
                                       unconfirmed_ranges=whole))
@@ -478,7 +482,7 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
     unit_ids = {spec: source_unit_id(output.document_id, spec.unit_kind, spec.ordinal) for spec in specs}
     blocks = [block for block in all_blocks if _has_content(block)]
     items = _hierarchy(blocks, output)
-    kept = [block for block in blocks if not block.unread]
+    kept = [block for block in blocks if not block.unread and not block.notice]  # what captions and notes link
     captions, continues = _links(kept, items)
     footnotes = _footnotes(kept)
     split = set(continues) | set(continues.values())
@@ -510,6 +514,10 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
         if output.format in NATIVE_FORMATS and block.unsearched:
             evidence += [kind for kind in (EvidenceKind.TABLE_VALUE, EvidenceKind.TABLE_STRUCTURE)
                          if kind not in evidence]
+        if block.notice:  # the system's words hold nothing
+            evidence = []
+        elif block.unread_kinds:  # what is not read holds what the source says it is
+            evidence = [EvidenceKind(kind) for kind in block.unread_kinds]
         regions[block.index] = _region(block, output, unit_id, region_key, region_id, bundle.properties(candidate),
                                        evidence, options)
         if not block.unread:
@@ -543,16 +551,19 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
             parent_element_id=parent, order=order[parent], source_locations=(_location(block, output,
                                                                                        region.source_unit_id),),
             provenance=Provenance(origin=block.origin, route=block.route, attempt_id=options.attempt_id,
-                                  confidence=None),
+                                  converted=True if output.converted else None, confidence=None),
             quality_status=REGION_QUALITY[region.status], related=related)
         order[parent] += 1
         produced = registry[candidates[block.index].element_type].build_elements(candidates[block.index], region,
                                                                                  context)
+        if block.notice:
+            produced = [element.model_copy(update={"purpose": ElementPurpose.NOTICE}) for element in produced]
         elements.extend(produced)
         by_block[block.index] = produced[0]
 
     relations = _relations(output, options, by_block, captions, continues, footnotes)
-    route = (RouteId.NATIVE_EXTRACTION if all_blocks and all(block.origin == Origin.SOURCE for block in all_blocks
+    source_route = RouteId.FORMAT_CONVERSION if output.converted else RouteId.NATIVE_EXTRACTION
+    route = (source_route if all_blocks and all(block.origin == Origin.SOURCE for block in all_blocks
                                                              if not block.deferred)
              else RouteId.LAYOUT_ANALYSIS)
     kinds_seen = set(registry.evidence_kinds()) | {kind for region in regions.values() for kind in region.evidence_kinds}
@@ -575,9 +586,10 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
                                 classification_state="not_classified", evidence_coverage=coverage[unit_id],
                                 **({"label": spec.label} if spec.label else {})))
     sections = [element for element in elements if element.element_type == ElementType.SECTION]
+    titles = [element.text for element in sections if element.purpose == ElementPurpose.CONTENT]
     overview = DocumentOverview(
         document_id=output.document_id, generation=options.generation,
-        title=options.title or (sections[0].text if sections else None), issuer=None, semantic_type=None,
+        title=options.title or (titles[0] if titles else None), issuer=None, semantic_type=None,
         document_date=None, outline=[element.element_id for element in sections if element.parent_element_id is None],
         summary=None, capabilities=_capabilities(output, options, elements, relations, units, registry))
     present = {element.element_type for element in elements if element.extension is not None}
@@ -588,7 +600,8 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
                       coverage, overview, model_version,
                       frozenset(regions[block.index].region_id for block in blocks if block.picture),
                       frozenset(regions[block.index].region_id for block in blocks if block.structural),
-                      {by_block[block.index].element_id: block.reader for block in built if block.reader})
+                      {by_block[block.index].element_id: block.reader for block in built if block.reader},
+                      frozenset(regions[block.index].region_id for block in blocks if block.unsupported))
 
 
 def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOptions, elements: list[Element],
@@ -599,7 +612,7 @@ def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOpti
         output, options, elements, build.relations, build.source_units, registry)})
     return ModelBuild(build.source_units, build.regions, build.candidates, elements, build.relations,
                       build.evidence_coverage, overview, build.model_version, build.picture_regions,
-                      build.structural_regions, build.readers)
+                      build.structural_regions, build.readers, build.unsupported_regions)
 
 
 def _mark(text: str) -> str:
@@ -652,7 +665,8 @@ def _relations(output: ParserOutput, options: BuildOptions, by_block: Mapping[in
                captions: Mapping[int, int], continues: Mapping[int, int],
                footnotes: Mapping[int, int] | None = None) -> list[Relation]:
     relations = []
-    provenance = Provenance(origin=Origin.INFERRED, attempt_id=options.attempt_id, confidence=None)
+    provenance = Provenance(origin=Origin.INFERRED, attempt_id=options.attempt_id, confidence=None,
+                            converted=output.converted or None)
     pairs = [(RelationType.CAPTION_OF, captions[target], target) for target in captions] + [
         (RelationType.CONTINUES, source, continues[source]) for source in continues] + [
         (RelationType.FOOTNOTE_OF, source, target) for source, target in (footnotes or {}).items()]

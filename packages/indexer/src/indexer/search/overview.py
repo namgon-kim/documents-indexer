@@ -44,9 +44,11 @@ from indexer.contract.enums import ElementType
 from indexer.contract.model import Element
 from indexer.contract.model_refs import TaskType
 from indexer.contract.search import Representation
+from indexer.contract.values import ElementPurpose
 from indexer.element_types.represent import (
     NOT_FACT_ROLES,
     NOT_REPRESENTED_ROLES,
+    heading_text,
     page_numbers,
     representation,
 )
@@ -179,8 +181,8 @@ def document_order(elements: Sequence[Element]) -> list[Element]:
 
 
 def _content(element: Element) -> str:
-    if element.element_type == ElementType.SECTION:
-        return ""  # a heading is carried by the heading path of what it holds
+    if element.element_type == ElementType.SECTION or element.purpose == ElementPurpose.NOTICE:
+        return ""  # a heading is carried by the heading path of what it holds; the system's words are not content
     if element.text_role in NOT_REPRESENTED_ROLES or element.text_role in NOT_FACT_ROLES:
         return ""
     return (element.text or "").strip()
@@ -190,7 +192,7 @@ def _line(element: Element) -> str:
     """One element as a line of a unit's text: its content, or — a sub-section heading inside the unit — the heading
     itself, so a heading stays right before what it heads (it can decide what the content means)."""
     if element.element_type == ElementType.SECTION:
-        title = " ".join((element.text or "").split())
+        title = " ".join(heading_text(element).split())
         return f"## {title}" if title else ""
     return _content(element)
 
@@ -243,7 +245,7 @@ def sections_of(elements: Sequence[Element], chains: dict[str, list[Element]]) -
         if element.element_type != ElementType.SECTION:
             continue
         chain = chains[element.element_id]
-        found.append(_Section(element, tuple(item.text for item in reversed(chain)) + (element.text,),
+        found.append(_Section(element, tuple(heading_text(item) for item in (*reversed(chain), element)),
                               "\n".join(texts.get(element.element_id, [])), own.get(element.element_id, 0),
                               sorted(pages.get(element.element_id, set()) | set(page_numbers(element) or ())) or None,
                               chain[0].element_id if chain else None, element.element_id in parents,
@@ -578,7 +580,7 @@ class OverviewWriter:
         for section in chains.get(element.element_id, []):  # nearest first
             if section.element_id == unit.section.element.element_id:
                 break
-            inner.append(section.text)
+            inner.append(heading_text(section))
         return heading_of(list(reversed(inner)))
 
     def _combine(self, summaries: list[Summary], prefix: str, system: str = COMBINE_SYSTEM,
@@ -630,7 +632,7 @@ class OverviewWriter:
         tell what the overview does not say."""
         if not parts:
             return None
-        outline = [" ".join(section.element.text.split()) for section in top]
+        outline = [title for section in top if (title := " ".join(heading_text(section.element).split()))]
         head = f"제목: {heading_of([title])}\n" if title else ""
         listing = "목차:\n" + "\n".join(f"- {item}" for item in outline) + "\n" if outline else ""
         if len(listing) > INPUT_CHARS // 4:  # a very long outline: its first entries and the count

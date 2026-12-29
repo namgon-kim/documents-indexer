@@ -2,4 +2,7 @@
 # Before anything leaves the machine: lint. Tests are CI's.
 set -e
 cd "$(git rev-parse --show-toplevel)"
+# git run from an app does not read the shell's profile: look where uv is installed
+command -v uv >/dev/null || PATH="$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"
+command -v uv >/dev/null || { echo "pre-push: uv not found (https://docs.astral.sh/uv/)" >&2; exit 1; }
 uv run --locked ruff check .

@@ -32,7 +32,7 @@ from collections.abc import Collection, Sequence
 from io import BytesIO
 
 from indexer.contract.common import AttemptId, DocumentId, Generation
-from indexer.contract.documents import Document, DocumentFormat, SourceReading
+from indexer.contract.documents import READ_AS, Document, DocumentFormat, SourceReading, reading_format
 from indexer.contract.enums import ElementType, RegionStatus, SourceLayer
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import ApprovalState, FailureReason, ProcessingPhase, UserAction
@@ -40,6 +40,7 @@ from indexer.contract.jobs import JobStatus
 from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import EvidenceKind, SourceUnitKind
 from indexer.contract.values import Completeness, SourceRange
+from indexer.ingestion.conversion import content_identity
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
 from indexer.ingestion.model_build import BuildOptions, ModelBuild, build_model
 from indexer.ingestion.parser_output import ParserOutput
@@ -84,7 +85,7 @@ def local_content_key(document: Document, reading: SourceReading | None = None) 
     """Immutable per source, declared reading and reader version: content an earlier reader stored, or read
     another way (`ingestion.source_reading`), is not reused."""
     marker = fingerprint(reading)
-    return (f"{document_prefix(document.document_id)}/extract/local-v{LOCAL_CONTENT_VERSION}-{document.file.sha256}"
+    return (f"{document_prefix(document.document_id)}/extract/local-v{LOCAL_CONTENT_VERSION}-{content_identity(document)}"
             f"{f'-r{marker[-16:]}' if marker else ''}.json")
 
 
@@ -109,7 +110,7 @@ def load_local_content(ctx: JobContext, record: DocumentRecord) -> LocalContent:
         if error.code != "RESOURCE_NOT_FOUND":
             raise
     with ctx.source_file(record) as path:
-        content = read_local(path, record.document.format, reading)
+        content = read_local(path, reading_format(record.document.format), reading)
     ctx.put_object(key, BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
     return content
 
@@ -120,7 +121,7 @@ def _reprocess_local_content(ctx: JobContext, record: DocumentRecord) -> LocalCo
         with objects.get(confirmed) as stream:
             return LocalContent.from_json(json.loads(stream.read()))
     with ctx.source_file(record) as path:
-        content = read_local(path, record.document.format, effective(record.document, ctx.payload))
+        content = read_local(path, reading_format(record.document.format), effective(record.document, ctx.payload))
     key = ctx.put_object(f"{document_prefix(ctx.document_id)}/extract/local/{ctx.record.job_id}/"
                          f"attempt-{ctx.fence.fencing_token}.json",
                          BytesIO(json.dumps(content.to_json(), ensure_ascii=False, sort_keys=True).encode()))
@@ -140,8 +141,9 @@ def local_output(document_id: DocumentId, document_format: DocumentFormat, conte
                  units: list[SourceUnit]) -> ParserOutput:
     """The model input of locally read content: the upload assessment and the extraction of an original or plain
     text format build their models from it, so both get the same elements."""
-    return ParserOutput(document_id, document_format, content.provider, content.elements, units=specs_of(units),
-                        absent_kinds=frozenset(content.notes.get("absent_kinds", ())))
+    return ParserOutput(document_id, reading_format(document_format), content.provider, content.elements,
+                        units=specs_of(units), absent_kinds=frozenset(content.notes.get("absent_kinds", ())),
+                        converted=document_format in READ_AS)
 
 
 def build_or_fail(output: ParserOutput, options: BuildOptions) -> ModelBuild:
