@@ -757,6 +757,6 @@ def test_a_line_is_the_same_only_when_nothing_that_can_change_its_meaning_differ
         assert left["content"]["text"] == layer  # what stays is as the file wrote it
 
 
-def test_a_compatibility_character_of_the_layer_is_not_taken_for_the_letters_the_image_parser_read(world):
-    # byte 0xAE of the test font is the `fi` ligature (U+FB01), which only the compatibility form tells as `fi`
-    assert sorted(_layer_lines(world, ["\u00aele"], {10: "file"}, scan=True)) == sorted(["file", "\ufb01le"])
+def test_a_ligature_of_the_layer_is_read_as_its_letters(world):
+    # byte 0xAE of the test font is the `fi` ligature (U+FB01): the layer line says `file`, as the image reading does
+    assert _layer_lines(world, ["\u00aele"], {10: "file"}, scan=True) == ["file"]

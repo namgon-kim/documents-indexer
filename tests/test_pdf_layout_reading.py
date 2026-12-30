@@ -1,11 +1,14 @@
 """A real PDF read through the layout model (contract 3.6, PDF 텍스트층의 읽기). These run the model."""
 import io
+import unicodedata
 
+import pypdfium2 as pdfium
 import pytest
 from indexer.contract.enums import ElementType
 from indexer.contract.values import Origin
 from indexer.ingestion.model_build import BuildOptions, build_model
 from indexer.ingestion.parser_output import ParserOutput
+from indexer.ingestion.routes import pdf_text
 from indexer.ingestion.routes.layout import _source_lines
 from indexer.ingestion.routes.pdf_pages import read_pdf
 from pypdf import PdfReader, PdfWriter
@@ -89,3 +92,11 @@ def test_a_table_leaves_the_coverage_of_the_local_reading_as_it_was():
         return [(c.evidence_kind, c.extracted, c.validated) for c in built.evidence_coverage[second[0]]]
     text = [paragraph | {"page": 1}, paragraph | {"page": 2}]
     assert second_page([table, *text]) == second_page(text)
+
+
+@pytest.mark.parametrize("code", range(0xFB00, 0xFB07))
+def test_every_latin_ligature_is_read_as_its_letters(tmp_path, monkeypatch, code):
+    (tmp_path / "p.pdf").write_bytes(pdf_bytes("x"))
+    monkeypatch.setattr(pdf_text.pdfium_c, "FPDFText_GetUnicode", lambda *_: code)
+    [char] = pdf_text.page_chars(pdfium.PdfDocument(tmp_path / "p.pdf")[0])
+    assert len(char.text) > 1 and char.text == unicodedata.normalize("NFKC", chr(code))

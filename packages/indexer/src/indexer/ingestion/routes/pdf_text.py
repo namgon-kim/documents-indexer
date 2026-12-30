@@ -4,6 +4,7 @@ is shown), put into the layout model's blocks (`pdf_blocks`) as text elements.
 No character is dropped: one no block holds goes into an element of its own, whose place in the text is not known
 (`_no_flow`), and text drawn invisibly (render mode 3, an OCR layer laid over a picture) is kept apart (`_ocr_layer`).
 """
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from html import escape
@@ -55,6 +56,8 @@ def page_chars(page) -> list[Char]:
                 code = 0x10000 + ((pending - 0xD800) << 10) + (code - 0xDC00)
             pending = 0
             value = "-" if code in _HYPHENS else chr(code) if code else ""
+            if 0xFB00 <= code <= 0xFB06:  # a ligature is its letters (contract 3.6); pdfium splits only some itself
+                value = unicodedata.normalize("NFKC", value)
             if not value:
                 continue
             if value.isspace():
