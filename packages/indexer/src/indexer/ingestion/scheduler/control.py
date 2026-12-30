@@ -15,10 +15,9 @@ request's event is written on its own after the rolled-back attempt:
 - `resume`: `pause` cleared, `paused` jobs `queued`.
 - `retry`: `failed` → `inspecting` with a new `inspect` job; stored outputs of the earlier run stay reusable.
 
-`on_approved` is `SecurityService(on_approved=...)`: a document held in `assessing_security` continues with
-`extract`, enqueued under the same key the assessment job would have used, so a decision that races the end of
-the assessment still yields one job. Documents in other phases need nothing: their waiting jobs become leasable
-again because the lease restriction is lifted.
+`on_assessed`, `on_approved` and `on_rejected` are `SecurityService`'s hooks: each runs in the transaction that
+changes the approval state and moves the document into or out of the approval wait (`pipeline.follow_approval`).
+Jobs themselves need no change: the lease restriction keeps them from being claimed until the decision.
 """
 from collections.abc import Callable, Sequence
 from typing import Any
@@ -39,7 +38,6 @@ from indexer.contract.ingestion import (
     DocumentSecurityState,
     ProcessingPause,
     ProcessingPhase,
-    SecurityAssessmentMode,
 )
 from indexer.contract.jobs import (
     DocumentChangeEvent,
@@ -59,7 +57,7 @@ from indexer.ingestion.scheduler.pipeline import (
     REPROCESSABLE,
     UNFINISHED,
     delete_document,
-    extract_after,
+    follow_approval,
     reprocess_extract,
     reprocess_status,
     retry_inspect,
@@ -129,7 +127,7 @@ class IngestionControl:
         basis = unprocessed_basis(jobs, facts.active_generation, content_identity(facts.document))
         if not isinstance(basis, Basis):
             return basis
-        unread, readable = unread_ranges(basis.state, self.runtime.stores.objects)
+        unread, readable = unread_ranges(basis.state)
         if unread == 0:
             return "읽지 못했거나 읽지 않은 범위가 없습니다."
         if readable == 0:
@@ -139,7 +137,7 @@ class IngestionControl:
             document = document.model_copy(update={"data_policy": combined_policy(document.data_policy, requested)})
         # each unread unit is read by its own reader (pages by the parser, images by the OCR model): there has to be a
         # usable one for something that is left to read
-        readers = unread_readers(basis.state, self.runtime.stores.objects)
+        readers = unread_readers(basis.state)
         if not any(parser_available(self.runtime.gateway, document, ocr=reader == OCR) for reader in readers):
             missing = ("이미지 분석 모델이" if readers == {OCR} else "문서 분석 모델이" if readers == {PARSER}
                        else "문서 분석 모델과 이미지 분석 모델이")
@@ -148,7 +146,7 @@ class IngestionControl:
 
     def reading(self, facts: DocumentFacts, jobs):
         """`DocumentStatusView.reading` with whether the unprocessed ranges can be reprocessed (and why not)."""
-        summary = reading_summary(jobs, facts.active_generation, self.runtime.stores.objects)
+        summary = reading_summary(jobs, facts.active_generation)
         if summary is None or facts.active_generation is None:
             return summary
         return summary.model_copy(update={"reprocess_unavailable": self.unprocessed_unavailable(facts, jobs)}
@@ -316,10 +314,8 @@ class IngestionControl:
                                    data_policy=context.data_policy, requested_route=requested_route,
                                    from_step=from_step, model_selection=model_selection or None,
                                    source_reading=source_reading or None, page_ocr=page_ocr or None, scope=scope)
-        # `assess_security` (3.12): the document and disabled modes judge the document version again in the
-        # extraction (3.13 #51); the content mode's step-wise rerun does not exist yet
-        steps = (None, "extract") if self.runtime.security.mode() == SecurityAssessmentMode.CONTENT \
-            else (None, "extract", "assess_security")
+        # `assess_security` (3.12): the extraction judges the document version again (3.13 #51)
+        steps = (None, "extract", "assess_security")
         if scope == "unprocessed":
             unsupported = (make_error("INVALID_REQUEST", "미처리 범위 재처리는 영역·경로·단계·모델 지정과 함께 쓸 수 없습니다.")
                            if request.region_ids or request.requested_route or request.model_selection
@@ -445,41 +441,28 @@ class IngestionControl:
 
         return self._control(context, document_id, "set_access_tags", apply, lambda facts: None)
 
-    # --- approval hook (3.13 승인 → 멈춘 단계부터 재개) ---
+    # --- approval hooks (3.13 승인 → 멈춘 단계부터 재개) ---
+
+    def on_assessed(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
+        """Runs inside the transaction that records an assessment: a judgment that needs approval blocks the first
+        pass from here on, whatever becomes of the job that made it."""
+        follow_approval(self.runtime.stores, document_id)
 
     def on_rejected(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
         """Runs inside the rejection's transaction: a reprocess held for this decision (its `publish` waiting
         for approval, 3.12) will never run, so its unfinished jobs end `cancelled` and its state reads
         `rejected` (`reprocess_status`, read from the reason recorded on the jobs, not from the approval state
-        that may change later); the active generation is left as it is."""
+        that may change later); the active generation is left as it is. A first pass not published yet waits in
+        `assessing_security` again (`follow_approval`)."""
         stores = self.runtime.stores
         held = [job.job_id for job in stores.jobs.list_for_document(document_id)
                 if job.payload.get("reprocess") is not None and job.status in _WAITING]
         if held:
             stores.jobs.cancel_jobs(held, {"cancel_reason": REJECTED})  # why they ended, kept on the jobs
             stores.documents.append_event(document_id, "document.reprocess", {"state": "rejected", "job_id": held[-1]})
+        follow_approval(stores, document_id)
 
     def on_approved(self, document_id: DocumentId, state: DocumentSecurityState) -> None:
         """Runs inside the decision's transaction (`SecurityService.decide`): a first pass waiting in
-        `assessing_security` moves on — the content mode's extraction is enqueued, the document mode's publication
-        (already queued, 3.13 #51) is leased again."""
-        stores = self.runtime.stores
-        with stores.db.transaction():
-            processing = stores.documents.get_processing_state(document_id, lock=True)
-            if processing is None or processing.phase != ProcessingPhase.ASSESSING_SECURITY:
-                return
-            jobs = stores.jobs.list_for_document(document_id)
-            assessments = [job for job in jobs if job.job.job_kind == JobKind.ASSESS_SECURITY
-                           and job.status not in (JobStatus.FAILED, JobStatus.CANCELLED)]
-            publishing = [job for job in jobs if job.job.job_kind == JobKind.PUBLISH and job.status in _WAITING]
-            if publishing:
-                # 3.13 #51 (document mode): the extraction is done and its publication waits for this decision;
-                # it is leased again from now on, so the document leaves the approval wait
-                stores.documents.transition(document_id, ProcessingPhase.EXTRACTING,
-                                            expected={ProcessingPhase.ASSESSING_SECURITY}, exact=True)
-                return
-            if not assessments:
-                return
-            stores.documents.transition(document_id, ProcessingPhase.EXTRACTING,
-                                        expected={ProcessingPhase.ASSESSING_SECURITY}, exact=True)
-            stores.jobs.enqueue(extract_after(document_id, assessments[-1].job_id, assessments[-1].job.priority))
+        `assessing_security` moves on — its waiting job is leased again."""
+        follow_approval(self.runtime.stores, document_id)

@@ -1,57 +1,26 @@
 """First-insert and compare-and-swap races (plan F-03·F-04, contract 4.5 / 8.6), on memory and PostgreSQL.
 
-Each race runs two calls in two threads (two pool connections on PostgreSQL) released by one barrier. The
-first call runs inside a transaction that stays open for a moment, so the second call reads before the first
-commits and must decide at its own write: a missing row cannot be locked, so only the insert's conflict
+Each race runs two calls in two threads (two pool connections on PostgreSQL). The first call runs inside a
+transaction that stays open until the second is waiting for it; the second starts once the first has written, so it
+reads before the first commits and must decide at its own write: a missing row cannot be locked, so only the insert's conflict
 handling or the update's version condition can keep the outcome to one winner or one identical record.
 """
 import threading
-import time
 from datetime import timedelta
 
 import pytest
 from indexer.contract.model_refs import TaskType
 from indexer.contract.model_registry import TaskModelDefault
 from indexer.contract.runs import RunStatus, StopReason
-from indexer.store.errors import StoreError
 from indexer.store.registration import register_document
 
 from tests.support.contract_suite import implementations
+from tests.support.races import race
 from tests.support.store_data import ADMIN, TS, USER, answer, meta, run
 from tests.support.stores import memory_stores, postgres_stores
 from tests.test_store_registry import model, provider
 
 stores = implementations(memory=memory_stores, postgres=postgres_stores)
-HOLD = 0.3
-
-
-def race(db, first, second):
-    """Outcomes of `first` (held open for HOLD seconds before commit) and `second` started just after it."""
-    barrier, outcomes = threading.Barrier(2), {}
-
-    def attempt(name, call, hold):
-        barrier.wait()
-        try:
-            if hold:
-                with db.transaction():
-                    value = call()
-                    time.sleep(HOLD)
-            else:
-                time.sleep(HOLD / 3)
-                value = call()
-            outcomes[name] = ("ok", value)
-        except StoreError as error:
-            outcomes[name] = ("error", error.code)
-        except Exception as error:  # noqa: BLE001 - a raw driver error (unique violation) is a failed race
-            outcomes[name] = ("crash", type(error).__name__)
-
-    threads = [threading.Thread(target=attempt, args=("first", first, True)),
-               threading.Thread(target=attempt, args=("second", second, False))]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    return outcomes["first"], outcomes["second"]
 
 
 def one_wins(outcomes, code):

@@ -9,11 +9,11 @@ from itertools import pairwise
 from indexer.contract.capabilities import SearchChannel
 from indexer.contract.publication import PublicationStatus
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
-from qdrant_client import QdrantClient
 
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx as xlsx_bytes
 from tests.support.ingestion import USER, context, docx_bytes
+from tests.support.qdrant import qdrant_space
 from tests.support.search import exact, ranked, search_world
 
 world = implementations(memory=lambda request: search_world(request, "memory"),
@@ -84,9 +84,11 @@ def _point(key: str) -> VectorPoint:
                        kind="block_chunk", element_type="text", page_numbers=None, excluded_from_fact_search=False)
 
 
-def test_concurrent_membership_updates_keep_every_publication():
-    client, space = QdrantClient(":memory:"), "sha256:space"
-    first, second = QdrantVectorIndex(client), QdrantVectorIndex(client)  # two workers on one store
+def test_concurrent_membership_updates_keep_every_publication(request):
+    client, prefix = qdrant_space(request)
+    space = "sha256:space"
+    # two workers on one store
+    first, second = QdrantVectorIndex(client, prefix=prefix), QdrantVectorIndex(client, prefix=prefix)
     first.ensure_space(space, 2)
     first.upsert(space, "P1", [_point("r1")], [])
     read = first.stored
@@ -103,7 +105,8 @@ def test_concurrent_membership_updates_keep_every_publication():
     first.stored = read_then_let_the_other_worker_write
     first.upsert(space, "P2", [], ["r1"])
     others[0].join(10)
-    assert sorted(second.existing(space, ["r1"])["r1"]) == ["P1", "P2", "P3"]
+    found = second.stored(space, ["r1"])["r1"]
+    assert found.complete and sorted(found.publications) == ["P1", "P2", "P3"]
 
 
 # --- R04: the reranker gets only content that was assessed ------------------------------------------------------
@@ -113,7 +116,7 @@ def test_reranker_input_is_the_assessed_element_content(reranking):
     document_id = _publish(reranking, *BODY)
     search = reranking.ingestion.search
     snapshot = search.capture_snapshot(context())
-    search.search(ranked(snapshot, "교육혁신 산학협력", rerank=True, limit=5), run_id="run-1")
+    search.search(ranked(snapshot, "교육혁신 산학협력", rerank=True, limit=5))
     texts = {element.text for element in reranking.stores.models.list_elements(document_id, 1, limit=100).items}
     [sent] = reranking.rerank.calls
     assert sent and set(sent) <= texts  # no heading prefix or caption the check did not cover
@@ -205,7 +208,7 @@ def test_reranker_failure_keeps_the_search_results(reranking):
     search = reranking.ingestion.search
     snapshot = search.capture_snapshot(context())
     reranking.models.http.handlers["/rerank"] = lambda request: (500, {"error": "down"})
-    response = search.search(ranked(snapshot, "교육혁신", rerank=True, limit=10), run_id="run-1")
+    response = search.search(ranked(snapshot, "교육혁신", rerank=True, limit=10))
     assert response.hits.items and response.counts.reranked_count is None
     assert response.rerank_error is not None
     assert len(response.hits.items) > 5  # not cut to the reranking size when nothing was reranked
@@ -265,9 +268,10 @@ def test_representations_do_not_depend_on_the_model_limit(world):
     assert texts[0] == texts[1]
 
 
-def test_late_write_of_a_released_publication_writes_nothing():
-    client, space = QdrantClient(":memory:"), "sha256:space"
-    index = QdrantVectorIndex(client)
+def test_late_write_of_a_released_publication_writes_nothing(request):
+    client, prefix = qdrant_space(request)
+    space = "sha256:space"
+    index = QdrantVectorIndex(client, prefix=prefix)
     index.ensure_space(space, 2)
     index.upsert(space, "P1", [_point("r1")], [])
     index.remove(["r1"])  # retention released the representation
@@ -280,7 +284,7 @@ def test_the_reranker_reads_the_part_of_a_long_element_that_matched(reranking):
     document_id = _publish(reranking, filler + " 마지막으로 위성통신 예산은 별도 편성한다.")
     search = reranking.ingestion.search
     snapshot = search.capture_snapshot(context())
-    search.search(ranked(snapshot, "위성통신 예산", rerank=True, limit=5), run_id="run-1")
+    search.search(ranked(snapshot, "위성통신 예산", rerank=True, limit=5))
     [text] = [element.text for element in reranking.stores.models.list_elements(document_id, 1, limit=100).items
               if "위성통신" in element.text]
     [sent] = reranking.rerank.calls

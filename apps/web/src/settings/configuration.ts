@@ -221,7 +221,6 @@ export const fieldsFor = (spec: TypeSpec, providerKind: string | undefined) =>
 export const supportedPurposeNames = (data: Configuration, model: Pick<RegisteredModel, "model_type" | "capabilities">) =>
   data.tasks.filter(task => task.active && task.model_types.includes(model.model_type) &&
     task.capabilities.every(cap => model.capabilities.includes(cap))).map(task => taskName(task.task_type));
-export const activeUses = supportedPurposeNames;
 /** `state` "unconfirmed" selects the models whose state is not known since a connection change; they match no other state. */
 export function filterModels(models: RegisteredModel[], filters: { providerId: string; state: string }, data: Pick<Configuration, "unconfirmed"> = {}) {
   const stateOf = (model: RegisteredModel) => isUnconfirmed(data, model) ? "unconfirmed" : model.availability.state;

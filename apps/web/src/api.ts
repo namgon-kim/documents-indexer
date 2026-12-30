@@ -121,13 +121,13 @@ export interface SecurityReviewItem {
   document_id: string;
   title: string | null;
   file_name: string;
-  owner: Actor | null;
+  owner: Actor;
   security: DocumentSecurityState;
   latest_assessment: SecurityAssessment | null;
 }
 
 // How documents are assessed (contract 3.13 #51); `content` is reserved and refused by the API.
-export type SecurityAssessmentMode = "disabled" | "document" | "content";
+export type SecurityAssessmentMode = "disabled" | "document";
 
 export interface SecurityAssessmentSettings {
   base_instructions_version: string;
@@ -469,9 +469,6 @@ export const UPLOAD_TASKS = ["layout_analysis", "ocr", "table_recognition", "cha
 export const QUESTION_TASKS = ["answer_generation", "agent_reasoning", "query_rewrite", "embedding", "reranking"] as const;
 // Task types that take several models in one request (1.10 ModelSelection): only embedding.
 export const MULTI_MODEL_TASKS = new Set<string>(["embedding"]);
-export const ALL_TASKS = ["agent_reasoning", "answer_generation", "query_rewrite", "security_assessment", "layout_analysis", "ocr",
-  "table_recognition", "chart_recognition", "diagram_recognition", "formula_recognition", "image_description", "form_recognition",
-  "semantic_relation_extraction", "table_structure_inference", "document_summarization", "embedding", "reranking"] as const;
 export const TASK_LABELS: Record<string, string> = {
   layout_analysis: "정밀 분석", ocr: "이미지 분석", embedding: "임베딩", answer_generation: "답변 모델", agent_reasoning: "추론 모델",
   query_rewrite: "질의 재작성", reranking: "재순위", security_assessment: "보안 판별", table_recognition: "표 인식",

@@ -9,7 +9,7 @@
 | 프로세스 | 시작 시 동작 | 역할 |
 |---|---|---|
 | API (`pipeline` 서비스, `make run`) | 마이그레이션 적용 | 웹 화면과 API 제공. 업로드는 등록만 하고 처리하지 않는다. |
-| `ingest-worker` | 마이그레이션 적용 | `inspect`, `assess_security`, `extract`, `publish`, `delete_document` 작업 실행 |
+| `ingest-worker` | 마이그레이션 적용 | `inspect`, `extract`, `publish`, `delete_document` 작업 실행 |
 | `run-worker` | 마이그레이션 적용 | 질문 실행(run) 처리 |
 
 운영 Compose에는 [문서 변환기](#문서-변환기) 서비스가 하나 더 있으며 데이터베이스와 객체 디렉터리를 쓰지 않는다.
@@ -63,7 +63,7 @@
    make run
    ```
 
-5. 다른 터미널에서 워커를 실행한다. 워커는 `.env`의 같은 값(`INDEXER_DATABASE_URL`, `INDEXER_OBJECTS_DIR`, `INDEXER_SECRETS_DIR`, `INDEXER_BASE_INSTRUCTIONS_FILE`, `INDEXER_QDRANT_URL`)을 사용한다.
+5. 다른 터미널에서 워커를 실행한다. 워커는 `.env`의 같은 값(`INDEXER_DATABASE_URL`, `INDEXER_OBJECTS_DIR`, `INDEXER_SECRETS_DIR`, `INDEXER_QDRANT_URL`)을 사용하고, `ingest-worker`는 `INDEXER_BASE_INSTRUCTIONS_FILE`도 읽는다.
 
    ```sh
    make ingest-worker
@@ -74,7 +74,7 @@
 
 [웹 화면](http://127.0.0.1:8000/)을 열면 `INDEXER_ACCESS_KEY`가 비어 있을 때 loopback 접속은 자동으로 로그인한다. 처음에는 **설정**에서 모델을 등록한다([첫 모델 설정](#7-첫-모델-설정)). 검사는 `make check`로 실행한다.
 
-로컬 로그는 각 프로세스를 실행한 터미널의 표준 출력에 나온다. 문서 처리 기록은 `make ingest-worker` 터미널에서 본다. 작업(`inspect`, `assess_security`, `extract`, `publish`)마다 `job <id> started`와 결과 요약(원본 단위 수, 승인 상태, 요소 수, 세대 등)이 붙은 `finished`가 찍힌다. 큰 엑셀 시트의 스트리밍 판별과 데이터셋 적재 진행도 함께 찍힌다. 실패·재시도는 `WARNING` 줄에 `reason`·`code`·`message`가 찍힌다. 질문 실행은 `make run-worker` 터미널에 `run <id> started`·`ended: status=…`로 찍힌다. API 터미널에는 `run <id> queued`가 찍힌다. 질문이 계속 '대기 중'이면 `run-worker`가 실행 중인지 확인한다. 화면도 15초가 지나면 같은 안내를 보여 준다. 문서 본문, 질문, 답변은 로그에 남기지 않는다. 파일로 남기려면 `make ingest-worker 2>&1 | tee -a data/ingest-worker.log`처럼 실행한다. 지난 실패는 데이터베이스에서도 확인한다.
+로컬 로그는 각 프로세스를 실행한 터미널의 표준 오류에 나온다. API, `ingest-worker`, `run-worker` 모두 한 줄에 JSON 하나를 쓴다. `time`, `level`, `logger`, 고정 문구인 `message`, 상관 식별자(`request_id`, `run_id`, `document_id`, `job_id`), 값이 담긴 `fields`로 이루어진다. 처리 중 예외가 난 기록에는 `exception`(타입), 예외가 오류 코드를 가진 경우의 `error_code`, `stack`(파일:줄 함수), 원인이 된 예외의 `causes`가 붙고, 예외 메시지는 남기지 않는다. 문서 처리 기록은 `make ingest-worker` 터미널에서 본다. 작업(`inspect`, `extract`, `publish`)마다 `job started`와 결과 요약(`fields.result`: 원본 단위 수, 승인 상태, 요소 수, 세대 등)이 붙은 `job finished`가 찍힌다. 큰 엑셀 시트의 스트리밍 판별과 데이터셋 적재 진행도 함께 찍힌다. 실패·재시도는 `WARNING` 줄의 `fields`에 `reason`·`error_code`·`error_message`가 찍힌다. 질문 실행은 `make run-worker` 터미널에 `run started`·`run ended`(`fields.status`)로 찍힌다. API 터미널에는 `run queued`가 찍힌다. 질문이 계속 '대기 중'이면 `run-worker`가 실행 중인지 확인한다. 화면도 15초가 지나면 같은 안내를 보여 준다. 문서 본문, 질문, 답변은 로그에 남기지 않는다. 파일로 남기려면 `make ingest-worker 2>&1 | tee -a data/ingest-worker.log`처럼 실행한다. 지난 실패는 데이터베이스에서도 확인한다.
 
 ```sh
 docker compose -f docker-compose.dev.yml exec postgres psql -U indexer -d indexer \
@@ -131,7 +131,7 @@ chmod 600 .env.production
 
 ### 3. 보안 판별 기본 지침
 
-예시에서 시작해 기관의 보안 정책에 맞게 고친다. 파일은 세 서비스에 읽기 전용으로 연결되므로 `INDEXER_UID`가 읽을 수 있어야 한다.
+예시에서 시작해 기관의 보안 정책에 맞게 고친다. 파일은 `pipeline`과 `ingest-worker`에 읽기 전용으로 연결되므로(`run-worker`는 판별하지 않아 읽지 않는다) `INDEXER_UID`가 읽을 수 있어야 한다.
 
 ```sh
 install -d config
@@ -139,7 +139,7 @@ cp deploy/security-base-instructions.example.md config/security-base-instruction
 chmod 644 config/security-base-instructions.md
 ```
 
-지침에는 분류 기준만 쓴다. 응답 JSON 형식은 코드가 덧붙인다. 파일 내용의 해시가 판별 기준의 버전이며 각 판별 결과에 기록된다. 내용을 바꾸면 새 기준 버전이 되고 이후 판별에 적용된다. 기존 판별은 다시 실행하지 않으므로 필요하면 문서를 재처리한다. 파일은 시작할 때 읽으므로 바꾼 뒤에는 세 서비스를 다시 시작한다. 설정 화면의 **추가 판별 지침**은 이 기본 지침 뒤에 덧붙는다.
+지침에는 분류 기준만 쓴다. 응답 JSON 형식은 코드가 덧붙인다. 파일 내용의 해시가 판별 기준의 버전이며 각 판별 결과에 기록된다. 내용을 바꾸면 새 기준 버전이 되고 이후 판별에 적용된다. 기존 판별은 다시 실행하지 않으므로 필요하면 문서를 재처리한다. 파일은 시작할 때 읽으므로 바꾼 뒤에는 두 서비스를 다시 시작한다. 설정 화면의 **추가 판별 지침**은 이 기본 지침 뒤에 덧붙는다.
 
 ### 4. 앞단 프록시
 
@@ -179,7 +179,7 @@ curl -fsS http://127.0.0.1:8000/health
 | `upstage`, `paddle_vl` | `document_parser` | `mode`, `options`, `sync_timeout` ([문서 분석 모델 설정](../implementation/05-processing-settings.md)) | 각 모델 API |
 | `cohere` | `reranker` | 없음 | `{주소}/rerank` |
 
-LLM의 `reasoning_effort`와 `temperature`는 값을 넣은 경우에만 요청에 실린다. 추론 모델(예: GPT 추론 계열)은 `temperature`를 1만 받는 경우가 많다. 추론 수준이 `none`이 아니면 0을 넣지 않는다. `max_output_tokens`를 비워 두면, 모델이 더 큰 `max_tokens`를 거부하면서 알려 준 상한으로 한 번 다시 보내고, 그 상한을 프로세스가 기억한다. 모델이 요청을 거부하면 실행 작업자 로그에 `MODEL_REQUEST_REJECTED (HTTP 400: …)`와 공급자의 거부 사유가 찍힌다.
+LLM의 `reasoning_effort`와 `temperature`는 값을 넣은 경우에만 요청에 실린다. 추론 모델(예: GPT 추론 계열)은 `temperature`를 1만 받는 경우가 많다. 추론 수준이 `none`이 아니면 0을 넣지 않는다. `max_output_tokens`를 비워 두면, 모델이 더 큰 `max_tokens`를 거부하면서 알려 준 상한으로 한 번 다시 보내고, 그 상한을 프로세스가 기억한다. 공급자가 호출을 거부하면 실행 작업자 로그에 오류 코드와 HTTP 상태가 찍힌다. 공급자의 사유 문구는 질문이나 문서 내용을 인용할 수 있어 오류와 로그 어디에도 남기지 않는다. 오류에는 HTTP 상태와 시스템이 분류한 원인(`details.reason`)만 담기며, 자세한 사유는 공급자나 모델 프록시의 로그에서 확인한다. 요청의 입력이나 파라미터를 거부한 경우(HTTP 400·413·422)는 `INVALID_REQUEST`, 인증 정보·접속 주소·모델 이름 같은 연결·모델 설정 때문인 경우(401·403·404 등)는 `MODEL_UNAVAILABLE`, 일시적인 공급자 장애(408·409·429·5xx, 읽을 수 없는 응답)는 `DEPENDENCY_UNAVAILABLE`이다.
 
 `upstage`와 `cohere`는 인증 정보가 필요하고 `openai_compatible`과 `paddle_vl`은 선택이다. 연결 검증은 `openai_compatible`만 `{주소}/models`를 실제로 호출하고 나머지는 설정 형식만 확인한다.
 
@@ -313,13 +313,13 @@ Qdrant를 쓰면 같은 시점에 `rep_`로 시작하는 컬렉션의 스냅샷�
 | 옵션 | 대상 | 의미 |
 |---|---|---|
 | `--objects-root DIR` | 둘 다, 필수 | 객체 디렉터리. API의 `INDEXER_OBJECTS_DIR`(기본 `DATA_DIR/objects`)와 같아야 한다. |
-| `--base-instructions FILE` | 둘 다, 필수 | 보안 판별 기본 지침 |
+| `--base-instructions FILE` | `ingest-worker`, 필수 | 보안 판별 기본 지침 |
 | `--secrets-dir DIR` | 둘 다 | 인증 정보 파일 디렉터리. API의 `INDEXER_SECRETS_DIR`(기본 `DATA_DIR/secrets`)와 같아야 한다. 없으면 `file:` 참조를 읽지 못한다. |
 | `--qdrant-url URL` | 둘 다 | 기본값 `INDEXER_QDRANT_URL`. 비우면 키워드 검색만 사용 |
 | `--idle-seconds N` | 둘 다 | 할 일이 없을 때 대기 초(기본 1) |
 | `--once` | 둘 다 | 대기열이 빌 때까지 실행하고 종료 |
 | `--quality-failure`, `--max-missing-unit-ratio`, `--max-failed-region-ratio` | `ingest-worker`, 필수 | [품질 기준](#품질-기준) |
-| `--queues` | `ingest-worker` | 실행할 작업 종류(기본 `inspect,assess_security,extract,publish,delete_document`) |
+| `--queues` | `ingest-worker` | 실행할 작업 종류(기본 `inspect,extract,publish,delete_document`) |
 | `--workers N` | `ingest-worker` | 한 프로세스에서 도는 작업 루프 수(기본 2). 모델 응답을 기다리는 추출이 다른 문서의 삭제·게시를 막지 않는다. |
 | `--parser-timeout-seconds N` | `ingest-worker` | 모델 호출 한 번의 읽기 제한(기본: 모델의 `sync_timeout`) |
 | `--layout-call-deadline-seconds N` | `ingest-worker` | 작업이 모델 호출 한 번을 기다리는 최대 시간(기본 600) |
@@ -335,7 +335,7 @@ Qdrant를 쓰면 같은 시점에 `rep_`로 시작하는 컬렉션의 스냅샷�
 | `INDEXER_DATABASE_URL` | API, 워커 | PostgreSQL 접속 URL. API는 비우면 메모리 저장소, 워커는 필수 |
 | `INDEXER_OBJECTS_DIR` | API, `make` 워커 | 객체 디렉터리(기본 `DATA_DIR/objects`) |
 | `INDEXER_SECRETS_DIR` | API, `make` 워커 | 인증 정보 파일 디렉터리(기본 `DATA_DIR/secrets`) |
-| `INDEXER_BASE_INSTRUCTIONS_FILE` | API, `make` 워커 | 보안 판별 기본 지침. API에서는 선택이지만 없으면 추가 판별 지침을 저장할 수 없다. |
+| `INDEXER_BASE_INSTRUCTIONS_FILE` | API, `make ingest-worker` | 보안 판별 기본 지침. API에서는 선택이지만 없으면 추가 판별 지침을 저장할 수 없다. |
 | `INDEXER_QDRANT_URL` | API, 워커 | Qdrant 주소. 메모리 저장소의 API는 이 값 대신 프로세스 내 Qdrant를 쓴다. |
 | `INDEXER_INLINE_RUNS` | API | `1`이면 API가 질문 실행을 직접 처리한다. 메모리 저장소에서는 항상 켜진다. |
 | `INDEXER_RUN_WAIT_SECONDS` | API | `wait=true` 대기와 SSE 연결 한 번의 최대 초(기본 120) |

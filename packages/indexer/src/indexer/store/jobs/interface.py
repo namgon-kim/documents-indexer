@@ -144,8 +144,6 @@ class JobStore(Protocol):
         """Cancel the listed jobs that are not finished (a leased one loses its token); the others stay.
         `result`: why, recorded on each cancelled job when it ends (`cancel_reason`)."""
 
-    def reclaim_expired(self) -> int: ...
-
 
 def check_park_status(status: JobStatus) -> JobStatus:
     status = JobStatus(status)

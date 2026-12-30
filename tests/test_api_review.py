@@ -1,7 +1,6 @@
 """API and web integration review (feat/api-web): reprocess policy, assessment and progress (R01, R02, R10, R13,
 R17), the element view and source units before provision (R03, R09, R18) and the approval review view (R11).
 Memory and PostgreSQL stores with the fake assessor and parser."""
-import dataclasses
 import json
 
 from indexer.contract.jobs import JobKind
@@ -9,7 +8,7 @@ from indexer.ingestion.workers.context import JobContext
 
 from tests import test_api_documents as documents
 from tests.support.dataset_files import budget_xlsx
-from tests.support.ingestion import ADMIN, context, docx_bytes, use_mode
+from tests.support.ingestion import ADMIN, context, docx_bytes
 
 world, api = documents.world, documents.api  # the document endpoint fixtures (memory and PostgreSQL)
 first_element, published = documents.first_element, documents.published
@@ -46,35 +45,6 @@ def test_reprocess_runs_under_the_combined_policy_of_its_requests(api, world):
     assert "running" in states and states[-1] == "completed"
 
 
-# --- R02, R13: a reprocess reads the source again and assesses what changed before publishing -------------------
-
-
-def test_reprocess_assesses_changed_content_before_publishing(api, world, tmp_path, monkeypatch):
-    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
-    from indexer.ingestion.routes import local
-    from indexer.ingestion.workers import assess
-    document_id = published(api, world)
-    active = world.stores.models.generation_state(document_id).active_generation
-    changed = tmp_path / "changed.docx"
-    changed.write_bytes(docx_bytes("기밀 계약 조건"))  # an improved reader now finds this content
-    calls = []
-
-    def reader(path, document_format, reading=None):
-        calls.append(path)
-        return local.read_local(changed, document_format)
-
-    monkeypatch.setattr(assess, "read_local", reader)
-    world.ingestion.control.reprocess(context(), document_id, reason="operator")
-    world.run()
-    assert calls  # R13: the source was read again, not the content stored by the first pass
-    triggers = [item.trigger for item in world.stores.security.list_assessments(document_id)]
-    assert "reprocess" in triggers  # only the changed content, not a whole re-assessment
-    assert triggers.count("upload") == 1
-    state = world.ingestion.control.status(context(), document_id)
-    assert state.approval_state == "pending" and state.reprocess.state == "approval_required"
-    assert world.stores.models.generation_state(document_id).active_generation == active  # not published
-
-
 def test_reprocess_without_changes_assesses_nothing(api, world):
     document_id = published(api, world)
     before = len(world.stores.security.list_assessments(document_id))
@@ -94,30 +64,6 @@ def _dataset_table(world, document_id):
         if item.extension and item.extension.data.get("representation") == "dataset")
 
 
-def _capture(world, monkeypatch):
-    security = world.ingestion.security
-    original, seen = security.ensure_assessed, []
-
-    def check(document_id, items, *args, **kwargs):
-        seen.extend(items)
-        return original(document_id, items, *args, **kwargs)
-    monkeypatch.setattr(security, "ensure_assessed", check)
-    return seen
-
-
-def test_element_view_of_a_dataset_table_is_checked_by_the_table_items(api, world, monkeypatch):
-    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
-    from indexer.security.elements import element_check_items
-    document_id = api.upload(budget_xlsx(), name="budget.xlsx").json()["document_id"]
-    world.run()
-    table = _dataset_table(world, document_id)
-    seen = _capture(world, monkeypatch)
-    view = api.get(f"/v1/documents/{document_id}/elements/{table.element_id}")
-    assert view.status_code == 200, view.text
-    # #61: the table's check items (its whole content, assessed when it was built), not the summary alone
-    assert seen == element_check_items(table) and all(world.ingestion.security.assessed(document_id, seen))
-
-
 def test_element_view_refuses_a_range_it_cannot_apply(api, world):
     document_id = published(api, world)
     element = first_element(world, document_id)
@@ -135,17 +81,10 @@ def test_element_view_refuses_a_range_it_cannot_apply(api, world):
 def test_source_unit_labels_from_the_source_are_checked(api, world, monkeypatch):
     document_id = api.upload(budget_xlsx(), name="budget.xlsx").json()["document_id"]
     world.run()
-    security = world.ingestion.security
-    original = security.ensure_assessed
-
-    def withhold(document_id_, items, *args, **kwargs):
-        found = original(document_id_, items, *args, **kwargs)
-        return dataclasses.replace(found, statuses=tuple(
-            "withheld" if "예산" in str(item.content) else status
-            for item, status in zip(items, found.statuses, strict=True)))
-    monkeypatch.setattr(security, "ensure_assessed", withhold)
+    # no longer provided once the labels are about to go out
+    monkeypatch.setattr(world.ingestion.security, "provisionable", lambda document_id_: False)
     units = api.get(f"/v1/documents/{document_id}/source-units").json()["items"]
-    assert units and all(unit.get("label") is None for unit in units)  # the sheet name did not pass
+    assert units and all(unit.get("label") is None for unit in units)  # the sheet name is left out
     review = api.get(f"/v1/documents/{document_id}/source-units", ADMIN)
     assert review.status_code == 200
 
@@ -191,29 +130,15 @@ def test_a_merge_target_that_started_meanwhile_refuses_the_request(api, world, m
     assert extracts == first["job_ids"]  # no second reprocess beside the running one
 
 
-def test_items_are_judged_by_the_assessment_records(api, world):  # R02-1
-    from indexer.contract.source_units import EvidenceKind
-    from indexer.security import AssessmentItem, assessment_value, make_item
-    document_id = published(api, world)
-    [assessment] = world.stores.security.list_assessments(document_id)
-    target = assessment.target.items[0]
-    recorded = AssessmentItem(target.source_range, target.evidence_kind, target.content_hash, subject=target.subject)
-    changed = make_item(target.source_range, target.evidence_kind,
-                        assessment_value(EvidenceKind.BODY_TEXT, text="바뀐 본문입니다."), subject=target.subject)
-    # per record (target: range and subject, kind; hash), whatever the page or sheet coverage
-    assert world.ingestion.security.assessed(document_id, [recorded, changed]) == [True, False]
-
-
 def test_a_rejected_reprocess_ends(api, world, tmp_path, monkeypatch):  # R10-1
-    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     from indexer.access import is_processing
     from indexer.ingestion.routes import local
-    from indexer.ingestion.workers import assess
+    from indexer.ingestion.workers import local_reading
     document_id = published(api, world)
     changed = tmp_path / "changed.docx"
     changed.write_bytes(docx_bytes("기밀 계약 조건"))
-    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(changed, fmt))
-    world.ingestion.control.reprocess(context(), document_id, reason="operator")
+    monkeypatch.setattr(local_reading, "read_local", lambda path, fmt, reading=None: local.read_local(changed, fmt))
+    world.ingestion.control.reprocess(context(), document_id, reason="operator", from_step="assess_security")
     world.run()
     assert world.ingestion.control.status(context(), document_id).reprocess.state == "approval_required"
     state = world.stores.security.get_state(document_id)
@@ -232,26 +157,25 @@ def test_source_units_check_access_again_after_the_label_check(api, world, monke
     document_id = api.upload(budget_xlsx(), name="budget.xlsx").json()["document_id"]
     world.run()
     security = world.ingestion.security
-    original = security.ensure_assessed
+    original = security.provisionable
 
-    def deleted_meanwhile(document_id_, items, *args, **kwargs):
-        found = original(document_id_, items, *args, **kwargs)
+    def deleted_meanwhile(document_id_):
+        found = original(document_id_)
         world.ingestion.control.cancel(context(), document_id_)  # the document is deleted during the check
         return found
-    monkeypatch.setattr(security, "ensure_assessed", deleted_meanwhile)
+    monkeypatch.setattr(security, "provisionable", deleted_meanwhile)
     response = api.get(f"/v1/documents/{document_id}/source-units")
     assert response.status_code == 404
 
 
 def test_a_reprocess_cancelled_for_another_reason_is_not_rejected(api, world, tmp_path, monkeypatch):  # R24
-    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
     from indexer.ingestion.routes import local
-    from indexer.ingestion.workers import assess
+    from indexer.ingestion.workers import local_reading
     document_id = published(api, world)
     changed = tmp_path / "changed.docx"
     changed.write_bytes(docx_bytes("기밀 계약 조건"))
-    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(changed, fmt))
-    world.ingestion.control.reprocess(context(), document_id, reason="operator")
+    monkeypatch.setattr(local_reading, "read_local", lambda path, fmt, reading=None: local.read_local(changed, fmt))
+    world.ingestion.control.reprocess(context(), document_id, reason="operator", from_step="assess_security")
     world.run()
     held = [item.job_id for item in world.stores.jobs.list_for_document(document_id)
             if item.payload.get("reprocess") is not None and item.status.value == "queued"]
@@ -274,22 +198,23 @@ def _pending(api, world) -> str:
 
 def test_a_decision_and_a_publish_do_not_deadlock(api, world):  # R28
     import threading
-    import time
 
     import pytest
+
+    from tests.support.races import lock_watch
     db = world.stores.db
     if not hasattr(db, "one"):
         pytest.skip("the memory database runs one transaction at a time")
     document_id = _pending(api, world)
     state = world.stores.security.get_state(document_id)
-    locked, results = threading.Event(), {}
+    locked, results, waited = threading.Event(), {}, []
 
     def publish_like():  # a publish commit: processing row first, then the security state (shared)
         try:
             with db.transaction() as conn:
                 world.stores.documents.get_processing_state(document_id, lock=True)
                 locked.set()
-                time.sleep(0.5)
+                waited.append(waited_for(threads[1]))  # until the decision waits for this row
                 db.one(conn, "SELECT 1 FROM {security}.states WHERE document_id = %s FOR SHARE", (document_id,))
             results["publish"] = True
         except Exception as error:  # noqa: BLE001 - the race outcome is what the test checks
@@ -304,11 +229,13 @@ def test_a_decision_and_a_publish_do_not_deadlock(api, world):  # R28
         except Exception as error:  # noqa: BLE001
             results["decide"] = error
     threads = [threading.Thread(target=publish_like), threading.Thread(target=decide)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(20)
+    with lock_watch(db) as waited_for:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(40)
     assert not any(thread.is_alive() for thread in threads), "a transaction still waits"
+    assert waited == [True], ("the decision did not meet the publish", waited, results)
     assert set(results) == {"publish", "decide"}, results  # both ran to the end
     assert results["publish"] is True and not isinstance(results["decide"], Exception), results
     assert results["decide"].approval_state == "approved"

@@ -14,6 +14,7 @@ from indexer.contract.common import Actor
 from apps.api.main import create_app
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, OTHER, USER, context, docx_bytes, memory_world, postgres_world
+from tests.support.stores import change_events
 
 world = implementations(memory=memory_world, postgres=postgres_world)
 MANAGER = Actor(actor_type="user", user_id="m1", role="manager")
@@ -133,7 +134,7 @@ def test_inaccessible_and_missing_documents_are_the_same_not_found(api, world):
     document_id = api.upload(docx_bytes("본문")).json()["document_id"]
     hidden = api.processing(document_id, OTHER)
     missing = api.processing(str(uuid4()), OTHER)
-    error_of(hidden, 404, "DOCUMENT_NOT_FOUND")
+    assert "details" not in error_of(hidden, 404, "DOCUMENT_NOT_FOUND")  # 1.8: nothing about the target
     assert without_request_id(hidden) == without_request_id(missing)
     for action in ("pause", "cancel"):
         refused = api.control(document_id, action, OTHER)
@@ -176,7 +177,7 @@ def test_pending_approval_accepts_only_cancel(api, world):
     cancelled = api.control(document_id, "cancel")
     assert cancelled.status_code == 202 and cancelled.json() == {"document_id": document_id, "accepted": True}
     error_of(api.processing(document_id), 404, "DOCUMENT_NOT_FOUND")
-    events = world.stores.documents.list_changes(document_id)
+    events = change_events(world.stores.documents, document_id)
     assert [(event.action, event.accepted) for event in events] == [
         ("pause", False), ("resume", False), ("retry", False), ("cancel", True)]
 

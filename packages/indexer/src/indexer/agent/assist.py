@@ -44,6 +44,7 @@ from indexer.contract.tools import (
     SearchInput,
     ToolName,
 )
+from indexer.observability import MAX_TEXT, log_event
 from indexer.tools import parse_input
 from indexer.tools.common import ToolFailure
 
@@ -51,11 +52,15 @@ LOG = logging.getLogger(__name__)
 Cards = Callable[[list[Any]], list[dict[str, Any]]]
 
 
-def _drop(plan: "AssistPlan", proposal, check, reason: str) -> None:
+def _drop(plan: "AssistPlan", proposal, check, reason: str, *, error_code: str | None = None,
+          detail: str = "") -> None:
     """A proposal the code refused: logged for the operator (no content) and kept to give back to the model."""
-    LOG.warning("assist proposal dropped: tool=%s check=%s (%s): %s", proposal.tool, proposal.check_id,
-                check.check_type.value if check else None, reason)
-    plan.rejected.append({"check_id": proposal.check_id, "tool": proposal.tool.value, "reason": reason})
+    log_event(LOG, "assist proposal dropped", logging.WARNING, tool=proposal.tool.value,
+              # the ledger's id, or none: an id the model made up is its text
+              check_id=check.check_id if check else None,
+              check_type=check.check_type.value if check else None, reason=reason, error_code=error_code)
+    plan.rejected.append({"check_id": proposal.check_id, "tool": proposal.tool.value,
+                          "reason": f"{reason}{detail}"[:600]})
 
 
 def _validation_summary(error: ValidationError) -> str:
@@ -114,8 +119,7 @@ FORBIDDEN_KEYS = frozenset({"status", "verdict", "state", "evidence_ids", "count
 METHODS = {ToolName.QUERY: {CheckType.STRUCTURED_QUERY}, ToolName.CALCULATE: {CheckType.CALCULATION},
            ToolName.READ: {CheckType.CONTENT_READ, CheckType.RANGE_SCAN},
            ToolName.SEARCH: {CheckType.RANKED_SEARCH, CheckType.TARGET_IDENTIFICATION, CheckType.EXACT_MATCH_SCAN},
-           ToolName.GET_RELATIONS: {CheckType.RELATION_LOOKUP, CheckType.REVISION_LINEAGE},
-           ToolName.LOOKUP_ENTITY: {CheckType.TARGET_IDENTIFICATION, CheckType.ENTITY_OCCURRENCE_SCAN}}
+           ToolName.GET_RELATIONS: {CheckType.RELATION_LOOKUP, CheckType.REVISION_LINEAGE}}
 
 
 @dataclass
@@ -259,7 +263,7 @@ def parse(data: dict[str, Any], plan: AssistPlan, ledger: Ledger, valid: set[Evi
         response = AssistResponse.model_validate({"judgments": [], "proposed_actions": [],
                                                   "proposed_requirements": [], "proposed_terms": [], **data})
     except ValidationError as error:
-        LOG.warning("assist response rejected: %s", _validation_summary(error))
+        log_event(LOG, "assist response rejected", logging.WARNING, problems=_validation_summary(error)[:MAX_TEXT])
         return None
     if response.plan_changes is not None and _forbidden(response.plan_changes.model_dump()):
         return None
@@ -286,7 +290,9 @@ def parse(data: dict[str, Any], plan: AssistPlan, ledger: Ledger, valid: set[Evi
             parsed = parse_input(proposal.tool, proposal.input)
         except ToolFailure as failure:
             keys = sorted(proposal.input) if isinstance(proposal.input, dict) else type(proposal.input).__name__
-            dropped(f"invalid input (keys {keys}): {failure.error.code} {failure.error.message}"[:600])
+            # the keys and the message come from the model's reply: they go back to the model, not to the log
+            dropped("invalid input", error_code=failure.error.code,
+                    detail=f" (keys {keys}): {failure.error.code} {failure.error.message}")
             continue
         if not _input_known(ledger, valid, proposal.tool, parsed):
             dropped("the input names an element or value the run has not seen")

@@ -8,7 +8,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import traceback
 import warnings
 import zlib
 from collections import Counter
@@ -30,6 +29,7 @@ from pptx.shapes.graphfrm import GraphicFrame
 from pptx.shapes.picture import Movie, Picture
 
 from indexer.contracts import IndexerError
+from indexer.observability import log_event
 from indexer.parsing.contracts import ParseResult
 from indexer.parsing.xlsx_pictures import chart_facts, sheet_charts, sheet_pictures, sheet_unread
 
@@ -156,7 +156,7 @@ _R = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}'
 
 
 class NativeExtractor:
-    def __init__(self, *, xlsx_analyzer=None, xlsx_review=None, keep_images=False, wanted=None):
+    def __init__(self, *, keep_images=False, wanted=None):
         # `keep_images`: the source is read as it is (no substituted image data) and each image is identified by the
         # digest of its bytes, which are kept for analysis within the per-image and total limits (`routes.native_images`)
         self.keep_images = keep_images
@@ -173,9 +173,7 @@ class NativeExtractor:
         self.visual_count = 0
         self.unlocated_attachments = False
         self.xlsx_sheets = []
-        self.xlsx_metadata = {}
         self.xlsx_notices = []
-        self.xlsx_analyzer, self.xlsx_review = xlsx_analyzer, xlsx_review or {}
 
     def add(self, kind, text='', html='', location=None, layout=None, container=None):
         if text or html:
@@ -354,7 +352,7 @@ class NativeExtractor:
                            {'provider': 'native_' + kind,
                             'warnings': self.warnings, 'limitations': self.limitations, 'visual_count': visual_count,
                             'unlocated_attachments': self.unlocated_attachments,
-                            **({'xlsx_sheets': self.xlsx_sheets, 'xlsx_notices': self.xlsx_notices, **self.xlsx_metadata} if kind == 'xlsx' else {})},
+                            **({'xlsx_sheets': self.xlsx_sheets} if kind == 'xlsx' else {})},
                            incomplete=any(message not in self.xlsx_notices for message in self.warnings))
 
     def _docx(self, path):
@@ -592,24 +590,13 @@ class NativeExtractor:
             from contextlib import ExitStack
 
             from indexer.office_inspection import NATIVE_SHEET_LIMITS, inspect_office, table_limit_error
-            from indexer.parsing.xlsx_source import sheet_record, workbook_styles
-            from indexer.xlsx_structure import (
-                STRUCTURE_VERSION,
-                SheetProposal,
-                occupied,
-                review_basis,
-                row_candidates,
-                safe_local_structure,
-                validate,
-            )
+            from indexer.parsing.xlsx_source import sheet_record
+            from indexer.xlsx_structure import occupied, safe_local_structure
             # Check sizes while streaming the package, before the workbook is loaded.
             source = inspect_office(path, native_cells=True, limits=NATIVE_SHEET_LIMITS)
             inspected = {item['name']: item for item in source['sheets']}
             if any(not item['formula_scan_complete'] for item in inspected.values()):
                 raise IndexerError('NATIVE_TABLE_LIMIT', '시트 원본 구조가 직접 추출 크기 한도를 넘습니다.', 413)
-            review = {name: SheetProposal.model_validate(item) for name, item in self.xlsx_review.items()}
-            review_state = {}
-            requested = 0
             with ExitStack() as workbooks:
                 with warnings.catch_warnings(record=True) as detected:
                     warnings.simplefilter('always')
@@ -618,9 +605,6 @@ class NativeExtractor:
                     workbooks.callback(book.close)
                 if detected:
                     self.warning('Excel의 일부 확장 기능 또는 시각 요소를 읽지 못했을 수 있습니다.')
-                for name in review.keys() - set(book.sheetnames):
-                    review_state[name] = {'status': 'stale', 'reason': '검토한 시트를 새 원본에서 찾을 수 없습니다.',
-                                          'basis': None}
                 for sheet in book:
                     source_sheet = inspected[sheet.title]
                     worksheet = source_sheet.get('sheet_kind') != 'chart'
@@ -629,46 +613,7 @@ class NativeExtractor:
                     if NATIVE_SHEET_LIMITS.exceeds(max_row, max_col):
                         raise table_limit_error()
                     regions, candidates = safe_local_structure(sheet_data)
-                    sheet_data.update(regions=regions, boundary_candidates=candidates, excluded={})
-                    applied = False
-                    if sheet.title in review:
-                        basis = review_basis(sheet_data)
-                        try:
-                            sheet_data['regions'] = validate(sheet_data, review[sheet.title], 'user')
-                        except ValueError as error:
-                            # A changed source can invalidate an earlier review. Keep the
-                            # inferred structure and ask for a new review instead of failing.
-                            review_state[sheet.title] = {'status': 'stale', 'reason': str(error), 'basis': basis}
-                            sheet_data['stale_review'] = {**review[sheet.title].model_dump(), 'reason': str(error)}
-                            message = f'{sheet.title} 시트의 이전 구조 검토가 새 원본과 맞지 않아 적용하지 않았습니다. 구조를 다시 검토해 주세요.'
-                            if message not in self.xlsx_notices:
-                                self.xlsx_notices.append(message)
-                                self.warning(message)
-                        else:
-                            applied = True
-                            review_state[sheet.title] = {'status': 'applied', 'basis': basis}
-                            sheet_data['excluded'] = review[sheet.title].excluded
-                            sheet_data['analysis_status'] = 'reviewed'
-                    if not applied and self.xlsx_analyzer and any(region['status'] == 'unverified' for region in regions):
-                        if requested < self.xlsx_analyzer.config.xlsx_structure_max_sheets:
-                            try:
-                                analyzed, status = self.xlsx_analyzer.analyze(sheet_data)
-                            except OSError:
-                                analyzed, status = None, 'cache_unavailable'
-                            if status in {'analyzed', 'analyzed_uncached', 'provider_error', 'invalid_response', 'incomplete'}:
-                                requested += 1
-                            sheet_data['analysis_status'] = status
-                            if analyzed is not None:
-                                proposals, excluded = analyzed
-                                if excluded:
-                                    # A model can point out cells to review. Keep their search evidence
-                                    # until a user accepts the exclusions.
-                                    sheet_data.update(analysis_status='review_required',
-                                                      suggested_review={'regions': proposals, 'excluded': excluded})
-                                else:
-                                    sheet_data['regions'] = proposals
-                        else:
-                            sheet_data['analysis_status'] = 'sheet_limit'
+                    sheet_data.update(regions=regions, boundary_candidates=candidates)
                     self.xlsx_sheets.append(sheet_data)
                     notices = []
                     if sheet_data['hidden_merged_cells']:
@@ -720,16 +665,10 @@ class NativeExtractor:
                         self.not_read(sheet_chart(sheet.title, *chart))
                         self.warning(UNCONVERTED_CHART_WARNING)
                     self._xlsx_unread(path, sheet.title, inspected[sheet.title]['source_path'], Counter())
-                relations, complete = row_candidates(self.xlsx_sheets)
-                self.xlsx_metadata = {'xlsx_structure_version': STRUCTURE_VERSION,
-                                      'xlsx_style_model': workbook_styles(book, self.xlsx_sheets),
-                                      'xlsx_row_relations': relations, 'xlsx_row_relations_complete': complete,
-                                      **({'xlsx_review_state': review_state} if review_state else {})}
         except (IndexerError, OSError):
             raise
         except Exception as error:
-            LOG.error('XLSX native extraction failed (%s)\n%s', type(error).__name__,
-                      ''.join(traceback.format_tb(error.__traceback__)))
+            log_event(LOG, "XLSX native extraction failed", logging.ERROR, exc_info=True)
             raise IndexerError('NATIVE_EXTRACTION_FAILED', 'Excel 내용 또는 삽입 이미지를 읽을 수 없습니다.', 422) from error
 
     def _xlsx_regions(self, sheet):
@@ -744,7 +683,7 @@ class NativeExtractor:
         for region in sheet['regions']:
             area = range_boundaries(f"{region['start']}:{region['end']}")
             left, top, right, bottom = area
-            selected = [cell for key, cell in cells.items() if key not in sheet['excluded'] and contains(area, positions[key])]
+            selected = [cell for key, cell in cells.items() if contains(area, positions[key])]
             by_address = {cell['address']: cell for cell in selected}
             local_merges = {(y, x): (w, h) for x, y, w, h in merge_boxes
                             if contains(area, (y, x)) and contains(area, (h, w))}
@@ -942,46 +881,6 @@ class NativeExtractor:
             for child in node:
                 walk(child, container)
         walk(root)
-
-
-def _rebuild_xlsx_sheets(raw, elements, names, update):
-    """Replace structure elements of selected sheets while retaining other elements."""
-    from indexer.xlsx_structure import row_candidates
-
-    sheets = []
-    for original in raw['xlsx_sheets']:
-        sheet = dict(original)
-        if sheet['name'] in names:
-            update(sheet)
-            for key in ('suggested_review', 'stale_review'):
-                sheet.pop(key, None)
-        sheets.append(sheet)
-    by_name = {sheet['name']: sheet for sheet in sheets}
-    extractor = NativeExtractor()
-    for element in elements:
-        region = element.get('_xlsx_region')
-        if region and region['sheet'] in names:
-            continue
-        extractor.elements.append(element)
-        if element.get('_xlsx_sheet') in names:
-            extractor._xlsx_regions(by_name[element['_xlsx_sheet']])
-    relations, complete = row_candidates(sheets)
-    return {**raw, 'xlsx_sheets': sheets, 'xlsx_row_relations': relations,
-            'xlsx_row_relations_complete': complete}, extractor.elements
-
-
-def reset_xlsx_review(raw, elements, names):
-    """Discard reviews of selected sheets and use a fresh local structure analysis."""
-    from indexer.xlsx_structure import safe_local_structure
-
-    state = {name: value for name, value in (raw.get('xlsx_review_state') or {}).items() if name not in names}
-
-    def update(sheet):
-        regions, candidates = safe_local_structure(sheet)
-        sheet.update(regions=regions, boundary_candidates=candidates, excluded={}, analysis_status='review_reset')
-
-    raw, elements = _rebuild_xlsx_sheets(raw, elements, set(names), update)
-    return {**raw, 'xlsx_review_state': state}, elements
 
 
 def _w_val(node, name):

@@ -18,9 +18,9 @@
   (`STALE_WORKER`): the tokens are optional in the contract only for unleased query-time writes, so omitting
   them never skips the check.
 """
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable
 from datetime import datetime, timedelta
-from typing import Any, Literal, NamedTuple, Protocol
+from typing import Any, Protocol
 
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import DocumentId, SecurityAssessmentId
@@ -29,9 +29,7 @@ from indexer.contract.ingestion import (
     ApprovalState,
     DocumentSecurityState,
     SecurityAssessment,
-    SecurityAssessmentMode,
     SecurityAssessmentSettings,
-    SecurityAssessmentTarget,
     SecurityClassification,
     SecurityDecision,
 )
@@ -68,38 +66,21 @@ def identity_key(item: Any) -> tuple[str, str]:
     return source_range_key(item.source_range, getattr(item, "subject", None)), str(item.evidence_kind)
 
 
-def item_key(item: Any) -> ItemKey:
-    """The target with its content (3.13 판별 여부 key): identity and content hash."""
-    return (*identity_key(item), item.content_hash)
-
-
-def item_lease_key(item: Any) -> str:
-    """The lease key of one item (its target and content: `item_key`), within its document."""
-    return canonical_hash({"lease": "item", "item": list(item_key(item))})
-
-
 def document_lease_key(source_sha256: str) -> str:
     """The lease key of a document version's assessment (`document`/`disabled` modes, contract 3.13 #51): one lease
     per source file of the document, whatever its content units."""
     return canonical_hash({"lease": "document", "source_sha256": source_sha256})
 
 
-def lease_keys(assessment: SecurityAssessment) -> list[str]:
-    """The lease keys an assessment is written under: each item's (`content` mode), or its document version's."""
-    if assessment.mode == SecurityAssessmentMode.CONTENT:
-        return [item_lease_key(item) for item in assessment.target.items]
+def lease_key_of(assessment: SecurityAssessment) -> str:
+    """The lease an assessment is written under: its document version's."""
     if assessment.target.source_sha256 is None:
         raise store_error("INVALID_REQUEST", "a document assessment names the source file it judged")
-    return [document_lease_key(assessment.target.source_sha256)]
+    return document_lease_key(assessment.target.source_sha256)
 
 
-def assessment_target_key(document_id: DocumentId, target: SecurityAssessmentTarget) -> str:
-    """Lease key of one assessment target: the same document, generation and set of items share a lease.
-
-    Items enter the key sorted by `item_key`, so callers that list the same items in another order share one
-    lease and one model call. The target itself (and the content sent to the model) keeps the caller's order."""
-    items = sorted(list(item_key(item)) for item in target.items)
-    return canonical_hash({"document_id": document_id, "generation": target.generation, "items": items})
+# The states a person's decision left (3.13): the document is not assessed again, and only a person changes them.
+DECIDED = frozenset({ApprovalState.APPROVED, ApprovalState.REJECTED})
 
 
 def initial_state(now: datetime) -> DocumentSecurityState:
@@ -114,26 +95,20 @@ def initial_state(now: datetime) -> DocumentSecurityState:
 def check_assessment_write(assessment: SecurityAssessment, existing: SecurityAssessment | None,
                            state: DocumentSecurityState | None, deleted_at: datetime | None,
                            expected_state_version: int, next_state: DocumentSecurityState,
-                           fencing_tokens: Sequence[int] | None, verify_token: Callable[[str, int], None],
-                           leased: Callable[[str], bool]) -> bool:
+                           fencing_token: int | None, verify_token: Callable[[str, int], None]) -> bool:
     """Shared write rules. True when this assessment is already recorded (idempotent retry: no change).
-    `verify_token(lease key, token)` and `leased(lease key)` read the assessment leases (`lease_keys`: the items'
-    in the `content` mode, the document version's otherwise)."""
+    `verify_token(lease key, token)` checks the document version's assessment lease (`lease_key_of`)."""
     if state is None:
         raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
     if same_or_conflict(existing, assessment, "security assessment"):
         return True
     ensure_not_deleted(deleted_at)
-    keys = lease_keys(assessment)
-    if fencing_tokens is not None:
-        if len(fencing_tokens) != len(keys):
-            raise store_error("INVALID_REQUEST", "an assessment carries the token of each lease it is written under")
-        for key, token in zip(keys, fencing_tokens, strict=True):
-            verify_token(key, token)
-    elif assessment.trigger in WORKER_TRIGGERS:
-        raise store_error("INVALID_REQUEST", "upload and reprocess assessments must carry the lease tokens")
-    elif any(leased(key) for key in keys):
-        raise store_error("STALE_WORKER", "an item of the assessment is leased; the write must carry its token")
+    if state.approval_state in DECIDED:  # also a judgment that started before the decision
+        raise store_error("SECURITY_ALREADY_DECIDED", "a decided document is not assessed again")
+    key = lease_key_of(assessment)
+    if fencing_token is None:
+        raise store_error("INVALID_REQUEST", "an assessment carries the token of the lease it is written under")
+    verify_token(key, fencing_token)
     if state.state_version != expected_state_version:
         raise store_error("STATE_VERSION_MISMATCH", "security state changed; derive the state again")
     if next_state.latest_assessment_id != assessment.assessment_id:
@@ -164,39 +139,6 @@ def published_changes(state: DocumentSecurityState | None, coverage: Completenes
     return changes
 
 
-# The state of one item in the records (3.13 판별 여부): `assessed` — a confirmed result for the same range, kind and
-# content hash, or an approved failed / undetermined one; `recorded` — only results that do not make it assessed
-# (a final failure, an undetermined result not approved): settled for the ingestion assessment, never provided;
-# `none` — no result for it.
-ItemState = Literal["assessed", "recorded", "none"]
-
-
-class TargetResult(NamedTuple):
-    """One recorded target item's result: the columns `item_states` reads instead of whole records."""
-    range_key: str
-    evidence_kind: str
-    content_hash: str
-    assessment_id: str
-    execution_status: str
-    classification: str | None
-
-
-def item_states(keys: Sequence[ItemKey], results: Iterable[TargetResult], approved_ids: set[str]
-                ) -> list[ItemState]:
-    """The `ItemState` of each key from the recorded results of the candidate targets."""
-    found: dict[ItemKey, list[TargetResult]] = {}
-    for result in results:
-        found.setdefault((result.range_key, str(result.evidence_kind), result.content_hash), []).append(result)
-    states: list[ItemState] = []
-    for key in keys:
-        candidates = found.get(tuple(key), ())
-        if any(assessed(candidate, approved_ids) for candidate in candidates):
-            states.append("assessed")
-        else:
-            states.append("recorded" if candidates else "none")
-    return states
-
-
 def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None,
                    state: DocumentSecurityState | None, deleted_at: datetime | None, now: datetime
                    ) -> DocumentSecurityState | None:
@@ -205,20 +147,12 @@ def apply_decision(decision: SecurityDecision, existing: SecurityDecision | None
         return None
     if state is None:
         raise store_error("DOCUMENT_NOT_FOUND", "document has no security state")
-    if (deleted_at is not None or state.approval_state != ApprovalState.PENDING
+    if (deleted_at is not None or state.approval_state not in DECIDED | {ApprovalState.PENDING}
+            or state.approval_state == ApprovalState(decision.decision)
             or state.state_version != decision.expected_state_version
             or sorted(decision.assessment_ids) != sorted(state.approval_basis_assessment_ids)):
-        raise store_error("SECURITY_DECISION_STALE", "the decision does not match the current pending state")
+        raise store_error("SECURITY_DECISION_STALE", "the decision does not match the current state")
     return next_version(state, now, approval_state=ApprovalState(decision.decision))
-
-
-CONFIRMED = frozenset({SecurityClassification.GENERAL, SecurityClassification.SENSITIVE})
-
-
-def assessed(result: TargetResult, approved_ids: set[str]) -> bool:
-    """3.13 판별 여부 by one result: confirmed, or an approved failed / undetermined result."""
-    return (result.execution_status == "succeeded" and result.classification in CONFIRMED) \
-        or result.assessment_id in approved_ids
 
 
 def settings_revision(settings: SecurityAssessmentSettings, revision: int, now: datetime,
@@ -238,11 +172,10 @@ class SecurityStore(Protocol):
         """Creation operation (plan F-03); called by `registration.register_document`."""
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_tokens: Sequence[int] | None = None
+                          next_state: DocumentSecurityState, fencing_token: int | None = None
                           ) -> DocumentSecurityState:
-        """Append the assessment and replace the state (`state_version` and `updated_at` set by the store). Each
-        token (in target order) is checked, in the same transaction, against the lease of its item (module doc;
-        #61 review N04, N06)."""
+        """Append the assessment and replace the state (`state_version` and `updated_at` set by the store). The token
+        is checked, in the same transaction, against the document version's assessment lease."""
 
     def record_decision(self, decision: SecurityDecision) -> DocumentSecurityState: ...
 
@@ -261,10 +194,6 @@ class SecurityStore(Protocol):
 
     def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
         """The document's decisions in recording order (management path; approval rules of 3.13)."""
-
-    def item_states(self, document_id: DocumentId, keys: Sequence[ItemKey]) -> list[ItemState]:
-        """The `ItemState` of each target (`item_key`), in one read of the target and result columns (no whole
-        records, no history walk)."""
 
     def skipped_documents(self) -> list[DocumentId]:
         """Non-deleted documents whose latest assessment is a skipped record (`assessment_state = skipped`, the

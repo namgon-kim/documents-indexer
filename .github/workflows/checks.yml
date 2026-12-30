@@ -15,7 +15,31 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # A develop push of the sync repository is not tested. In the upstream repository a develop push whose file
+  # tree already passed is not tested again (scripts/tests_already_passed.py); it is tested when this job cannot
+  # show the proof or fails. Pull requests and main are always tested.
+  gate:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      skip: ${{ steps.gate.outputs.skip }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 2  # the merge commit and its parents
+      - id: gate
+        run: python3 scripts/tests_already_passed.py >> "$GITHUB_OUTPUT"
+        env:
+          UPSTREAM: kinxnet/KINX-Knowledge-Hub
+          SYNC_REPOSITORY: namgon-kim/documents-indexer
+          GITHUB_TOKEN: ${{ github.token }}
+
   test:
+    needs: gate
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     runs-on: ubuntu-latest
     services:
       qdrant:
@@ -35,7 +59,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
     env:
-      TEST_QDRANT_URL: http://127.0.0.1:6333
+      INDEXER_TEST_QDRANT_URL: http://127.0.0.1:6333
       INDEXER_TEST_DATABASE_URL: postgresql://postgres:checks@127.0.0.1:5432/indexer
     steps:
       - uses: actions/checkout@v5
@@ -49,8 +73,26 @@ jobs:
           cache-dependency-path: apps/web/package-lock.json
       - run: uv sync --locked
       - run: uv run --no-sync ruff check
-      - run: curl --fail --silent --retry 10 --retry-connrefused "$TEST_QDRANT_URL/readyz"
-      - run: uv run --no-sync pytest
+      - run: curl --fail --silent --retry 10 --retry-connrefused "$INDEXER_TEST_QDRANT_URL/readyz"
+      # Durability off for the throwaway test database; never for a database whose data matters.
+      - run: >-
+          psql "$INDEXER_TEST_DATABASE_URL" -v ON_ERROR_STOP=1
+          -c "ALTER SYSTEM SET fsync = off"
+          -c "ALTER SYSTEM SET synchronous_commit = off"
+          -c "ALTER SYSTEM SET full_page_writes = off"
+          -c "SELECT pg_reload_conf()"
+      - run: uv run --no-sync pytest -n auto --durations=50
       - run: npm ci --prefix apps/web
       - run: npm --prefix apps/web run build
       - run: npm --prefix apps/web test
+      # Last step: the proof that the checked-out tree passed every step above.
+      - id: tree
+        run: |
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          echo "$tree" > "$RUNNER_TEMP/tested-tree"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tested-tree-${{ steps.tree.outputs.tree }}
+          path: ${{ runner.temp }}/tested-tree
+          overwrite: true  # a re-run of this job

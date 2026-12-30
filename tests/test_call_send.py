@@ -95,9 +95,10 @@ def test_the_input_is_prepared_before_the_request_is_cleared_to_go_out(monkeypat
         events.append("request")
         return httpx.Response(401)
 
-    with pytest.raises((IndexerError, AttributeError)):
+    with pytest.raises(IndexerError):
         _read(name, SimpleNamespace(send=lambda: events.append("send")), respond, data)
     sent = events.index("send")
+    assert "prepare" in events[:sent]  # the preparation was seen at all, so its order says something
     assert events[sent:sent + 2] == ["send", "request"]
 
 

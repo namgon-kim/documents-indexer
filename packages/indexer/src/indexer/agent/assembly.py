@@ -26,7 +26,7 @@ def run_stores(db, clock: Callable[[], datetime] = utc_now):
 def assemble_agent(stores, search, security, gateway, *, runs=None, conversations=None,
                    settings: AgentSettings | None = None, clock: Callable[[], datetime] = utc_now) -> AgentService:
     """`stores`: the document, publication, model and dataset stores (`IngestionStores`); `search`: the search
-    service; `security`: the security service (pre-provision checks); `gateway`: the model gateway."""
+    service; `security`: the security service (provision); `gateway`: the model gateway."""
     settings = settings or AgentSettings()
     if runs is None or conversations is None:
         runs, conversations = run_stores(stores.db, clock)

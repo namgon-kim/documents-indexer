@@ -26,16 +26,16 @@ from tests.support.ingestion import (
     ADMIN,
     OTHER,
     USER,
-    content_world,
     context,
     docx_bytes,
     memory_world,
     pdf_bytes,
     postgres_world,
 )
+from tests.support.logs import written
+from tests.support.stores import change_events
 
 world = implementations(memory=memory_world, postgres=postgres_world)
-content = implementations(memory=content_world(memory_world), postgres=content_world(postgres_world))
 PIPELINE = [("inspect", "succeeded"), ("extract", "succeeded"), ("publish", "succeeded")]
 CONTENT_PIPELINE = [("inspect", "succeeded"), ("assess_security", "succeeded"), ("extract", "succeeded"),
                     ("publish", "succeeded")]
@@ -92,19 +92,6 @@ def test_case_1_sensitive_user_upload_waits_for_approval_before_publication(worl
     assert len(world.assessor.calls) == 1  # the assessment was not repeated
 
 
-def test_case_1_content_mode_waits_for_approval_without_extract(content):
-    """The element-level mode assesses the locally read content first: no extract before the decision (3.13)."""
-    document_id = content.upload(docx_bytes("기밀 계약 조건")).document_id
-    content.run()
-    assert content.phase(document_id) == "assessing_security"
-    assert content.jobs(document_id) == CONTENT_PIPELINE[:2]
-    approve(content, document_id)  # Admin approval resumes at the stopped step
-    assert content.phase(document_id) == "extracting" and content.jobs(document_id)[-1] == ("extract", "queued")
-    content.run()
-    assert content.phase(document_id) == "basic_published" and content.jobs(document_id) == CONTENT_PIPELINE
-    assert len(content.assessor.calls) == 1  # the assessment was not repeated
-
-
 def test_case_1_admin_upload_of_sensitive_content_needs_no_approval(world):
     document_id = world.upload(docx_bytes("기밀 계약 조건"), actor=ADMIN).document_id
     world.run()
@@ -126,7 +113,7 @@ def test_rejected_document_is_not_processed_and_only_cancel_is_accepted(world):
     control.cancel(context(USER), document_id)
     world.run()
     assert world.phase(document_id) == "deleted"
-    events = world.stores.documents.list_changes(document_id)
+    events = change_events(world.stores.documents, document_id)
     assert [(event.action, event.accepted) for event in events] == [
         ("pause", False), ("resume", False), ("retry", False), ("cancel", True)]
 
@@ -242,9 +229,9 @@ def test_failed_document_can_be_retried(world, caplog):
     state = world.stores.documents.get_processing_state(document_id)
     assert state.phase == "failed" and state.failure.reason == "corrupted"
     # The worker log names the failed job, its document and the error code.
-    failed = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
-    assert any(document_id in message and "reason=corrupted" in message
-               and f"code={state.failure.error.code}" in message for message in failed)
+    failed = [line for line in written(caplog.records) if line["level"] == "WARNING"]
+    assert any(line["document_id"] == document_id and line["job_id"] and line["fields"]["reason"] == "corrupted"
+               and line["fields"]["error_code"] == state.failure.error.code for line in failed)
     view = world.ingestion.control.status(context(USER), document_id)
     assert view.failure.user_action == "convert_format"
     with pytest.raises(IngestionError) as error:
@@ -273,7 +260,8 @@ def test_a_parser_refusal_keeps_its_code_and_message(world, monkeypatch, caplog)
     state = world.stores.documents.get_processing_state(document_id)
     assert state.phase == "failed" and state.failure.error.code == "PARSER_HTTP_ERROR"
     assert state.failure.reason == "provider_unavailable" and "401" in state.failure.error.message
-    assert any("code=PARSER_HTTP_ERROR" in record.getMessage() for record in caplog.records)
+    assert any(line["fields"].get("error_code") == "PARSER_HTTP_ERROR" for line in written(caplog.records)
+               if "fields" in line)
 
 
 def test_duplicate_upload_is_limited_to_visible_documents(world):

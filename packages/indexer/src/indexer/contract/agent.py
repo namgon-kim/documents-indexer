@@ -12,7 +12,6 @@ from indexer.contract.common import (
     ActionId,
     CheckId,
     DocumentId,
-    EntityId,
     EvidenceId,
     GoalId,
     RequirementId,
@@ -85,7 +84,6 @@ TERMINAL_VERDICTS = frozenset({GoalVerdict.SATISFIED, GoalVerdict.NOT_FOUND, Goa
 class GoalCandidate(ContractModel):
     description: str
     element_refs: list[ElementRef]
-    entity_ids: list[EntityId]
 
 
 class ResultRef(ContractModel):
@@ -97,7 +95,6 @@ class GoalOutput(ContractModel):
     key: str
     values: list[TypedValue]
     element_refs: list[ElementRef]
-    entity_ids: list[EntityId]
     evidence_ids: list[EvidenceId]
     document_ids: list[DocumentId]
     result_ref: ResultRef | None = None
@@ -208,7 +205,7 @@ CHECK_TRANSITIONS: dict[CheckState, frozenset[CheckState]] = {
 class CheckInput(ContractModel):
     from_goal: GoalId
     output_key: str
-    output_field: Literal["values", "element_refs", "entity_ids", "result_ref"]
+    output_field: Literal["values", "element_refs", "result_ref"]
     output_index: int | None = None
     input_field: str
 
@@ -310,7 +307,7 @@ class EvidenceLedger(ContractModel):
     checks: list[Check]
     evidence: list[EvidenceItem]
     actions: list[Action]
-    # Beyond the 7.7 table: documents excluded during this run (deleted or failing the document-side access
+    # Documents excluded during this run (deleted or failing the document-side access
     # judgment, 4.4 우선 규칙·7.6). Only grows; a resumed run keeps it, so an excluded document is never added back.
     excluded_document_ids: list[DocumentId]
 

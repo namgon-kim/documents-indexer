@@ -34,6 +34,7 @@ from pypdf.generic import ArrayObject, ContentStream, DictionaryObject, NameObje
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, UserAction
 from indexer.ingestion.failures import DocumentFailed
+from indexer.observability import log_event
 
 LOG = logging.getLogger("indexer.ingestion.pdf_pages")
 MIN_IMAGE_PIXELS = 16
@@ -230,7 +231,7 @@ class _PageReader:
         self.number, self.page, self.digests = number, page, digests
         xobjects = _xobjects(page.get("/Resources"))
         self.images = {name: item for name, item in xobjects.items() if item.get("/Subtype") == "/Image"}
-        # pictures listed in the resources (drawn or not): what the upload assessment does not look into
+        # pictures listed in the resources (drawn or not): what the security assessment does not look into
         self.holds = any(item.get("/Subtype") == "/Form" and _holds_images(item) for item in xobjects.values())
         self.unplaced = False  # a picture the page draws that cannot be given out alone
         self.depth = 0  # of the `Do` pypdf is inside: it walks forms too, whose names are their own
@@ -314,7 +315,7 @@ class _PageReader:
 
 def read_pdf(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Elements and notes of the PDF (module doc). A page pypdf cannot read is left out of both: the layout
-    route reads it whole, and the upload assessment leaves it unconfirmed."""
+    route reads it whole, and the security assessment leaves it unconfirmed."""
     elements: list[dict[str, Any]] = []
     pages: list[dict[str, Any]] = []
     image_pages: list[int] = []
@@ -326,7 +327,7 @@ def read_pdf(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
                     reader = _PageReader(number, page, digests)
                     page_elements, notes = reader.read()
                 except PAGE_ERRORS:
-                    LOG.warning("pdf page %s could not be read locally", number)
+                    log_event(LOG, "pdf page could not be read locally", logging.WARNING, page=number)
                     continue
                 elements += page_elements
                 pages.append(notes)

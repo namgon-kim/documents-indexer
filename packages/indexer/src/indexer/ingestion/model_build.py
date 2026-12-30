@@ -35,7 +35,6 @@ from indexer.contract.capabilities import (
     CapabilityRevision,
     CapabilityState,
     DocumentCapabilities,
-    EntityIndexState,
     Operation,
     OperationState,
     SearchChannel,
@@ -458,14 +457,12 @@ def _capabilities(output: ParserOutput, options: BuildOptions, elements: list[El
         generation=options.generation, phase=options.phase,
         search_channels=[SearchChannelState(channel=channel, state=CapabilityState.UNAVAILABLE,
                                             reason=index_pending)
-                         for channel in (SearchChannel.LEXICAL, SearchChannel.ENTITY, SearchChannel.EXACT_MATCH)],
+                         for channel in (SearchChannel.LEXICAL, SearchChannel.EXACT_MATCH)],
         representation_kinds=[], exact_match_supported=False,
         element_counts={element_type: {QualityStatus(status): count for status, count in counter.items()}
                         for element_type, counter in counts.items()},
         table_trait_counts=dict(traits),
         operations={operation: _combine(states) for operation, states in per_operation.items()},
-        entity_index=EntityIndexState(state=CapabilityState.UNAVAILABLE, coverage=Completeness(
-            state="unknown", reasons=[CoverageGapReason.UNPROCESSED])),
         relation_layers=[RelationLayer.STRUCTURAL] if relations else [],
         revision=CapabilityRevision(validity=options.validity, effective_date=options.effective_date),
         source_units=[SourceUnitCount(unit_kind=kind, count=count) for kind, count in

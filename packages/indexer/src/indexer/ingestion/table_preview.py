@@ -1,6 +1,6 @@
 """What a model reads of the tables of a generation — the document overview and the document security assessment
 (contract 2.10, 3.13 #51): each table's header rows and its first `DOCUMENT_TABLE_ROWS` data rows in the table
-structure the security assessment reads a table block in (`security.elements.judgment_units`: every cell at its
+structure (`security.elements.table_rows`: every cell at its
 position, with the column headers and the merged cells that apply to its row, its shown text and, when it differs,
 its stored value), then — when the table has more — an ellipsis with the count of the rows left out. Never the
 search summary of a large table, which says what the table is shaped like but not what it holds.
@@ -20,7 +20,8 @@ from dataclasses import dataclass, field
 from indexer.contract.enums import ElementType
 from indexer.contract.model import Element, TableExtension
 from indexer.datasets.access import shared_access
-from indexer.security.elements import TableCell, element_cells, judgment_units
+from indexer.observability import log_event
+from indexer.security.elements import TableCell, element_cells, table_rows
 
 LOG = logging.getLogger(__name__)
 
@@ -34,6 +35,7 @@ class TablePreview:
     omitted_rows: int  # data rows left out (the ellipsis)
     first_omitted_row: int | None  # the first data row left out: set whenever rows are left out
     last_row: int  # the table's last source row
+    rows: tuple[str, ...]  # `text` by table row, the ellipsis with the last one
 
     def __post_init__(self):
         if self.omitted_rows and (self.first_omitted_row is None or self.first_omitted_row > self.last_row):
@@ -63,11 +65,12 @@ def preview(cells: Sequence[TableCell], *, data_rows: int, first_omitted: int | 
     kept = sorted((cell for cell in cells if first_omitted is None or cell.row < first_omitted),
                   key=lambda cell: (cell.row, cell.col))
     omitted = data_rows - len(shown)
-    lines = judgment_units({"cells": [list(cell) for cell in kept]})
-    if omitted:
-        lines.append(f"… ({omitted}행 생략)")
-    return TablePreview("\n".join(line for line in lines if line), len(shown), omitted,
-                        first_omitted if omitted else None, last_row)
+    rows = [row for row in table_rows(kept) if row]
+    if omitted:  # the mark of the rows left out is no row of its own
+        mark = f"… ({omitted}행 생략)"
+        rows[-1:] = ["\n".join([*rows[-1:], mark])]
+    return TablePreview("\n".join(rows), len(shown), omitted, first_omitted if omitted else None, last_row,
+                        tuple(rows))
 
 
 def _element_preview(cells: Sequence[TableCell]) -> TablePreview | None:
@@ -106,8 +109,9 @@ def table_previews(stores, elements: Sequence[Element]) -> TablePreviews:
             try:
                 leading = access.leading_cells(dataset, DOCUMENT_TABLE_ROWS)
             except Exception as error:  # noqa: BLE001 - the table is then unread, never summarized instead
-                LOG.warning("table %s: its first rows could not be read (%s)", element.element_id,
-                            type(error).__name__)
+                log_event(LOG, "the first rows of a table could not be read", logging.WARNING,
+                          element_id=element.element_id, error_type=type(error).__name__,
+                          error_code=getattr(error, "code", None))
         found = None if leading is None else preview(_source_cells(leading), data_rows=leading.data_rows,
                                                      first_omitted=leading.first_unread, last_row=leading.last_row)
         if found is None:

@@ -519,24 +519,14 @@ class ModelRegistryService:
                                   model_id=item, task_type=task_type.value)
         self._check_page_ocr(task_type, model_id, page_ocr)  # after the type: a wrong model is told as that
 
-    def put_task_default(self, task_type: TaskType, model_id: ModelId, fallback_model_ids: list[ModelId],
-                         actor: Actor, expected_updated_at: datetime | None,
-                         page_ocr: PageOcr | None = None) -> TaskModelDefault:
-        self._check_task_default(task_type, model_id, fallback_model_ids, page_ocr)
-        default = TaskModelDefault(task_type=task_type, model_id=model_id, fallback_model_ids=fallback_model_ids,
-                                   page_ocr=page_ocr, updated_by=actor, updated_at=self.clock())
-        try:
-            return self.store.put_task_defaults(default, expected_updated_at)
-        except StoreError as error:
-            raise _converted(error) from None
-
     def put_task_defaults(self, items: list[tuple], actor: Actor,
                           *, expected: dict[TaskType, datetime | None] | None = None
                           ) -> list[TaskModelDefault]:
-        """Several task defaults at once: every item is checked first (`put_task_default`'s rules), then all are
+        """Several task defaults at once: every item is checked first (`_check_task_default`), then all are
         written in one transaction (compare-and-set on each stored `updated_at`); a failure keeps none. An item is
         `(task_type, model_id, fallback_model_ids)` with the operator default of the page reading (`PageOcr`) as an
-        optional fourth element."""
+        optional fourth element. `expected` names the `updated_at` a type's stored default must have (None: none
+        stored yet); a type it leaves out is compared with what is stored now."""
         if len({item[0] for item in items}) != len(items):
             raise model_error("INVALID_REQUEST", "a task type appears twice")
         current = {item.task_type: item for item in self.store.get_task_defaults()}

@@ -53,31 +53,20 @@ def test_f04_heartbeat_and_release(backend):
     assert store.acquire(KEY, "w2", TTL).fencing_token == lease.fencing_token + 1
 
 
-def test_f04_reclaim_expired_invalidates_the_token(backend):
-    store, clock = backend
-    lease = store.acquire(KEY, "w1", TTL)
-    assert store.reclaim_expired() == 0
-    clock.advance(minutes=1)
-    assert store.reclaim_expired() == 1
-    state = store.current(KEY)
-    assert state.owner is None and state.fencing_token == lease.fencing_token + 1
-
-
-def test_f04_retry_backoff_then_permanent_failure(backend):
-    store, clock = backend
+def test_f04_retry_backoff_then_permanent_failure():
+    clock = FakeClock()
     policy = RetryPolicy(base_delay=timedelta(seconds=10), factor=2, max_delay=timedelta(seconds=15),
                          max_attempts=3)
-    delays = []
+    state, delays = LeaseState(), []
     for _ in range(3):
-        lease = store.acquire(KEY, "w1", TTL)
-        retry_at = store.fail_attempt(KEY, lease.fencing_token, policy)
+        state = leases.grant(state, "w1", TTL, clock.now())
+        state, retry_at = leases.fail_attempt(state, state.fencing_token, policy, clock.now())
         delays.append(retry_at and (retry_at - clock.now()).total_seconds())
         if retry_at:
-            assert store.acquire(KEY, "w1", TTL) is None  # not before available_at
+            assert leases.grant(state, "w1", TTL, clock.now()) is None  # not before available_at
             clock.now_value = retry_at
     assert delays == [10, 15, None]
-    clock.advance(days=365)
-    assert store.acquire(KEY, "w1", TTL) is None
+    assert leases.grant(state, "w1", TTL, clock.advance(days=365)) is None
 
 
 def test_f04_claim_next_skips_held_rows(backend):
@@ -88,13 +77,6 @@ def test_f04_claim_next_skips_held_rows(backend):
     second = store.claim_next("w2", TTL)
     assert {first[0], second[0]} == {("d1", "a"), ("d1", "b")}
     assert store.claim_next("w3", TTL) is None
-
-
-def test_f04_idempotency_key_applies_once():
-    assert leases.apply_once(None, {"a": 1}, "job") is False
-    assert leases.apply_once({"a": 1}, {"a": 1}, "job") is True
-    with pytest.raises(StoreError):
-        leases.apply_once({"a": 1}, {"a": 2}, "job")
 
 
 def test_f04_verify_rejects_expired_and_foreign_tokens():

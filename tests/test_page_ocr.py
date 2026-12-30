@@ -405,19 +405,16 @@ def test_reprocess_and_retry_tell_at_once_when_what_is_in_force_cannot_be_taken_
 
 
 def test_an_unprocessed_range_reprocess_is_not_refused_for_a_default_it_will_not_read_under(world):
-    world.parser.pages = {1: "a"}
-    world.parser.figures = {128: "label"}
-    data = with_image(pdf_bytes("a"), 1, box=(72, 400, 200, 100))
-    document_id = _upload(world, data)
-    world.parser.failed = set()
+    world.parser.pages = {1: "a", 2: "b"}
+    world.parser.failed = {2}
+    document_id = _upload(world, pdf_bytes("a", "b"), page_ocr={"whole_document": True})
     world.run()
+    world.parser.failed = set()
     world.parser.operator_page_ocr = lambda: PageOcr(ocr="force")  # became the default after the plan was made
     world.parser.page_ocr_support = lambda decision: PageOcrSupport()
-    from indexer.ingestion.errors import IngestionError as Refused
-    try:
-        world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
-    except Refused as error:  # nothing left to read is a refusal, but never one that names the page OCR
-        assert "강제 OCR" not in error.error.message
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
+    world.run()
+    assert world.ingestion.control.status(context(USER), document_id).reading.unprocessed == 0
 
 
 # --- without the whole-document parser (the default): text from the source, images to the image parser -------------
@@ -536,18 +533,15 @@ def test_a_tiff_is_read_page_by_page_by_the_image_parser_never_by_the_whole_docu
     buffer = BytesIO()
     first.save(buffer, format="TIFF", save_all=True, append_images=[second])
     world.parser.figures = {(10, 0, 0): "first page", (20, 0, 0): "second page"}
-    document_id = world.upload(buffer.getvalue(), name="t.tiff").document_id
+    world.upload(buffer.getvalue(), name="t.tiff")
     world.run()
     assert [call.task_type for call in world.parser.calls] == [TaskType.OCR, TaskType.OCR]
     assert sorted(world.parser.sent_images()) == [(10, 0, 0), (20, 0, 0)]
     with pytest.raises(IngestionError):  # a TIFF takes no whole-document choice
         world.upload(buffer.getvalue(), name="u.tiff", page_ocr={"whole_document": True}, allow_duplicate=True)
-    assert document_id
 
 
 def test_the_whole_document_parser_is_refused_for_a_document_that_forbids_external_transfer_in_every_ocr_mode(world):
-    from indexer.contract.common import DataPolicy
-
     def refuse(call):
         from tests.test_ingestion_publication import _Unavailable
         raise _Unavailable("EXTERNAL_PROCESSING_DISABLED")
@@ -559,7 +553,6 @@ def test_the_whole_document_parser_is_refused_for_a_document_that_forbids_extern
             _upload(world, pdf_bytes("a"), page_ocr=page, document_external_transfer="denied")
         assert error.value.code == "EXTERNAL_PROCESSING_DISABLED"
     _upload(world, pdf_bytes("b"), page_ocr={"whole_document": False}, document_external_transfer="denied")
-    assert DataPolicy
 
 
 def _invisible_text(data: bytes, page_number: int) -> bytes:

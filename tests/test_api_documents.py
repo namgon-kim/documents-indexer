@@ -11,6 +11,7 @@ from apps.api.main import create_app
 from tests.support.api import Api, error_of, signed_in, sse, without_request_id
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, OTHER, USER, docx_bytes, memory_world, postgres_world
+from tests.support.stores import change_events
 
 world = implementations(memory=memory_world, postgres=postgres_world)
 MANAGER = Actor(actor_type="user", user_id="m1", role="manager")
@@ -129,7 +130,7 @@ def test_reprocess_accepts_merges_and_refuses(api, world):
     after = world.stores.models.generation_state(document_id)
     assert after.active_generation > before
     assert api.get(f"/v1/documents/{document_id}/processing").json()["phase"] == "basic_published"
-    changes = [(event.action, event.accepted) for event in world.stores.documents.list_changes(document_id)]
+    changes = [(event.action, event.accepted) for event in change_events(world.stores.documents, document_id)]
     assert changes == [("reprocess", True), ("reprocess", True), *[("reprocess", False)] * 3]
 
 
@@ -153,5 +154,5 @@ def test_tags_and_access_tags(api, world):
     assert changed.status_code == 200 and changed.json()["access_tags"] == ["hr"]
     error_of(api.send("PUT", f"/v1/documents/{processing}/tags", OTHER, tags=["x"]), 404, "DOCUMENT_NOT_FOUND")
     error_of(api.send("PUT", f"/v1/documents/{processing}/tags", tags=["x" * 70]), 422, "INVALID_REQUEST")
-    actions = [(event.action, event.accepted) for event in world.stores.documents.list_changes(processing)]
+    actions = [(event.action, event.accepted) for event in change_events(world.stores.documents, processing)]
     assert actions == [("set_tags", True), ("set_access_tags", False), ("set_access_tags", True), ("set_tags", False)]

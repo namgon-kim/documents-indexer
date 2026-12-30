@@ -1,8 +1,7 @@
 """Citation markers and claim units of answer text, ported from the PoC `citations` and `answer_audit`.
 
 Kept rules: a bracket is a citation only when it holds digits (Markdown checkboxes stay text), ranges expand
-(`[2-4]`), malformed numeric lists are not citations, at most 100 numbers per marker; unregistered citations in an
-old display can be shown as `[근거 확인 불가]` (never a verification success, 9.3).
+(`[2-4]`), malformed numeric lists are not citations, at most 100 numbers per marker.
 
 The units of a body follow its Markdown structure (`markdown.parse`): a sentence of a paragraph, list item or quote,
 a heading, a table row, a whole code block. The markers of the structure are outside every unit.
@@ -14,7 +13,6 @@ from indexer.agent import markdown
 from indexer.agent.markdown import CITATION
 
 MAX_CITATIONS = 100
-UNVERIFIED = '[근거 확인 불가]'
 
 
 def parse_citation(value: str) -> list[int] | None:
@@ -39,16 +37,6 @@ def citation_numbers(text: str) -> list[int]:
 
 def has_malformed_citation(text: str) -> bool:
     return any(parse_citation(match.group(1)) is None for match in CITATION.finditer(text))
-
-
-def render_citations(text: str, limit: int) -> str:
-    """Old display path only: numbers beyond the registered citations become `[근거 확인 불가]`."""
-    def render(match):
-        numbers = parse_citation(match.group(1))
-        if numbers is None:
-            return UNVERIFIED
-        return ''.join(f'[{number}]' if number <= limit else UNVERIFIED for number in numbers)
-    return CITATION.sub(render, text)
 
 
 def strip_citations(text: str) -> str:

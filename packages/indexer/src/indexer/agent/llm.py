@@ -12,30 +12,19 @@ import json
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
-
 from indexer.contract.common import DataPolicy
 from indexer.contract.errors import Error, ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection, ModelUsage, TaskType
+from indexer.failures import error_of
 from indexer.model_gateway import ModelCall, ModelError
 
+# 8.7 `LLM_*`: the provider detail code of an answer that cannot be used (1.8: a provider's failure).
+AGENT_CODES: dict[str, ErrorCategory] = {"LLM_INVALID_RESPONSE": ErrorCategory.UNAVAILABLE}
 
-def rejected_error(error: httpx.HTTPStatusError) -> Error:
-    """`MODEL_REQUEST_REJECTED` with the HTTP status and the provider's own reason (its error message, cut short),
-    so the operator sees which parameter or setting to change. Provider messages name parameters, not content."""
-    reason = ""
-    try:
-        body = error.response.json()
-        found = body.get("error") if isinstance(body, dict) else None
-        reason = str(found.get("message") if isinstance(found, dict) else found or body)
-    except Exception:  # noqa: BLE001 - a body that is not JSON
-        try:
-            reason = error.response.text
-        except Exception:  # noqa: BLE001
-            reason = ""
-    return make_error("MODEL_REQUEST_REJECTED", "the model provider refused the request; check the model settings",
-                      category=ErrorCategory.UNAVAILABLE,
-                      details={"status": error.response.status_code, "provider_message": " ".join(reason.split())[:300]})
+
+def _invalid_answer(message: str) -> "AgentModelError":
+    return AgentModelError(make_error("LLM_INVALID_RESPONSE", message,
+                                      category=AGENT_CODES["LLM_INVALID_RESPONSE"]))
 
 
 class AgentModelError(Exception):
@@ -81,10 +70,8 @@ class ModelCaller:
             result = self.gateway.invoke(call, lambda adapter: adapter.complete(payload, timeout=seconds))
         except ModelError as error:
             raise AgentModelError(error.error) from error
-        except httpx.HTTPStatusError as error:  # the provider refused the request (4xx other than 429)
-            raise AgentModelError(rejected_error(error)) from error
         except Exception as error:
-            raise AgentModelError(make_error("DEPENDENCY_UNAVAILABLE", "the model call failed")) from error
+            raise AgentModelError(error_of(error, "the model call failed")) from error
         return result.value, result.usage
 
     @staticmethod
@@ -92,11 +79,9 @@ class ModelCaller:
         try:
             content = body["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as error:
-            raise AgentModelError(make_error("LLM_INVALID_RESPONSE", "the model answer has no content",
-                                             category=ErrorCategory.INTERNAL)) from error
+            raise _invalid_answer("the model answer has no content") from error
         if not isinstance(content, str):
-            raise AgentModelError(make_error("LLM_INVALID_RESPONSE", "the model answer is not text",
-                                             category=ErrorCategory.INTERNAL))
+            raise _invalid_answer("the model answer is not text")
         return content
 
     @staticmethod
@@ -126,11 +111,9 @@ class ModelCaller:
         try:
             value = json.loads(self._content(body))
         except ValueError as error:
-            raise AgentModelError(make_error("LLM_INVALID_RESPONSE", "the model answer is not JSON",
-                                             category=ErrorCategory.INTERNAL)) from error
+            raise _invalid_answer("the model answer is not JSON") from error
         if not isinstance(value, dict):
-            raise AgentModelError(make_error("LLM_INVALID_RESPONSE", "the model answer is not a JSON object",
-                                             category=ErrorCategory.INTERNAL))
+            raise _invalid_answer("the model answer is not a JSON object")
         return ModelReply(value, usage, _tokens(body), _prompt_tokens(body))
 
     def text(self, task: TaskType, policy: DataPolicy, selection: ModelSelection | None, documents,

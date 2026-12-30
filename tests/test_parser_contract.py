@@ -59,7 +59,7 @@ def test_async_submission_rejection_and_ambiguous_failure(tmp_path):
     path = tmp_path / "long.pdf"
     path.write_bytes(b"%PDF-1.4")
     config = ParserConfig("upstage", "https://example.test/v1", "secret")
-    for status, expected in [(401, "PARSER_REQUEST_REJECTED"), (413, "PARSER_REQUEST_REJECTED"), (503, "REMOTE_SUBMISSION_UNKNOWN")]:
+    for status, expected in [(401, "MODEL_UNAVAILABLE"), (413, "PARSER_REQUEST_REJECTED"), (503, "REMOTE_SUBMISSION_UNKNOWN")]:
         with httpx.Client(transport=httpx.MockTransport(lambda request, status=status: httpx.Response(status))) as client:
             with pytest.raises(IndexerError) as error:
                 UpstageParser(config, client).parse(ParseRequest(path, "pdf", page_count=101))
@@ -112,8 +112,10 @@ def test_async_connect_failure_is_not_ambiguous(tmp_path):
         assert error.value.code == "PARSER_CONNECTION_FAILED"
 
 
-@pytest.mark.parametrize("status", [400, 401, 404, 413, 429, 500])
-def test_sync_parser_http_error_preserves_status_without_response_body(tmp_path, status):
+@pytest.mark.parametrize(("status", "code"), [
+    (400, "PARSER_REQUEST_REJECTED"), (401, "MODEL_UNAVAILABLE"), (404, "MODEL_UNAVAILABLE"),
+    (413, "PARSER_REQUEST_REJECTED"), (429, "PARSER_HTTP_ERROR"), (500, "PARSER_HTTP_ERROR")])
+def test_sync_parser_http_error_preserves_status_without_response_body(tmp_path, status, code):
     from indexer.contracts import IndexerError
     path = tmp_path / "document.xlsx"
     path.write_bytes(b"document")
@@ -121,7 +123,7 @@ def test_sync_parser_http_error_preserves_status_without_response_body(tmp_path,
         return httpx.Response(status, json={"message": "private document content or secret"})
     with httpx.Client(transport=httpx.MockTransport(respond)) as client, pytest.raises(IndexerError) as error:
         UpstageParser(ParserConfig("upstage", "https://example.test/v1", "key"), client).parse(ParseRequest(path, "xlsx"))
-    assert error.value.code == "PARSER_HTTP_ERROR"
+    assert error.value.code == code
     assert f"HTTP {status}" in error.value.message
     assert "private" not in error.value.message
     assert error.value.__cause__.response.status_code == status
@@ -202,3 +204,37 @@ def test_result_download_sends_key_only_to_same_origin(tmp_path, download_url, e
     with httpx.Client(transport=httpx.MockTransport(respond)) as client:
         parser = UpstageParser(ParserConfig("upstage", "https://proxy.test/v1", "secret", "model", "enhanced"), client)
         assert parser.parse(ParseRequest(document, "pdf", page_count=101)).elements
+
+
+# The provider's status says the cause, as for every model call (`indexer.contracts.status_cause`).
+STATUS_CODES = [(400, "PARSER_REQUEST_REJECTED"), (413, "PARSER_REQUEST_REJECTED"), (415, "PARSER_REQUEST_REJECTED"),
+                (401, "MODEL_UNAVAILABLE"), (403, "MODEL_UNAVAILABLE"), (404, "MODEL_UNAVAILABLE"),
+                (408, "PARSER_HTTP_ERROR"), (429, "PARSER_HTTP_ERROR"), (503, "PARSER_HTTP_ERROR")]
+
+
+@pytest.mark.parametrize(("status", "code"), STATUS_CODES)
+def test_a_synchronous_parser_refusal_is_reported_by_its_cause(tmp_path, status, code):
+    from indexer.contracts import IndexerError
+    from indexer.parsing.paddle_vl_adapter import PaddleVLParser
+    path = tmp_path / "one.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    for parser, url in ((UpstageParser, "upstage"), (PaddleVLParser, "paddle_vl")):
+        with (httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(status))) as client,
+              pytest.raises(IndexerError) as error):
+            parser(ParserConfig(url, "https://example.test/v1", "secret"), client).parse(
+                ParseRequest(path, "pdf", page_count=1))
+        assert (error.value.code, error.value.status >= 500) == (code, code == "PARSER_HTTP_ERROR")
+
+
+@pytest.mark.parametrize(("status", "code"), [(401, "MODEL_UNAVAILABLE"), (404, "MODEL_UNAVAILABLE"),
+                                             (400, "PARSER_REQUEST_REJECTED"), (429, "PARSER_HTTP_ERROR"),
+                                             (503, "REMOTE_SUBMISSION_UNKNOWN")])
+def test_an_asynchronous_submission_refusal_is_reported_by_its_cause(tmp_path, status, code):
+    from indexer.contracts import IndexerError
+    path = tmp_path / "long.pdf"
+    path.write_bytes(b"%PDF-1.4")
+    with (httpx.Client(transport=httpx.MockTransport(lambda request: httpx.Response(status))) as client,
+          pytest.raises(IndexerError) as error):
+        UpstageParser(ParserConfig("upstage", "https://example.test/v1", "secret"), client).parse(
+            ParseRequest(path, "pdf", page_count=101))
+    assert error.value.code == code

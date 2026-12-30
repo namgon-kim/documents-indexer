@@ -9,12 +9,12 @@ Three things are kept apart, in three places:
   header (declared or not marked). A declaration is applied as it is; the basis says so;
 - what a **reprocess** asks for: a `SourceReadingChange` (a field left out keeps, `auto` takes the declaration back),
   settled here against the document's current declaration and carried by the job (`payload.source_reading`) so that
-  every read of that processing — the upload assessment, the extraction, the streamed load of a large table — uses
+  every read of that processing — the extraction, the streamed load of a large table — uses
   the same reading. The document's declaration is replaced when that reprocess is published; if it fails, the
   document keeps its declaration and its published generation.
 
-A change of reading changes the content the same file gives, so the security assessment of the source is not reused
-for it (`fingerprint`, `SecurityAssessmentTarget.reading_key`).
+A change of reading can change the content the same file gives; the security assessment sees that in the content it is
+sent (contract 3.13 재사용).
 """
 from collections.abc import Mapping
 from typing import Any

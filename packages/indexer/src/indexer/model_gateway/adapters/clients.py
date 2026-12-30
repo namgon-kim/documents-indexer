@@ -20,6 +20,21 @@ class EmbeddingProfile:
     batch_size: int = 24
 
 
+class InvalidAnswer(ValueError):
+    """The provider answered, but what it sent is not a valid result of the request."""
+
+
+class UnreadableAnswer(InvalidAnswer):
+    """The provider's answer could not be read at all (not JSON: a proxy's page, a broken response)."""
+
+
+def read_answer(response: httpx.Response):
+    try:
+        return response.json()
+    except ValueError as error:
+        raise UnreadableAnswer("the provider's answer is not JSON") from error
+
+
 class EmbeddingClient:
     """OpenAI-compatible `/embeddings`."""
 
@@ -44,19 +59,19 @@ class EmbeddingClient:
         response = self.client.post(self.base_url + "/embeddings", headers=headers,
                                     json={"model": model, "input": texts}, timeout=model_timeout(90))
         response.raise_for_status()
-        payload = response.json()
+        payload = read_answer(response)
         if (not isinstance(payload, dict) or payload.get("model") != model or not isinstance(payload.get("data"), list)
                 or len(payload["data"]) != len(texts)):
-            raise ValueError("임베딩 모델 또는 응답 개수가 일치하지 않습니다")
+            raise InvalidAnswer("임베딩 모델 또는 응답 개수가 일치하지 않습니다")
         vectors: list = [None] * len(texts)
         for item in payload["data"]:
             if not isinstance(item, dict):
-                raise ValueError("임베딩 응답 형식이 올바르지 않습니다")  # noqa: TRY004
+                raise InvalidAnswer("임베딩 응답 형식이 올바르지 않습니다")
             index, vector = item.get("index"), item.get("embedding")
             if (type(index) is not int or not 0 <= index < len(texts) or vectors[index] is not None
                     or not isinstance(vector, list) or len(vector) != self.profile.dimensions
                     or not all(type(n) in (int, float) and math.isfinite(n) for n in vector) or not any(vector)):
-                raise ValueError("임베딩 벡터가 유효하지 않습니다")
+                raise InvalidAnswer("임베딩 벡터가 유효하지 않습니다")
             vectors[index] = vector
         return vectors
 
@@ -75,18 +90,18 @@ class CohereReranker:
                                     json={"model": self.model, "query": query, "documents": documents,
                                           "top_n": min(limit, len(documents))}, timeout=model_timeout(90))
         response.raise_for_status()
-        payload = response.json()
+        payload = read_answer(response)
         results = payload.get("results") if isinstance(payload, dict) else None
         if not isinstance(results, list) or len(results) > min(limit, len(documents)):
-            raise ValueError("reranker 응답이 유효하지 않습니다")
+            raise InvalidAnswer("reranker 응답이 유효하지 않습니다")
         seen, ranked = set(), []
         for item in results:
             if not isinstance(item, dict):
-                raise TypeError("reranker 응답 항목이 유효하지 않습니다")
+                raise InvalidAnswer("reranker 응답 항목이 유효하지 않습니다")
             index, score = item.get("index"), item.get("relevance_score")
             if (type(index) is not int or not 0 <= index < len(documents) or index in seen
                     or type(score) not in (int, float) or not math.isfinite(score)):
-                raise ValueError("reranker 응답 항목이 유효하지 않습니다")
+                raise InvalidAnswer("reranker 응답 항목이 유효하지 않습니다")
             seen.add(index)
             ranked.append((index, float(score)))
         return ranked

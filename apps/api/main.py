@@ -32,6 +32,7 @@ from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection
 from indexer.contracts import IndexerError
 from indexer.datasets.access import close_shared
+from indexer.failures import error_of
 from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores, vector_index
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.runtime import IngestionSettings
@@ -39,9 +40,8 @@ from indexer.ingestion.source import open_source
 from indexer.ingestion.upload import UploadRequest
 from indexer.model_gateway.factory import build_gateway
 from indexer.model_registry import ModelError, ModelRegistryService
-from indexer.observability import log_context
+from indexer.observability import configure_logging, log_context, log_event
 from indexer.security import BaseInstructions, SecurityServiceError
-from indexer.security.gateway_assessor import GatewayAssessor
 from indexer.store.errors import StoreError
 from indexer.store.objects.interface import CHUNK_SIZE
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
@@ -49,7 +49,7 @@ from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from apps.api.auth import Auth, EmbedExchange, Login
 from apps.api.base_path import StripBasePath, with_base_tag
-from apps.api.deps import BASE_NOT_LOADED, Services
+from apps.api.deps import Services
 from apps.api.errors import contract_response, indexer_error_response
 from apps.api.request_context import RequestContextDep, development_context
 from apps.api.routes import documents as document_routes
@@ -117,11 +117,11 @@ _INTERNAL_STORE_CODES = frozenset({
 # --- wiring --------------------------------------------------------------------------------------------------
 
 
-def _base_instructions(config: Config) -> BaseInstructions:
+def _base_instructions(config: Config) -> BaseInstructions | None:
+    """The API registers uploads and controls documents; it starts no assessment, so without the file it is composed
+    without base instructions. `ingest-worker --base-instructions` is where they matter."""
     if config.base_instructions_file is None:
-        # The API registers uploads and controls documents; it starts no assessment, so the base instructions
-        # are not read here. `ingest-worker --base-instructions` is where they matter.
-        return BaseInstructions(version=BASE_NOT_LOADED, text="")
+        return None
     text = config.base_instructions_file.read_text(encoding="utf-8")
     return BaseInstructions(version=hashlib.sha256(text.encode()).hexdigest()[:16], text=text)
 
@@ -136,8 +136,8 @@ class _Resources:
         for close in reversed(self.closers):
             try:
                 close()
-            except Exception:  # shutdown continues with the rest
-                LOG.exception("closing an API resource failed")
+            except Exception:  # noqa: BLE001 - shutdown continues with the rest
+                log_event(LOG, "closing an API resource failed", logging.ERROR, exc_info=True)
 
 
 def build_ingestion(config: Config, resources: _Resources) -> tuple[Ingestion, str]:
@@ -157,15 +157,14 @@ def build_ingestion(config: Config, resources: _Resources) -> tuple[Ingestion, s
     else:
         from indexer.store.registry.memory import MemoryModelRegistryStore
 
-        LOG.warning("INDEXER_DATABASE_URL is not set: memory stores (nothing persists, no worker sees uploads)")
+        log_event(LOG, "INDEXER_DATABASE_URL is not set: memory stores (nothing persists, no worker sees uploads)",
+                  logging.WARNING)
         stores = memory_stores(config.objects_root)
         registry, kind = MemoryModelRegistryStore(stores.db), "memory"
     gateway = build_gateway(registry, stores.documents, secrets_dir=config.secrets_root, client=client)
     resources.closers.append(lambda: close_shared(stores))  # the query processes of table datasets
-    # The API checks content before providing it (citations of a finished run, direct reads): content not yet
-    # assessed is assessed here, with the same assessor as the workers (`GatewayAssessor`).
-    return assemble(stores, IngestionSettings(), _base_instructions(config), assessor=GatewayAssessor(gateway),
-                    gateway=gateway), kind
+    # No assessor: the API checks approval before providing content; `ingest-worker` alone assesses.
+    return assemble(stores, IngestionSettings(), _base_instructions(config), gateway=gateway), kind
 
 
 def _parse_json_part(value: str | None, adapter: TypeAdapter, name: str):
@@ -183,21 +182,11 @@ def _content_disposition(file_name: str) -> str:
     return f"attachment; filename=\"{fallback}\"; filename*=UTF-8''{quote(file_name, safe='')}"
 
 
-def _show_info_logs() -> None:
-    """The application's INFO logs on stderr, as the workers have them. uvicorn configures only its own loggers,
-    so without a root handler only warnings reached the terminal (Python's last-resort handler). A host that
-    configured logging itself keeps its configuration."""
-    root = logging.getLogger()
-    if not root.handlers:
-        logging.basicConfig(level=logging.INFO)
-        logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per HTTP request
-
-
 def create_app(config: Config | None = None, *, ingestion: Ingestion | None = None, agent: AgentService | None = None,
                inline_runs: bool | None = None, models: ModelRegistryService | None = None) -> FastAPI:
     """`models`: the model registry of the settings API; by default the registry behind the ingestion gateway."""
     config = config or Config.from_env()
-    _show_info_logs()
+    configure_logging()
     dev_context = development_context(config.dev_actor, config.dev_auth)  # refused outside development
     auth = Auth(config, AuthStore(config.data_dir))
     resources = _Resources()
@@ -229,7 +218,8 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
     app.state.dev_context = dev_context
     app.state.is_local = auth.local
     if dev_context is not None:
-        LOG.warning("INDEXER_DEV_ACTOR is set: loopback requests without a context act as the development user")
+        log_event(LOG, "INDEXER_DEV_ACTOR is set: loopback requests without a context act as the development user",
+                  logging.WARNING)
 
     @app.exception_handler(IndexerError)
     async def handle_indexer(request: Request, error: IndexerError):
@@ -255,7 +245,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
     async def handle_store(request: Request, error: StoreError):
         if error.code not in _INTERNAL_STORE_CODES and error.error.category != ErrorCategory.INTERNAL:
             return contract_response(request, error.error)
-        LOG.error("store rejected an API request: %s", error.code)
+        log_event(LOG, "store rejected an API request", logging.ERROR, code=error.code)
         return contract_response(request, make_error("INTERNAL_ERROR", "요청을 처리하지 못했습니다."))
 
     @app.exception_handler(RequestValidationError)
@@ -296,9 +286,9 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
                 return indexer_error_response(request, error)
         try:
             return await call_next(request)
-        except Exception:
-            LOG.exception("unhandled API error")
-            return contract_response(request, make_error("INTERNAL_ERROR", "요청을 처리하지 못했습니다."))
+        except Exception as error:  # noqa: BLE001 - logged with its stack
+            log_event(LOG, "unhandled API error", logging.ERROR, exc_info=True)
+            return contract_response(request, error_of(error, "요청을 처리하지 못했습니다."))
 
     # --- health and authentication ---
 
@@ -412,9 +402,13 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
 
     # --- question runs (10.2) ---
 
+    def execute_run(run_id: RunId) -> None:
+        with log_context(run_id=run_id):
+            agent.execute(run_id, runner)
+
     def finished_view(context, run_id: str, wait: bool) -> dict:
         if wait and inline_runs:
-            agent.execute(RunId(run_id), runner)
+            execute_run(RunId(run_id))
         elif wait:
             agent.wait(RunId(run_id), config.run_wait_seconds)
         return agent.view(context, RunId(run_id))
@@ -427,8 +421,9 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
             model_options=body.model_options)
         if not body.wait:
             if inline_runs:
-                background.add_task(agent.execute, run.run_id, runner)
-            LOG.info("run %s queued (%s)", run.run_id, "run here" if inline_runs else "a run-worker leases it")
+                background.add_task(execute_run, run.run_id)
+            with log_context(run_id=run.run_id):
+                log_event(LOG, "run queued", runner="this process" if inline_runs else "a run-worker")
             return JSONResponse(status_code=202, content={"run_id": run.run_id})
         return await run_in_threadpool(finished_view, context, run.run_id, True)
 

@@ -1,11 +1,11 @@
 """Contract 1.2 element references, 1.3 source locations, 1.4 provenance, 1.5 quality and completeness,
 1.6 typed values and 1.9 pages. CellRange is defined in 2.5.2 and used by ElementRange."""
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
 from decimal import Decimal
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import BaseModel, Field, model_validator
 
 from indexer.contract.base import ContractModel
 from indexer.contract.common import (
@@ -21,6 +21,7 @@ from indexer.contract.common import (
     SourceUnitId,
     ToolCallId,
 )
+from indexer.contract.enums import ReadElementType
 from indexer.contract.placeholders import CheckType, ElementType, RouteId, SourceUnitKind
 
 Fraction = Annotated[float, Field(ge=0, le=1)]
@@ -71,38 +72,19 @@ class AssessmentSubject(ContractModel):
     contract text, #61 review R02-1). It is told apart from where the content lies (the item's `SourceRange`) and
     from what the content is (its content hash, which only tells a change of the same target):
 
-    - `element`: the content of an element of the document model (`element_id`) — one target, whichever reading
-      of it is assessed (a table's cells as its dataset stores them, its element's own cells); a part of it is a
-      target of its own (`element_range`: a table's row block);
-    - `generated`: a text generated from the document, identified as its representation is (contract 5.1
-      `Representation`): its kind (`representation_kind`: a section summary, the document overview), the section
-      it summarizes (`element_id`, none for the whole document) and the elements it was made from (`element_ids`,
-      its source range: the summary of one part of a long section and the summary combining the parts are two
-      targets; the same range summarized again is the same target with new content). It is provided on its own
-      and depends on those elements, which are checked with it, never one of its targets (#61 review R02-2);
     - `unit_label`: the label of a source unit (the unit is the item's range);
-    - `content_unit`: content judged together in the `document` mode (#51): a section (`element_id`) or a run of
-      consecutive elements, with the elements it holds (`element_ids`).
+    - `content_unit`: content judged together (#51): a section (`element_id`) or a run of consecutive elements,
+      with the elements it holds (`element_ids`).
     """
-    kind: Literal["element", "generated", "unit_label", "content_unit"]
+    kind: Literal["unit_label", "content_unit"]
     element_id: ElementId | None = None
-    element_range: ElementRange | None = None
-    representation_kind: str | None = None
     element_ids: list[ElementId] | None = None
 
     @model_validator(mode="after")
     def _fields_for_kind(self):
-        if self.kind == "element" and (self.element_id is None or self.representation_kind is not None
-                                       or self.element_ids is not None):
-            raise ValueError("an element subject names its element only")
-        # `element_ids` is always written; a record of an earlier subject without it still reads (another target)
-        if self.kind == "generated" and (self.representation_kind is None or self.element_range is not None
-                                         or self.element_ids == []):
-            raise ValueError("a generated subject names its representation kind and the elements it was made from")
-        if self.kind == "unit_label" and (self.element_id or self.element_range or self.representation_kind
-                                          or self.element_ids):
+        if self.kind == "unit_label" and (self.element_id or self.element_ids):
             raise ValueError("a unit label subject is its range")
-        if self.kind == "content_unit" and (not self.element_ids or self.element_range or self.representation_kind):
+        if self.kind == "content_unit" and not self.element_ids:
             raise ValueError("a content unit names the elements it holds")
         return self
 
@@ -116,8 +98,36 @@ class ElementRef(ContractModel):
     document_id: DocumentId
     generation: Generation
     element_id: ElementId
-    element_type: ElementType
+    element_type: ReadElementType
     range: ElementRange | None = None
+
+
+def _element_refs(value: object) -> Iterator[ElementRef]:
+    """Every element reference held anywhere in a value of an input model."""
+    if isinstance(value, ElementRef):
+        yield value
+    elif isinstance(value, BaseModel):
+        for name in type(value).model_fields:
+            yield from _element_refs(getattr(value, name))
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _element_refs(item)
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            yield from _element_refs(item)
+
+
+class RequestInput(ContractModel):
+    """A request input (contract 0.4): an element reference anywhere in it — however deeply nested — that names an
+    unknown `element_type` is refused. The same nested models read as stored records or received responses keep the
+    unknown value (`ReadElementType`), so the rule belongs to the input model, not to the reference."""
+
+    @model_validator(mode="after")
+    def _known_element_types(self):
+        for ref in _element_refs(self):
+            if not isinstance(ref.element_type, ElementType):
+                raise ValueError(f"unknown element_type: {ref.element_type}")  # noqa: TRY004 - a validation error
+        return self
 
 
 # 1.3 source locations
@@ -197,6 +207,8 @@ ESTABLISHING_QUALITY = frozenset({QualityStatus.ACCEPTED, QualityStatus.DEGRADED
 
 
 class CoverageGapReason(StrEnum):
+    """An unknown reason of a record or response reads as `unknown` (contract 0.4; no request input holds one)."""
+
     UNPROCESSED = "unprocessed"
     DEFERRED = "deferred"
     FAILED = "failed"
@@ -211,6 +223,10 @@ class CoverageGapReason(StrEnum):
     LIMIT_EXHAUSTED = "limit_exhausted"
     AMBIGUOUS_SCOPE = "ambiguous_scope"
     UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value: object) -> "CoverageGapReason | None":
+        return cls.UNKNOWN if isinstance(value, str) else None
 
 
 class SourceRange(ContractModel):

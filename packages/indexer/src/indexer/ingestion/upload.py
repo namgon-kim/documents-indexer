@@ -47,7 +47,7 @@ from indexer.ingestion.formats import detect_format
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import upload_inspect
 from indexer.ingestion.source_reading import declare
-from indexer.model_gateway import validate_selection
+from indexer.model_gateway import ModelError, validate_selection
 from indexer.store.base import new_uuid7
 from indexer.store.documents.interface import DocumentMeta
 from indexer.store.objects.interface import CHUNK_SIZE
@@ -157,9 +157,8 @@ class UploadService:
             raise IngestionError(make_error("INVALID_REQUEST", "파일 이름이 올바르지 않습니다."))
         try:
             validate_selection(request.model_selection, "upload")
-        except Exception as error:  # the gateway's selection error carries the contract error
-            raise IngestionError(getattr(error, "error", make_error("INVALID_REQUEST", "모델 선택이 올바르지 않습니다."))
-                                 ) from error
+        except ModelError as error:  # the gateway's selection error carries the contract error
+            raise IngestionError(error.error) from error
         return request
 
     def _visible_duplicates(self, context: RequestContext, sha256: str) -> list[DocumentFacts]:

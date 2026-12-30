@@ -30,6 +30,7 @@ from dataclasses import dataclass, field
 
 from indexer.deadline import DeadlineExceeded, expired, whole_seconds
 from indexer.search.scope import Scope
+from indexer.store.errors import store_error
 from qdrant_client import QdrantClient, models
 
 _NAMESPACE = uuid.UUID("6f1c3c2e-6c0b-4b5e-9a57-2f7e2d6d1a10")
@@ -165,7 +166,9 @@ class QdrantVectorIndex:
                         raise  # a real failure, not a concurrent creation
             size = self._client.get_collection(name).config.params.vectors.size
             if size != dimension:
-                raise ValueError("the embedding space's dimension changed")
+                # The dimension is part of the space's contract (1.10): a collection of another size is not an outage
+                # that a retry can wait out.
+                raise store_error("INTERNAL_ERROR", "the space's collection holds another vector dimension")
             with warnings.catch_warnings():  # local mode ignores payload indexes
                 warnings.simplefilter("ignore", UserWarning)
                 self._index_fields(name)
@@ -228,11 +231,6 @@ class QdrantVectorIndex:
                     entry.part_count = int(payload.get("part_count", 1))
                     entry.publications &= set(payload.get("publication_ids") or [])
         return result
-
-    def existing(self, embedding_contract: str, representation_ids: Collection[str]) -> dict[str, list[str]]:
-        """representation id → publication ids, for the representations stored with all their parts."""
-        return {key: sorted(entry.publications)
-                for key, entry in self.stored(embedding_contract, representation_ids).items() if entry.complete}
 
     def upsert(self, embedding_contract: str, publication_id: str, points: Sequence[VectorPoint],
                members: Collection[str], *, accepts: Callable[[], bool] | None = None,

@@ -1,7 +1,6 @@
 from indexer.store.runs.interface import build_turn
 
 """Contract 4.5 / 8.6 RunStore and 7.8 ConversationStore with the F-04 Run lease, on memory and PostgreSQL."""
-import threading
 from datetime import timedelta
 
 import pytest
@@ -9,6 +8,7 @@ from indexer.contract.runs import RunStatus, StopReason
 from indexer.store.errors import StoreError
 
 from tests.support.contract_suite import implementations
+from tests.support.races import race
 from tests.support.store_data import USER, answer, ledger, run
 from tests.support.stores import memory_stores, postgres_stores
 
@@ -134,30 +134,19 @@ def test_8_5_cancel_request_is_not_overwritten_by_completion(stores):
     assert finished.status == "cancelled" and stores.runs.get_answer("r1") is None
 
 
-def test_8_6_cancel_and_finish_race_leaves_one_final_result(stores):
+@pytest.mark.parametrize("winner", ["finish", "cancel"])
+def test_8_6_cancel_and_finish_race_leaves_one_final_result(stores, winner):
     lease = started(stores)
-    barrier, outcomes = threading.Barrier(2), {}
-
-    def attempt(name, call):
-        barrier.wait()
-        try:
-            call()
-            outcomes[name] = "ok"
-        except StoreError as error:
-            outcomes[name] = error.code
-
-    threads = [threading.Thread(target=attempt, args=("finish", lambda: complete(stores, lease))),
-               threading.Thread(target=attempt, args=("cancel", lambda: stores.runs.request_cancel("r1", USER)))]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
+    calls = {"finish": lambda: complete(stores, lease), "cancel": lambda: stores.runs.request_cancel("r1", USER)}
+    loser = "cancel" if winner == "finish" else "finish"
+    first, second = race(stores.db, calls[winner], calls[loser])
+    assert first[0] == "ok", (first, second)
     final = stores.runs.get_run("r1")
-    if outcomes["finish"] == "ok":
-        assert outcomes["cancel"] == "RUN_ALREADY_FINISHED" and final.status == "completed"
+    if winner == "finish":
+        assert second == ("error", "RUN_ALREADY_FINISHED") and final.status == "completed"
         assert final.cancel_requested is None and stores.runs.get_answer("r1") == answer()
     else:
-        assert outcomes == {"finish": "RUN_CANCEL_REQUESTED", "cancel": "ok"} and final.status == "running"
+        assert second == ("error", "RUN_CANCEL_REQUESTED") and final.status == "running"
         stores.runs.finish_run("r1", RunStatus.CANCELLED, StopReason.CANCELLED, None, 0, lease.fencing_token)
         assert stores.runs.get_run("r1").status == "cancelled"
 
@@ -243,10 +232,9 @@ def finished_ledger() -> dict:
                  "confirmed": True}
     ref = {"document_id": "d1", "generation": 1, "element_id": "e1"}
     goal = {"goal_id": "g1", "conditions": [condition],
-            "outputs": [{"key": "target", "values": [], "element_refs": [ref, ref], "entity_ids": ["n1"],
+            "outputs": [{"key": "target", "values": [], "element_refs": [ref, ref],
                          "evidence_ids": [], "document_ids": ["d1"]}]}
-    sub = {"goal_id": "g2", "conditions": [condition], "outputs": [{"key": "x", "values": [], "element_refs": [],
-                                                                     "entity_ids": ["n1", "n2"]}]}
+    sub = {"goal_id": "g2", "conditions": [condition], "outputs": [{"key": "x", "values": [], "element_refs": []}]}
     return ledger(version=1) | {"goals": [goal, sub]}
 
 
@@ -275,7 +263,7 @@ def test_7_8_turn_is_built_from_the_finished_run(stores):
     goal = finished_ledger()["goals"][0]
     assert state.owner == USER and state.turns == [{
         "run_id": "r1", "question": "q", "answer_status": "ambiguous",
-        "focus": {"entity_ids": ["n1", "n2"], "element_refs": goal["outputs"][0]["element_refs"][:1],
+        "focus": {"element_refs": goal["outputs"][0]["element_refs"][:1],
                   "conditions": goal["conditions"]},
         "clarifications": [clarification], "citations": ["ct1"]}]
     stores.conversations.create_conversation("cv2", USER)

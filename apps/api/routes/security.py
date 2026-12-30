@@ -12,13 +12,10 @@ from fastapi import APIRouter, Depends
 from indexer.access import DocumentFacts, can_review_approval
 from indexer.contract.common import Permission, access_fingerprint
 from indexer.contract.documents import Document
-from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState, SecurityAssessmentMode
-from indexer.security import SecurityServiceError
 from pydantic import Field
 
 from apps.api.deps import (
-    BASE_NOT_LOADED,
     Body,
     ServicesDep,
     document_id,
@@ -31,6 +28,8 @@ from apps.api.request_context import RequestContextDep
 router = APIRouter()
 PAGE_SIZE = 50
 LIST_REVIEWS = "api.security_reviews"
+# The required `base_instructions_version` (3.13) of an API started without the base instructions file.
+BASE_NOT_LOADED = "not-loaded"
 
 
 class DecisionBody(Body):
@@ -43,7 +42,7 @@ class DecisionBody(Body):
 class SettingsBody(Body):
     additional_instructions: Annotated[str, Field(max_length=20000)] | None
     expected_updated_at: datetime | None = None
-    # the assessment mode (3.13 #51); omitted: the mode in force is kept. `content` is refused until implemented
+    # the assessment mode (3.13 #51); omitted: the mode in force is kept
     mode: SecurityAssessmentMode | None = None
 
 
@@ -98,13 +97,15 @@ def decide(context: RequestContextDep, s: ServicesDep, doc: UUID, body: Decision
 
 
 def _settings_view(s) -> dict:
-    saved = s.ingestion.security.settings()
+    security = s.ingestion.security
+    version = security.base_version or BASE_NOT_LOADED
+    saved = security.settings()
     if saved is not None:
-        return saved.model_copy(update={"base_instructions_version": s.ingestion.security.criteria()[0].base_version}).to_contract()
+        return saved.model_copy(update={"base_instructions_version": version}).to_contract()
     # Nothing saved yet: the base version only (no updater, no time — there was no save).
-    return {"base_instructions_version": s.ingestion.security.criteria()[0].base_version,
-            "additional_instructions": None, "additional_instructions_version": None, "updated_by": None,
-            "updated_at": None, "mode": s.ingestion.security.mode().value}
+    return {"base_instructions_version": version, "additional_instructions": None,
+            "additional_instructions_version": None, "updated_by": None, "updated_at": None,
+            "mode": security.mode().value}
 
 
 @router.get("/v1/security-assessment-settings", dependencies=[Depends(settings_access)])
@@ -115,9 +116,6 @@ def get_settings(s: ServicesDep):
 @router.put("/v1/security-assessment-settings", dependencies=[Depends(settings_access)])
 def put_settings(context: RequestContextDep, s: ServicesDep, body: SettingsBody):
     """A new revision with a new `additional_instructions_version`; existing documents are not re-assessed."""
-    if s.ingestion.security.criteria()[0].base_version == BASE_NOT_LOADED:
-        raise SecurityServiceError(make_error(
-            "DEPENDENCY_UNAVAILABLE", "기본 판별 지침이 설정되지 않아 판별 설정을 저장할 수 없습니다."))
     text = body.additional_instructions.strip() if body.additional_instructions else None
     # 3.13 방식 전환 (#51): the save and the registration of the documents only the disabled mode handled are one
     # transaction, so a save never stands without them (documents still processing register when they end)

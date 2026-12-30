@@ -52,6 +52,7 @@ from indexer.element_types.represent import (
     page_numbers,
     representation,
 )
+from indexer.observability import log_event
 
 LOG = logging.getLogger(__name__)
 
@@ -488,8 +489,9 @@ class OverviewWriter:
             if decision is None:  # a gateway that decides nothing for this task
                 raise LookupError("no decision")
         except (ModelError, LookupError) as error:
-            LOG.info("document %s: no document summarization model (%s): no generated representations",
-                     document.document_id, error.error.code if hasattr(error, "error") else type(error).__name__)
+            log_event(LOG, "no document summarization model: no generated representations",
+                      document_id=document.document_id,
+                      error_code=error.error.code if hasattr(error, "error") else type(error).__name__)
             return []
         self._context = {"decision": decision, "call": call, "document_id": document.document_id,
                          "model": [decision.model.model_id, decision.model.model_version],
@@ -649,8 +651,8 @@ class OverviewWriter:
         if result is None or not found or result.version is None:
             return None
         if len(found) < len(content):
-            LOG.warning("document %s: the overview leaves %d content elements uncovered (failed calls or budget)",
-                        document.document_id, len(content) - len(found))
+            log_event(LOG, "the overview leaves content elements uncovered (failed calls or budget)", logging.WARNING,
+                      document_id=document.document_id, uncovered=len(content) - len(found))
         # what the call tells of the whole document rests on the whole document: an overview that leaves content out
         # (a failed summary, the call budget) is kept, but tells nothing of the document
         item = representation(self._context["document_id"], RepresentationKind.DOCUMENT_OVERVIEW,
@@ -678,8 +680,8 @@ class OverviewWriter:
         if len(source) > INPUT_CHARS:
             # Never sent: the splitting keeps every input within the size, so this is a fault; its content stays
             # covered by no summary, and the overview read lists it for direct reading.
-            LOG.error("document %s: a %s input of %d characters exceeds the input size; not sent",
-                      self._context["document_id"], kind.value, len(source))
+            log_event(LOG, "a summary input exceeds the input size; not sent", logging.ERROR,
+                      document_id=self._context["document_id"], kind=kind.value, characters=len(source))
             return None
         prompt = OVERVIEW_PROMPT_VERSION if kind == RepresentationKind.DOCUMENT_OVERVIEW else PROMPT_VERSION
         digest = canonical_hash({"prompt": prompt, "kind": kind.value, "model": self._context["model"],
@@ -703,8 +705,8 @@ class OverviewWriter:
         except Exception as error:  # noqa: BLE001 - one summary is optional; the publication goes on
             code = getattr(getattr(error, "error", None), "code", type(error).__name__)
             self.failures += 1
-            LOG.warning("document %s: %s call failed (%s): skipped%s", document_id, kind.value, code,
-                        "; the remaining summaries are not attempted" if self.failures >= MAX_FAILURES else "")
+            log_event(LOG, "summary call failed: skipped", logging.WARNING, document_id=document_id, kind=kind.value,
+                      error_code=code, remaining_skipped=self.failures >= MAX_FAILURES)
             return None
         self.failures = 0
         if isinstance(content, list):  # content parts of some providers

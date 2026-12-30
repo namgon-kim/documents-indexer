@@ -1,11 +1,11 @@
 """Contract 2 document model: 2.2 model version, 2.5 common skeleton and type extensions, 2.5.8 datasets,
-2.8 entities and mentions, 2.9 relations and 2.10 document overview. 2.3 enumerations are in `enums`.
+2.9 relations and 2.10 document overview. 2.3 enumerations are in `enums`.
 
 `ElementExtension.data` stays a JSON object here: only the element's type bundle (`indexer.element_types`)
 reads and writes it (2.5), validating it with the extension type of `EXTENSION_TYPES`. A stored element with an
 unknown `element_type` is read with its common skeleton only (contract 0.4, 2.2): the extension is dropped.
 """
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from typing import Annotated, Any, Literal
 
@@ -17,7 +17,6 @@ from indexer.contract.common import (
     DatasetId,
     DocumentId,
     ElementId,
-    EntityId,
     Generation,
     RegionId,
     RelationId,
@@ -26,6 +25,7 @@ from indexer.contract.common import (
 from indexer.contract.enums import (
     ElementType,
     FigureClass,
+    ReadElementType,
     RelationLayer,
     RelationType,
     TableKind,
@@ -33,9 +33,7 @@ from indexer.contract.enums import (
     TextRole,
     table_complexity,
 )
-from indexer.contract.source_units import EvidenceKind
 from indexer.contract.values import (
-    AssessmentSubject,
     BoundingBox,
     CellRange,
     ElementPurpose,
@@ -57,7 +55,7 @@ PositiveDecimal = Annotated[Decimal, Field(gt=0)]
 
 class ModelVersion(ContractModel):
     core: str
-    extensions: dict[ElementType, str]
+    extensions: dict[ReadElementType, str]
 
 
 # 2.5 common skeleton
@@ -87,8 +85,7 @@ class Element(ContractModel):
     element_id: ElementId
     document_id: DocumentId
     generation: Generation
-    # A known value is an `ElementType`; an unknown stored value stays a string (common skeleton only).
-    element_type: Annotated[ElementType | str, Field(union_mode="left_to_right")]
+    element_type: ReadElementType  # unknown: common skeleton only
     text_role: TextRole | None = None
     parent_element_id: ElementId | None
     order: NonNegative
@@ -146,20 +143,6 @@ class TableFragment(ContractModel):
     row_range: RowRange
     bbox: BoundingBox | None = None
     link_provenance: Provenance | None = None
-
-
-class TableCheckItem(ContractModel):
-    """One pre-provision check item of a dataset table's content (contract 3.13 판별 여부, implementation field
-    ahead of the contract text): a `table_value` item of a row part of the table's cells or the `body_text` item of
-    its caption, by the location of the element part it came from, its evidence kind and its content hash. A
-    dataset table keeps only some of its cells, so its check items are recorded when its dataset is built
-    (`security.elements`)."""
-    source_location: SourceLocation
-    evidence_kind: EvidenceKind
-    content_hash: str
-    # the table's element and the rows of the block, or the element (its caption). None: recorded before the
-    # subjects (table extension < 1.2.0): such a table is reprocessed (`security.elements.needs_reprocess`)
-    subject: AssessmentSubject | None = None
 
 
 class SourceCell(ContractModel):
@@ -221,11 +204,6 @@ class TableExtension(ContractModel):
     dataset_id: DatasetId | None = None
     # how the dataset's structure was read (design table-datasets §4): `source`, `inferred` or `unresolved`
     dataset_structure: Literal["source", "inferred", "unresolved"] | None = None
-    # the check items of a dataset table's whole content (all its rows, every part of a table merged across
-    # pages), since the element keeps only some of its cells: written with every dataset table (table extension
-    # 1.1.0). A dataset table without them was published before (#61 review R10): it reads as before, is not
-    # provided (`security.elements.needs_reprocess`) and is replaced when its document is reprocessed.
-    check_items: list[TableCheckItem] | None = None
 
     @model_validator(mode="after")
     def _check(self):
@@ -233,8 +211,6 @@ class TableExtension(ContractModel):
             raise ValueError("table_complexity is the highest grade among the traits")
         if self.representation == "dataset" and self.dataset_id is None:
             raise ValueError("dataset representation requires dataset_id")
-        if self.check_items is not None and self.representation != "dataset":
-            raise ValueError("check_items belong to a dataset table")
         if any(cell.row + cell.row_span > self.row_count or cell.col + cell.col_span > self.column_count
                for cell in self.cells):
             raise ValueError("cells must lie inside the grid")
@@ -302,7 +278,6 @@ class DiagramNode(ContractModel):
     label: str
     bbox: BoundingBox | None = None
     group_id: str | None = None
-    entity_id: EntityId | None = None
     provenance: Provenance
 
 
@@ -388,51 +363,17 @@ EXTENSION_TYPES: dict[ElementType, type[ContractModel]] = {
 }
 
 
-# 2.8 entities and mentions
-
-
-class EntityIdentifier(ContractModel):
-    scheme: str
-    value: str
-
-
-class Entity(ContractModel):
-    entity_id: EntityId
-    entity_kind: str
-    canonical_name: str
-    identifiers: list[EntityIdentifier]
-    aliases: list[str]
-    merged_into: EntityId | None = None
-    merged_at: datetime | None = None
-
-    @model_validator(mode="after")
-    def _merge_pair(self):
-        if (self.merged_into is None) != (self.merged_at is None):
-            raise ValueError("merged_into and merged_at go together")
-        return self
-
-
-class Mention(ContractModel):
-    entity_id: EntityId | None
-    element_ref: ElementRef
-    surface_text: str
-    resolution: Literal["exact", "alias", "anaphora", "unresolved"]
-    candidate_entity_ids: list[EntityId] | None = None
-    provenance: Provenance
-
-
 # 2.9 relations
 
 
 class RelationEndpoint(ContractModel):
     element_ref: ElementRef | None = None
-    entity_id: EntityId | None = None
     document_id: DocumentId | None = None
 
     @model_validator(mode="after")
     def _exactly_one(self):
-        if sum(value is not None for value in (self.element_ref, self.entity_id, self.document_id)) != 1:
-            raise ValueError("a relation endpoint sets exactly one of element_ref, entity_id, document_id")
+        if sum(value is not None for value in (self.element_ref, self.document_id)) != 1:
+            raise ValueError("a relation endpoint sets exactly one of element_ref, document_id")
         return self
 
 

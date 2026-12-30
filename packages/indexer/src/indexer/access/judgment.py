@@ -87,8 +87,14 @@ def has_permission(context: RequestContext, permission: Permission) -> bool:
     return permission in permissions_for(context.actor)
 
 
-def _is_owner(context: RequestContext, document: Document) -> bool:
-    return document.owner.user_id == context.actor.user_id
+def is_owner(user_id: str | None, document: Document) -> bool:
+    return document.owner.user_id == user_id
+
+
+def can_view_security_state(context: RequestContext, document: Document) -> bool:
+    """The assessment and approval state of a document: its owner and `document_approval` (4.9 `DocumentStatusView`,
+    10.3)."""
+    return is_owner(context.actor.user_id, document) or has_permission(context, Permission.DOCUMENT_APPROVAL)
 
 
 # Judgments 1-5 (contract 4.9)
@@ -121,14 +127,16 @@ def _approval_satisfied(document: Document) -> bool:  # judgment 3
     return document.security.approval_state in (ApprovalState.NOT_REQUIRED, ApprovalState.APPROVED)
 
 
-def _owner_or_other_access(context: RequestContext, document: Document) -> bool:  # judgment 4
-    return _is_owner(context, document) or has_permission(context, Permission.OTHER_DOCUMENT_ACCESS)
+def _owner_or_other_access(user_id: str | None, other_access: bool, document: Document) -> bool:  # judgment 4
+    return is_owner(user_id, document) or other_access
 
 
 def _base_judgments(context: RequestContext, facts: DocumentFacts) -> bool:
     """Judgments 1, 2 (front-end scope only), 3 and 4 for one document."""
     return (_not_deleted(facts) and _in_access_scope(context.access_scope, facts.document)
-            and _approval_satisfied(facts.document) and _owner_or_other_access(context, facts.document))
+            and _approval_satisfied(facts.document)
+            and _owner_or_other_access(context.actor.user_id,
+                                       has_permission(context, Permission.OTHER_DOCUMENT_ACCESS), facts.document))
 
 
 def _parent_matches(facts: DocumentFacts, parent: DocumentFacts | None) -> bool:
@@ -166,7 +174,8 @@ def can_provide_source(context: RequestContext, document: DocumentFacts, parent:
     """
     def allowed(facts: DocumentFacts) -> bool:
         return _in_scope_and_present(context, facts) and (
-            _is_owner(context, facts.document) or has_permission(context, Permission.OTHER_DOCUMENT_DOWNLOAD))
+            is_owner(context.actor.user_id, facts.document)
+            or has_permission(context, Permission.OTHER_DOCUMENT_DOWNLOAD))
 
     if not _parent_matches(document, parent):
         return False
@@ -179,22 +188,13 @@ def can_view_status(context: RequestContext, document: DocumentFacts, parent: Do
     `document_approval` or `can_access`."""
     if not _in_scope_and_present(context, document):
         return False
-    return (_is_owner(context, document.document) or has_permission(context, Permission.DOCUMENT_APPROVAL)
-            or can_access(context, None, document, parent))
+    return can_view_security_state(context, document.document) or can_access(context, None, document, parent)
 
 
 def can_review_approval(context: RequestContext, document: DocumentFacts) -> bool:
     """Approval review path (contract 4.9 관리 경로): judgments 1·2 without the requested scope and
     `document_approval`. No team restriction (structure 1.3)."""
     return _in_scope_and_present(context, document) and has_permission(context, Permission.DOCUMENT_APPROVAL)
-
-
-def check_direct_access(context: RequestContext, document: DocumentFacts | None, parent: DocumentFacts | None = None,
-                        *, kind: Literal["document", "evidence"] = "document") -> Error | None:
-    """Direct lookup (contract 4.9 직접 조회): a missing and an inaccessible target give the same error."""
-    if document is None or not can_access(context, None, document, parent):
-        return not_found_error(kind)
-    return None
 
 
 def _parent_of(facts: DocumentFacts, documents: Mapping[DocumentId, DocumentFacts]) -> DocumentFacts | None:
@@ -204,25 +204,12 @@ def _parent_of(facts: DocumentFacts, documents: Mapping[DocumentId, DocumentFact
 
 def can_access_all(context: RequestContext, document_ids: Iterable[DocumentId],
                    documents: Mapping[DocumentId, DocumentFacts]) -> bool:
-    """Relations, entities and derived results (contract 4.9 관계·개체, 파생 결과): every source document must
+    """Relations and derived results (contract 4.9 관계, 파생 결과): every source document must
     pass `can_access`. An unknown id fails. `documents` must also hold the parents of child documents."""
     ids = list(document_ids)
     return bool(ids) and all(
         doc_id in documents and can_access(context, None, documents[doc_id], _parent_of(documents[doc_id], documents))
         for doc_id in ids)
-
-
-def narrow_requested_scope(context: RequestContext, requested: AccessFilterRequested,
-                           candidates: Iterable[DocumentFacts],
-                           parents: Mapping[DocumentId, DocumentFacts] | None = None) -> list[DocumentId]:
-    """Question scope (contract 4.9 검색 범위): keep the candidates that pass `can_access`.
-
-    Inaccessible and missing documents are dropped silently (no error, warning or count); the result may be
-    empty, which the caller treats as an empty target set.
-    """
-    parents = parents or {}
-    return [facts.document_id for facts in candidates
-            if can_access(context, requested, facts, _parent_of(facts, parents))]
 
 
 # Prefilter (contract 4.9 사전 필터)
@@ -250,7 +237,8 @@ def filter_allows(access_filter: AccessFilter, facts: DocumentFacts, parent: Doc
     def base(item: DocumentFacts) -> bool:
         return (_not_deleted(item) and _in_access_scope(access_filter.scope, item.document)
                 and _approval_satisfied(item.document)
-                and (item.document.owner.user_id == access_filter.user_id or access_filter.can_access_other_documents)
+                and _owner_or_other_access(access_filter.user_id, access_filter.can_access_other_documents,
+                                           item.document)
                 and item.document_id not in access_filter.excluded_document_ids)
 
     if not _parent_matches(facts, parent) or not base(facts):
@@ -258,21 +246,6 @@ def filter_allows(access_filter: AccessFilter, facts: DocumentFacts, parent: Doc
     if not _in_requested_scope(access_filter.requested, snapshot_values or facts.document):
         return False
     return facts.document.parent is None or base(parent)
-
-
-def compute_excluded_document_ids(context: RequestContext, unsynced: Iterable[DocumentFacts],
-                                  run_excluded: Iterable[DocumentId] = (),
-                                  parents: Mapping[DocumentId, DocumentFacts] | None = None) -> list[DocumentId]:
-    """`AccessFilter.excluded_document_ids`: documents whose index access attributes are not confirmed and that
-    the requester cannot access now (current values), plus documents already excluded during the run.
-
-    Documents still accessible are not excluded, so a security state change alone does not hide an owner's or
-    approver's accessible document.
-    """
-    parents = parents or {}
-    blocked = {facts.document_id for facts in unsynced
-               if not can_access(context, None, facts, _parent_of(facts, parents))}
-    return sorted(blocked | set(run_excluded))
 
 
 # Status view (contract 4.9 DocumentStatusView)
@@ -308,7 +281,7 @@ def build_status_view(context: RequestContext, document: DocumentFacts,
         view["reading"] = reading
     if processing.pause is not None:  # a leased job finishes its step before it parks
         view["pause_state"] = "stopping" if "leased" in document.job_statuses else "stopped"
-    if _is_owner(context, document.document) or has_permission(context, Permission.DOCUMENT_APPROVAL):
+    if can_view_security_state(context, document.document):
         view["assessment_state"] = document.document.security.assessment_state
         view["approval_state"] = document.document.security.approval_state
     return DocumentStatusView(**view)

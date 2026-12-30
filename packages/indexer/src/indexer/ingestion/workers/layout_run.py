@@ -79,6 +79,7 @@ from indexer.ingestion.routes.native_images import (
 )
 from indexer.ingestion.runtime import document_prefix
 from indexer.ingestion.workers.context import ExternalCall, JobContext
+from indexer.observability import log_event
 from indexer.parsing.native_documents import MAX_IMAGES, MAX_IMAGES_BYTES
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
@@ -141,11 +142,13 @@ def _classify(error: Exception) -> Exception | None:
         return _UnitFailed(error.error, final=code == "INVALID_REQUEST" or not error.error.retryable,
                            unconfirmed=code in _UNCONFIRMED)
     if isinstance(error, IndexerError):
+        if error.code in NO_PARSER_CODES:
+            return _NoParser(error.code)
         transient = error.retryable or error.status >= 500
         refused = refused_error(error.code, error.message, retryable=transient)
         if error.code == "PARSER_CONNECTION_FAILED":
             return _ProviderDown(refused)
-        if error.code == "PARSER_INPUT_UNSUPPORTED":
+        if error.code in {"PARSER_INPUT_UNSUPPORTED", "PARSER_REQUEST_REJECTED"}:  # this unit's input
             return _UnitFailed(refused, final=True)
         if transient:
             return _UnitFailed(refused, final=False, unconfirmed=error.code in _UNCONFIRMED)
@@ -212,31 +215,16 @@ def unprocessed_basis(jobs: Sequence[JobRecord], generation: int | None, source:
     return Basis(made.job_id, generation, state)
 
 
-def unread_readers(state: Mapping[str, Any], objects=None) -> set[str]:
+def unread_readers(state: Mapping[str, Any]) -> set[str]:
     """Which readers the units left unread need (`PARSER` for pages and for pages an answer reported failed, `OCR` for
     images): what a reprocess of the unprocessed ranges asks of the gateway."""
     results, unreadable = state.get("results", {}), state.get("unreadable", {})
     readers = {OCR if LayoutUnit.from_json(unit).reader_kind == "ocr" else PARSER for unit in state["units"]
                if unit["unit_id"] not in results and unit["unit_id"] not in unreadable}
-    return readers | ({PARSER} if lost_pages(state, objects) else set())
+    return readers | ({PARSER} if state["lost_pages"] else set())
 
 
-def lost_pages(state: Mapping[str, Any], objects=None) -> list[int]:
-    """Pages an answer reported failed and no answer confirmed: the stored answers are the truth, the plan's own list
-    is a copy of what they say (`_read`). A plan stored without it is read from its answers (`objects`)."""
-    if "lost_pages" in state or objects is None:
-        return list(state.get("lost_pages", ()))
-    confirmed: set[int] = set()
-    failed: set[int] = set()
-    for key in state.get("results", {}).values():
-        with objects.get(key) as stream:
-            result = json.loads(stream.read())
-        confirmed |= set(result.get("confirmed_pages", ()))
-        failed |= set(result.get("failed_pages", ()))
-    return sorted(failed - confirmed)
-
-
-def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
+def unread_ranges(state: Mapping[str, Any]) -> tuple[int, int]:
     """(source units the plan left unread, the part of them a reprocess can read). A unit is a page or a picture,
     counted as such (a range of 100 pages unread is 100); the pages an answer reported failed count too. What the
     plan recorded as unreadable — a picture the source does not identify, or whose bytes the OCR cannot be given —
@@ -250,11 +238,11 @@ def unread_ranges(state: Mapping[str, Any], objects=None) -> tuple[int, int]:
         unread += count
         if unit["unit_id"] not in unreadable:
             readable += count
-    lost = len(lost_pages(state, objects))
+    lost = len(state["lost_pages"])
     return unread + lost, readable + lost
 
 
-def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=None) -> ReadingSummary | None:
+def reading_summary(jobs: Sequence[JobRecord], generation: int | None) -> ReadingSummary | None:
     """`DocumentStatusView.reading`: the calls of the extraction that made the active generation (not the latest one:
     a later reprocess that was not published says nothing of what is searched), as counts. None when that extraction
     had no page reading and no picture to read."""
@@ -271,8 +259,8 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
         done = len(ids & set(state.get("results", {})))
         failed = len(ids & (set(state.get("failed", ())) | set(state.get("unreadable", {}))))
         return {"units": len(ids), "done": done, "failed": failed, "waiting": len(ids) - done - failed}
-    lost = len(lost_pages(state, objects))  # pages an answer reported failed: unread, with no unit of their own
-    unprocessed, readable = unread_ranges(state, objects)
+    lost = len(state["lost_pages"])  # pages an answer reported failed: unread, with no unit of their own
+    unprocessed, readable = unread_ranges(state)
     pages = counts(state["units"])
     pages |= {"units": pages["units"] + lost, "failed": pages["failed"] + lost}
     deferred = sum(1 for unit in images if unit["unit_id"] not in state.get("results", {})
@@ -284,9 +272,9 @@ def reading_summary(jobs: Sequence[JobRecord], generation: int | None, objects=N
     return ReadingSummary.model_validate({
         "units": pages, "images": counts(images), "unprocessed": unprocessed, "reprocessable": readable,
         "unplaced_pages": len(state.get("unplaced_pages", ())),
-        "page_ocr": ({"whole_document": (applied.get("whole_document") or {}).get("value", False),
+        "page_ocr": ({"whole_document": applied["whole_document"]["value"],
                       "ocr": applied["ocr"]["value"], "dpi": applied["dpi"]["value"],
-                      "basis": {"whole_document": (applied.get("whole_document") or {}).get("basis", "product_default"),
+                      "basis": {"whole_document": applied["whole_document"]["basis"],
                                 "ocr": applied["ocr"]["basis"], "dpi": applied["dpi"]["basis"]},
                       "parser": models.get(PARSER)} if applied else None),
         "image_ocr": {"model": models.get(OCR), "deferred": deferred, "reason": reason} if images else None})
@@ -338,7 +326,7 @@ class LayoutRun:
                           "unplaced_pages": self._unplaced(),
                           "failures": {}, "failed": [] if identified else unidentified, "running": None,
                           "last_progress_at": None, "last_error": None, "left_behind": [], "sent_pages": [],
-                          "resent_pages": 0, "image_bytes": 0, "images_sent": 0,
+                          "resent_pages": 0, "image_bytes": 0, "images_sent": 0, "lost_pages": [],
                           "unreadable": {unit_id: "unidentified" for unit_id in unidentified} if identified else {},
                           **({"native": [image.to_json() for image in self.images.images]}
                              if self.images is not None else {})}
@@ -506,8 +494,8 @@ class LayoutRun:
             {"unit_id": unit.unit_id, "since": running.get("since"), "until": self._now(), "reason": reason}
         ])[-_KEPT_LEFT_BEHIND:]
         self.state["running"] = None
-        LOG.warning("document %s: stopped waiting for layout unit %s (%s); the parser may still be running it",
-                    self.ctx.document_id, unit.unit_id, reason)
+        log_event(LOG, "stopped waiting for a layout unit; the parser may still be running it", logging.WARNING,
+                  document_id=self.ctx.document_id, unit_id=unit.unit_id, reason=reason)
 
     # --- one unit ---
 
@@ -543,8 +531,8 @@ class LayoutRun:
         except InputUnreadable as error:  # a property of the source's bytes: recorded as such, no call, no failure
             self.state["unreadable"][unit.unit_id] = error.message
             self.state["running"] = None
-            LOG.info("document %s: layout unit %s cannot be given to the OCR: %s", self.ctx.document_id,
-                     unit.unit_id, error.message)
+            log_event(LOG, "layout unit cannot be given to the OCR", document_id=self.ctx.document_id,
+                      unit_id=unit.unit_id, reason=error.message)
             self._save()
             return
         except IndexerError as error:  # the source part cannot be taken out or sent
@@ -613,7 +601,7 @@ class LayoutRun:
         # none leaves the active generation as it is
         self.state["fresh"] = self.state.get("fresh", 0) + (1 if unit.image is not None
                                                             else len(result.get("confirmed_pages", ())))
-        self.state["lost_pages"] = sorted((set(self.state.get("lost_pages", ())) - set(result.get("confirmed_pages", ())))
+        self.state["lost_pages"] = sorted((set(self.state["lost_pages"]) - set(result.get("confirmed_pages", ())))
                                           | set(result.get("failed_pages", ())))
         self.state["running"], self.state["last_progress_at"] = None, self._now()
         self.state.setdefault("models", {})[self._reader(unit)] = result["model"]  # the model that read (ModelUsage)
@@ -668,8 +656,8 @@ class LayoutRun:
         failures = self.state["failures"]
         count = failures.pop(unit.unit_id, 0) + 1
         self.state["running"], self.state["last_error"] = None, failure.error.code
-        LOG.warning("document %s: layout unit %s failed (attempt %s): %s", self.ctx.document_id, unit.unit_id, count,
-                    failure.error.code)
+        log_event(LOG, "layout unit failed", logging.WARNING, document_id=self.ctx.document_id, unit_id=unit.unit_id,
+                  attempt=count, error_code=failure.error.code)
         if failure.final or count >= self.settings.layout_unit_attempts:
             if len(unit.pages) > 1 and unit.image is None and not failure.unconfirmed:
                 position = next(index for index, item in enumerate(self.state["units"])

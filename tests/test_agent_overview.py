@@ -12,7 +12,7 @@ from indexer.tools.read import read_overview
 from tests.support.agent import agent_world, ask, goal, ledger, stored_answer
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, USER, context
-from tests.support.models import model
+from tests.support.models import model, put_task_default
 from tests.support.search import search_world
 from tests.test_document_overview import FakeSummarizer, _docx
 
@@ -31,7 +31,7 @@ def _overview_world(request):
 
     world.models.http.handlers["/chat/completions"] = route
     world.models.service.put_model(model("sum-1", "llm", "llm", capabilities=["text_generation"]))
-    world.models.service.put_task_default(TaskType.DOCUMENT_SUMMARIZATION, "sum-1", [], ADMIN, None)
+    put_task_default(world.models.service, TaskType.DOCUMENT_SUMMARIZATION, "sum-1", [], ADMIN, None)
     world.summarizer = summarizer
     return world
 
@@ -61,7 +61,7 @@ def test_an_overview_read_gives_the_generated_summaries_as_context_with_their_se
     assert kinds[0] == RepresentationKind.DOCUMENT_OVERVIEW.value
     assert kinds.count(RepresentationKind.SECTION_SUMMARY.value) == 3
     assert all(item.generated and item.context_only for item in run.items)  # never evidence of its own
-    assert all(item.evidence.provenance.origin.value == "model_generated" and item.assess for item in run.items)
+    assert all(item.evidence.provenance.origin.value == "model_generated" for item in run.items)
     sections = [item.content["section"] for item in run.items[1:]]
     assert all(sections) and len(set(sections)) == 3  # each summary leads to its source section
 

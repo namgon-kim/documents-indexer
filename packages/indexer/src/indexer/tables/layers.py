@@ -451,10 +451,3 @@ def cell_rows(grid: TableGrid, structure: TableStructure, anchors=None) -> Itera
                cell.hidden or cell.row in grid.signals.hidden_rows or cell.col in grid.signals.hidden_cols,
                cell.quality, json.dumps(dict(cell.source), ensure_ascii=False, sort_keys=True),
                value.note or cell.note, fragment, search_key(cell.text))
-
-
-def iter_profile_rows(rows: Iterable[Sequence[tuple[Parsed, str]]], count: int) -> Profiler:
-    profiler = Profiler(count)
-    for row in rows:
-        profiler.add(row)
-    return profiler

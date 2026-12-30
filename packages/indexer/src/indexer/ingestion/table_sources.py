@@ -1,5 +1,5 @@
 """What each table element's dataset is built from (design table-datasets §3.1), shared by the extraction, which
-builds the datasets, and the upload assessment, which assesses the same cells before them (#61 review R03):
+builds the datasets:
 
 - an XLSX region: its typed cells (`tables.sources.grid_from_xlsx_region`: the shown text and the stored value);
 - a streamed XLSX sheet (too large for a grid): its region, which the extraction reads as a stream;

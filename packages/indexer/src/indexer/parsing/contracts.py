@@ -5,7 +5,7 @@ from typing import Any, Protocol
 
 import httpx
 
-from indexer.contracts import IndexerError
+from indexer.contracts import IndexerError, status_cause
 
 CONNECT_SECONDS = 10.0
 # Pages one synchronous parser request may hold: Upstage's synchronous limit (PaddleOCR-VL has none). A longer PDF
@@ -86,15 +86,21 @@ def call_timeout(requested: float | None, limit: float) -> httpx.Timeout:
 
 
 def sync_status_error(error: httpx.HTTPStatusError) -> IndexerError:
-    """A synchronous parser call the parser answered with an HTTP error status, with what to check."""
+    """A parser call the parser answered with an HTTP error status, by its cause (`contracts.status_cause`), with what
+    to check: `PARSER_HTTP_ERROR` (transient, may be sent again), `PARSER_REQUEST_REJECTED` (this input or a parameter
+    sent with it) or `MODEL_UNAVAILABLE` (the registered connection or model: the parser cannot be used)."""
     code = error.response.status_code
     advice = ("모델 API 인증 정보를 확인해 주세요." if code in {401, 403} else
-              "모델 API 주소와 요청 경로를 확인해 주세요." if code == 404 else
+              "모델 API 주소와 요청 경로를 확인해 주세요." if code == 404 or 300 <= code < 400 else
               "문서가 모델 API 또는 프록시의 크기 제한을 초과했는지 확인해 주세요." if code == 413 else
               "모델 API 요청 한도에 도달했습니다. 잠시 후 다시 확인해 주세요." if code == 429 else
               "모델 API 또는 프록시의 오류를 확인해 주세요." if code >= 500 else
               "문서 형식과 모델 설정을 확인해 주세요.")
-    return IndexerError("PARSER_HTTP_ERROR", f"문서 읽기 요청에 오류가 발생했습니다 (HTTP {code}). {advice}", 502)
+    message = f"문서 읽기 요청에 오류가 발생했습니다 (HTTP {code}). {advice}"
+    cause = status_cause(code)
+    if cause == "transient":
+        return IndexerError("PARSER_HTTP_ERROR", message, 502)
+    return IndexerError("PARSER_REQUEST_REJECTED" if cause == "request" else "MODEL_UNAVAILABLE", message, 422)
 
 
 # Transport failures before the request left this process: nothing reached the parser.

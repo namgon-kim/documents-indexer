@@ -10,7 +10,7 @@ from indexer.contract.tools import ToolOutcome
 from indexer.element_types.bundle import element_ref
 from indexer.ingestion.errors import IngestionError
 from indexer.ingestion.routes.local import read_local
-from indexer.office_inspection import NATIVE_SHEET_LIMITS, SheetLimits
+from indexer.office_inspection import SheetLimits
 from PIL import Image
 
 from tests.support.agent import agent_world
@@ -352,21 +352,6 @@ def test_a_large_csv_that_is_not_a_uniform_data_table_fails_with_its_reason(worl
     state = world.stores.documents.get_processing_state(document_id)
     assert state.phase == "failed" and state.failure.reason == "extraction_limit_exceeded"
     assert state.failure.error.code == "NATIVE_TABLE_LIMIT" and "열 수" in state.failure.error.message
-    assert NATIVE_SHEET_LIMITS.rows == 5000  # the monkeypatched limits are the test's alone
-
-
-@pytest.mark.parametrize("large", [False, True])
-def test_a_csv_is_assessed_like_the_other_tables_in_the_content_mode(world, small_limits, large):
-    from tests.support.ingestion import use_mode
-    use_mode(world.stores, "content")
-    data = large_csv(300) if large else delimited(CSV_ROWS, encoding="cp949")
-    document_id = world.upload(data, name="c.csv").document_id
-    world.run()
-    assert world.phase(document_id) == "basic_published"
-    state = world.ingestion.security.state(document_id)
-    assert state.assessment_state == "succeeded" and state.approval_state == "not_required"
-    # the content mode assesses the rows of a streamed table as the dataset writes them, so nothing stays unconfirmed
-    assert state.assessment_coverage.state == "complete"
 
 
 # --- TIFF --------------------------------------------------------------------------------------------------------

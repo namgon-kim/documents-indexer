@@ -26,7 +26,7 @@ from tests.support.ingestion import (
     postgres_world,
     registry_worlds,
 )
-from tests.support.models import model, provider
+from tests.support.models import model, provider, put_task_default
 
 world = implementations(memory=memory_world, postgres=postgres_world)
 BAD = IndexerError("PARSE_RESPONSE_INVALID", "bad result", 502)  # the parser answered, with an error
@@ -37,7 +37,7 @@ def _external_parser_only(models):
     models.service.put_provider(provider("up", provider_kind="upstage", base_url="https://parser.example/v1"),
                                 credential="sk-test")
     models.service.put_model(model("parser-1", "up", model_type="document_parser"))
-    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
+    put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
 
 
 external_parser = implementations(**dict(zip(("memory", "postgres"), registry_worlds(_external_parser_only),
@@ -549,29 +549,6 @@ def test_the_limits_choose_among_the_pictures_still_to_read_so_a_reprocess_reach
     assert "text 101" in {element.text for element in _elements(world, document_id)}
 
 
-def test_a_stored_plan_without_its_list_of_lost_pages_is_read_from_its_answers():
-    import json
-    from contextlib import contextmanager
-
-    from indexer.ingestion.workers.layout_run import lost_pages, unread_ranges
-
-    answers = {"a": {"confirmed_pages": [1, 3], "failed_pages": [2, 4]}, "b": {"confirmed_pages": [4]}}
-
-    class Objects:
-        @contextmanager
-        def get(self, key):
-            yield io.BytesIO(json.dumps(answers[key]).encode())
-
-    state = {"units": [{"unit_id": "pages-1-4", "pages": [1, 2, 3, 4], "image": None},
-                       {"unit_id": "pages-5-9", "pages": [5, 6, 7, 8, 9], "image": None},
-                       {"unit_id": "image-x0", "pages": [], "image": "unidentified-0"},
-                       {"unit_id": "image-ab", "pages": [], "image": "ab"}],
-             "results": {"pages-1-4": "a", "pages-9-9": "b"}, "unreadable": {"image-x0": "unidentified"}}
-    assert lost_pages(state, Objects()) == [2]  # page 4 failed in one answer and was confirmed by another
-    unread, readable = unread_ranges(state, Objects())
-    assert (unread, readable) == (5 + 1 + 1 + 1, 5 + 1 + 1)  # pages 5-9, two pictures, page 2; not the one recorded unreadable
-
-
 def test_a_deck_of_pictures_alone_is_not_made_content_by_the_slide_labels_the_system_writes(world):
     _hold_policy(world)
     _failing_parser(world)
@@ -705,7 +682,7 @@ def test_what_the_plan_recorded_unreadable_is_unread_and_not_reprocessable():
         return {"unit_id": name, "pages": [], "image": digest}
 
     state = {"units": [unit("image-a", "a"), unit("image-b", "b"), unit("image-c", "c")], "results": {},
-             "unreadable": {"image-b": "형식", "image-c": "손상"}}
+             "unreadable": {"image-b": "형식", "image-c": "손상"}, "lost_pages": []}
     assert unread_ranges(state) == (3, 1)  # all three unread, only the first is something a reprocess can read
 
 
@@ -806,7 +783,7 @@ def test_the_pictures_obtained_are_the_ones_the_plan_reads_whatever_sheet_draws_
     assert {"a", "b"} <= {element.text for element in _elements(world, document_id)}
 
 
-def test_a_picture_placed_by_position_alone_keeps_its_sheet(world):
+def test_a_picture_placed_by_position_alone_keeps_its_sheet(world, tmp_path):
     from zipfile import ZIP_DEFLATED
 
     from indexer.contract.documents import DocumentFormat
@@ -827,7 +804,7 @@ def test_a_picture_placed_by_position_alone_keeps_its_sheet(world):
                     text = text.replace("oneCellAnchor", "absoluteAnchor").replace("twoCellAnchor", "absoluteAnchor")
                     raw = text.encode()
                 target.writestr(info, raw)
-        path = Path(f"/tmp/absolute-{big}.xlsx")
+        path = tmp_path / f"absolute-{big}.xlsx"
         path.write_bytes(out.getvalue())
         sheets = {element["source_location"]["sheet"] for element in local_images(read_local(path, DocumentFormat.XLSX))}
         assert sheets == {"Big", "Small"}  # what is known of the place is kept, whatever is not
@@ -986,14 +963,13 @@ def test_a_request_that_never_reached_the_parser_gives_back_the_whole_reservatio
     assert "invoice total" in {element.text for element in _elements(world, document_id)}  # the one place was kept
 
 
-def test_the_bytes_of_pictures_are_obtained_in_the_order_asked_so_the_first_is_never_left_out(monkeypatch):
+def test_the_bytes_of_pictures_are_obtained_in_the_order_asked_so_the_first_is_never_left_out(tmp_path, monkeypatch):
     import hashlib
 
     from indexer.contract.documents import DocumentFormat
     from indexer.ingestion.routes.native_images import fetch
 
-    from tests.support.ingestion import USER  # noqa: F401
-    path = Path("/tmp/order.docx")
+    path = tmp_path / "order.docx"
     first, second = _png(LOGO), _png(INVOICE)
     path.write_bytes(_docx_of(first, second))  # the package holds them in this order
     digest = {data: hashlib.sha256(data).hexdigest() for data in (first, second)}

@@ -89,17 +89,6 @@ CREATE TABLE {security}.assessments (
 CREATE INDEX assessments_document ON {security}.assessments (document_id, assessed_at);
 CREATE INDEX assessments_document_order ON {security}.assessments (document_id, recorded_seq);
 
-CREATE TABLE {security}.targets (
-    assessment_id text NOT NULL REFERENCES {security}.assessments (assessment_id),
-    item_index integer NOT NULL,
-    document_id text NOT NULL,
-    source_range_key text NOT NULL,
-    evidence_kind text NOT NULL,
-    content_hash text NOT NULL,
-    PRIMARY KEY (assessment_id, item_index)
-);
-CREATE INDEX targets_lookup ON {security}.targets (document_id, source_range_key, evidence_kind, content_hash);
-
 CREATE TABLE {security}.decisions (
     decision_id text PRIMARY KEY,
     document_id text NOT NULL REFERENCES {documents}.documents (document_id),
@@ -565,19 +554,6 @@ CREATE TABLE {dataset}.files (
     bytes bigint NOT NULL,
     rows bigint NOT NULL,
     PRIMARY KEY (dataset_id, layer)
-);
-
-CREATE TABLE {dataset}.columns (
-    dataset_id text NOT NULL REFERENCES {dataset}.datasets (dataset_id) ON DELETE CASCADE,
-    ordinal integer NOT NULL,
-    physical_name text NOT NULL,
-    name text NOT NULL,
-    sql_type text NOT NULL,
-    value_type text NOT NULL,
-    role text NOT NULL,
-    unit text,
-    record jsonb NOT NULL,
-    PRIMARY KEY (dataset_id, ordinal)
 );
 
 CREATE TABLE {dataset}.generations (

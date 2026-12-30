@@ -43,16 +43,6 @@ def test_cp949_the_detector_finds_is_read_when_the_bytes_corroborate_it(data):
     assert text == data.decode("cp949")
 
 
-@pytest.mark.parametrize("data", [(LONG + "똠양꿍 쀍\n").encode("cp949"), JAPANESE.encode("shift_jis"),
-                                  "業務報告書".encode("shift_jis"), "業務報告書の確認\n".encode("shift_jis")])
-def test_a_detection_the_bytes_do_not_corroborate_is_not_read_as_cp949(data):
-    """Shift_JIS text decodes as CP949 too (`業務報告書` → `떾뼮뺪뜍룕`): a clean score does not make it Korean. CP949's
-    extension area is where the encodings overlap."""
-    with pytest.raises(UndetectableEncoding) as caught:
-        detect_bytes(data)
-    assert caught.value.reason
-
-
 @pytest.mark.parametrize("codec", ["utf-16-le", "utf-16-be"])
 def test_utf16_without_a_mark_is_never_decided_by_the_detector_or_by_its_nul_bytes(codec):
     """가 is `00 AC`: NUL bytes at either place say nothing about the byte order."""
@@ -108,6 +98,12 @@ def test_a_declaration_the_file_contradicts_is_an_error_not_a_fallback():
     b"\xff\xfe\x00\x00abcd",  # UTF-32
     "caf\xe9 cr\xe8me br\xfbl\xe9e\n".encode("latin-1"),  # several single-byte encodings read it alike
     bytes(range(128, 256)) * 3,
+    # Shift_JIS text decodes as CP949 too (`業務報告書` → `떾뼮뺪뜍룕`): a clean score does not make it Korean.
+    # CP949's extension area is where the encodings overlap.
+    (LONG + "똠양꿍 쀍\n").encode("cp949"),
+    JAPANESE.encode("shift_jis"),
+    "業務報告書".encode("shift_jis"),
+    "業務報告書の確認\n".encode("shift_jis"),
 ])
 def test_bytes_that_are_not_decided_or_not_text_are_refused_with_the_action(data):
     with pytest.raises(UndetectableEncoding) as caught:

@@ -1,7 +1,10 @@
 """PostgreSQL DocumentStore (schema `documents`; reads `security.states` for `Document.security`).
 
-Lock order of a processing change: the document row (`FOR SHARE`, deletion check), the processing row
-(`FOR UPDATE`), then the job row of the fence (`FOR SHARE`) — document rows before job rows (store.jobs).
+Row lock order of every transaction that writes a document: document row, processing row, security state, job
+rows. A lock is never strengthened after a later one is taken, so a transaction that will write the document row
+(a user request, the end of a job) takes all three rows `FOR UPDATE` first (`lock_for_change`). A processing
+change alone takes the document row `FOR SHARE` (deletion check), the processing row `FOR UPDATE`, then the job
+row of the fence (`FOR SHARE`).
 """
 from collections.abc import Collection
 from typing import Any
@@ -293,6 +296,7 @@ class PostgresDocumentStore:
             self._db.one(conn, "SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR UPDATE", (document_id,))
             self._db.one(conn, "SELECT 1 FROM {documents}.processing WHERE document_id = %s FOR UPDATE",
                          (document_id,))
+            read_state(self._db, conn, document_id, lock="FOR UPDATE")
 
     def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState:
         with self._db.transaction() as conn:
@@ -341,12 +345,6 @@ class PostgresDocumentStore:
                 self._db, conn, event.document_id, "document.control",
                 document_events.control_data(event.action, event.accepted, bool(processing and processing["paused"])),
                 self._clock())
-
-    def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]:
-        with self._db.transaction() as conn:
-            rows = self._db.all(conn, """SELECT record FROM {documents}.change_events WHERE document_id = %s
-                ORDER BY recorded_seq""", (document_id,))
-            return [DocumentChangeEvent.model_validate(row["record"]) for row in rows]
 
     def append_event(self, document_id: DocumentId, event: str, data: dict[str, Any]) -> None:
         with self._db.transaction() as conn:

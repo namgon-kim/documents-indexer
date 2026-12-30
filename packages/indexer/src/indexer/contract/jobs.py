@@ -16,7 +16,6 @@ from indexer.contract.model_refs import ModelSelection
 
 class JobKind(StrEnum):
     INSPECT = "inspect"
-    ASSESS_SECURITY = "assess_security"
     EXTRACT = "extract"
     REFINE_REGION = "refine_region"
     BUILD_MODEL = "build_model"

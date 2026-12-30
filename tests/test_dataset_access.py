@@ -10,7 +10,8 @@ from indexer.datasets.pool import QueryPool
 from indexer.store.base import MemoryDatabase
 from indexer.store.datasets.memory import MemoryTableDatasetStore
 from indexer.store.objects.filesystem import FileSystemObjectStore
-from indexer.tables.grid import grid_from_html
+
+from tests.support.grid import grid_from_html
 
 LOCATION = SourceLocation(document_id="d", source_unit_id="u", unit_kind=SourceUnitKind.PAGE, page_number=1)
 PROVENANCE = {"origin": "source", "confidence": None}
@@ -50,7 +51,7 @@ def _built(tmp_path, rows: int):
             "table_kind": "data", "traits": [], "table_complexity": 0, "row_count": rows + 1, "column_count": 3,
             "fragments": [{"source_unit_id": "u", "row_range": {"start_row": 0, "end_row": rows}}],
             "cells": cells, "axes": [], "sum_checks": [], "representation": "grid"}}})
-    return objects, catalog, built, dataset_element(element, built, check_items=[])
+    return objects, catalog, built, dataset_element(element, built)
 
 
 def _ref():
@@ -93,7 +94,7 @@ def _from_grid(tmp_path, html: str):
             "column_count": grid.cols,
             "fragments": [{"source_unit_id": "u", "row_range": {"start_row": 0, "end_row": grid.rows - 1}}],
             "cells": cells, "axes": [], "sum_checks": [], "representation": "grid"}}})
-    return objects, catalog, built, dataset_element(element, built, check_items=[])
+    return objects, catalog, built, dataset_element(element, built)
 
 
 def test_a_header_the_structure_analysis_found_is_read_from_the_cells_layer(tmp_path):

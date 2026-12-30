@@ -29,5 +29,4 @@ class EvidenceKind(StrEnum):
     FORM_VALUE = "form_value"
     FORMULA = "formula"
     DATASET_ROW = "dataset_row"
-    ENTITY_MENTION = "entity_mention"
     ATTACHMENT_CONTENT = "attachment_content"

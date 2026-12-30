@@ -3,7 +3,7 @@
 One session is one run of the evaluation's requester (`RequestContext`, given by the operator as for any request):
 the run fixes the read snapshot (4.4) — the documents the requester can read when it starts, each at its
 visible generation — and every search of every variant and case is a `search` tool call of that run, so what is
-scored is what the requester would be given: access, the pre-provision check and the generated representations'
+scored is what the requester would be given: access, provision and the generated representations'
 rules are the executor's (6.9), not re-implemented here.
 
 The run lives in a run store of its own (memory): an evaluation leaves no run, question or tool result in the

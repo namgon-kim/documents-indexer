@@ -1,8 +1,8 @@
 """Document endpoints of contract 10.2 besides upload and control: the document list (4.9 문서 목록), progress
 events (10.3), source units, regions, the element view, reprocessing (3.12) and tags/access tags.
 
-Access names are those of 4.9: progress status (`can_view_status`), content (`can_access` and the common
-pre-provision check, or the approval review path for `document_approval`), change requests
+Access names are those of 4.9: progress status (`can_view_status`), content (`can_access` and
+provision, or the approval review path for `document_approval`), change requests
 (`IngestionControl`, `check_change_request`). A missing and an inaccessible document give the same 404.
 """
 import asyncio
@@ -20,8 +20,9 @@ from indexer.access import (
     build_status_view,
     can_access,
     can_review_approval,
+    can_view_security_state,
     can_view_status,
-    has_permission,
+    is_owner,
     is_processing,
     not_found_error,
 )
@@ -33,7 +34,6 @@ from indexer.ingestion import region_image as region_images
 from indexer.ingestion.assembly import dataset_access
 from indexer.ingestion.conversion import generation_object
 from indexer.ingestion.errors import IngestionError
-from indexer.security.elements import element_check_items, unit_label_item
 from indexer.store.base import cursor_binding, decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
 from indexer.tools.common import ToolFailure
@@ -94,10 +94,6 @@ def content_access(s: Services, context: RequestContext, doc_id) -> tuple[Docume
     raise not_found()
 
 
-def _owner_or_approver(context: RequestContext, document: Document) -> bool:
-    return document.owner.user_id == context.actor.user_id or has_permission(context, Permission.DOCUMENT_APPROVAL)
-
-
 # --- list ----------------------------------------------------------------------------------------------------
 
 
@@ -136,7 +132,7 @@ def list_documents(context: RequestContextDep, s: ServicesDep, cursor: str | Non
         if view is None:
             continue
         item: dict[str, Any] = {"status": view.model_dump(mode="json")}
-        if can_access(context, None, facts, parent) or document.owner.user_id == context.actor.user_id:
+        if can_access(context, None, facts, parent) or is_owner(context.actor.user_id, document):
             item["document"] = {"collection_id": document.collection_id, "tags": document.tags,
                                 "access_tags": document.access_tags, "format": document.format.value,
                                 "size_bytes": document.file.size_bytes, "created_at": document.created_at.isoformat(),
@@ -158,7 +154,7 @@ def deliverable(context: RequestContext, facts: DocumentFacts, parent: DocumentF
     if name in ("document.phase", "document.control", "document.reprocess", "document.extraction"):
         return True  # the stream stops as soon as the progress-status path no longer allows the requester
     if name == "document.security":
-        return _owner_or_approver(context, facts.document)
+        return can_view_security_state(context, facts.document)
     if name == "document.region":
         return can_access(context, None, facts, parent) or can_review_approval(context, facts)
     return False
@@ -217,7 +213,7 @@ def source_units(context: RequestContextDep, s: ServicesDep, doc: UUID, cursor: 
     units = s.ingestion.runtime.stores.documents.list_source_units(target)
     chunk = units[start:start + PAGE_SIZE]
     if path == "general":
-        chunk = _checked_labels(s, context, target, chunk)
+        chunk = _checked_labels(s, target, chunk)
         if content_access(s, context, target)[1] != "general":  # access with the values current right now
             raise not_found()
     more = start + PAGE_SIZE < len(units)
@@ -227,19 +223,14 @@ def source_units(context: RequestContextDep, s: ServicesDep, doc: UUID, cursor: 
     return page.to_contract()
 
 
-def _checked_labels(s: Services, context: RequestContext, target, units: list) -> list:
-    """4.9 공통 제공 전 판별 of what a source unit carries from the source itself: a label that is not its
-    number (an XLSX sheet name, an HWP/HWPX section label). Structural identifiers (kind, ordinal, page or slide
-    numbers) are not content and are not sent for assessment. A label that does not pass is left out
-    (`label = null`); the unit itself stays listed. The approval review path keeps its exception."""
-    named = [(unit, item) for unit in units if (item := unit_label_item(unit)) is not None]
-    if not named:
+def _checked_labels(s: Services, target, units: list) -> list:
+    """4.9 provision of what a source unit carries from the source itself: a label that is not its number (an XLSX
+    sheet name, an HWP/HWPX section label) is left out (`label = null`) when the document is no longer provided;
+    the unit itself stays listed. The approval review path keeps its exception."""
+    if s.ingestion.security.provisionable(target):
         return units
-    items = [item for _, item in named]
-    check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context)
-    withheld = {unit.source_unit_id for (unit, _), status in zip(named, check.statuses, strict=True)
-                if status != "provisionable"}
-    return [unit.model_copy(update={"label": None}) if unit.source_unit_id in withheld else unit for unit in units]
+    return [unit.model_copy(update={"label": None}) if unit.label and unit.label != str(unit.ordinal) else unit
+            for unit in units]
 
 
 def _no_region_store() -> IngestionError:
@@ -259,7 +250,7 @@ def regions(context: RequestContextDep, s: ServicesDep, doc: UUID, status: str |
 def region_image(context: RequestContextDep, s: ServicesDep, doc: UUID, region_id: str,
                  generation: Annotated[int | None, Query(ge=1)] = None):
     """The original picture of the region (1.5), PNG. The picture shows more than one element's text, so on the
-    general path every element of its source unit passes the pre-provision check."""
+    general path the document must be provided."""
     target = document_id(doc)
     facts, path = content_access(s, context, target)
     stores = s.ingestion.runtime.stores
@@ -268,13 +259,8 @@ def region_image(context: RequestContextDep, s: ServicesDep, doc: UUID, region_i
     element = next((item for item in elements if region_id in item.region_ids), None)
     if element is None or not region_images.offers(facts.document.format, element.quality_status):
         raise IngestionError(not_found_error("evidence"))
-    unit = element.source_locations[0].source_unit_id
-    if path == "general":
-        items = [check for item in elements if any(at.source_unit_id == unit for at in item.source_locations)
-                 for check in element_check_items(item)]
-        check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context, generation=chosen)
-        if any(status != "provisionable" for status in check.statuses):
-            raise IngestionError(not_found_error("evidence"))
+    if path == "general" and not s.ingestion.security.provisionable(target):
+        raise IngestionError(not_found_error("evidence"))
     with tempfile.TemporaryDirectory(prefix="region-") as folder:
         try:
             key = generation_object(stores.objects, facts.document, chosen)
@@ -323,8 +309,7 @@ def _all_elements(stores, target, generation: int) -> list:
 @router.get("/v1/documents/{doc}/elements/{element_id}")
 def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: str,
             generation: Annotated[int | None, Query(ge=1)] = None, range: str | None = None):
-    """`ReadView` (6.4) of one stored element. General path: `can_access` and the pre-provision check
-    (`direct_read`), default generation the active one. Approval review path: no check, default generation the
+    """`ReadView` (6.4) of one stored element. General path: `can_access` and provision (4.9), default generation the active one. Approval review path: no check, default generation the
     active or else the latest one (a pending document may have none active)."""
     target = document_id(doc)
     _, path = content_access(s, context, target)
@@ -342,14 +327,10 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
     try:
         datasets = dataset_access(stores)
         view = element_view(stores.models, stored, element_range, datasets=datasets)
-        items = element_check_items(stored)
     except ToolFailure as failure:  # a range the view cannot apply, a dataset that is gone
         raise IngestionError(failure.error) from failure
     if path == "general":
-        # The same check items as the `read` tool (`element_check_items`): they cover any range of the element
-        # the view shows (a dataset table's items cover all its rows).
-        check = s.ingestion.security.ensure_assessed(target, items, "direct_read", context, generation=chosen)
-        if any(status != "provisionable" for status in check.statuses):
+        if not s.ingestion.security.provisionable(target):
             raise IngestionError(not_found_error("evidence"))
         if content_access(s, context, target)[1] != "general":  # access with the values current right now
             raise IngestionError(not_found_error("evidence"))

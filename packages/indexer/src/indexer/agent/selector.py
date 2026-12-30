@@ -10,13 +10,12 @@ takes the first applicable rule, common rules first, then the tool rules:
 | 2 | `common.retry` | a failed call with retries left → the same action again |
 | 3 | `common.resolve_prerequisite` | the target set is not fixed → internal `scope_resolution`; a check whose prerequisite goal is not satisfied waits |
 | 4 | `common.substitute` | an exact-match scan is unsupported/exhausted → `range_scan` over the same range and conditions |
-| 5 | `tool.lookup_entity` | entity checks (none are registered while no entity index exists) |
-| 6 | `tool.exact_search` | `exact_match_scan` |
-| 7 | `tool.query` | `structured_query` with a resolved plan |
-| 8 | `tool.calculate` | `calculation` with resolved operands |
-| 9 | `tool.get_relations` | `relation_lookup` with a start handle |
-| 10 | `tool.read` | `content_read`/`range_scan` with handles; `overview_read` of the resolved target documents |
-| 11 | `tool.ranked_search` | `ranked_search`, `target_identification` |
+| 5 | `tool.exact_search` | `exact_match_scan` |
+| 6 | `tool.query` | `structured_query` with a resolved plan |
+| 7 | `tool.calculate` | `calculation` with resolved operands |
+| 8 | `tool.get_relations` | `relation_lookup` with a start handle |
+| 9 | `tool.read` | `content_read`/`range_scan` with handles; `overview_read` of the resolved target documents |
+| 10 | `tool.ranked_search` | `ranked_search`, `target_identification` |
 
 The batch is sorted by (rule priority, goal order, requirement order, `Check.sequence`) and cut at
 `max_parallel_actions`, so the same ledger, settings and attempt history give the same batch. Checks that need a
@@ -37,7 +36,7 @@ from indexer.contract.search import ExactMatchCondition
 from indexer.contract.tools import OVERVIEW_DOCUMENTS, ToolName
 
 RULES = ["common.continue_page", "common.retry", "common.resolve_prerequisite", "common.substitute",
-         "tool.lookup_entity", "tool.exact_search", "tool.query", "tool.calculate", "tool.get_relations",
+         "tool.exact_search", "tool.query", "tool.calculate", "tool.get_relations",
          "tool.read", "tool.ranked_search"]
 PRIORITY = {rule: index for index, rule in enumerate(RULES)}
 TOOL_RULE = {CheckType.EXACT_MATCH_SCAN: ("tool.exact_search", ToolName.SEARCH),
@@ -48,8 +47,7 @@ TOOL_RULE = {CheckType.EXACT_MATCH_SCAN: ("tool.exact_search", ToolName.SEARCH),
              CheckType.OVERVIEW_READ: ("tool.read", ToolName.READ),
              CheckType.REVISION_LINEAGE: ("tool.get_relations", ToolName.GET_RELATIONS),
              CheckType.RANKED_SEARCH: ("tool.ranked_search", ToolName.SEARCH),
-             CheckType.TARGET_IDENTIFICATION: ("tool.ranked_search", ToolName.SEARCH),
-             CheckType.ENTITY_OCCURRENCE_SCAN: ("tool.lookup_entity", ToolName.LOOKUP_ENTITY)}
+             CheckType.TARGET_IDENTIFICATION: ("tool.ranked_search", ToolName.SEARCH)}
 MODEL_RESOLVED = frozenset({CheckType.STRUCTURED_QUERY, CheckType.CALCULATION, CheckType.CONTENT_READ,
                             CheckType.RELATION_LOOKUP, CheckType.REVISION_LINEAGE})
 TABLE_KINDS = ["table_summary", "dataset_schema"]

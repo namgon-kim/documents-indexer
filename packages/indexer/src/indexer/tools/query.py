@@ -4,16 +4,14 @@ Every table the input names is resolved under the run's snapshot (the document's
 snapshot's access decision) and must be a dataset table; the SQL then runs in a query process (`datasets`).
 Errors keep their reason for a rewrite (`SQL_INVALID`, `SQL_NOT_ALLOWED`) and never quote cell values.
 
-Pre-provision check (4.9, 6.9): a result is derived from the tables it read, so it is checked by what it depends on
-(3.13 파생 결과의 원본 의존 내용; #61): the check items of each table element (`security.elements`: a dataset
-table's items cover all its rows and its caption, assessed when it was built) and of the elements whose text the
-result shows as table context. The result view itself is never an item of its own. The evidence names the rows the
-result depends on (`source_ranges`, from the lineage) or the whole tables.
+The result view is never an item of its own: the item rests on the documents of the tables it read, which the
+executor judges before provision (4.9, 6.9). The evidence names the rows the result depends on (`source_ranges`,
+from the lineage) or the whole tables.
 
 When a number of the result has no confirmed unit, or the values of the rows read carry footnote marks, the result
 keeps what each table read states around its cells (`table_context`: caption, linked elements such as footnotes,
 nearby text, the marks) so the answer can name a unit or a note from the source rather than from the model's
-interpretation. That text is part of the result view, so it is checked with it.
+interpretation.
 """
 from collections.abc import Sequence
 
@@ -35,8 +33,6 @@ from indexer.datasets.access import MAX_NOTE_ROWS, Cells, DatasetAccess
 from indexer.datasets.errors import DatasetQueryError
 from indexer.datasets.query import QueryTarget
 from indexer.datasets.sql_check import condition_literals
-from indexer.security import AssessmentItem
-from indexer.security.elements import element_check_items
 from indexer.store.model.interface import ModelStore
 from indexer.store.publication.interface import PublicationStore
 from indexer.tools.common import (
@@ -53,7 +49,6 @@ from indexer.tools.common import (
     unsupported,
 )
 
-VIEW_ROWS = 20
 # Warnings after which a result is not a confirmed value (6.5, 6.8, 9.4). A query's are its own
 # (`contract.query.UNCONFIRMING_WARNINGS`; `unconfirmed_unit` only informs, design table-datasets §9.4); a
 # calculation also stays unconfirmed over a formula without a stored result or an operand of unconfirmed unit.
@@ -339,7 +334,7 @@ def query_item(models: ModelStore, targets: Sequence[QueryTarget], scope: RunSco
                                        or [target.element.quality_status for target in targets]),
         source_locations=[target.dataset.source_location for target in by_alias.values()],
         query_plan_hash=result.query_hash, document_ids=sorted({t.element.document_id for t in targets}))
-    return Item(evidence=evidence, content=view(result), assess=provided_items(models, targets, result),
+    return Item(evidence=evidence, content=view(result), documents=sorted({t.element.document_id for t in targets}),
                 confidence=first.provenance.confidence)
 
 
@@ -350,22 +345,7 @@ def _headers_text(element: Element) -> str:
     return "\n".join(" | ".join(values) for values in rows.values())
 
 
-def provided_items(models: ModelStore, targets: Sequence[QueryTarget], result: TableQueryResult
-                   ) -> list[AssessmentItem]:
-    """What a result depends on (module doc): the items of every table it names and of the elements its table
-    context shows. Built from the stored elements and the result alone, so a stored result gives the same items
-    (`query_check_items`)."""
-    items = [item for target in targets for item in element_check_items(target.element)]
-    by_alias = {target.alias: target for target in targets}
-    for context in result.table_context or ():
-        target = by_alias.get(context.alias)
-        if target is not None:
-            items += [item for _, _, element in context_elements(models, target.element, target.dataset.caption)
-                      for item in element_check_items(element)]
-    return items
-
-
-def _stored_targets(models: ModelStore, datasets: DatasetAccess, query: TableQuery) -> list[QueryTarget] | None:
+def stored_targets(models: ModelStore, datasets: DatasetAccess, query: TableQuery) -> list[QueryTarget] | None:
     targets = []
     for table in query.tables:
         ref = table.target.model_copy(update={"range": None})
@@ -377,20 +357,10 @@ def _stored_targets(models: ModelStore, datasets: DatasetAccess, query: TableQue
     return targets
 
 
-def query_check_items(models: ModelStore, datasets: DatasetAccess, query: TableQuery, output: dict
-                      ) -> list[AssessmentItem] | None:
-    """The check items of a saved query result, rebuilt from its immutable output as the first run built them
-    (nothing is executed or read again). `None` when a table or its dataset no longer exists."""
-    targets = _stored_targets(models, datasets, query)
-    if targets is None:
-        return None
-    return provided_items(models, targets, TableQueryResult.model_validate(output))
-
-
 def stored_item(models: ModelStore, datasets: DatasetAccess, scope: RunScope, tool_call_id: str,
                 query: TableQuery, output: dict) -> Item | None:
     """The item of a saved query result (resume: nothing is executed again); `None` when it cannot be rebuilt."""
-    targets = _stored_targets(models, datasets, query)
+    targets = stored_targets(models, datasets, query)
     if targets is None:
         return None
     return query_item(models, targets, scope, tool_call_id, TableQueryResult.model_validate(output))

@@ -29,7 +29,7 @@ from indexer.contract.search import ExactMatchCondition, Normalization
 
 CONDITION_KINDS = ("document", "section", "period", "unit", "validity", "target_set", "value", "other")
 INPUT_FIELDS = ("terms", "element_ref", "operands")
-OUTPUT_FIELDS = ("values", "element_refs", "entity_ids", "result_ref")
+OUTPUT_FIELDS = ("values", "element_refs", "result_ref")
 CALCULATIONS = ("add", "subtract", "multiply", "divide", "sum", "average", "min", "max", "difference", "ratio",
                 "percent_change", "round", "convert_unit")
 MAX_GOALS = 12

@@ -24,29 +24,36 @@ from types import SimpleNamespace
 import psycopg
 import pytest
 from indexer.contract.errors import make_error
-from indexer.contract.ingestion import ApprovalState
+from indexer.contract.ingestion import ApprovalState, FailureReason, UserAction
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.contract.values import Completeness
+from indexer.ingestion import upload as upload_module
 from indexer.ingestion.errors import IngestionError
-from indexer.ingestion.failures import JobStopped
+from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
+from indexer.ingestion.model_build import BuildOptions
+from indexer.ingestion.scheduler.runner import IngestWorker
 from indexer.ingestion.upload import UploadRequest
 from indexer.ingestion.workers import extract
 from indexer.ingestion.workers.context import JobContext
-from indexer.security.gateway_assessor import GatewayAssessor, require_content
+from indexer.security.gateway_assessor import GatewayAssessor
+from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError
+from indexer.store.security.interface import lease_key_of
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import (
     ADMIN,
+    SETTINGS,
     USER,
     context,
     docx_bytes,
     memory_world,
     pdf_bytes,
     postgres_world,
-    use_mode,
     with_image,
 )
+from tests.support.races import lock_watch
+from tests.support.stores import change_events
 
 world = implementations(memory=memory_world, postgres=postgres_world)
 
@@ -120,7 +127,7 @@ class _FlakyGateway:
 
 
 def _use_gateway_assessor(w, gateway) -> None:
-    w.ingestion.security._assessor = require_content(GatewayAssessor(gateway))
+    w.ingestion.security._assessor = GatewayAssessor(gateway)
 
 
 def _run_with_backoff(w, rounds: int = 6) -> None:
@@ -153,11 +160,11 @@ def test_exhausted_assessment_retries_record_the_final_failure(world):
     assert world.phase(document_id) == "assessing_security"
 
 
-def test_query_time_assessment_failure_stays_final():
+def test_an_assessment_failure_without_a_job_retry_is_final():
     gateway = _FlakyGateway(failures=1)
     request = SimpleNamespace(items=[SimpleNamespace(content={"text": "x"}, evidence_kind="body_text")],
                               request_policy=None,
-                              document_policy=None, document_id="d", trigger="query", defer_transient=False, holds=None,
+                              document_policy=None, document_id="d", trigger="upload", defer_transient=False, holds=None,
                               base_instructions=SimpleNamespace(text="b"), additional_instructions=None)
     reply = GatewayAssessor(gateway)(request)
     assert reply.status == "failed" and reply.error.code == "DEPENDENCY_UNAVAILABLE"
@@ -173,8 +180,9 @@ def test_unlocated_hwp_attachment_keeps_all_sections_unconfirmed(has_attachment)
     from indexer.contract.source_units import SourceUnitKind
     from indexer.ingestion.parser_output import UnitSpec
     from indexer.ingestion.routes.local import LocalContent
-    from indexer.ingestion.workers.assess import assessment_items
+    from indexer.ingestion.workers.extract import coverage_of_generation
     from indexer.ingestion.workers.inspect import source_units
+    from indexer.ingestion.workers.local_reading import build_or_fail, local_output
 
     document_id = 'hwp-document'
     document = SimpleNamespace(format=DocumentFormat.HWP)
@@ -184,11 +192,12 @@ def test_unlocated_hwp_attachment_keeps_all_sections_unconfirmed(has_attachment)
                  'source_location': {'kind': 'hwp_paragraph', 'section': section, 'paragraph': 0},
                  '_origin': 'native_extraction'} for section in range(2)]
     content = LocalContent('native_hwp', elements, True, {'unlocated_attachments': has_attachment})
-    items, coverage = assessment_items(document_id, document, units, content)
-    assert len(items) == 2
-    assert coverage.state == ('partial' if has_attachment else 'complete')
-    ranges = {unit_id for item in (coverage.unconfirmed_ranges or []) for unit_id in item.source_unit_ids}
-    assert ranges == ({unit.source_unit_id for unit in units} if has_attachment else set())
+    build = build_or_fail(local_output(document_id, document.format, content, units),
+                          BuildOptions(generation=1, attempt_id=new_uuid7()))
+    every = {unit.source_unit_id for unit in units}
+    coverage = coverage_of_generation(document_id, build, units, every, (), None, content, (), set())  # all judged
+    ranges = {unit_id for item in coverage.unconfirmed_ranges or () for unit_id in item.source_unit_ids}
+    assert (coverage.state, ranges) == (('partial', every) if has_attachment else ('complete', set()))
 
 
 def test_many_docx_images_are_published_with_partial_security_coverage(world):
@@ -223,23 +232,6 @@ def test_images_of_a_text_page_leave_the_page_unassessed(world):
     run_jobs(world, 2)  # inspect, assess
     coverage = world.stores.security.get_state(document_id).assessment_coverage
     assert coverage.state == "partial" and _unconfirmed_pages(world, document_id) == {1}
-
-
-def test_content_the_parser_read_differently_is_assessed_before_publication(world):
-    """#61: what the layout parser read is assessed during extraction, so the published content is assessed and
-    no question has to assess it."""
-    use_mode(world.stores, "content")  # the element-level mode assesses at upload and again in the extraction
-    world.parser.pages = {1: "Quarterly report", 2: "Annex with more words"}
-    document_id = world.upload(pdf_bytes("Quarterly report", "Annex"), name="r.pdf").document_id
-    run_jobs(world, 2)
-    assert world.stores.security.get_state(document_id).assessment_coverage.state == "complete"
-    world.run()
-    assert world.phase(document_id) == "basic_published"
-    assert world.stores.security.get_state(document_id).assessment_coverage.state == "complete"
-    from indexer.security.elements import element_check_items
-    elements = world.stores.models.list_elements(document_id, 1).items
-    items = [item for element in elements for item in element_check_items(element)]
-    assert items and all(world.ingestion.security.assessed(document_id, items))
 
 
 # --- R04 --------------------------------------------------------------------------------------------------
@@ -298,7 +290,7 @@ def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
     def slow_parse(call, operation):  # the lease expires and another worker takes the job meanwhile
         result = parse(call, operation)
         world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
-        stores.jobs.reclaim_expired()
+        assert stores.jobs.claim("other", settings.lease_ttl, {JobKind.EXTRACT})
         return result
 
     world.parser.invoke = slow_parse
@@ -306,6 +298,7 @@ def test_parser_result_of_a_reclaimed_worker_is_not_reused(world):
         extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
     assert stale.value.code == "STALE_WORKER"
     world.parser.invoke = parse
+    world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)  # the other worker stopped too
     world.run()
     assert world.phase(document_id) == "basic_published"
     # The stale result is not reused, and the request, recorded as possibly received before it went out, is not
@@ -333,7 +326,7 @@ def test_accepted_control_and_its_event_are_one_transaction(world, monkeypatch):
     assert documents.get_processing_state(document_id).pause is None  # rolled back with the event
     monkeypatch.undo()
     world.ingestion.control.pause(context(USER), document_id)
-    assert [(event.action, event.accepted) for event in documents.list_changes(document_id)] == [("pause", True)]
+    assert [(event.action, event.accepted) for event in change_events(documents, document_id)] == [("pause", True)]
 
 
 # --- R03-1 ------------------------------------------------------------------------------------------------
@@ -358,7 +351,7 @@ def test_coverage_write_needs_the_job_lease(world):
     stores, settings = world.stores, world.ingestion.runtime.settings
     _, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
     world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
-    stores.jobs.reclaim_expired()
+    assert stores.jobs.claim("other", settings.lease_ttl, {JobKind.EXTRACT})
     before = stores.security.get_state(document_id)
     with pytest.raises(StoreError) as stale:
         world.ingestion.security.set_coverage(document_id, Completeness(state="complete", reasons=[]), fence)
@@ -577,3 +570,219 @@ def test_approval_waiting_for_the_processing_row_holds_no_event_lock(request):
     assert w.phase(document_id) == "extracting"
     events = [event.event for event in w.stores.documents.list_events(document_id)]
     assert events[-2:] == ["document.security", "document.phase"]  # in the order of the changes
+
+
+@pytest.mark.parametrize(("failure", "code"), [(psycopg.OperationalError("lost"), "DEPENDENCY_UNAVAILABLE"),
+                                              (KeyError("a bug"), "INTERNAL_ERROR")])
+def test_1_8_a_job_that_fails_unexpectedly_records_what_failed(world, failure, code):
+    def fail(ctx):
+        raise failure
+
+    document_id = world.upload(docx_bytes("본문")).document_id
+    IngestWorker(world.ingestion.runtime, handlers={JobKind.INSPECT: fail}).run_once()
+    [job] = world.stores.jobs.list_for_document(document_id)
+    assert job.job.error.code == code and job.job.error.details == {"exception": type(failure).__name__}
+    assert job.status == JobStatus.RETRY_WAIT  # the job's own retry, as for any unexpected failure
+
+
+def test_an_upload_does_not_report_our_own_failure_as_an_invalid_selection(world, monkeypatch):
+    def broken(*args, **kwargs):
+        raise KeyError("a bug")
+
+    monkeypatch.setattr(upload_module, "validate_selection", broken)
+    with pytest.raises(KeyError):
+        world.upload(docx_bytes("본문"))
+
+
+# --- approval wait: exactly while approval blocks a first-pass job (contract 3.1, 3.12) ---------------------------
+
+
+def _fail_after_judgment(w, monkeypatch, error: BaseException) -> None:
+    """The extract job's assessment is committed, then the job ends with `error` instead of finishing."""
+    original = w.ingestion.security.assess_document
+
+    def assess_then_fail(document_id, *args, **kwargs):
+        original(document_id, *args, **kwargs)
+        raise error
+
+    monkeypatch.setattr(w.ingestion.security, "assess_document", assess_then_fail)
+
+
+@pytest.mark.parametrize(("error", "status"), [(RetryLater(make_error("DEPENDENCY_UNAVAILABLE", "잠시 실패")),
+                                                "retry_wait"), (JobStopped(JobStatus.QUEUED), "queued")])
+def test_an_extraction_interrupted_after_a_judgment_that_needs_approval_waits_for_it(world, monkeypatch, error,
+                                                                                     status):
+    _fail_after_judgment(world, monkeypatch, error)
+    document_id = world.upload(docx_bytes("기밀 본문")).document_id
+    run_jobs(world, 2)  # inspect, extract
+    assert ("extract", status) in world.jobs(document_id)
+    assert world.phase(document_id) == "assessing_security"
+    monkeypatch.undo()
+    approve(world, document_id)
+    assert world.phase(document_id) == "extracting"
+    _run_with_backoff(world)
+    assert world.phase(document_id) == "basic_published"
+
+
+def test_a_lease_lost_after_a_judgment_that_needs_approval_leaves_the_approval_wait(world, monkeypatch):
+    class _Killed(BaseException):
+        """The worker process dies: nothing of the job is recorded."""
+
+    _fail_after_judgment(world, monkeypatch, _Killed())
+    document_id = world.upload(docx_bytes("기밀 본문")).document_id
+    worker = world.ingestion.worker(owner="w")
+    worker.run_once()
+    with pytest.raises(_Killed):
+        worker.run_once()
+    monkeypatch.undo()
+    world.clock.advance(minutes=30)
+    world.run()  # the lease is reclaimed; the job waits for the decision
+    assert ("extract", "queued") in world.jobs(document_id)
+    assert world.phase(document_id) == "assessing_security"
+
+
+def test_a_rejection_blocking_a_retried_inspection_shows_the_approval_wait(world, monkeypatch):
+    document_id = world.upload(docx_bytes("기밀 본문")).document_id
+    world.run()
+    approve(world, document_id)
+
+    def refuse(ctx):
+        raise DocumentFailed(FailureReason.CORRUPTED, make_error("INTERNAL_ERROR", "실패"),
+                             UserAction.CONTACT_OPERATOR)
+
+    IngestWorker(world.ingestion.runtime, handlers={JobKind.PUBLISH: refuse}).run_once()
+    assert world.phase(document_id) == "failed"
+    world.ingestion.control.retry(context(USER), document_id)
+    approve(world, document_id, "rejected")
+    assert world.phase(document_id) == "assessing_security"
+    world.run()
+    assert ("inspect", "queued") in world.jobs(document_id)
+    approve(world, document_id)
+    assert world.phase(document_id) == "inspecting"
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+
+
+def test_a_held_extraction_whose_judgment_needs_approval_is_held_for_review(world, monkeypatch):
+    monkeypatch.setattr(extract, "evaluate", lambda *args: SimpleNamespace(
+        held=True, warnings=[], missing_unit_ratio=1.0, failed_region_ratio=0.0, source_text_recall=None))
+    document_id = world.upload(docx_bytes("기밀 본문")).document_id
+    world.run()
+    assert world.stores.security.get_state(document_id).approval_state == ApprovalState.PENDING
+    assert world.phase(document_id) == "held_for_review" and ("extract", "succeeded") in world.jobs(document_id)
+
+
+@pytest.mark.postgres
+def test_the_end_of_a_job_takes_the_processing_row_exclusively_before_it_shares_it(request, monkeypatch):
+    """Sharing the row (`enqueue`) and upgrading later deadlocks two transactions that both did so. The extraction's
+    end changes no phase before it enqueues the publication."""
+    w = postgres_world(request)
+    document_id = w.upload(docx_bytes("일반 본문")).document_id
+    db, dsn = w.stores.db, request.getfixturevalue("pg_dsn")
+    IngestWorker(w.ingestion.runtime, kinds={JobKind.INSPECT}).run_once()
+    original, outcome, threads, waited = w.stores.jobs.enqueue, [], [], []
+
+    def other_holder():
+        with psycopg.connect(dsn) as other:
+            try:
+                for lock in ("SHARE", "UPDATE"):
+                    other.execute(db.sql(f"SELECT 1 FROM {{documents}}.processing FOR {lock}"))
+                outcome.append("ok")
+            except psycopg.errors.DeadlockDetected:
+                outcome.append("deadlock")
+
+    def enqueue_then_contend(new):
+        record = original(new)
+        threads.append(threading.Thread(target=other_holder))
+        with lock_watch(db) as waited_for:
+            threads[-1].start()
+            waited.append(waited_for(threads[-1]))  # the other holder now waits for this transaction
+        return record
+
+    monkeypatch.setattr(w.stores.jobs, "enqueue", enqueue_then_contend)
+    IngestWorker(w.ingestion.runtime, kinds={JobKind.EXTRACT}).run_once()
+    threads[0].join(10)
+    assert waited == [True] and outcome == ["ok"]
+    assert w.jobs(document_id) == [("inspect", "succeeded"), ("extract", "succeeded"), ("publish", "queued")]
+
+
+# --- row lock order: document -> processing -> security state -> job rows -------------------------------------------
+
+
+@pytest.mark.postgres
+def test_a_publication_and_an_assessment_record_do_not_deadlock(request, monkeypatch):
+    w = postgres_world(request)
+    document_id = w.upload(docx_bytes("일반 본문")).document_id
+    w.run(without=(JobKind.PUBLISH,))
+    latest = w.stores.security.list_assessments(document_id)[-1]
+    another = latest.model_copy(update={"assessment_id": new_uuid7()})
+    lease = w.stores.security.assessment_leases.acquire((document_id, lease_key_of(latest)), "other", SETTINGS.lease_ttl)
+    errors: list[BaseException] = []
+
+    def record() -> None:
+        try:
+            w.ingestion.security.record(another, fencing_token=lease.fencing_token)
+        except Exception as error:  # noqa: BLE001 - reported by the assertion below
+            errors.append(error)
+
+    thread = threading.Thread(target=record)
+    set_language = w.stores.documents.set_language
+
+    def record_meanwhile(*args):
+        # the publication holds the processing row and is about to write the document row
+        with lock_watch(w.stores.db) as waited_for:
+            thread.start()
+            waited_for(thread)
+        return set_language(*args)
+
+    monkeypatch.setattr(w.stores.documents, "set_language", record_meanwhile)
+    w.run()
+    thread.join(10)
+    assert not thread.is_alive() and errors == []
+    [publish] = [job for job in w.stores.jobs.list_for_document(document_id) if job.job.job_kind == JobKind.PUBLISH]
+    assert publish.status == JobStatus.SUCCEEDED and publish.job.attempt_count == 1
+    assert w.stores.security.list_assessments(document_id)[-1].assessment_id == another.assessment_id
+
+
+@pytest.mark.postgres
+def test_requeueing_an_expired_lease_and_claiming_it_never_waits_for_the_document_row(request):
+    w = postgres_world(request)
+    document_id = w.upload(docx_bytes("일반 본문")).document_id
+    assert w.stores.jobs.claim("lost-worker", SETTINGS.lease_ttl) is not None
+    w.clock.advance(seconds=SETTINGS.lease_ttl.total_seconds() * 2)
+    db = w.stores.db
+    claimed, errors = [], []
+
+    def claim() -> None:
+        try:
+            claimed.append(w.stores.jobs.claim("next-worker", SETTINGS.lease_ttl))
+        except Exception as error:  # noqa: BLE001 - reported by the assertion below
+            errors.append(error)
+
+    thread = threading.Thread(target=claim)
+    with psycopg.connect(request.getfixturevalue("pg_dsn")) as control:  # a control request: document, then jobs
+        control.execute(db.sql("SELECT 1 FROM {documents}.documents WHERE document_id = %s FOR UPDATE"),
+                        (document_id,))
+        with lock_watch(db) as waited_for:
+            thread.start()
+            waited_for(thread)
+        control.execute(db.sql("UPDATE {jobs}.jobs SET updated_at = updated_at WHERE document_id = %s"),
+                        (document_id,))
+        control.commit()
+    thread.join(10)
+    assert not thread.is_alive() and errors == []
+    assert claimed[0] is not None
+
+
+@pytest.mark.postgres
+def test_lock_for_change_takes_every_row_that_comes_before_the_jobs(request):
+    w = postgres_world(request)
+    document_id = w.upload(docx_bytes("일반 본문")).document_id
+    db = w.stores.db
+    with db.transaction():
+        w.stores.documents.lock_for_change(document_id)
+        for table in ("{documents}.documents", "{documents}.processing", "{security}.states"):
+            with psycopg.connect(request.getfixturevalue("pg_dsn")) as other, \
+                    pytest.raises(psycopg.errors.LockNotAvailable):
+                other.execute(db.sql(f"SELECT 1 FROM {table} WHERE document_id = %s FOR SHARE NOWAIT"),
+                              (document_id,))

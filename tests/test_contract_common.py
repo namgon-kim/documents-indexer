@@ -50,6 +50,7 @@ def test_fingerprint_and_hash_are_order_and_normalization_stable():
     assert access_fingerprint(context(tags=("a", "b"))) == access_fingerprint(context(tags=("b", "a")))
     assert access_fingerprint(context(role="user")) != access_fingerprint(context(role="manager"))
     assert canonical_hash({"t": "가"}) == canonical_hash({"t": "가"})
+    assert canonical_hash({"a": 1, "b": 2}) == canonical_hash({"b": 2, "a": 1})
     assert canonical_hash({"a": 1, "b": 2}).startswith("sha256:")
 
 

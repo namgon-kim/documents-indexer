@@ -178,16 +178,15 @@ def _unique(values: Iterable[Any]) -> list[Any]:
 
 
 def turn_focus(ledger: dict | None) -> dict:
-    """`ConversationTurn.focus` (7.8) from the finalized ledger: the conditions of its goals and the entities
-    and elements its goals confirmed (`Goal.outputs`). Read as contract-shaped JSON until the 7.2 types land."""
+    """`ConversationTurn.focus` (7.8) from the finalized ledger: the conditions of its goals and the
+    elements its goals confirmed (`Goal.outputs`). Read as contract-shaped JSON until the 7.2 types land."""
     goals = (ledger or {}).get("goals") or []
     outputs = [output for goal in goals for output in goal.get("outputs") or []]
     conditions = {}
     for goal in goals:
         for condition in goal.get("conditions") or []:
             conditions.setdefault(condition.get("condition_id"), condition)
-    return {"entity_ids": _unique(entity for output in outputs for entity in output.get("entity_ids") or []),
-            "element_refs": _unique(ref for output in outputs for ref in output.get("element_refs") or []),
+    return {"element_refs": _unique(ref for output in outputs for ref in output.get("element_refs") or []),
             "conditions": list(conditions.values())}
 
 

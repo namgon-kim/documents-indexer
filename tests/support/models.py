@@ -24,6 +24,11 @@ ALLOWED = DataPolicy(external_transfer="allowed", policy_version="p1")
 DENIED = DataPolicy(external_transfer="denied", policy_version="p1")
 
 
+def _response(status: int, body) -> httpx.Response:
+    """A `str` body is sent as it is (an answer that is not JSON), anything else as JSON."""
+    return httpx.Response(status, text=body) if isinstance(body, str) else httpx.Response(status, json=body)
+
+
 @dataclass
 class Http:
     """Records requests; `responses` maps a path suffix to a list of (status, json) consumed in order."""
@@ -36,12 +41,11 @@ class Http:
         self.requests.append(request)
         for suffix, reply in self.handlers.items():
             if request.url.path.endswith(suffix):
-                status, body = reply(request)
-                return httpx.Response(status, json=body)
+                return _response(*reply(request))
         for suffix, queue in self.responses.items():
             if request.url.path.endswith(suffix) and queue:
                 status, body = queue.pop(0) if len(queue) > 1 else queue[0]
-                return httpx.Response(status, json=body)
+                return _response(status, body)
         return httpx.Response(200, json={"data": []})
 
 
@@ -86,3 +90,10 @@ def model(model_id, provider_id="ext", model_type="llm", **changes) -> Registere
         "model_id": model_id, "model_version": 0, "provider_id": provider_id, "model_type": model_type,
         "provider_model_name": model_id, "display_name": model_id, "settings": settings, "capabilities": [],
         "enabled": True, "availability": {"state": "ready", "checked_at": None}, "settings_hash": ""} | changes)
+
+
+def put_task_default(service, task_type, model_id, fallback_model_ids, actor, expected_updated_at, page_ocr=None):
+    """One task default, compare-and-set on `expected_updated_at` (None: none stored yet)."""
+    [saved] = service.put_task_defaults([(task_type, model_id, fallback_model_ids, page_ocr)], actor,
+                                        expected={task_type: expected_updated_at})
+    return saved

@@ -7,7 +7,6 @@ from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ApprovalState
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.contract.publication import PublicationComponents, PublicationStatus
-from indexer.ingestion.workers import assess
 from indexer.ingestion.workers.context import JobContext
 from indexer.store.errors import StoreError
 from indexer.store.jobs.interface import JobFence, NewJob
@@ -15,17 +14,15 @@ from indexer.store.jobs.interface import JobFence, NewJob
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import (
     ADMIN,
-    USER,
     context,
     docx_bytes,
     memory_world,
     pdf_bytes,
     postgres_world,
-    use_mode,
 )
 
 world = implementations(memory=memory_world, postgres=postgres_world)
-COMPONENTS = PublicationComponents(elements=True, datasets=False, entities=False, relations=False,
+COMPONENTS = PublicationComponents(elements=True, datasets=False, relations=False,
                                    evidence_coverage=True, capabilities=True, lineage=False)
 
 
@@ -186,20 +183,88 @@ def test_lease_expiry_hands_the_job_to_another_worker(world):
     assert error.value.code == "STALE_WORKER"
 
 
-def test_approval_racing_the_end_of_the_assessment_enqueues_one_extract(world):
-    use_mode(world.stores, "content")  # the element-level mode's upload assessment gates the extraction (3.13)
+def test_approval_racing_the_end_of_the_assessment_enqueues_one_publication(world, monkeypatch):
+    security = world.ingestion.security
+    original = security.assess_document
+
+    def assess_then_approve(document_id, *args, **kwargs):
+        outcome = original(document_id, *args, **kwargs)
+        state = world.stores.security.get_state(document_id)
+        security.decide(context(ADMIN), document_id, state.approval_basis_assessment_ids,
+                        state.state_version, "approved", "ok")  # before the job finished
+        return outcome
+
+    monkeypatch.setattr(security, "assess_document", assess_then_approve)
     document_id = world.upload(docx_bytes("기밀 본문")).document_id
-    world.ingestion.worker(owner="w").run_once()  # inspect
-    record, fence = world.stores.jobs.claim("w", world.ingestion.runtime.settings.lease_ttl)
-    ctx = JobContext(world.ingestion.runtime, record, fence, "w")
-    units = world.stores.documents.list_source_units(document_id)
-    content = assess.load_local_content(ctx, ctx.document())
-    items, coverage = assess.assessment_items(document_id, ctx.document().document, units, content)
-    world.ingestion.security.assess(document_id, items, trigger="upload", requested_by=USER, coverage=coverage)
-    state = world.stores.security.get_state(document_id)
-    world.ingestion.security.decide(context(ADMIN), document_id, state.approval_basis_assessment_ids,
-                                    state.state_version, "approved", "ok")  # before the job finished
-    assess.run(ctx)  # the job now sees `approved` and enqueues the same extract key
     world.run()
     kinds = [kind for kind, _ in world.jobs(document_id)]
-    assert kinds.count("extract") == 1 and world.phase(document_id) == "basic_published"
+    assert kinds.count("publish") == 1 and world.phase(document_id) == "basic_published"
+
+
+def _phases(world, document_id):
+    return [event.data["phase"] for event in world.stores.documents.list_events(document_id, 0)
+            if event.event == "document.phase"]
+
+
+def test_rejecting_an_approval_before_publication_returns_to_the_approval_wait(world):
+    """3.13: a first pass approved and then rejected before its publication waits again, as before the approval."""
+    document_id = world.upload(docx_bytes("기밀 본문")).document_id
+    world.run()
+
+    def decide(decision):
+        state = world.stores.security.get_state(document_id)
+        world.ingestion.security.decide(context(ADMIN), document_id, state.approval_basis_assessment_ids,
+                                        state.state_version, decision, "ok")
+
+    decide("approved")
+    assert world.phase(document_id) == "extracting"
+    decide("rejected")
+    assert world.phase(document_id) == "assessing_security"
+    assert world.run() == 0 and ("publish", "queued") in world.jobs(document_id)
+    decide("approved")
+    assert world.phase(document_id) == "extracting"
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+
+
+def test_a_rejection_while_the_publication_runs_returns_to_the_approval_wait(world, monkeypatch):
+    document_id = world.upload(docx_bytes("기밀 본문")).document_id
+    world.run()
+
+    def decide(decision):
+        state = world.stores.security.get_state(document_id)
+        world.ingestion.security.decide(context(ADMIN), document_id, state.approval_basis_assessment_ids,
+                                        state.state_version, decision, "ok")
+
+    decide("approved")
+    original = world.stores.publication.mark_ready
+
+    def reject_then_mark(*args, **kwargs):
+        decide("rejected")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(world.stores.publication, "mark_ready", reject_then_mark)
+    world.run()
+    assert world.phase(document_id) == "assessing_security" and ("publish", "queued") in world.jobs(document_id)
+    assert world.stores.publication.generation_state(document_id).active_generation is None
+
+
+def test_the_end_of_the_extraction_follows_a_decision_made_after_the_judgment(world, monkeypatch):
+    """The phase the extraction ends in is read in its finishing transaction, not from the judgment it made."""
+    security = world.ingestion.security
+    original = security.assess_document
+
+    def assess_then_approve(document_id, *args, **kwargs):
+        outcome = original(document_id, *args, **kwargs)
+        state = world.stores.security.get_state(document_id)
+        security.decide(context(ADMIN), document_id, state.approval_basis_assessment_ids,
+                        state.state_version, "approved", "ok")
+        return outcome
+
+    monkeypatch.setattr(security, "assess_document", assess_then_approve)
+    document_id = world.upload(docx_bytes("기밀 본문")).document_id
+    world.run()
+    assert world.phase(document_id) == "basic_published"
+    # in the approval wait from the judgment to the decision, and not put back there by the extraction's end
+    assert _phases(world, document_id) == ["inspecting", "extracting", "assessing_security", "extracting",
+                                           "basic_published"]

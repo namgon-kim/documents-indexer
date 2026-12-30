@@ -10,6 +10,7 @@ from tests.support.agent import agent_world, ask, goal, ledger, sql_proposal, st
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import OTHER, context, docx_bytes
+from tests.support.logs import written
 
 world = implementations(memory=lambda request: agent_world(request, "memory"),
                         postgres=lambda request: agent_world(request, "postgres"))
@@ -59,6 +60,11 @@ def test_simple_lookup_is_answered_after_one_search_with_verified_claims(world):
     run_record = world.agent.runs.get_run(run.run_id)
     assert len(run_record.model_usages) == 2 and run_record.usage.used.max_tool_calls == 1
     assert run_record.lease is None
+    # 6.2: what the model is given holds no route, provider, source format or processing attempt
+    given = json.dumps([user for _, user in world.llm.calls], ensure_ascii=False)
+    assert "1,200" in given
+    for internal in ("native_extraction", "route", "provider", "docx", "attempt_id"):
+        assert internal not in given
 
 
 def test_general_search_without_match_is_not_found_and_registers_no_absence_proof(world):
@@ -194,8 +200,10 @@ def test_refused_proposals_are_given_back_for_correction(world, caplog):
         run = ask(world, "예산 금액 합계는?")
     assert seen[0] is None and "interpretation: Field required" in seen[1][0]["reason"]
     assert stored_answer(world, run.run_id)["answer_status"] == "answered"
-    logged = " ".join(record.getMessage() for record in caplog.records)
-    assert "assist proposal dropped" in logged and "query for" in logged and "-> ok" in logged
+    logged = written(caplog.records)
+    assert any(line["message"] == "assist proposal dropped" and line["fields"]["error_code"] for line in logged)
+    assert any(line["message"] == "tool action ended" and line["fields"]["tool"] == "query"
+               and line["fields"]["outcome"] == "ok" and line["run_id"] == run.run_id for line in logged)
 
 
 def test_a_condition_naming_no_stored_value_is_corrected_from_the_similar_stored_values(world):
@@ -250,6 +258,37 @@ def test_a_correctable_query_error_reopens_the_check_for_the_model(world):
     assert "학과" not in seen[1][0]["reason"]
     queries = [action for action in ledger(world, run.run_id)["actions"] if action["tool"] == "query"]
     assert [action["status"] for action in queries][:2] == ["failed", "succeeded"]
+
+
+def test_the_log_of_a_refused_query_keeps_no_name_of_the_table(world, caplog):
+    """The model is told which column its query got wrong; a column name is a heading of the document, so the
+    operator's log carries the error code only."""
+    world.upload(budget_xlsx(), name="budget.xlsx")
+    world.run()
+    seen = []
+
+    def proposals(user):
+        found = sql_proposal(user, 'select "금액(원)", count(*) as "건수" from t1 order by 2')
+        if found:
+            seen.append(user.get("rejected_proposals"))
+            # one proposal the code takes and two it refuses
+            found += [found[0] | {"check_id": "C99"}, found[0] | {"check_id": "금액(원) 홍길동"}]  # model-written text
+        return found
+
+    world.llm.analysis = {"goals": [goal("금액 건수", "aggregation", terms="금액", structured=True)]}
+    world.llm.proposals = proposals
+    with caplog.at_level("INFO"):
+        ask(world, "금액 건수는?")
+    assert any("금액(원)" in item["reason"] for item in seen[1])  # the model can correct its query
+    logged = written(caplog.records)
+    assert "금액(원)" not in json.dumps(logged, ensure_ascii=False)
+    [ended, *_] = [line["fields"] for line in logged if line["message"] == "tool action ended"
+                   and line["fields"]["tool"] == "query"]
+    assert ended["error_code"] == "SQL_INVALID"
+    reopened = next(line["fields"] for line in logged if line["message"] == "check reopened for correction")
+    assert reopened["error_code"] == "SQL_INVALID"
+    judged = next(line["fields"] for line in logged if line["message"] == "assist round judged" and line["fields"]["proposed"])
+    assert (judged["proposed"], judged["accepted"]) == (3, 1)
 
 
 def test_a_query_is_corrected_at_most_max_input_corrections_times(world):
@@ -362,9 +401,9 @@ def test_resume_after_a_crash_applies_the_saved_tool_result_without_calling_the_
         assert world.agent.work_once("runtime-2")
     finished = world.agent.runs.get_run(run.run_id)
     assert finished.status.value == "completed" and stored_answer(world, run.run_id)["answer_status"] == "answered"
-    logged = [record.getMessage() for record in caplog.records]  # the run-worker shows what it ran
-    assert any(f"run {run.run_id} started" in line for line in logged)
-    assert any(f"run {run.run_id} ended: status=completed" in line for line in logged)
+    logged = written(caplog.records)  # the run-worker shows what it ran
+    assert {line["message"] for line in logged if line.get("run_id") == run.run_id} >= {"run started", "run ended"}
+    assert any(line["message"] == "run ended" and line["fields"]["status"] == "completed" for line in logged)
     assert len(searches) == 1  # the saved result was applied; the tool did not run again
     actions = ledger(world, run.run_id)["actions"]
     assert [action["status"] for action in actions if action["tool"] == "search"] == ["succeeded"]

@@ -213,7 +213,7 @@ def goal_outputs(ledger: Ledger, goal: Goal, valid: set[EvidenceId]) -> list[Goa
     for requirement in ledger.requirements_of(goal.goal_id):
         if requirement.strictness == "strict" and requirement.relevant_source is not None:
             documents = sorted(set(documents) | {item.document_id for item in requirement.relevant_source.ranges})
-    output = {"key": "result", "values": values, "element_refs": element_refs, "entity_ids": [],
+    output = {"key": "result", "values": values, "element_refs": element_refs,
               "evidence_ids": evidence_ids, "document_ids": documents}
     if derived:
         output["result_ref"] = ResultRef(run_id=derived[0].run_id, tool_call_id=derived[0].tool_call_id)

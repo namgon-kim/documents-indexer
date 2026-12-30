@@ -1,7 +1,7 @@
 """`ingest-worker`: the ingestion job loop as a process (plan 2.3 진입점; group 1 I-05 step 3).
 
     ingest-worker --objects-root DIR --base-instructions FILE --quality-failure hold_for_review \
-        [--queues inspect,assess_security,extract,publish,delete_document] [--workers N] [--once]
+        [--queues inspect,extract,publish,delete_document] [--workers N] [--once]
 
 `--workers` job loops run in the process, each claiming jobs on its own, so an extraction waiting for a parser does
 not hold back the jobs of other documents (deletions, publications). The layout route's limits (`--parser-timeout-
@@ -13,7 +13,6 @@ The quality gate has no product default (group 1 I-09), so its action and thresh
 """
 import argparse
 import hashlib
-import logging
 import os
 import signal
 import threading
@@ -25,6 +24,7 @@ from indexer.ingestion.assembly import assemble, postgres_stores, vector_index
 from indexer.ingestion.quality import QualityPolicy
 from indexer.ingestion.runtime import IngestionSettings
 from indexer.model_gateway.factory import build_gateway
+from indexer.observability import configure_logging
 from indexer.security import BaseInstructions
 from indexer.security.gateway_assessor import GatewayAssessor
 from indexer.store.db import DATABASE_URL_ENV, Database, migrate
@@ -40,7 +40,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--max-missing-unit-ratio", type=float, required=True)
     parser.add_argument("--max-failed-region-ratio", type=float, required=True)
     parser.add_argument("--queues", default=",".join(kind.value for kind in (
-        JobKind.INSPECT, JobKind.ASSESS_SECURITY, JobKind.EXTRACT, JobKind.PUBLISH, JobKind.DELETE_DOCUMENT)))
+        JobKind.INSPECT, JobKind.EXTRACT, JobKind.PUBLISH, JobKind.DELETE_DOCUMENT)))
     parser.add_argument("--secrets-dir", type=Path, default=None)
     parser.add_argument("--qdrant-url", default=os.environ.get("INDEXER_QDRANT_URL", ""),
                         help="Qdrant server of the dense channels (default INDEXER_QDRANT_URL; none: lexical only)")
@@ -58,8 +58,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    logging.basicConfig(level=logging.INFO)
-    logging.getLogger("httpx").setLevel(logging.WARNING)  # one line per HTTP request drowned the job logs
+    configure_logging()
     db = Database.from_url(os.environ.get(DATABASE_URL_ENV, ""))
     stores = None
     try:

@@ -11,7 +11,13 @@ from bs4 import BeautifulSoup, NavigableString
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 from indexer.contracts import IndexerError
-from indexer.parsing.contracts import ParseResult, call_timeout, send_cleared, sync_transport_error
+from indexer.parsing.contracts import (
+    ParseResult,
+    call_timeout,
+    send_cleared,
+    sync_status_error,
+    sync_transport_error,
+)
 from indexer.parsing.normalization import parse_table_html
 
 # The white margin added to an image file before it is sent, on each side, as a share of the width (left, right) and of
@@ -115,11 +121,7 @@ class PaddleVLParser:
         except httpx.TransportError as error:
             raise sync_transport_error(error) from error
         except httpx.HTTPStatusError as error:
-            code = error.response.status_code
-            advice = ("인증 설정을 확인해 주세요." if code in (401, 403) else
-                      "모델 API의 전체 요청 주소를 확인해 주세요. 게이트웨이 문서 주소가 아닌 파싱 경로가 필요합니다."
-                      if code in (301, 302, 303, 307, 308) else "모델 API 주소와 서버 상태를 확인해 주세요.")
-            raise IndexerError("PARSER_HTTP_ERROR", f"문서 파싱 요청에 실패했습니다 (HTTP {code}). {advice}", 502) from error
+            raise sync_status_error(error) from error
         except (ValueError, httpx.HTTPError) as error:
             raise IndexerError("PARSE_RESPONSE_INVALID", "모델 API 응답 또는 연결을 확인할 수 없습니다.", 503) from error
         if not isinstance(raw, dict) or raw.get("errorCode") != 0 or not isinstance(raw.get("result"), dict):

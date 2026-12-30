@@ -1,5 +1,4 @@
 import io
-import json
 from zipfile import ZipFile
 
 import pytest
@@ -300,13 +299,6 @@ def test_hwpx_skips_image_payloads_without_reading_them(tmp_path, monkeypatch):
     assert result.incomplete
 
 
-def test_settings_are_json_serializable(tmp_path):
-    path = tmp_path / 'example.xlsx'
-    workbook(path)
-    result = NativeExtractor().extract(path, 'xlsx')
-    json.dumps(result.elements, ensure_ascii=False)
-
-
 def test_pptx_text_table_and_image_are_kept_in_slide(tmp_path):
     from pptx import Presentation
     from pptx.util import Inches
@@ -354,16 +346,12 @@ def test_pptx_many_images_keep_text_and_table(tmp_path, monkeypatch):
 
 
 
-@pytest.mark.parametrize('text', ['10 명', '3 억원', '12 월 31 일까지 제출'])
-def test_native_heading_inference_rejects_numbers_without_decimal_marker(text):
+@pytest.mark.parametrize('text', ['10 명', '3 억원', '12 월 31 일까지 제출', '1.5 배 증가', '2.3 % 상승', '3.5억원',
+                                  '2.3 million', '1.2 사업 계획'])
+def test_lines_that_only_start_with_a_number_are_not_inferred_as_headings(text):
     assert NativeExtractor._numbered_heading_level(text) is None
 
 
-
-
-@pytest.mark.parametrize('text', ['1.5 배 증가', '2.3 % 상승', '3.5억원', '2.3 million', '1.2 사업 계획'])
-def test_ambiguous_decimal_lines_remain_body_without_explicit_heading_style(text):
-    assert NativeExtractor._numbered_heading_level(text) is None
 
 
 def test_explicit_period_numbered_headings_can_be_inferred():
@@ -378,7 +366,7 @@ def test_consecutive_numbered_text_lines_are_not_inferred_as_headings():
 
 
 def test_hwpx_table_caption_belongs_to_the_table(tmp_path):
-    from indexer.tables.grid import grid_from_html
+    from tests.support.grid import grid_from_html
 
     path = tmp_path / 'caption.hwpx'
     with ZipFile(path, 'w') as archive:

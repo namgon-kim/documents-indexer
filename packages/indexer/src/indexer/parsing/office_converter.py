@@ -24,10 +24,6 @@ class ConversionError(Exception):
         self.reason = reason
 
 
-def configured() -> bool:
-    return bool(os.getenv(URL_ENV))
-
-
 def convert(data: bytes, source: str, target: str) -> bytes:
     url = os.getenv(URL_ENV)
     if not url:

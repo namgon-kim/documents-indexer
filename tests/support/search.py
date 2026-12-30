@@ -3,17 +3,17 @@ provider (deterministic bag-of-words vectors over a mock HTTP transport) and Qdr
 when INDEXER_TEST_QDRANT_URL is set). No real provider is reached."""
 import hashlib
 import json
-import os
 import re
-import uuid
 
 from indexer.contract.model_refs import TaskType
 from indexer.contract.search import SearchRequest
-from indexer.ingestion.assembly import memory_stores, postgres_stores, vector_index
+from indexer.ingestion.assembly import memory_stores, postgres_stores
+from indexer.search.vector_index import QdrantVectorIndex
 
 from tests.support.faults import FakeClock
 from tests.support.ingestion import ADMIN, _world, context
-from tests.support.models import make_world, model, provider
+from tests.support.models import make_world, model, provider, put_task_default
+from tests.support.qdrant import qdrant_space
 from tests.support.stores import postgres_database
 
 DIMENSIONS = {"doc-a": 16, "q-a": 16, "doc-b": 8, "q-b": 8}
@@ -68,17 +68,12 @@ def register_embeddings(models, *, reranker: bool = False) -> None:
         "document_model": "doc-a", "query_model": "q-a", "dimension_count": 16, "batch_size": 4}))
     models.service.put_model(model("emb-b", "loc-b", "embedding", settings={
         "document_model": "doc-b", "query_model": "q-b", "dimension_count": 8}))
-    models.service.put_task_default(TaskType.EMBEDDING, "emb-a", [], ADMIN, None)
+    put_task_default(models.service, TaskType.EMBEDDING, "emb-a", [], ADMIN, None)
     if reranker:
         models.service.put_provider(provider("rr", provider_kind="cohere", data_location="local"),
                                     credential="sk-test-rerank")
         models.service.put_model(model("rerank-1", "rr", "reranker"))
-        models.service.put_task_default(TaskType.RERANKING, "rerank-1", [], ADMIN, None)
-
-
-def _vectors():
-    url = os.environ.get("INDEXER_TEST_QDRANT_URL")
-    return vector_index(url or None, prefix=f"t{uuid.uuid4().hex[:12]}_")
+        put_task_default(models.service, TaskType.RERANKING, "rerank-1", [], ADMIN, None)
 
 
 def search_world(request, backend: str, *, reranker: bool = False):
@@ -88,11 +83,13 @@ def search_world(request, backend: str, *, reranker: bool = False):
     models.http.handlers["/embeddings"] = embeddings
     models.http.handlers["/rerank"] = rerank
     register_embeddings(models, reranker=reranker)
+    client, prefix = qdrant_space(request)
+    vectors = QdrantVectorIndex(client, prefix=prefix)
     if backend == "memory":
-        stores = memory_stores(tmp_path / "objects", clock=clock.now, vectors=_vectors())
+        stores = memory_stores(tmp_path / "objects", clock=clock.now, vectors=vectors)
     else:
         stores = postgres_stores(postgres_database(request), tmp_path / "objects", clock=clock.now,
-                                 vectors=_vectors())
+                                 vectors=vectors)
     world = _world(stores, clock, models=models)
     world.embeddings, world.rerank = embeddings, rerank
     return world

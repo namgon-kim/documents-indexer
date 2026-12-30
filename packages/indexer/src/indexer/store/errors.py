@@ -3,6 +3,7 @@ from indexer.contract.errors import COMMON_CODES, Error, ErrorCategory, make_err
 
 STORE_CODES: dict[str, ErrorCategory] = {
     "STALE_WORKER": ErrorCategory.CONFLICT,  # 3.15
+    "SECURITY_ALREADY_DECIDED": ErrorCategory.CONFLICT,  # an assessment of a decided document (3.13)
     "SECURITY_DECISION_STALE": ErrorCategory.CONFLICT,  # 3.15
     "OBJECT_IMMUTABLE": ErrorCategory.CONFLICT,  # 4.8
     "RUN_NOT_FOUND": ErrorCategory.NOT_FOUND,  # 8.7

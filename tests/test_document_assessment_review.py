@@ -45,7 +45,7 @@ def test_a_unit_without_a_result_is_not_recorded_as_judged_even_when_the_documen
     from indexer.contract.errors import make_error
     from indexer.security import AssessorReply
 
-    register(stores, mode="document")
+    register(stores)
     reply = AssessorReply(status="output", output={
         "classification": "sensitive", "confidence": 0.9, "findings": [],
         "items": [{"index": 1, "classification": "sensitive"}]},
@@ -58,10 +58,14 @@ def test_a_unit_without_a_result_is_not_recorded_as_judged_even_when_the_documen
 
 
 def test_a_reused_judgment_covers_only_the_content_it_judged(stores):
-    """A re-read of the same source reads more: the judgment is reused (no call), the new content is not judged."""
-    register(stores, mode="document")
-    first, seen = FakeGateway(), []
+    """A decided document read again with more content: its judgment is reused (no call), the new content is not
+    judged."""
+    register(stores)
+    first, seen = FakeGateway("sensitive"), []
     _judged_by(stores, first, [item("u1", "처음 읽은 내용")], seen)
+    state = stores.security.get_state("d1")
+    service(stores).decide(context(ADMIN), "d1", state.approval_basis_assessment_ids, state.state_version,
+                           "approved", "checked")
     again = FakeGateway()
     outcome = _judged_by(stores, again, [item("u1", "처음 읽은 내용"), item("u2", "새로 읽은 내용")], seen)
     assert outcome.status == "reused" and again.calls == [] and seen == [[0], [0]]
@@ -145,7 +149,7 @@ def test_a_save_whose_registration_fails_is_not_saved(api, world, monkeypatch):
 # --- 4: one judgment per document version ---------------------------------------------------------------------------
 
 def test_a_judgment_finished_while_waiting_for_the_lease_is_reused(stores):
-    register(stores, mode="document")
+    register(stores)
     other, seen = service(stores, FakeGateway()), []
     leases = stores.security.assessment_leases
     acquire, raced = leases.acquire, []
@@ -425,20 +429,20 @@ def test_the_rows_left_out_are_the_ones_the_source_names():
 
 # --- fifth review ---------------------------------------------------------------------------------------------------
 
-def test_a_content_judged_document_keeps_its_coverage_when_reprocessed_disabled(request):
-    """An element-level (`content`, #61) judgment is no `document` record: reprocessed under `disabled`, the
-    document's state stands, its coverage included — never rewritten to `unknown`."""
-    world = memory_world(request)
-    use_mode(world.stores, "content")
-    document_id = world.upload(docx_bytes("일반 본문")).document_id
+def test_content_read_anew_under_disabled_is_unassessed_and_the_judgment_stands(world):
+    """Reprocessed under `disabled` with another reading: what the judgment did not send is unassessed (3.13 판별
+    범위), never rewritten to `unknown`, and nothing else of the state changes."""
+    data = "부서;금액\r\n영업;10\r\n".encode()
+    document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
     world.run()
     before = world.stores.security.get_state(document_id)
     assert before.assessment_state == "succeeded" and before.assessment_coverage.state != "unknown"
     use_mode(world.stores, "disabled")
-    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                      source_reading={"header": "first_row"})
     world.run()
     after = world.stores.security.get_state(document_id)
-    assert after.assessment_coverage == before.assessment_coverage
+    assert before.assessment_coverage.state == "complete" and after.assessment_coverage.state == "partial"
     assert (after.classification, after.latest_assessment_id) == (before.classification, before.latest_assessment_id)
 
 

@@ -102,7 +102,7 @@ from indexer.contract.runs import TERMINAL_RUN_STATUSES, Run, RunStatus, StopRea
 from indexer.contract.tools import ELEMENT_READ_MAX, OVERVIEW_DOCUMENTS, ToolCall, ToolName, ToolOutcome
 from indexer.contract.values import CharSpan, ElementRange, ElementRef, Provenance, SourceRange
 from indexer.deadline import run_deadline
-from indexer.security import SECURITY_CHECK_INCOMPLETE
+from indexer.observability import log_event
 from indexer.store.errors import StoreError
 from indexer.tools import Executed, RunScope, ToolExecutor
 from indexer.tools.common import Facts, accessible, make_evidence
@@ -204,7 +204,7 @@ class RunExecution:
         self.reopened: set[GoalId] = set()
         self.excluded: set[DocumentId] = set(self.ledger.excluded)  # 4.4: kept across a resume
         self.valid: set[EvidenceId] = set()
-        self.withheld: set[EvidenceId] = set()  # failed the pre-provision check before answering (8.5)
+        self.withheld: set[EvidenceId] = set()  # no longer provided before answering (8.5)
         self.claim_judgments: dict = {}  # claim key → the model's entailment judgment in this run
         self.bytes_per_token: float | None = None  # measured on this run's calls (input estimate, 8.2)
         self.incomplete: set[GoalId] = set()  # goals whose result the answer model got only in part
@@ -228,7 +228,7 @@ class RunExecution:
         try:
             graph.compile().invoke({"next": "analyze"}, {"recursion_limit": 100_000})
         except LostRun:
-            LOG.info("run %s: lease lost, stopping without writing", self.run.run_id)
+            log_event(LOG, "lease lost, stopping without writing", run_id=self.run.run_id)
 
     def _node(self, name: str):
         method = getattr(self, f"_{name}")
@@ -251,12 +251,14 @@ class RunExecution:
                     raise LostRun() from error
                 if name in ("fail", "cancel"):
                     raise
-                LOG.exception("run %s: store error in %s", self.run.run_id, name)
+                log_event(LOG, "store error in a runtime step", logging.ERROR, exc_info=True, run_id=self.run.run_id,
+                          step=name)
                 return {"next": "fail"}
             except Exception:
                 if name in ("fail", "cancel"):
                     raise
-                LOG.exception("run %s: unrecoverable error in %s", self.run.run_id, name)
+                log_event(LOG, "unrecoverable error in a runtime step", logging.ERROR, exc_info=True,
+                          run_id=self.run.run_id, step=name)
                 return {"next": "fail"}
         return run_node
 
@@ -338,7 +340,8 @@ class RunExecution:
         try:
             planned = validate(reply.value, self.request.question, clarified, self.run.limits.max_logical_depth)
         except AnalysisInvalid as error:
-            LOG.warning("run %s: the goal analysis did not satisfy the plan contract: %s", self.run.run_id, error)
+            log_event(LOG, "the goal analysis did not satisfy the plan contract", logging.WARNING,
+                      run_id=self.run.run_id, problem=str(error))
             return "fail"
         self._register(planned)
         self._checkpoint(force=True)
@@ -370,9 +373,8 @@ class RunExecution:
             # The operator's only trace of a missing or failing model (no default model for the task, provider
             # down): the task and the error code, never the content sent.
             details = error.error.details or {}
-            LOG.warning("run %s: %s model call failed: %s%s", self.run.run_id, task.value, error.error.code,
-                        f" (HTTP {details['status']}: {details.get('provider_message', '')})"
-                        if "status" in details else "")
+            log_event(LOG, "model call failed", logging.WARNING, run_id=self.run.run_id, task=task.value,
+                      error_code=error.error.code, status=details.get("status"))
             raise
         self.budget.settle({"max_model_tokens": reply.tokens}, max_model_calls=1, max_model_tokens=tokens)
         if reply.prompt_tokens:
@@ -427,7 +429,7 @@ class RunExecution:
                 ids[goal.ref] = created.goal_id
                 if goal.ambiguity:
                     self.ledger.update_goal(created.goal_id, candidates=[
-                        GoalCandidate(description=option["label"], element_refs=[], entity_ids=[])
+                        GoalCandidate(description=option["label"], element_refs=[])
                         for option in options])
                     self.ledger.record_change(created.goal_id, "ambiguity", goal.ambiguity["question"],
                                               [created.goal_id])
@@ -500,9 +502,8 @@ class RunExecution:
 
     def _reprovide(self) -> None:
         """8.5 (2) right before answer assembly: every saved tool result is rebuilt and passes the common
-        pre-provision check (4.9) again with current values (`ToolExecutor.rehydrate`, the same check items as its
-        first provision — for a query the cells it read; for a verified empty result the content its calls
-        checked). Evidence no call provides any more is withheld for the rest of the run; what depends on it is
+        provision (4.9) again with current values (`ToolExecutor.rehydrate`; for a verified empty result the ranges
+        its calls completed). Evidence no call provides any more is withheld for the rest of the run; what depends on it is
         then invalidated by the judgment (7.6)."""
         self.call_evidence.clear()
         self.result_content.clear()
@@ -636,7 +637,7 @@ class RunExecution:
         return self.call_evidence[call_id]
 
     def _keep_content(self, executed: Executed, tool_input: dict) -> None:
-        """The agent's reading of a derived result: the `ModelView` content with every row of the saved output
+        """The agent's reading of a derived result: the item content with every row of the saved output
         (the view caps them; `result_view`)."""
         output = executed.result.output if executed.result.tool == ToolName.QUERY else None
         for item in executed.items:
@@ -645,7 +646,7 @@ class RunExecution:
 
     def _content_of(self, evidence_id: EvidenceId) -> dict | None:
         """The content of a `query`/`calculate` result as the executor rebuilds it from the immutable saved tool
-        result (`Item.content`, the same as its `ModelView`): the binding of its values to group keys, bucket
+        result (`Item.content`): the binding of its values to group keys, bucket
         labels and rows, which `EvidenceRef.values` alone does not keep (9.4, plan A-08)."""
         item = self.ledger.evidence.get(evidence_id)
         if item is None or item.evidence_ref.kind not in ("query_result", "calculation"):
@@ -1063,9 +1064,10 @@ class RunExecution:
         if plan.rejected:
             self._corrections += 1
         proposed = reply.value.get("proposed_actions") if isinstance(reply.value, dict) else None
-        LOG.info("run %s: assist %s (%s) -> %s judgments, %s of %s proposed actions accepted", self.run.run_id,
-                 action_id, reason, len(response.judgments) if response else 0,
-                 len(response.proposed_actions) if response else 0, len(proposed) if isinstance(proposed, list) else 0)
+        log_event(LOG, "assist round judged", run_id=self.run.run_id, action_id=action_id, reason=reason,
+                  judgments=len(response.judgments) if response else 0,
+                  proposed=len(proposed) if isinstance(proposed, list) else 0,
+                  accepted=len(response.proposed_actions) if response else 0)
         if response is not None:
             self._apply_assist(response, plan)
         waiting = {item for values in self._candidates().values() for item in values}
@@ -1352,9 +1354,11 @@ class RunExecution:
         result = executed.result
         error = getattr(result, "error", None)
         # The operator's trace of each tool call: which tool for which checks, its outcome and, on failure, the
-        # contract error (code and system message; never the question or document content).
-        LOG.info("run %s: %s %s for %s -> %s%s", self.run.run_id, action_id, action.tool, ",".join(action.check_ids),
-                 result.outcome.value, f" ({error.code}: {error.message})" if error else "")
+        # error code. The message is for the model and stays out of the log: a tool may name what it refused (a
+        # column of a document's table is one of its headings).
+        log_event(LOG, "tool action ended", run_id=self.run.run_id, action_id=action_id, tool=action.tool,
+                  check_ids=list(action.check_ids), outcome=result.outcome.value,
+                  error_code=error.code if error else None)
         for check_id in action.check_ids:
             if check_id in self.ledger.checks:
                 self._apply_to_check(check_id, executed, action.input)
@@ -1384,17 +1388,10 @@ class RunExecution:
         tool_input = dict(data)
         if check.check_type == CheckType.OVERVIEW_READ and outcome == ToolOutcome.PARTIAL \
                 and not performed.unprocessed_ranges:
-            # Entries withheld at provision (rightly not provided) are just not shown: the read itself is done. An
-            # entry whose provision could not be decided leaves an unprocessed range: the read is not done.
+            # Entries withheld at provision (rightly not provided) are just not shown: the read itself is done.
             outcome = ToolOutcome.OK
         if outcome == ToolOutcome.UNSUPPORTED:
             state = CheckState.UNSUPPORTED
-        elif outcome == ToolOutcome.PARTIAL and result.error is not None \
-                and result.error.code == SECURITY_CHECK_INCOMPLETE and not result.error.retryable:
-            # A pre-provision check that did not complete for a reason this run would meet again (a request-only
-            # restriction, another caller's running assessment, the deadline): what passed is kept and the check
-            # is not run again. A transient call failure is retryable and goes the `failed` way (#61 review R06).
-            state = CheckState.EXHAUSTED
         elif outcome in (ToolOutcome.ERROR, ToolOutcome.PARTIAL):
             state = CheckState.FAILED
         elif performed.continuation.has_more:
@@ -1460,7 +1457,11 @@ class RunExecution:
             if not self._reopened:
                 self._corrections += 1
                 self._reopened = True
-            LOG.info("run %s: %s reopened for correction: %s", self.run.run_id, check_id, reason[:300])
+            # `reason` goes to the model; the log says which error or warning, not its text
+            log_event(LOG, "check reopened for correction", run_id=self.run.run_id, check_id=check_id,
+                      error_code=result.error.code if result.error else None,
+                      warnings=[name for name in (result.output or {}).get("warnings") or ()
+                                if name in _CORRECTABLE_WARNINGS])
 
     def _confirmed_result(self, check_id: CheckId, state: CheckState, outcome: ToolOutcome, tool_input: dict) -> bool:
         """Whether code alone may judge a `calculate` result as supporting its requirement (structure 7.8, plan
@@ -1624,16 +1625,18 @@ class RunExecution:
                         draft = assembly.verify_text(second.value, mapping, self.ledger, self.valid, self._content_of)
                         self._judge_claims(draft)
                 kept = Counter(item.support.value for item in draft.verified)
-                LOG.info("run %s: answer draft of %s chars, %s statements by verification: %s", self.run.run_id,
-                         len(reply.value or ""), len(draft.verified), dict(kept))
+                log_event(LOG, "answer draft verified", run_id=self.run.run_id, characters=len(reply.value or ""),
+                          statements=len(draft.verified), verification=dict(kept))
                 body, claims, numbered = assembly.build_body(draft)
             else:
-                LOG.warning("run %s: no answer model reply (limit reached or call failed)", self.run.run_id)
+                log_event(LOG, "no answer model reply (limit reached or call failed)", logging.WARNING,
+                          run_id=self.run.run_id)
         clarifications = assembly.clarifications(self.ledger, self.valid, self._goal_evidence)
         status = decide(self.ledger, claims, incomplete=self.incomplete)
-        LOG.info("run %s: answer %s from %s evidence, %s claims (%s supported), %s clarifications", self.run.run_id,
-                 status.value, len(evidence_ids), len(claims),
-                 sum(1 for claim in claims if claim.support == ClaimSupport.SUPPORTED), len(clarifications))
+        log_event(LOG, "answer decided", run_id=self.run.run_id, status=status.value, evidence=len(evidence_ids),
+                  claims=len(claims),
+                  supported=sum(1 for claim in claims if claim.support == ClaimSupport.SUPPORTED),
+                  clarifications=len(clarifications))
         if not claims:
             body = assembly.status_body(status, clarifications)
         elif clarifications:

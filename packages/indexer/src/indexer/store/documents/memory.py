@@ -225,10 +225,6 @@ class MemoryDocumentStore:
                                               document_events.control_data(event.action, event.accepted, paused),
                                               self._clock())
 
-    def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]:
-        with self._db.transaction():
-            return list(self._db.table(CHANGES).get(document_id, ()))
-
     def append_event(self, document_id: DocumentId, event: str, data: dict[str, Any]) -> None:
         with self._db.transaction():
             document_events.append_memory(self._db, document_id, event, data, self._clock())

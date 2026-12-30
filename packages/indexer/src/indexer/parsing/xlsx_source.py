@@ -3,7 +3,6 @@
 import math
 from collections import defaultdict
 from datetime import date, datetime, time, timedelta
-from xml.etree.ElementTree import tostring
 
 from openpyxl.cell import Cell
 from openpyxl.styles.numbers import is_date_format, is_timedelta_format
@@ -240,24 +239,6 @@ def sheet_record(book, sheet, inspected, worksheet):
         rows, cols = zip(*corners, strict=True)
         result['bounds'] = [min(cols), min(rows), max(cols), max(rows)]
     return result
-
-
-def workbook_styles(book, sheets):
-    used = {key for sheet in sheets for cell in [*sheet['cells'], *sheet['hidden_merged_cells']]
-            for key in (cell['style_id'], cell['source_style_id']) if key is not None}
-    used.update(item['style_id'] for sheet in sheets for item in sheet.get('style_ranges', []))
-    styles = {}
-    for key in sorted(used):
-        style = book._cell_styles[key]
-        styles[key] = {'font': xml_text(book._fonts[style.fontId].to_tree()),
-                       'fill': xml_text(book._fills[style.fillId].to_tree()),
-                       'border': xml_text(book._borders[style.borderId].to_tree())}
-    theme = book.loaded_theme
-    if theme and not isinstance(theme, bytes):
-        theme = tostring(theme)
-    return {'styles': styles, 'theme_xml': theme.decode('utf-8-sig') if theme else None, 'indexed_colors': list(book._colors),
-            'date_epoch': book.epoch.isoformat()}
-
 
 
 def formula_label(cell):

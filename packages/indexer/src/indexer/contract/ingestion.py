@@ -10,7 +10,6 @@ from indexer.contract.common import (
     Actor,
     DocumentId,
     Generation,
-    RunId,
     SecurityAssessmentId,
     SecurityDecisionId,
 )
@@ -127,12 +126,10 @@ AssessmentState = Literal["pending", "running", "succeeded", "failed", "skipped"
 
 
 class SecurityAssessmentMode(StrEnum):
-    """How documents are assessed (contract 3.13, #51): not at all (`disabled`, a skipped record), once per document
-    version before publication (`document`, the default) or per element with checks before provision (`content`,
-    reserved: the contract names it, settings refuse it until it is implemented)."""
+    """How documents are assessed (contract 3.13, #51): not at all (`disabled`, a skipped record) or once per
+    document version before publication (`document`, the default)."""
     DISABLED = "disabled"
     DOCUMENT = "document"
-    CONTENT = "content"
 
 
 class SecurityAssessmentTargetItem(ContractModel):
@@ -147,10 +144,9 @@ class SecurityAssessmentTargetItem(ContractModel):
 class SecurityAssessmentTarget(ContractModel):
     generation: Generation | None
     items: list[SecurityAssessmentTargetItem]
-    # the source a `document`-mode assessment judged (#51): its reuse key. `Document.file.sha256`, followed by `+` and
-    # the fingerprint of the declared reading of a text source when there is one (`source_reading`): the same file
-    # read another way is other content
-    source_sha256: str | None = None
+    source_sha256: str | None = None  # the source file a `document`-mode assessment judged (`Document.file.sha256`)
+    # everything the judgment sent, as one identity (3.13 재사용): none for a skipped record, which sends nothing
+    input_hash: str | None = None
 
 
 class SecurityAssessmentCriteria(ContractModel):
@@ -175,7 +171,7 @@ class SecurityFinding(ContractModel):
 class SecurityAssessment(ContractModel):
     assessment_id: SecurityAssessmentId
     document_id: DocumentId
-    trigger: Literal["upload", "reprocess", "query", "direct_read"]
+    trigger: Literal["upload", "reprocess"]
     target: SecurityAssessmentTarget
     execution_status: Literal["succeeded", "failed", "skipped"]
     classification: SecurityClassification | None
@@ -185,11 +181,9 @@ class SecurityAssessment(ContractModel):
     model: ModelUsage | None
     error: Error | None = None
     previous_assessment_id: SecurityAssessmentId | None = None
-    run_id: RunId | None = None
     requested_by: Actor
     assessed_at: datetime
-    # the mode the assessment ran under (#51); records made before the modes are element-level ones
-    mode: SecurityAssessmentMode = SecurityAssessmentMode.CONTENT
+    mode: SecurityAssessmentMode  # the mode the assessment ran under (#51)
 
     @model_validator(mode="after")
     def _status_rules(self):
@@ -200,10 +194,6 @@ class SecurityAssessment(ContractModel):
         if self.execution_status == "skipped" and (self.classification is not None or self.findings
                                                    or self.target.items):
             raise ValueError("a skipped assessment judges nothing")
-        # the content mode's upload assessment reads the source before any generation; a document-mode one judges
-        # the generation it was built into (#51)
-        if self.trigger == "upload" and self.mode == SecurityAssessmentMode.CONTENT and self.target.generation is not None:
-            raise ValueError("upload assessment target generation must be null")
         return self
 
 

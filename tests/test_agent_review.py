@@ -18,7 +18,15 @@ from indexer.contract.values import Continuation
 from indexer.tools import Executed
 from indexer.tools.common import make_evidence
 
-from tests.support.agent import agent_world, ask, goal, ledger, sql_proposal, stored_answer
+from tests.support.agent import (
+    agent_world,
+    ask,
+    goal,
+    ledger,
+    move_out_of_scope,
+    sql_proposal,
+    stored_answer,
+)
 from tests.support.dataset_files import budget_xlsx
 from tests.support.ingestion import context, docx_bytes
 
@@ -516,8 +524,7 @@ def test_r06_1_a_document_inaccessible_at_scope_resolution_stays_out_when_restor
     assert late not in json.dumps(stored_answer(world, run.run_id)) and keep in json.dumps(data)
 
 
-def test_r12_1_re_exposure_checks_the_cells_the_query_read(world):
-    from indexer.contract.source_units import EvidenceKind
+def test_r12_1_re_exposure_checks_the_document_of_the_cells_the_query_read(world):
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
@@ -526,20 +533,9 @@ def test_r12_1_re_exposure_checks_the_cells_the_query_read(world):
     answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
                                              if item["kind"] == "query_result"))
     run = ask(world, "예산 금액 합계는?")
-    security = world.agent.security
-    original = security.ensure_assessed
-    seen = []
-
-    def withhold_cells(document_id, items, trigger, context_, **kwargs):
-        seen.extend(items)
-        check = original(document_id, items, trigger, context_, **kwargs)
-        statuses = tuple("withheld" if item.evidence_kind == EvidenceKind.TABLE_VALUE else status
-                         for item, status in zip(items, check.statuses, strict=True))
-        return dataclasses.replace(check, statuses=statuses)
-
-    security.ensure_assessed = withhold_cells
-    assert world.agent.view(context(), run.run_id)["answer"] is None  # the cells read can no longer be provided
-    assert any(item.evidence_kind == EvidenceKind.TABLE_VALUE for item in seen)
+    assert world.agent.view(context(), run.run_id)["answer"] is not None
+    world.agent.security.provisionable = lambda document_id: False  # the cells read can no longer be provided
+    assert world.agent.view(context(), run.run_id)["answer"] is None
 
 
 def test_r19_an_aggregation_is_satisfied_only_by_its_query_result(world):
@@ -556,7 +552,6 @@ def test_r19_an_aggregation_is_satisfied_only_by_its_query_result(world):
 
 
 def test_r12_1_the_first_run_checks_its_evidence_again_right_before_answering(world):
-    from indexer.contract.source_units import EvidenceKind
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("금액 합계", "aggregation", terms="예산 금액", structured=True)]}
@@ -564,26 +559,15 @@ def test_r12_1_the_first_run_checks_its_evidence_again_right_before_answering(wo
     world.llm.proposals = proposals()
     answering(world, lambda user: "\n".join(f"금액 합계는 520원이다.[{item['n']}]" for item in user["evidence"]
                                              if item["kind"] == "query_result"))
-    security = world.agent.deps.executor.security
-    original = security.ensure_assessed
-    state = {"withhold": False}
-
-    def withhold_cells(document_id, items, trigger, context_, **kwargs):
-        check = original(document_id, items, trigger, context_, **kwargs)
-        if not state["withhold"]:
-            return check
-        return dataclasses.replace(check, statuses=tuple(
-            "withheld" if item.evidence_kind == EvidenceKind.TABLE_VALUE else status
-            for item, status in zip(items, check.statuses, strict=True)))
-
-    security.ensure_assessed = withhold_cells
+    state = {"on": False}
+    _withhold_all(world, state)
     executor = world.agent.deps.executor
     execute = executor.execute
 
     def withhold_after_query(call, scope, token, **kwargs):
         executed = execute(call, scope, token, **kwargs)
         if call.tool.value == "query":
-            state["withhold"] = True  # the cells read can no longer be provided once the result is in
+            state["on"] = True  # the cells read can no longer be provided once the result is in
         return executed
 
     executor.execute = withhold_after_query
@@ -674,8 +658,7 @@ def test_r04_2_a_claim_of_an_optional_goal_is_not_sent_to_the_model(world):
     assert entailment_calls(world) == [] and stored_answer(world, run.run_id)["claims"] == []
 
 
-def test_re_exposure_of_a_dataset_table_citation_checks_its_cells_not_its_summary(world):
-    from indexer.contract.source_units import EvidenceKind
+def test_re_exposure_of_a_dataset_table_citation_checks_its_document(world):
     world.upload(budget_xlsx(), name="budget.xlsx")
     world.run()
     world.llm.analysis = {"goals": [goal("부서별 예산 표", terms="예산 금액")]}
@@ -689,20 +672,8 @@ def test_re_exposure_of_a_dataset_table_citation_checks_its_cells_not_its_summar
     view = world.agent.view(context(), run.run_id)["answer"]
     assert view is not None and [citation["evidence_ref"]["element_ref"]["element_type"]
                                  for citation in view["citations"]] == ["table"]
-    security = world.agent.security
-    original = security.ensure_assessed
-    seen = []
-
-    def withhold_cells(document_id, items, trigger, context_, **kwargs):
-        seen.extend(items)
-        check = original(document_id, items, trigger, context_, **kwargs)
-        return dataclasses.replace(check, statuses=tuple(
-            "withheld" if item.evidence_kind == EvidenceKind.TABLE_VALUE else status
-            for item, status in zip(items, check.statuses, strict=True)))
-
-    security.ensure_assessed = withhold_cells
-    assert world.agent.view(context(), run.run_id)["answer"] is None  # the cells, not the summary, decide
-    assert any(item.evidence_kind == EvidenceKind.TABLE_VALUE for item in seen)
+    world.agent.security.provisionable = lambda document_id: False
+    assert world.agent.view(context(), run.run_id)["answer"] is None
 
 
 # --- Round 4 ------------------------------------------------------------------------------------------------------
@@ -828,14 +799,13 @@ def test_r18_a_calculation_warning_leaves_its_check_exhausted(world):
 
 
 def _withhold_all(world, state):
-    """Every pre-provision check withholds once `state["on"]` (the scanned content is found sensitive)."""
+    """No document is provided any more once `state["on"]` (4.9)."""
     for security in {id(item): item for item in (world.agent.security, world.agent.deps.executor.security)}.values():
-        original = security.ensure_assessed
+        original = security.provisionable
 
-        def check(document_id, items, *args, _original=original, **kwargs):
-            found = _original(document_id, items, *args, **kwargs)
-            return dataclasses.replace(found, statuses=tuple("withheld" for _ in items)) if state["on"] else found
-        security.ensure_assessed = check
+        def check(document_id, _original=original):
+            return _original(document_id) and not state["on"]
+        security.provisionable = check
 
 
 def _absence(world):
@@ -919,3 +889,43 @@ def test_r23_an_unconfirmed_derived_value_is_never_promoted_by_entailment():
     assert outcomes("합계는 3이다.[1]") == [(ClaimSupport.UNVERIFIABLE, False)]  # not left to the model
     confirmed = _derived("calculation", [value], {"result": value.to_contract(), "warnings": []})
     assert confirmed("합계는 3이다.[1]") == [(ClaimSupport.UNVERIFIABLE, True)]  # a meaning question only
+
+
+# --- re-checks of what an answer rests on (4.9, 8.5, 9.5) ----------------------------------------------------------
+
+
+def test_access_lost_while_the_answer_is_written_leaves_the_document_out_of_it(world):
+    keep = publish(world, BUDGET)
+    lost = publish(world, BUDGET, "두 번째 사본입니다.", name="b.docx", allow_duplicate=True)
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산", terms="교육혁신 사업 예산")]}
+    cited = []
+
+    def answer(user):
+        cited.extend(user["evidence"])
+        move_out_of_scope(world, lost)
+        return "\n".join(f"교육혁신 사업 예산은 1,200원이다.[{item['n']}]" for item in user["evidence"])
+
+    answering(world, answer)
+    run = ask(world, "교육혁신 사업 예산은?")
+    assert len(cited) > 1  # the answer was written from both documents
+    text = json.dumps(stored_answer(world, run.run_id))
+    assert keep in text and lost not in text
+
+
+def test_a_calculation_is_shown_again_only_while_the_content_of_its_inputs_is_provided(world):
+    """9.5: a derived result is never independent of its inputs."""
+    document_id = publish(world, BUDGET)
+    element = world.stores.models.list_elements(document_id, 1, element_type="text").items[0]
+    common = {"document_ids": [document_id], "snapshot_id": "s1", "values": [], "quality_status": "accepted",
+              "provenance": {"origin": "source", "confidence": None},
+              "source_locations": [location.to_contract() for location in element.source_locations]}
+    given = make_evidence(kind="element", excerpt=BUDGET, element_ref={
+        "document_id": document_id, "generation": 1, "element_id": element.element_id, "element_type": "text"},
+        **common)
+    calculation = make_evidence(kind="calculation", run_id="r1", tool_call_id="T1", excerpt="합계", inputs=[given],
+                                **common)
+    state = {"on": False}
+    _withhold_all(world, state)
+    assert world.agent._alive(context())(calculation)
+    state["on"] = True
+    assert not world.agent._alive(context())(calculation)

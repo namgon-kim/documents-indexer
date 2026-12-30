@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Any, Protocol
 
 from indexer.contract.ingestion import Lease
-from indexer.store.base import Clock, MemoryDatabase, same_or_conflict, utc_now
+from indexer.store.base import Clock, MemoryDatabase, utc_now
 from indexer.store.db import Database
 from indexer.store.errors import store_error
 
@@ -103,11 +103,6 @@ def fail_attempt(state: LeaseState, fencing_token: int, policy: RetryPolicy, now
     return replace(state, owner=None, expires_at=None, available_at=retry_at or NEVER), retry_at
 
 
-def apply_once(existing: Any, candidate: Any, what: str) -> bool:
-    """Idempotency key rule (3.12): True when this key was already applied with the same content."""
-    return same_or_conflict(existing, candidate, what)
-
-
 Key = tuple[Hashable, ...]
 
 
@@ -118,8 +113,6 @@ class Leases(Protocol):
     def claim_next(self, owner: str, ttl: timedelta) -> tuple[Key, Lease] | None: ...
     def renew(self, key: Key, fencing_token: int, ttl: timedelta) -> Lease: ...
     def release(self, key: Key, fencing_token: int) -> None: ...
-    def reclaim_expired(self) -> int: ...
-    def fail_attempt(self, key: Key, fencing_token: int, policy: RetryPolicy) -> datetime | None: ...
     def current(self, key: Key) -> LeaseState | None: ...
 
 
@@ -174,8 +167,7 @@ class MemoryLeases:
             if state is None:
                 raise store_error("STALE_WORKER", "the lease for this write is no longer held by the caller")
             result = change(state, self._clock())
-            new_state = result[0] if isinstance(result, tuple) else result
-            self._rows()[key] = new_state
+            self._rows()[key] = result
             return result
 
     def renew(self, key: Key, fencing_token: int, ttl: timedelta) -> Lease:
@@ -184,19 +176,6 @@ class MemoryLeases:
 
     def release(self, key: Key, fencing_token: int) -> None:
         self._update(key, lambda state, at: release(state, fencing_token, at))
-
-    def fail_attempt(self, key: Key, fencing_token: int, policy: RetryPolicy) -> datetime | None:
-        return self._update(key, lambda state, at: fail_attempt(state, fencing_token, policy, at))[1]
-
-    def reclaim_expired(self) -> int:
-        with self._db.transaction():
-            count = 0
-            for key, state in list(self._rows().items()):
-                reclaimed = reclaim(state, self._clock())
-                if reclaimed:
-                    self._rows()[key] = reclaimed
-                    count += 1
-            return count
 
 
 @dataclass(frozen=True)
@@ -283,7 +262,7 @@ class PostgresLeases:
             if state is None:
                 raise store_error("STALE_WORKER", "the lease for this write is no longer held by the caller")
             result = change(state, self._clock())
-            self._store(conn, key, result[0] if isinstance(result, tuple) else result)
+            self._store(conn, key, result)
             return result
 
     def renew(self, key: Key, fencing_token: int, ttl: timedelta) -> Lease:
@@ -292,13 +271,3 @@ class PostgresLeases:
 
     def release(self, key: Key, fencing_token: int) -> None:
         self._update(key, lambda state, at: release(state, fencing_token, at))
-
-    def fail_attempt(self, key: Key, fencing_token: int, policy: RetryPolicy) -> datetime | None:
-        return self._update(key, lambda state, at: fail_attempt(state, fencing_token, policy, at))[1]
-
-    def reclaim_expired(self) -> int:
-        """Return expired leases to the queue and invalidate their tokens in one statement."""
-        with self._db.transaction() as conn:
-            return self._db.run(conn, f"""UPDATE {self._table.name} SET lease_owner = NULL,
-                lease_expires_at = NULL, fencing_token = fencing_token + 1
-                WHERE lease_owner IS NOT NULL AND lease_expires_at <= %s""", (self._clock(),))

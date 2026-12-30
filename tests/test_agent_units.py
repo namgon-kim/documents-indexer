@@ -8,10 +8,8 @@ from indexer.agent.answer import build_body, verify_text
 from indexer.agent.answer_status import decide
 from indexer.agent.check_registry import PlannedGoal, checks_for
 from indexer.agent.citation_text import (
-    UNVERIFIED,
     citation_numbers,
     parse_citation,
-    render_citations,
     split_units,
 )
 from indexer.agent.goal_analysis import AnalysisInvalid, physical_pdf_pages, validate
@@ -79,7 +77,6 @@ def test_citation_markers_keep_the_ported_rules():
     assert parse_citation("2-4") == [2, 3, 4] and parse_citation("1, 3") == [1, 3]
     assert parse_citation("x") is None and parse_citation("0") is None and parse_citation("1-200") is None
     assert citation_numbers("- [ ] 할 일 [x] 완료 문장[1][2-3]") == [1, 2, 3]  # checkboxes stay text
-    assert render_citations("문장 [1] [5]", 1) == f"문장 [1] {UNVERIFIED}"  # old display only (9.3)
 
 
 def test_answer_text_splits_into_claims_whose_spans_cover_every_fact():

@@ -1,7 +1,7 @@
 """What a model is given of a `query`/`calculate` result, kept apart from the stored result (contract 6.2, 6.5, 9.4;
-plan A-01 `ModelView` 크기 맞춤, A-08).
+plan A-01 크기 맞춤, A-08).
 
-The tool's `ModelView` content caps the rows (`tools.query.VIEW_ROWS`); the agent's own reading of
+The agent's reading of
 a result is the full immutable saved output (`full_content`): claims are verified against it and the answer model
 gets as much of it as its input budget holds (`fit`). Whatever part is left out is recorded in the model input
 (`truncated`: shown and total counts per part, the excerpt or values cut), so neither the model nor the code treats

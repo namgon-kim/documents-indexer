@@ -69,7 +69,6 @@ class PublicationEmbeddingSpace(ContractModel):
 class PublicationComponents(ContractModel):
     elements: bool
     datasets: bool
-    entities: bool
     relations: bool
     evidence_coverage: bool
     capabilities: bool

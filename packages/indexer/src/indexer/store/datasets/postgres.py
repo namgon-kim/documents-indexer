@@ -29,11 +29,6 @@ class PostgresTableDatasetStore:
                 self._db.run(conn, """INSERT INTO {dataset}.files (dataset_id, layer, object_key, sha256, bytes, rows)
                     VALUES (%s, %s, %s, %s, %s, %s)""", (dataset.dataset_id, file.layer, file.object_key,
                                                           file.sha256, file.bytes, file.rows))
-            for column in dataset.columns:
-                self._db.run(conn, """INSERT INTO {dataset}.columns (dataset_id, ordinal, physical_name, name,
-                    sql_type, value_type, role, unit, record) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                             (dataset.dataset_id, column.ordinal, column.physical_name, column.name, column.sql_type,
-                              column.value_type.value, column.role, column.unit, jsonb(column.to_contract())))
             return True
 
     def record_generation(self, summary: DatasetGeneration, fencing_token: int) -> None:

@@ -186,7 +186,6 @@ function AssessmentSettings({ session, busy, perform, onError, refresh }: Pick<S
         onChange={event => { setDraft({ text, mode: event.target.value as SecurityAssessmentMode, revision: draft ? draft.revision : settings.updated_at }); setNotice(""); }}>
         <option value="document">문서 단위 판별 (기본)</option>
         <option value="disabled">사용 안 함</option>
-        <option value="content" disabled>내용 단위 판별 (예정)</option>
       </select>
         <small>{mode === "disabled" ? "새 문서는 판별 없이 처리되며 판별하지 않은 문서로 표시됩니다. 기존 승인·반려와 접근 제한은 유지됩니다."
           : "문서를 추출한 뒤 게시 전에 문서 전체를 한 번 판별합니다. 질문할 때는 판별하지 않습니다."}</small></label>

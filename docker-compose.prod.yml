@@ -30,12 +30,14 @@ x-indexer-environment: &indexer-environment
   INDEXER_CONVERTER_URL: unix:///run/converter/converter.sock
 
 x-indexer-volumes: &indexer-volumes
-  - type: bind
+  - &state-volume
+    type: bind
     source: "${INDEXER_STATE_DIR:-./data/production}/pipeline"
     target: /data
     bind:
       create_host_path: false
-  - type: bind
+  - &secrets-volume
+    type: bind
     source: "${INDEXER_STATE_DIR:-./data/production}/secrets"
     target: /secrets
     bind:
@@ -44,7 +46,8 @@ x-indexer-volumes: &indexer-volumes
     source: "${INDEXER_BASE_INSTRUCTIONS:?Set INDEXER_BASE_INSTRUCTIONS to the security assessment base instructions file}"
     target: /config/security-base-instructions.md
     read_only: true
-  - type: volume
+  - &converter-volume
+    type: volume
     source: converter_socket
     target: /run/converter
 
@@ -133,11 +136,10 @@ services:
     <<: *indexer
     stop_grace_period: "${RUN_STOP_GRACE_PERIOD:-2m}"
     environment: *indexer-environment
-    volumes: *indexer-volumes
+    volumes: [*state-volume, *secrets-volume, *converter-volume]  # no base instructions: it never assesses
     command:
       - /app/.venv/bin/run-worker
       - --objects-root=/data/objects
-      - --base-instructions=/config/security-base-instructions.md
       - --secrets-dir=/secrets
 
 volumes:

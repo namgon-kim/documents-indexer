@@ -36,16 +36,17 @@ from typing import Any, BinaryIO, TypeVar
 
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.documents import Document
-from indexer.contract.ingestion import ApprovalState, ProcessingPhase
+from indexer.contract.ingestion import ProcessingPhase
 from indexer.contract.jobs import JobStatus
 from indexer.ingestion.conversion import convert_source, readable_object
 from indexer.ingestion.failures import CallNotSent, CallTimedOut, JobStopped
 from indexer.ingestion.runtime import IngestionRuntime
+from indexer.ingestion.scheduler.pipeline import follow_approval
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.documents.interface import DocumentRecord
 from indexer.store.errors import StoreError
-from indexer.store.jobs.interface import JobFence, JobRecord, NewJob
+from indexer.store.jobs.interface import GATED_APPROVALS, JobFence, JobRecord, NewJob
 from indexer.store.objects.interface import CHUNK_SIZE
 
 T = TypeVar("T")
@@ -146,8 +147,7 @@ class JobContext:
         processing = stores.documents.get_processing_state(self.document_id)
         if processing is not None and processing.pause is not None:
             raise JobStopped(JobStatus.PAUSED)
-        if approval_gate and record.document.security.approval_state in (ApprovalState.PENDING,
-                                                                         ApprovalState.REJECTED):
+        if approval_gate and record.document.security.approval_state in GATED_APPROVALS:
             raise JobStopped(JobStatus.QUEUED)
         return record
 
@@ -202,10 +202,14 @@ class JobContext:
         (`failed`: the runner) — the one place a job's end is handled for the document: once the job is ended inside
         it, a document only the disabled security assessment mode handled is registered for its re-assessment when
         its processing is over (contract 3.13 #51, `scheduler.reassess`). The mode is read first, under the settings
-        lock, in the lock order of a settings save."""
+        lock, in the lock order of a settings save. The document, processing and security rows are locked next,
+        exclusively and before any job row (`lock_for_change`): what runs in this transaction shares them at first
+        (the fence check also locks the job row) and writes them afterwards, a publication the document row too,
+        and a lock strengthened or taken then would deadlock against a transaction that keeps the stores' order."""
         stores = self.runtime.stores
         with stores.db.transaction():
             mode = self.runtime.security.mode(lock=True)
+            stores.documents.lock_for_change(self.document_id)
             yield
             job = skipped_reassessment(self.runtime, self.document_id, mode, ended=self.record, failed=failed)
             if job is not None:
@@ -221,7 +225,9 @@ class JobContext:
                                             quality_warnings=quality_warnings)
             for new in next_jobs:
                 stores.jobs.enqueue(new)
-            return stores.jobs.complete(self.fence, result)
+            done = stores.jobs.complete(self.fence, result)
+            follow_approval(stores, self.document_id, quality_warnings)  # by the jobs this end leaves unfinished
+            return done
 
     def put_object(self, key: str, stream: BinaryIO) -> str:
         """Store a job output under the document's prefix. The object store has no fence, so the document is

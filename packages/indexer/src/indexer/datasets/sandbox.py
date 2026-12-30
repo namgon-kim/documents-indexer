@@ -130,7 +130,7 @@ def _connect(job: QueryJob) -> duckdb.DuckDBPyConnection:
 def run_job(job: QueryJob) -> QueryOutput:
     """Validate and run one query. Raises `DatasetQueryError`; messages are masked (design §8.1)."""
     view_names = [name for name, _ in job.views]
-    checked = check_sql(job.sql, view_names)
+    checked = check_sql(job.sql, view_names, job.names)
     if job.require_order:
         require_order(checked)
     started = time.monotonic()
@@ -150,7 +150,7 @@ def run_job(job: QueryJob) -> QueryOutput:
                 raise DatasetQueryError(SQL_NOT_ALLOWED, "허용되지 않는 작업입니다.") from None
             except (duckdb.ParserException, duckdb.BinderException, duckdb.CatalogException,
                     duckdb.NotImplementedException) as error:
-                raise DatasetQueryError(SQL_INVALID, mask_message(str(error), names=names, runtime=False)) from None
+                raise DatasetQueryError(SQL_INVALID, mask_message(str(error), names=names)) from None
             except duckdb.Error as error:
                 raise DatasetQueryError(SQL_INVALID, runtime_message(error)) from None
     finally:

@@ -4,6 +4,7 @@ service with a deterministic fake LLM behind the real model gateway (mock HTTP t
 `FakeLLM` answers `/chat/completions` by the task marker that starts each system prompt (`[goal_analysis]`,
 `[assist]`, `[answer_generation]`, `[answer_revision]`); tests replace its behaviours per case.
 """
+import dataclasses
 import json
 import re
 from collections.abc import Callable
@@ -15,7 +16,7 @@ from indexer.agent.settings import AgentSettings
 from indexer.contract.model_refs import TaskType
 
 from tests.support.ingestion import ADMIN, context
-from tests.support.models import model, provider
+from tests.support.models import model, provider, put_task_default
 from tests.support.search import search_world
 
 
@@ -93,8 +94,8 @@ def register_llms(models) -> None:
     models.service.put_provider(provider("llm", data_location="local"), credential=None)
     models.service.put_model(model("reason-1", "llm", "llm", capabilities=["text_generation", "structured_output"]))
     models.service.put_model(model("answer-1", "llm", "llm", capabilities=["text_generation"]))
-    models.service.put_task_default(TaskType.AGENT_REASONING, "reason-1", [], ADMIN, None)
-    models.service.put_task_default(TaskType.ANSWER_GENERATION, "answer-1", [], ADMIN, None)
+    put_task_default(models.service, TaskType.AGENT_REASONING, "reason-1", [], ADMIN, None)
+    put_task_default(models.service, TaskType.ANSWER_GENERATION, "answer-1", [], ADMIN, None)
 
 
 def agent_world(request, backend: str = "memory", *, settings: AgentSettings | None = None):
@@ -134,3 +135,20 @@ def sql_proposal(user: dict, sql: str, *, interpretation: str = "질문의 조�
     return [{"check_id": checks[0]["check_id"], "tool": "query", "input": {
         "tables": [{"alias": "t1", "target": cards[0]["element_ref"]}], "sql": sql,
         "interpretation": interpretation}}]
+
+
+def move_out_of_scope(world, document_id) -> None:
+    """The document's current collection is one no requester of the tests is allowed (4.9 judgment 2), as after it
+    was moved: it stays published, and only access to it is lost."""
+    store = world.agent.deps.documents
+    original = store.get_document
+
+    def get_document(wanted):
+        record = original(wanted)
+        if record is not None and wanted == document_id:
+            moved = record.document.model_copy(update={"collection_id": "elsewhere"})
+            return dataclasses.replace(record, document=moved)
+        return record
+
+    store.get_document = get_document
+

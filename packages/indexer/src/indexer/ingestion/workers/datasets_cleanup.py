@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 
 from indexer.datasets.build import generation_prefix
 from indexer.ingestion.runtime import IngestionRuntime
+from indexer.observability import log_event
 from indexer.store.errors import StoreError
 
 LOG = logging.getLogger("indexer.ingestion.datasets_cleanup")
@@ -49,11 +50,12 @@ def cleanup_datasets(runtime: IngestionRuntime) -> int:
             for key in sorted(keys):
                 stores.objects.delete(key)
         except StoreError:
-            LOG.exception("datasets of document %s generation %s were not cleaned", document_id, generation)
+            log_event(LOG, "datasets of a document generation were not cleaned", logging.ERROR, exc_info=True,
+                      document_id=document_id, generation=generation)
             continue
         cleaned += 1
-        LOG.info("datasets of abandoned generation %s of document %s removed (%s objects)", generation,
-                 document_id, len(keys))
+        log_event(LOG, "datasets of an abandoned generation removed", generation=generation, document_id=document_id,
+                  objects=len(keys))
     return cleaned
 
 

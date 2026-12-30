@@ -15,7 +15,7 @@
 | 질의 | LLM이 SQL을 쓰고, 코드가 허용 목록으로 검증한 뒤 **격리된 하위 프로세스의 잠긴 인메모리 DuckDB**에서 실행한다. MCP는 쓰지 않는다. |
 | 형식 | XLSX, DOCX, PPTX, HWP, HWPX, PDF(문서 분석), Markdown 표를 같은 경로로 처리한다. |
 | 기존 데이터 | 이전하지 않는다. 기존 데이터셋 코드(JSONB 행 저장, QueryPlan DSL)는 제거하고 재작성한다. |
-| 유지하는 정책 | 보안 판별(업로드 판별 범위, 제공 전 판별, 승인), 접근 판정, 스냅샷 기준 읽기, 세대·게시 수명주기, 펜싱, 구조 질의 결과의 모델 지지 판정(R05-1), 보존 정책(4.6). |
+| 유지하는 정책 | 보안 판별(문서 판별, 승인), 접근 판정, 스냅샷 기준 읽기, 세대·게시 수명주기, 펜싱, 구조 질의 결과의 모델 지지 판정(R05-1), 보존 정책(4.6). |
 
 범위 밖: CSV/TSV·HTML 문서 형식 추가(별도 작업), 데이터셋 간 조인 미리보기 UI, 열 의미 확정 화면, 열 단위 공개 규칙(k-익명성), 객체 저장소의 S3 전환(확장 지점만), 키셋 커서(§7.6).
 
@@ -40,8 +40,8 @@
    XLSX·DOCX·PPTX·HWP(X)·                                                                   │ cells / records 층
    레이아웃 분석·Markdown                                                                     ▼
                                                                     객체 저장소 + PostgreSQL dataset.* 카탈로그
-질문 ─▶ 카드 검색 ─▶ 값 연결 ─▶ [제공 전 판별] ─▶ SQL 생성(LLM) ─▶ 허용 목록 검증 ─▶ 질의 하위 프로세스(잠긴 DuckDB)
-                                                                                         └▶ 결과·계보 ─▶ 제공 전 판별 ─▶ 모델 판정·답변
+질문 ─▶ 카드 검색 ─▶ 값 연결 ─▶ SQL 생성(LLM) ─▶ 허용 목록 검증 ─▶ 질의 하위 프로세스(잠긴 DuckDB)
+                                                                                         └▶ 결과·계보 ─▶ 모델 판정·답변
 ```
 
 | 모듈 | 책임 | 의존 |
@@ -168,13 +168,10 @@ dataset.datasets  (dataset_id PK, document_id, generation, element_id, status pr
                    content_hash, source_location jsonb, fragments jsonb, signals jsonb, created_at, ready_at)
                    FK (document_id, generation) → model.generations; UNIQUE (document_id, generation, element_id)
 dataset.files     (dataset_id, layer cells|records, object_key, sha256, bytes, rows, verified_at)  PK (dataset_id, layer)
-dataset.columns   (dataset_id, ordinal, physical_name, name, header_path jsonb, src_cols jsonb, sql_type, value_type,
-                   role, unit, scale, unit_state, unit_source jsonb, percent, is_identifier, null_count,
-                   unparsed_count, distinct_count, min_value, max_value, top_values jsonb, overflow, description)
-                   PK (dataset_id, ordinal)
 dataset.generations (document_id, generation, table_count, dataset_count, verified_at)  PK (document_id, generation)
 ```
 
+- 열 정의와 프로파일(`TableDataset.columns`)은 `datasets` 행의 데이터셋 기록에 함께 저장한다. 열 전용 테이블은 두지 않는다.
 - `dataset_id` = `ds_` + `canonical_hash(document_id, generation, element_id)` 앞 32자. 같은 세대 안에서 결정론적(같은 세대 안 재기록이 같은 ID). 계약 1.1 변경.
 - `content_hash`: 논리 내용 해시(열 스키마 + 행을 정해진 순서로 정규 직렬화한 해시). 멱등·충돌 판정 기준. 파일 `sha256`은 무결성 확인용이다(pyarrow 버전이 바뀌면 바이트가 달라질 수 있음).
 - 값 목록 테이블은 두지 않는다. 값 연결은 질의 프로세스에서 DuckDB로 한다(§7.4). `top_values`(열당 최대 20개)는 카드용이다.
@@ -188,7 +185,7 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 2. 2차 통과로 임시 디렉터리에 Parquet를 쓴다(pyarrow, 행 그룹 128k, ZSTD, `created_by` 고정 문자열). 쓰면서 `content_hash`를 누적한다.
 3. 객체 저장소에 `documents/<doc>/datasets/<generation>/<dataset_id>/<layer>.parquet`로 올린다. 키가 이미 있으면 같은 `content_hash`일 때 no-op이다.
 4. 작업자 쪽에서 파일 검증(존재, 바이트 수, Parquet 푸터의 행 수)을 한다.
-5. 한 트랜잭션에서 펜싱 검증(`_preparing`) 후 `datasets`·`files`(`verified_at`)·`columns`를 기록하고 `status=ready`. 같은 `content_hash` 재기록은 no-op, 다른 내용은 `DATASET_CONFLICT`.
+5. 한 트랜잭션에서 펜싱 검증(`_preparing`) 후 `datasets`·`files`(`verified_at`)를 기록하고 `status=ready`. 같은 `content_hash` 재기록은 no-op, 다른 내용은 `DATASET_CONFLICT`.
 6. 모든 표를 처리한 뒤 `dataset.generations`(표 요소 수, `ready`+`failed` 수, `verified_at`)를 같은 펜싱으로 기록한다.
 7. 업로드 후 문서가 삭제됐으면 객체를 지우고 작업을 멈춘다(현행 규칙).
 
@@ -199,7 +196,7 @@ dataset.generations (document_id, generation, table_count, dataset_count, verifi
 - 모든 표 요소: `TableExtension.representation = "dataset"`, `dataset_id`.
 - **작은 표**(≤ 200행이고 ≤ 5,000셀): 요소에 전체 셀(`cells`)을 둔다(이중 표현). `read`·요소 보기·인용 재확인이 Parquet 없이 동작한다. **큰 표**: 머리글 셀만. 계약 2.5.2의 "dataset이면 cells는 머리글만"을 이 규칙으로 바꾼다.
 - `Element.text`: 작은 표는 현행 행 직렬화, 큰 표는 요약(캡션, 모양, 행·열 수, 열 구성).
-- 검색 표현: `table_summary`, `dataset_schema`(열 이름·타입·단위·역할). 작은 표는 `table_row`도 만든다(서술형 질문의 의미 검색 유지). 대표값은 판별 전이므로 검색 표현에 넣지 않는다.
+- 검색 표현: `table_summary`, `dataset_schema`(열 이름·타입·단위·역할). 작은 표는 `table_row`도 만든다(서술형 질문의 의미 검색 유지). 대표값은 검색 표현에 넣지 않는다.
 - 데이터셋 생성이 실패한 표: `representation="grid"`(작은 표) 또는 텍스트 요소, 능력 `LIMITED`(§8.3).
 
 ## 7. 질의
@@ -255,9 +252,8 @@ DuckDB 버전을 고정하고(`duckdb==` 고정), 허용 목록과 거부 사례
 
 1. **카드 검색**: 하이브리드 검색으로 후보 표를 찾는다.
 2. **값 연결**: 질문의 어절·n-gram을 후보 표의 글자 열 값과 대조한다. 질의 하위 프로세스에서 DuckDB로 `contains`·정규화 일치·`jaro_winkler_similarity`를 실행한다(열당 상위 5개).
-3. **제공 전 판별**: 카드(머리글, 대표값, 최솟값·최댓값)와 값 연결 후보는 원문 값이므로 `table_value` 항목으로 만들어 `ensure_assessed`를 거친 뒤 모델에 준다. 통과하지 못한 값은 빼고 "값 숨김"으로 표시한다.
-4. **SQL 생성**: LLM 1회, 입력은 카드·값 연결·질문·SQL 방언 규칙(나눗셈과 평균은 `round(x, n)`이나 `CAST(... AS DECIMAL(38,n))`, 행 반환 시 `ORDER BY`, 합계 행은 기본 뷰에 없음). 출력 `{tables, sql, interpretation}`.
-5. **교정**: 검증·실행 오류와 확정 불가 경고(§9.3)를 사유와 함께 돌려줘 최대 2회 다시 쓴다(현행 교정 라운드 재사용). 오류 메시지는 §8.1처럼 마스킹한다.
+3. **SQL 생성**: LLM 1회, 입력은 카드·값 연결·질문·SQL 방언 규칙(나눗셈과 평균은 `round(x, n)`이나 `CAST(... AS DECIMAL(38,n))`, 행 반환 시 `ORDER BY`, 합계 행은 기본 뷰에 없음). 출력 `{tables, sql, interpretation}`.
+4. **교정**: 검증·실행 오류와 확정 불가 경고(§9.3)를 사유와 함께 돌려줘 최대 2회 다시 쓴다(현행 교정 라운드 재사용). 오류 메시지는 §8.1처럼 마스킹한다.
 
 ### 7.5 결과
 
@@ -358,9 +354,8 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 |---|---|
 | 접근 | `tables`의 각 `element_ref`를 스냅샷 가시성 + `can_access`로 판정한 뒤에만 적재한다. |
 | 실행 | §7.1 격리 + §7.3 허용 목록 |
-| 업로드 판별 | 데이터셋이 만들어질 격자의 셀(표시 문자열·저장값)을 50행 블록으로 판별한다(`ingestion.table_sources`, #61). 블록은 기록 대상이고, 모델은 행 하나를 판별 단위로 받는다: 그 행의 셀이 차지하는 열(병합 범위 포함) 위의 열 머리글 띠와, 앞 행에서 내려오는 병합 셀(행 머리글·병합 값)이 함께 간다(보안 판별 작업서 §12). 대형 스트리밍 표는 머리글 + 표본만 읽어 시트를 미확인으로 두고, 추출이 데이터셋을 쓰면서 모든 블록을 판별한다. 문서 분석 표는 추출의 수집 단계 판별을 따른다. |
-| 모델 입력 판별 | 카드·값 연결 값은 제공 전 판별 후 전달(§7.4). |
-| 결과 판별 | 결과는 사용한 표에서 파생되므로 각 표의 `check_items`(수집 때 판별된 모든 행 블록과 캡션)로 확인하고, 결과 보기 자체를 판별 항목으로 만들지 않는다(#61, 2026-12-03 결정 대체). 저장 출력의 `tables[]`로 재노출 시 같은 항목을 쓴다. |
+| 보안 판별 | 수집 때 문서 버전 단위로 한 번 판별한다(계약 3.13 `document` 방식). 표는 열 머리글과 앞 50행의 실제 셀이 판별 내용이고, 빠진 행은 판별 범위에 미확인 표 범위로 남는다([보안 판별의 구현](security-assessment-reuse.md)). |
+| 제공 검사 | 결과는 판별하지 않는다. 질의·열람·근거 재노출 때마다 접근 판정과 문서의 승인 상태(`SecurityService.provisionable`)를 확인한다. |
 | 오류·로그 | 오류 메시지 마스킹(§8.1). 로그에는 SQL의 구조(표·열·함수 목록)만, 리터럴 없음 |
 | 감사 | `runs.tool_results`에 SQL, 사용 표·`content_hash`, 결과, 계보, 소요 시간 |
 
@@ -372,13 +367,13 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | `agent/runtime.py` | `_column_names`·`parse_plan` 제거, 교정 사유에 SQL 오류·§9.3 경고, 구조 질의 확인 완료 조건(§7.6) |
 | 판정 | **구조 질의 결과의 모델 지지 판정은 유지**한다(R05-1). 코드 확정(`_confirmed_result`)은 질의에서 제거하고(계산만 남김), 모델 판정 입력에 SQL과 해석문을 함께 준다. 답변 대조에서 SQL 조건의 리터럴(`conditions`)은 조건으로 묶이고 결과 값으로 쓰이지 않는다. |
 | `agent/result_view.py`, `binding.py`, `answer.py`, `claims.py` | 결과 보기를 `TableQueryResult` 모양(열, 행, 계보)으로 바꾸고 숫자 대조는 결과 셀 기준 |
-| `tools/query.py` | 재작성(입력 검증, 접근 판정, 풀 실행, 판별 항목, 재노출 재구성 `query_check_items`) |
+| `tools/query.py` | 재작성(입력 검증, 접근 판정, 풀 실행) |
 | `tools/calculate.py` | 피연산자 `{query_result, row, column}`(결과 행 번호, 결과 열 이름; 열을 생략하면 유일한 숫자 열). 확정 단위 열이면 그 기준 단위를 갖는다 |
 | `tools/read.py` | 데이터셋 표 view: 작은 표는 요소 셀, 큰 표는 cells 층에서 범위 제한 렌더링(최대 200행). scan의 값 조건: cells 층 DuckDB 검색 |
 | `tools/search.py`, `search/service.py` | 정확 일치: 표마다 cells 층 `norm`에서 후보를 고르고(질의 프로세스 재사용) 기존 일치 규칙으로 확정. 후보가 상한(5,000)을 넘거나 질의가 실패하면 그 표는 확인하지 못한 범위(gap)로 남긴다 |
-| `tools/relations.py`, `apps/api/routes/documents.py` | `element_check_items`: 작은 표는 요소 셀, 큰 표는 머리글 셀 |
+| `tools/relations.py`, `apps/api/routes/documents.py` | 접근 판정과 문서 제공 검사(`provisionable`) |
 | `tools/executor.py` | 재개 시 결과 재구성을 새 결과 모양으로 |
-| `agent/service.py` | 재노출: 질의 결과는 저장 출력의 `tables[]`로 판별 항목 재구성. 범위 없는 데이터셋 인용은 머리글·요약만 판별(전체 행 읽기 제거) |
+| `agent/service.py` | 재노출: 저장 출력의 `tables[]`와 근거의 문서마다 접근과 제공 가능 여부를 다시 확인 |
 | `element_types/table.py`, `represent.py` | 능력: 데이터셋 표는 `aggregate/filter/sort/enumerate/exact_lookup` 가능, `structure_state=inferred`면 `LIMITED(structure_inferred)`, 실패 표는 `LIMITED`. 표현 규칙 §6.5 |
 | `workers/publish.py`, `publication` | `components.datasets` 유지, 검증은 §10.2 |
 
@@ -393,7 +388,6 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | 02 2.5.2 | 모든 표 `representation=dataset`, 작은 표는 전체 셀·큰 표는 머리글 셀, `hidden_rows`·`uncertain_total_rows`는 격자 행 |
 | 02 2.5.8 | `Dataset`/`DatasetColumn`/`DatasetRow` → 카탈로그 모델(`TableDataset`, `DatasetColumn` 재정의, 두 층 파일). `source_column` → `src_cols` |
 | 02 3.10 | 능력: 데이터셋 표 연산, `structure_inferred`·실패 표 `LIMITED` |
-| 02 3.13 | 업로드 판별 범위 유지 명시, 카드·값 연결 값의 제공 전 판별 |
 | 02 4.2 | 게시 준비에 데이터셋 세대 검증 |
 | 02 4.5 | `DatasetStore`: `register_dataset`(원자적)·`mark_failed`·`record_generation`·조회. **"execute는 SQL을 받지 않는다" 삭제**, 질의는 `datasets.QueryService`(검증된 SQL만) |
 | 02 4.6·4.7 | 데이터셋 객체 경로·정리 규칙, `ObjectStore.local_path` |
@@ -421,7 +415,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | D1 | 의존성(duckdb, pyarrow 고정), 질의 하위 프로세스·잠금·허용 목록 검증기 | 거부 사례 회귀(다중 문장, COPY 덮어쓰기, ATTACH, `query()`, `read_*`, `glob`, PRAGMA, `information_schema`, `duckdb_*`, `getenv`, `error()`, 동적 PIVOT, `repeat` 메모리, 무한 CROSS JOIN 시간 초과, 오류 메시지 마스킹) |
 | D2 | `indexer.tables`(TableGrid, HTML 변환, 구조 해석, 값 문법, 레코드·긴 형식) | 단위 테스트 |
 | D3 | Parquet 빌더·카탈로그·추출 연결·게시 검증·실패 경로 | 통합 테스트(멱등, 충돌, 실패 표, 삭제) |
-| D4 | 질의 서비스·값 연결·계보·카드 판별 + `query` 도구 + 에이전트 | 실데이터 질의(2026-12-03 엑셀) |
+| D4 | 질의 서비스·값 연결·계보·카드 + `query` 도구 + 에이전트 | 실데이터 질의(2026-12-03 엑셀) |
 | D5 | 형식별 추출기 개선(DOCX 병합, PPTX 머리글, HWPX 캡션, Markdown, 쪽 넘김 병합) | 형식 골든 테스트 |
 | D6 | read·정확 일치·재노출·정리 작업, 문서 갱신, 계약 대조 | 관련 테스트, §13 대조 |
 
@@ -451,9 +445,9 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | C-11 타입 | §6.2 |
 | C-12 빈 결과 | 지원 형태·판정 불가 경고(§9.3) |
 | D-3 오류 누출 | 마스킹(§8.1) |
-| D-4 모델 입력 | 카드·값 연결 판별(§7.4) |
-| D-5 업로드 판별 | 현행 범위 유지(§11) |
-| D-6 조인 판별 | 표마다 항목, `tables[]` 저장(§11) |
+| D-4 모델 입력 | 접근·제공 검사를 통과한 문서의 카드만 전달(§7.4) |
+| D-5 업로드 판별 | 문서 단위 판별(§11) |
+| D-6 조인 판별 | 표마다 접근·제공 검사, `tables[]` 저장(§11) |
 | D-7 뷰 범위 | `tables` 입력(§7.2) |
 | D-8 실행 기록 정리 | 4.6 절차(§10.5) |
 | E-1 중복 제거 | 주장 삭제(§6.4) |
@@ -487,10 +481,10 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 
 | 항목 | 내용 |
 |---|---|
-| 카드 | `ToolExecutor.table_cards`: 열(이름·타입·역할·단위·빈 값·해석 실패 수·대표값 5개), 질문 어절과 일치하는 저장값(`matching_values`, cells 층 `norm` 검색). 값은 `table_value` 항목으로 제공 전 판별을 통과할 때만 주고, 아니면 `values_withheld`. 한 요청에 표 4개까지 |
+| 카드 | `ToolExecutor.table_cards`: 열(이름·타입·역할·단위·빈 값·해석 실패 수·대표값 5개), 질문 어절과 일치하는 저장값(`matching_values`, cells 층 `norm` 검색). 한 요청에 표 4개까지 |
 | 작은 표의 검색 표현 | 모든 셀을 가진 데이터셋 표는 격자 표처럼 `table_summary`와 `table_row`로 표현한다 |
 | 작은 표 근거 | 작은 표의 요소 근거는 행 값을 모두 담으므로, 일부만 보인 경우 엄격한 요구사항은 `answered`가 될 수 없다(9.2 기존 규칙) |
-| 질의 결과 판별 | 사용한 표의 머리글 셀과 결과 보기만 판별한다. 요소의 행 텍스트(작은 표)는 판별·제공하지 않으며, 근거 입력의 발췌도 머리글이다 |
+| 질의 결과 제공 | 사용한 표의 문서마다 접근과 승인 상태를 확인한다. 결과 내용은 판별하지 않는다 |
 | read 값 조건 | 표 뷰에서 SQL로 실행(기준 단위 비교). 값의 확정 단위가 열의 확정 단위와 다르거나 백분율 값을 금액 열과 비교하면 `TOOL_INPUT_INVALID` |
 | 오류 코드 | `QUERY_AMBIGUOUS`, `UNIT_MISMATCH`, 저장소 오류 `DATASET_NOT_PREPARING`·`DATASET_BATCH_CONFLICT`·`DATASET_INCOMPLETE` 삭제, `DATASET_CONFLICT` 추가 |
 | 질의 프로세스 공유 | `datasets.access.shared_access(stores)`: 저장소 묶음마다 하나(검색·에이전트·API가 같은 풀을 쓴다) |
@@ -505,7 +499,6 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 | 2.5.2 표 요소 | 모든 표 `dataset`, 작은 표 전체 셀, `hidden_rows`·`uncertain_total_rows` 격자 행, `dataset_structure` 추가 | 쪽 넘김 병합 표는 첫 요소에 조각별 `fragments` |
 | 2.5.8 데이터셋 | `TableDataset`·`DatasetColumnInfo`·`DatasetFile`·`DatasetGeneration` | 이전 `Dataset`·`DatasetRow` 삭제 |
 | 3.10 능력 | 추론 구조 `LIMITED(structure_inferred)`, 미해결 `LIMITED(structure_unresolved)` | 데이터셋 생성이 실패한 표는 격자 요소의 능력(구조 질의 불가)을 그대로 쓴다 |
-| 3.13 판별 | 업로드 판별 범위 유지, 카드·값 연결·결과 보기·범위 열람 셀은 제공 전 판별 | |
 | 4.2 게시 | `ComponentCheck.datasets_complete` | |
 | 4.5 저장소 | `TableDatasetStore`(등록·실패·세대 요약·조회·세대/문서 삭제) | 질의는 `datasets.QueryService` |
 | 4.6·4.7 | 객체 경로 `documents/<doc>/datasets/<gen>/<id>/<layer>.parquet`, 문서 삭제 시 카탈로그 삭제, 버려진 세대 정리 | 봉인된 이전 세대는 4.6 보존 규칙(정리 대상 아님) |
@@ -526,7 +519,7 @@ cells 층이 원본 셀을 손실 없이 보존한다. records 층 해석이 틀
 |---|---|---|
 | 정규식 오류로 셀 값 누출 | 재현 | 실행 중 오류는 원문 대신 종류별 안내문만(`masking.runtime_message`) |
 | CTE 이름 범위 우회(`_s0_r`, `pg_settings`, 자기 참조) | 재현 | CTE 이름을 범위별로 보이게 하고 `_`로 시작하거나 뷰 이름과 같은 CTE 거부 |
-| 판별 범위(앞 20행) < 제공 범위(100행) | 코드 확인 | 결과 보기가 반환 행 전체를 담고 그대로 판별 |
+| 판별 범위(앞 20행) < 제공 범위(100행) | 코드 확인 | 당시의 결과 보기 판별은 지금 없다. 판별 범위는 §11 |
 | 함수 하나로 메모리 상한 초과(`format` 패딩) | 재현(검토자) | `format`·`printf` 제외, 부모의 RSS 감시로 강제 종료 |
 | 같은 이름 결과 열의 값 밀림 | 재현 | 결과를 열 위치로 읽음 |
 | HAVING·JOIN·QUALIFY로 빈 결과 무경고 | 재현(검토자) | `empty_result_unverified` |

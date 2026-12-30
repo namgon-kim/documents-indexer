@@ -22,7 +22,6 @@ from indexer.contract.values import (
 from indexer.tables.sources import SOURCE_TEXT
 from indexer.tables.values import parse_text
 
-BATCH_ROWS = 500
 _UNIT = re.compile(r"[(\[]\s*([^()\[\]]{1,8}?)\s*[)\]]\s*$")
 UNITS: dict[str, tuple[str, Decimal]] = {
     "원": ("원", Decimal(1)), "천원": ("원", Decimal(1000)), "만원": ("원", Decimal(10_000)),
@@ -120,20 +119,12 @@ def _unitless(name: str, numbers: bool, percent: bool, integral: bool, years: bo
     return None
 
 
-def unitless_kind(name: str, values: Sequence[TypedValue]) -> str | None:
-    """`identifier`, `year` or None: whether a column without a header unit holds unitless numbers (module doc)."""
-    numbers = [value for value in values if value.unit_state == "unconfirmed"]
-    return _unitless(name, bool(numbers), any(value.value_type == ValueType.PERCENT for value in values),
-                     all(value.value == value.value.to_integral_value() for value in numbers),
-                     all(1000 <= value.value <= 9999 for value in numbers))
-
-
 # --- streamed sheets ---------------------------------------------------------------------------------------
 
 
 class ColumnProfile:
     """What a streamed column's dataset definition needs from all of its values (the facts `_column_type` and
-    `unitless_kind` read), accumulated from the `typed` values while the sheet is scanned."""
+    `_unitless` read), accumulated from the `typed` values while the sheet is scanned."""
 
     def __init__(self, name: str):
         self.name, self.unit = name, header_unit(name)

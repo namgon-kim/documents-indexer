@@ -10,7 +10,6 @@ from indexer.contract.capabilities import RepresentationKind
 from indexer.contract.model_refs import TaskType
 from indexer.contract.tools import OVERVIEW_DOCUMENTS, ReadInput, ToolName
 from indexer.contract.values import CharSpan, ElementRange, ElementRef
-from indexer.search import overview as overview_module
 from indexer.search.overview import INPUT_CHARS, OVERVIEW_SYSTEM, OverviewWriter
 from indexer.tools.common import Item, RunScope
 from indexer.tools.executor import _filtered_output
@@ -19,7 +18,7 @@ from indexer.tools.read import read_elements, read_overview
 from tests.support.agent import agent_world, ask, goal, ledger
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, USER, context
-from tests.support.models import model
+from tests.support.models import model, put_task_default
 from tests.test_document_overview import FakeSummarizer, _docx, _generated
 
 PARTS = [("추진 배경", "교육 수요가 늘어 교육혁신이 필요하다. " * 90),
@@ -55,7 +54,7 @@ def _world(request, summarizer=None):
 
     world.models.http.handlers["/chat/completions"] = route
     world.models.service.put_model(model("sum-1", "llm", "llm", capabilities=["text_generation"]))
-    world.models.service.put_task_default(TaskType.DOCUMENT_SUMMARIZATION, "sum-1", [], ADMIN, None)
+    put_task_default(world.models.service, TaskType.DOCUMENT_SUMMARIZATION, "sum-1", [], ADMIN, None)
     world.summarizer = summarizer
     return world
 
@@ -260,10 +259,6 @@ def test_every_document_the_user_names_is_read_five_per_read(world):
                    for check in ledger(world, run.run_id)["checks"])  # no discovery for named documents
 
 
-def test_overview_module_has_no_fixed_section_or_outline_caps():
-    assert not hasattr(overview_module, "MAX_SECTIONS") and not hasattr(overview_module, "OUTLINE_ITEMS")
-
-
 # R08-1 ----------------------------------------------------------------------------------------------------------
 
 def test_a_failed_chunk_inside_one_section_is_listed_as_uncovered(failing):
@@ -314,48 +309,6 @@ def test_when_every_summary_fails_the_overview_read_still_points_at_every_part_o
     elements = all_failing.stores.models.list_elements(document_id, 1, limit=50).items
     sources = {source["element_id"] for entry in entries for source in entry.get("sources", [])}
     assert sources == {item.element_id for item in elements if item.text.strip()}
-
-
-# R10-1 ----------------------------------------------------------------------------------------------------------
-
-def _summary_run_with_provision(w, monkeypatch, status: str):
-    from indexer.tools import read as read_module
-    from indexer.tools.executor import ToolExecutor
-
-    _publish(w, _docx(PARTS))
-    flag = {"overview": False}
-    original_read, original_checks = read_module.read_overview, ToolExecutor._checks
-
-    def read(*args, **kwargs):
-        flag["overview"] = True
-        return original_read(*args, **kwargs)
-
-    def checks(self, scope, entries):
-        found, again = original_checks(self, scope, entries)
-        if flag["overview"]:  # the overview read's first entry gets `status`
-            flag["overview"] = False
-            return {**found, 0: status}, again
-        return found, again
-
-    monkeypatch.setattr(read_module, "read_overview", read)
-    monkeypatch.setattr(ToolExecutor, "_checks", checks)
-    w.llm.analysis = {"goals": [goal("문서의 주요 내용", goal_type="summary", terms="문서 주요 내용")]}
-    w.llm.stance = lambda requirement, text: "supports"
-    run = ask(w, "이 문서는 무슨 내용이야?")
-    data = ledger(w, run.run_id)
-    return next(check for check in data["checks"] if check["check_type"] == "overview_read"), data
-
-
-def test_an_overview_entry_whose_provision_is_undetermined_does_not_count_as_read(world, monkeypatch):
-    overview, data = _summary_run_with_provision(world, monkeypatch, "incomplete")
-    assert overview["state"] != "completed"  # the undetermined entry is an unchecked range
-    assert overview["performed"]["unprocessed_ranges"]
-    assert data["requirements"][0]["coverage"]["execution"]["state"] != "complete"
-
-
-def test_an_overview_entry_withheld_by_policy_leaves_the_read_complete(world, monkeypatch):
-    overview, _ = _summary_run_with_provision(world, monkeypatch, "withheld")
-    assert overview["state"] == "completed"  # rightly not provided: nothing left to check
 
 
 # R13 ------------------------------------------------------------------------------------------------------------

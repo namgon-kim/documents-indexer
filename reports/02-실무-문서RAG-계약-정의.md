@@ -65,7 +65,6 @@
 | `ElementId` | 논리 요소 | 수집(유형 묶음의 식별 규칙, 2.6) | 문서 안에서 유일한 문자열 | 세대 간 대응(4.3)으로 이어짐 |
 | `RegionId` | 영역 | 수집 | 문서 안에서 유일한 문자열 | 원본 단위 재판별 전까지. 재판별에도 유지해야 하는 연결은 `Region.region_key`(3.5)를 쓴다 |
 | `SourceUnitId` | 원본 단위(쪽·시트·슬라이드·구역·첨부) | 수집 | 문서 안에서 유일, 원본 순서 기반 결정적 값 | 원본 파일과 같음 |
-| `EntityId` | 정규 개체 | 수집(개체 해소) | UUIDv7 | 개체 병합·분리 시 대응 기록 |
 | `RelationId` | 관계 | 수집 | 세대 안에서 유일 | 세대와 같음 |
 | `RepresentationId` | 검색 표현 | 수집(표현 생성) | 내용 해시 기반 결정적 값 | 보존 기간까지 불변 |
 | `DatasetId` | 표 데이터셋(2.5.8) | 수집(추출) | `ds_` + `(document_id, generation, element_id)`의 정규 해시 16진 32자. 같은 세대 안에서 결정적이다(같은 표를 다시 기록하면 같은 ID) | 세대와 같음 |
@@ -311,7 +310,7 @@
 | `external_transfer` | `allowed` \| `denied` | Y | 외부 공급자 모델로 내용을 보낼 수 있는지 |
 | `policy_version` | `string` | Y | 캐시 키와 처리 이력 기록용 |
 
-- 문서별 `DataPolicy`는 업로드 때 정해 문서에 저장한다(2.4). 값은 업로드 요청의 `context.data_policy`, 운영자 기본 정책, 사용자가 업로드에서 지정한 `document_policy.external_transfer`(10.2, `denied`로 강화만 가능)를 결합한 것이다. 정책끼리 결합할 때는 더 제한적인 쪽을 적용한다: 하나라도 `denied`면 `denied`다. 요청별 정책과 문서별 정책, 하위 문서와 상위 문서의 정책, 한 번의 모델 호출에 함께 보내는 여러 문서의 정책에 모두 이 규칙을 쓴다. 원문만이 아니라 문서에서 만든 요약·근거 발췌·구조화 결과·계산 결과·개체·관계·과거 답변도 원본 문서들(`EvidenceRef.document_ids`, 1.2)의 정책을 따른다. `model_gateway`(11.1)는 호출 입력에 실린 내용의 원본 문서 목록으로 정책을 결합하며, 재순위·의미 판단·보안 판별·답변 생성·대화 문맥 전달이 모두 이 한 곳을 거친다. 호출 경로마다 따로 구현하지 않는다.
+- 문서별 `DataPolicy`는 업로드 때 정해 문서에 저장한다(2.4). 값은 업로드 요청의 `context.data_policy`, 운영자 기본 정책, 사용자가 업로드에서 지정한 `document_policy.external_transfer`(10.2, `denied`로 강화만 가능)를 결합한 것이다. 정책끼리 결합할 때는 더 제한적인 쪽을 적용한다: 하나라도 `denied`면 `denied`다. 요청별 정책과 문서별 정책, 하위 문서와 상위 문서의 정책, 한 번의 모델 호출에 함께 보내는 여러 문서의 정책에 모두 이 규칙을 쓴다. 원문만이 아니라 문서에서 만든 요약·근거 발췌·구조화 결과·계산 결과·관계·과거 답변도 원본 문서들(`EvidenceRef.document_ids`, 1.2)의 정책을 따른다. `model_gateway`(11.1)는 호출 입력에 실린 내용의 원본 문서 목록으로 정책을 결합하며, 재순위·의미 판단·보안 판별·답변 생성·대화 문맥 전달이 모두 이 한 곳을 거친다. 호출 경로마다 따로 구현하지 않는다.
 - 보안 분류(3.13)는 `external_transfer`를 바꾸지 않는다. 역할과 무관하게 우회하지 않는다.
 
 **`RequestContext`** — 앞단이 요청마다 전달하는 값의 묶음. 전달 방식은 10.1에서 정한다.
@@ -505,7 +504,7 @@
 |---|---|---|
 | `MODEL_NOT_FOUND`, `PROVIDER_NOT_FOUND` | `not_found` | 등록되지 않은 모델·연결 |
 | `MODEL_TYPE_MISMATCH` | `invalid_request` | 작업 유형에 맞지 않는 모델 유형·능력 |
-| `MODEL_UNAVAILABLE` | `unsupported` | `enabled = false` 또는 `availability.state ≠ ready` |
+| `MODEL_UNAVAILABLE` | `unsupported` | `enabled = false` 또는 `availability.state ≠ ready`, 또는 호출한 공급자가 연결·모델 설정을 이유로 거부(인증 실패, 없는 모델 등)하거나 응답 내용이 약속한 형식이 아닌 경우 |
 | `MODEL_IN_USE` | `conflict` | 참조가 남은 모델·연결의 삭제 |
 | `PROVIDER_VALIDATION_FAILED` | `invalid_request` | 연결 검증 실패(인증 정보 내용은 메시지에 넣지 않음) |
 
@@ -529,15 +528,14 @@ Document@Generation 1─N Element               (section · text · table · fig
   diagram.extension 1─N DiagramNode, DiagramEdge, DiagramGroup
   form.extension 1─N FormField
 Document@Generation ─ DatasetGeneration         (그 세대 표 데이터셋 기록의 완료 요약)
-Entity(문서 간 공유) 1─N Mention ─> ElementRef
-Relation: (ElementRef | EntityId) ─> (ElementRef | EntityId | DocumentId)
+Relation: (ElementRef | DocumentId) ─> (ElementRef | DocumentId)
 Document@Generation 1─1 DocumentOverview (능력 정보 포함)
 Document ─ parent_document_id ─> Document      (하위 문서)
 Document ─ Relation(revises) ─> Document       (개정 관계)
 ```
 
 - 문서 개정본은 별도 `Document`이고 `revises` 관계로 연결한다. 처리 세대(`Generation`)는 같은 원본을 다시 인식·구성한 버전이다. 둘을 섞지 않는다(구조 방안 2.4).
-- `Cell`, `AxisNode`, `DiagramNode` 등 확장 안의 하위 객체는 독립 요소가 아니다. `ElementRef.range`(1.2)로 가리킨다. 단, 도식 노드·간선·양식 항목은 개체 등장과 관계의 끝점이 될 수 있도록 확장 안에서 `ElementId` 형식의 식별자를 가진다.
+- `Cell`, `AxisNode`, `DiagramNode` 등 확장 안의 하위 객체는 독립 요소가 아니다. `ElementRef.range`(1.2)로 가리킨다. 단, 도식 노드·간선·양식 항목은 관계의 끝점이 될 수 있도록 확장 안에서 `ElementId` 형식의 식별자를 가진다.
 
 ### 2.2 문서 모델 버전
 
@@ -588,7 +586,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `language` | `string \| null` | Y? | 주 언어(BCP 47, 예: `ko`). 그 세대의 개요 생성 호출이 본문에서 판단해 알려 준 값이며, 확장자·일부 문자·키워드로 정하지 않는다. 알려 주지 않았거나 코드가 아니면 `null`이다. 세대를 게시할 때 그 세대의 값으로 바뀐다 |
 | `access_tags` | `string[]` | Y | 앞단이 부여한 접근 태그. 하위 문서는 상위에서 상속 |
 | `data_policy` | `DataPolicy` (1.7) | Y | 문서별 정책. 하위 문서는 상위 정책과 결합한 값(1.7)이며 상위보다 완화될 수 없다 |
-| `owner` | `Actor \| null` (1.7) | Y? | 문서 소유자 = 업로드한 사용자와 업로드 당시 역할. 하위 문서는 상위와 같다. 바뀌지 않는다. 신규 업로드는 항상 값이 있어야 하며 없으면 `INVALID_REQUEST`다. `null`은 기존 문서 이행에서 업로더를 확인할 수 없는 경우(소유자 미확정)에만 쓰며, 시스템 행위자나 임의 사용자로 대신하지 않는다. 미확정 소유자는 4.9 판정 4의 소유자 일치에 쓰이지 않는다. 이런 문서의 판별·접근 이행은 구현계획에서 정한다(12.4) |
+| `owner` | `Actor` (1.7) | Y | 문서 소유자 = 업로드한 사용자와 업로드 당시 역할. 하위 문서는 상위와 같다. 바뀌지 않는다. 모든 문서에 있으며, 업로더가 없는 업로드는 `INVALID_REQUEST`다. 시스템 행위자나 임의 사용자로 대신하지 않는다 |
 | `security` | `DocumentSecurityState` (3.13) | Y | 현재 보안 분류·판별·승인 상태 |
 | `model_selection` | `ModelSelection` (1.10) | N | 업로드 때 사용자가 고른 모델. 재처리 요청의 선택이 이보다 우선한다 |
 | `source_reading` | `SourceReading` | N | 텍스트 원본(`txt`·`md`·`csv`·`tsv`)을 어떻게 읽을지 사용자가 **지정한** 값. 없으면 파일에서 판별한 값으로 읽는다. 아래 "`SourceReading`" |
@@ -609,7 +607,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 - **우선순위:** 지정값이 자동 판별보다 앞선다. 다만 지정한 인코딩이 파일의 BOM과 다르거나 파일 전체를 해독할 수 없으면 대체 판별 없이 오류(`INVALID_FORMAT`)다. 자동 판별 값은 라이브러리의 점수만으로 정하지 않고 바이트가 뒷받침할 때만 받는다(CP949는 파일 전체가 KS X 1001 영역일 때). BOM 없는 UTF-16, 지원하지 않는 인코딩(GB18030·CP932 등)과 후보가 여럿인 짧은 텍스트는 판별하지 않고 지정을 요청한다.
 - **같은 설정을 쓰는 곳:** 업로드 검증, 보안 판별, 추출, 대용량 스트림 적재는 모두 같은 유효 설정(`payload.source_reading` 또는 `Document.source_reading`)으로 원본을 읽는다.
 - **재처리:** `ReprocessRequest.source_reading`(`SourceReadingChange`)은 필드를 생략하면 기존 지정을 유지하고 `"auto"`면 지정을 취소해 자동 판별로 돌아간다. 요청 시점에 합성해 작업 `payload.source_reading`에 싣고, 문서의 지정값은 그 재처리가 **게시된 때** 바뀐다. 재처리가 실패하면 기존 게시 세대와 지정값이 그대로 남는다.
-- **보안 판별 재사용:** 같은 바이트라도 읽는 방식이 다르면 다른 내용이므로 `SecurityAssessmentTarget.source_sha256`에 지정값의 지문을 `+`로 붙이고, 판별 결과를 다른 읽기에 재사용하지 않는다.
+- **보안 판별 재사용:** 읽는 방식을 바꿔 판별에 보내는 내용이 달라지면 다른 내용이며, 3.13의 재사용 규칙(`target.input_hash`)을 그대로 적용한다.
 
 **`PageOcr`** — 쪽 문서를 어떻게 읽을지의 지정값. 모든 필드가 선택이며, 빠진 필드는 다음 순서로 정한다.
 
@@ -783,7 +781,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `edges` | `DiagramEdge[]` | Y | `membership`은 빈 목록 |
 | `groups` | `DiagramGroup[]` | Y | |
 
-**`DiagramNode`**: `{ node_id: ElementId, label: string, bbox?: BoundingBox, group_id?: string, entity_id?: EntityId, provenance: Provenance }`.
+**`DiagramNode`**: `{ node_id: ElementId, label: string, bbox?: BoundingBox, group_id?: string, provenance: Provenance }`.
 
 **`DiagramEdge`**: `{ edge_id: ElementId, source_node_id: ElementId, target_node_id: ElementId, directed: boolean, label?: string, edge_kind?: string, sequence?: integer, extraction_agreement: agreed | disagreed | single_pass | not_applicable, provenance: Provenance }`. `edge_kind`는 범례의 `key`다. `extraction_agreement`는 2회 추출 일치 여부이며 원본 도형에서 직접 얻었으면 `not_applicable`이다.
 
@@ -864,7 +862,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `unit_scope` | `string` | N | 확정 단위의 출처(`cell`, `column_header`) |
 | `mixed_units` | `boolean` | N | 셀마다 단위가 달라 열 단위를 정하지 못함 |
 | `null_count`, `unparsed_count`, `distinct_count` | `integer` | N | 빈 값 수, 해석 실패 수, 고유값 수 |
-| `top_values` | `string[]` | N | 자주 나온 값(고유값이 적은 글자 열은 모든 값). 표 카드와 큰 표의 요약에 쓰며 제공 전 판별을 거친다(3.13) |
+| `top_values` | `string[]` | N | 자주 나온 값(고유값이 적은 글자 열은 모든 값). 표 카드와 큰 표의 요약에 쓴다 |
 | `overflow` | `boolean` | N | 자릿수 한도를 넘어 글자 열로 둠 |
 | `description` | `string` | N | |
 
@@ -920,34 +918,6 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 - 기본 구현은 공통 골격의 `text`로 표현과 열람을 만든다. 미지원 연산을 가능한 것처럼 능력에 등록하지 않는다.
 - 등록 시점에 필수 메서드와 `extension` 버전을 검사한다. 실패하면 이전 등록으로 동작한다(구조 방안 11장 "유형 묶음 등록").
 
-### 2.8 개체와 등장
-
-**`Entity`**
-
-| 필드 | 타입 | 필수 | 설명 |
-|---|---|---|---|
-| `entity_id` | `EntityId` | Y | |
-| `entity_kind` | `string` | Y | 등록된 개체 종류(예: `organization`, `project`, `regulation`, `person`). 문서 유형별로 등록 |
-| `canonical_name` | `string` | Y | |
-| `identifiers` | `{ scheme: string, value: string }[]` | Y | 코드·번호 등. 없으면 빈 목록 |
-| `aliases` | `string[]` | Y | 확정 별칭 |
-| `merged_into` | `EntityId` | N | 다른 개체로 병합되었을 때 |
-| `merged_at` | `timestamp` | N | 병합 시각. 스냅샷은 `captured_at`(4.4) 이전 병합만 적용한다 |
-
-**`Mention`**
-
-| 필드 | 타입 | 필수 | 설명 |
-|---|---|---|---|
-| `entity_id` | `EntityId \| null` | Y? | 해소 전이면 `null` |
-| `element_ref` | `ElementRef` | Y | 등장한 블록·셀·노드(`range` 포함) |
-| `surface_text` | `string` | Y | 원문 표기 |
-| `resolution` | `exact` \| `alias` \| `anaphora` \| `unresolved` | Y | |
-| `candidate_entity_ids` | `EntityId[]` | N | 모호할 때 후보 |
-| `provenance` | `Provenance` | Y | |
-
-- 문서·세대별로 개체 해소를 마친 범위와 미해소 범위를 `EvidenceCoverage`(3.4)의 `entity_mention` 근거 종류로 기록한다.
-- `Entity`의 정규 명칭·식별자·별칭은 등장(`Mention`)에서 파생한 값이다. 도구는 스냅샷에서 보이는 세대이면서 요청자가 접근할 수 있는 문서(4.9)의 등장으로 확인된 값만 쓴다. 접근할 수 없는 문서에서만 확인된 별칭·식별자·병합 관계는 돌려주지 않는다.
-
 ### 2.9 관계
 
 **`Relation`**
@@ -958,18 +928,17 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `document_id` | `DocumentId` | Y | 관계를 소유하는 게시 문서. 끝점의 문서와 다를 수 있다 |
 | `generation` | `Generation` | Y | 관계를 만든 소유 문서의 세대. `relation_id`의 식별 범위 |
 | `relation_type` | `RelationType` | Y | |
-| `layer` | `RelationLayer` | Y | 열거값 `structural`, `entity`, `semantic`. 구조 방안 6.2의 L0·L1·L3 |
+| `layer` | `RelationLayer` | Y | 열거값 `structural`, `semantic`. 구조 방안 6.2의 L0·L3 |
 | `source` | `RelationEndpoint` | Y | |
 | `target` | `RelationEndpoint` | Y | |
 | `provenance` | `Provenance` | Y | |
 | `evidence_locations` | `SourceLocation[]` | Y | 관계의 근거 위치. `semantic`은 추출 근거 문장 위치. 각 위치의 `document_id`가 관계를 추출한 출처 문서다 |
 | `usable_as_evidence` | `boolean` | Y | `semantic`은 항상 `false`(탐색 후보 전용) |
 
-**`RelationEndpoint`**: `{ element_ref?: ElementRef, entity_id?: EntityId, document_id?: DocumentId }`. 셋 중 하나만 채운다.
+**`RelationEndpoint`**: `{ element_ref?: ElementRef, document_id?: DocumentId }`. 둘 중 하나만 채운다.
 
-**`RelationType`** 열거값: `caption_of`, `continues`(이어짐), `references`(조항·별표 참조), `footnote_of`, `attachment_of`, `contains`, `revises`, `describes`(범례·주석 설명), `diagram_edge`, `same_entity`(문서 간 같은 개체 연결, L1), `semantic`(L3, `semantic_label`로 세부 종류). 모르는 값은 `semantic`과 같이 근거로 쓰지 않는다.
+**`RelationType`** 열거값: `caption_of`, `continues`(이어짐), `references`(조항·별표 참조), `footnote_of`, `attachment_of`, `contains`, `revises`, `describes`(범례·주석 설명), `diagram_edge`, `semantic`(L3, `semantic_label`로 세부 종류). 모르는 값은 `semantic`과 같이 근거로 쓰지 않는다.
 
-- 개체 등장은 `Mention`(2.8)에만 저장하고 관계로 중복 저장하지 않는다.
 - `diagram_edge`는 `DiagramEdge`(2.5.5)를 관계 조회에서 보여 주는 파생 보기이며 따로 저장하지 않는다.
 - 표의 `footnote_of`는 구조 규칙으로만 만든다. 같은 원본 단위에서 표 바로 뒤에 이어지는 문서 분석 각주 블록은 그 표의 각주다. 같은 단위의 다른 각주는 그것을 여는 표시(`*`, `주1)`, `1)` 등)가 그 단위의 표 하나의 셀 끝에만 있을 때 그 표의 각주다. 나머지 각주는 연결하지 않는다(표 주변의 참고 문맥, 6.5 `TableContext`). 각주 블록은 쪽 단위 문서 분석 경로에서만 생긴다.
 
@@ -1041,13 +1010,13 @@ deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단
 |---|---|
 | `uploaded` | 원본 저장 완료, 처리 대기 |
 | `inspecting` | 사전 검사·변환·분리 |
-| `assessing_security` | 승인 결정 대기(3.13). `content` 방식에서는 판별용 내용 추출과 보안 판별도 이 단계에서 한다. `document`·`disabled` 방식에서는 추출 단계의 문서 판별이 승인을 요구할 때 결정까지 머문다. 승인 대기·거부는 단계 값이 아니라 `DocumentSecurityState.approval_state`로 나타낸다. 검색되지 않음 |
+| `assessing_security` | 승인 결정 대기(3.13). 추출 단계의 문서 판별이 승인을 요구할 때 결정까지 머문다. 승인 대기·거부는 단계 값이 아니라 `DocumentSecurityState.approval_state`로 나타낸다. 검색되지 않음 |
 | `extracting` | 1차 추출·모델 구성·품질 게이트. `document` 방식에서는 세대를 구성한 뒤의 문서 보안 판별(3.13)을 포함한다 |
 | `held_for_review` | 품질 게이트 미달로 검토 후 게시 대기(운영자 정책). 추출 품질 검토이며 보안 승인과 무관하다. 검색되지 않음 |
 | `basic_published` | 1차 게시 완료(검색 가능). 정밀 처리 대상 없음 또는 대기 |
 | `refining` | 2차 정밀 처리 중. 검색은 이전 활성 세대로 계속됨 |
 | `completed` | 대상 영역의 처리가 끝남(저하·보류 영역이 있을 수 있음) |
-| `failed` | 1차 게시 전 문서 전체 실패(암호·손상·미지원 형식 등, `FailureReason`). `assessing_security`에서는 판별용 추출이 이런 이유로 실패할 때만 이 상태가 된다. 보안 판별의 실행 실패는 문서 실패가 아니며 승인 필요 판정(3.13)으로 처리한다. 게시 후의 실패는 영역 상태(3.5)로만 나타낸다 |
+| `failed` | 1차 게시 전 문서 전체 실패(암호·손상·미지원 형식 등, `FailureReason`). 보안 판별의 실행 실패는 문서 실패가 아니며 승인 필요 판정(3.13)으로 처리한다. 게시 후의 실패는 영역 상태(3.5)로만 나타낸다 |
 | `deleting`, `deleted` | 삭제 진행·완료 |
 
 **품질 게이트의 영역 비율 (#55·#57):** 게이트는 처리하지 못한 영역(`failed`·`deferred`)의 비율로 `held_for_review`를 정한다. 문서나 쪽에 놓인 개별 이미지의 부가 판독(그 이미지 안 글자를 따로 읽는 것) 영역은 결과와 관계없이(정상 처리·실패·미처리 모두) 이 비율의 분자와 분모에서 모두 뺀다. 정상 처리된 이미지 수에 따라 본문의 실패율이 달라지지 않게 하고, 본문이 읽혔는데 그림의 부가 판독만으로 게시가 막히지 않게 하기 위함이다. 영역의 `failed`·`deferred` 상태, `assessment_coverage`, 추출 완전성인 `EvidenceCoverage`(3.4)와 처리 상태의 미처리 범위는 그대로 남는다. 개별 이미지의 부가 판독이 아닌 원본 단위 자체의 판독 실패(쪽 전체, 문서 자체가 이미지 파일인 경우의 그 이미지)와 유효한 추출 내용이 전혀 없는 경우(이미지로만 구성된 Office·HWP 문서 포함)는 기존 품질 게이트를 적용한다. 파일 형식별 예외는 두지 않는다.
@@ -1058,7 +1027,7 @@ deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단
 
 **`UserAction`** 열거값: `reupload_decrypted`, `convert_format`, `wait_for_retry`, `review_and_publish`, `wait_for_security_approval`, `resume`, `contact_operator`, `none`.
 
-- 문서 처리 상태, 승인 상태(3.13), 일시 중단(`pause`)은 서로 다른 필드다. 이미 게시된 문서가 질문 중 판별 등으로 승인 대기가 되어도 `phase`는 바뀌지 않는다. 검색 제외는 접근 판정(4.9)이, 새 작업 제한은 스케줄러(3.12)가 맡는다.
+- 문서 처리 상태, 승인 상태(3.13), 일시 중단(`pause`)은 서로 다른 필드다. 이미 게시된 문서가 재처리 판별 등으로 승인 대기가 되어도 `phase`는 바뀌지 않는다. 검색 제외는 접근 판정(4.9)이, 새 작업 제한은 스케줄러(3.12)가 맡는다.
 
 ### 3.2 원본 단위
 
@@ -1124,7 +1093,6 @@ deleting·deleted를 제외한 모든 단계 ──(삭제 요청·수집 중단
 | `form_value` | 양식 항목 값·체크 상태 |
 | `formula` | 수식 |
 | `dataset_row` | 데이터셋 행 |
-| `entity_mention` | 개체 등장 해소 |
 | `attachment_content` | 하위 문서 내용 |
 
 **`EvidenceCoverage`** — 원본 단위 하나(또는 그 안의 영역 하나)에서 근거 종류 하나의 확보 상태. 세대마다 기록하며, 질문은 스냅샷에서 보이는 세대의 값을 읽는다(7.6). 실행 중 새 게시가 생겨도 실행의 완전성은 바뀌지 않는다.
@@ -1338,7 +1306,6 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `element_counts` | `map<ElementType, map<QualityStatus, integer>>` | Y | |
 | `table_trait_counts` | `map<TableTrait, integer>` | Y | |
 | `operations` | `map<Operation, { state: CapabilityState, limitations: string[] }>` | Y | `limited`이면 `limitations`에 제한 사항을 적고, 도구 결과의 경고(`TableQueryResult.warnings`, 6.5)·`PerformedScope`로도 실제 제한을 나타낸다 |
-| `entity_index` | `{ state: CapabilityState, coverage: Completeness }` | Y | |
 | `relation_layers` | `RelationLayer[]` | Y | 게시된 관계 층 |
 | `revision` | `{ validity, effective_date, revises_document_id? }` | Y | 2.4의 값 |
 | `source_units` | `{ unit_kind: SourceUnitKind, count: integer }[]` | Y | 원본 단위 수. 요청자가 접근할 수 없는 하위 문서의 원본 단위는 세지 않는다 |
@@ -1352,7 +1319,7 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 |---|---|
 | `available` | 사용 가능 |
 | `limited` | 제한 사항이 있음. 해당 값과 함께 `limitations: string[]`를 둔다 |
-| `unavailable` | 이 게시에서 제공되지 않음(예: 임베딩 미준비, 개체 색인 미생성). 처리가 끝나면 제공될 수 있음 |
+| `unavailable` | 이 게시에서 제공되지 않음(예: 임베딩 미준비). 처리가 끝나면 제공될 수 있음 |
 | `unsupported` | 요소 유형·구조상 지원할 수 없음 |
 
 - 저장소·공급자 장애는 능력 값이 아니라 오류(`DEPENDENCY_UNAVAILABLE`)로 전달한다. 장애를 `unavailable`로 바꾸면 확인 방법이 미적용으로 처리될 수 있기 때문이다(구조 방안 7.5 규칙 1).
@@ -1403,7 +1370,7 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `error` | `Error` | N | |
 | `created_at`, `updated_at` | `timestamp` | Y | |
 
-**`JobKind`** 열거값: `inspect`, `assess_security`, `extract`, `refine_region`, `build_model`, `represent`, `embed`, `publish`, `delete_document`, `rebuild_model`(모델 버전 변경), `semantic_relation_extraction`.
+**`JobKind`** 열거값: `inspect`, `extract`, `refine_region`, `build_model`, `represent`, `embed`, `publish`, `delete_document`, `rebuild_model`(모델 버전 변경), `semantic_relation_extraction`.
 
 **`JobStatus`** 열거값과 전이
 
@@ -1433,7 +1400,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `requested_by` | `{ actor: Actor, run_id?: RunId }` | Y | 질문 경로는 실행의 요청자와 `run_id`, 정책·모델 변경은 `system` |
 | `data_policy` | `DataPolicy` (1.7) | N | 사용자 요청·질문에서 발생한 재처리는 요청의 정책을 전달하거나 `run_id`로 확인하여 문서 정책과 결합한다. 시스템 작업은 문서·운영 정책을 적용한다 |
 | `requested_route` | `RouteId` | N | 사용자·운영자가 경로를 지정한 경우 |
-| `from_step` | `assess_security` \| `extract` \| `build_model` \| `represent` \| `embed` | N | 다시 처리를 시작할 처리 단계(`JobKind`). 생략하면 `extract`. 앞 단계의 유효한 결과는 재사용한다. `assess_security`는 내용이 같아도 현재 판별 지침으로 다시 판별하며(3.13 판별 여부와 재사용의 예외), 결과는 "분류 결합과 승인 유지"를 따른다. `document` 방식에서는 같은 원본이어도 문서를 다시 판별한다 |
+| `from_step` | `assess_security` \| `extract` \| `build_model` \| `represent` \| `embed` | N | 다시 처리를 시작할 처리 단계. 생략하면 `extract`. 앞 단계의 유효한 결과는 재사용한다. `assess_security`는 내용이 같아도 현재 판별 지침으로 다시 판별하며, 결과는 "분류 결합과 승인 유지"를 따른다. 승인·거부 결정이 난 문서는 다시 판별하지 않고 결정 때의 판별을 쓴다(3.13) |
 | `model_selection` | `ModelSelection` (1.10) | N | 이 재처리에 쓸 모델. `embedding`을 고르면 그 모델의 임베딩 공간 색인을 추가하며 기존 공간을 지우지 않는다(구조 방안 5.1 신규 모델 추가) |
 | `page_ocr` | `PageOcr \| "auto"` | N | 쪽 읽기의 OCR 지정 변경(2.4 `PageOcr`). `scope = all`일 때만 |
 | `source_reading` | `SourceReadingChange` | N | 텍스트 원본을 읽는 방식의 변경(2.4 `SourceReading`). 생략한 필드는 기존 지정을 유지하고 `"auto"`는 지정을 취소한다 |
@@ -1461,6 +1428,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 - 보안 판별과 외부 전송 정책(1.7 `DataPolicy`)은 별개다. 판별·승인 여부는 외부 전송 허용 여부를 바꾸지 않으며, 승인 전에도 문서·요청 정책이 허용하는 파싱·처리를 한다. 승인으로 외부 전송 금지를 풀지 않는다.
 - 승인 단위는 문서다. 승인 필요 여부는 판별 결과(분류)와 업로더 역할로 정한다(아래 승인 필요 판정). 판별하지 않은 범위가 있다는 사실만으로 승인 대기로 전환하지 않는다. 판별하지 않은 범위는 `assessment_coverage`에 기록하고 보여 주는 정보다.
 - 수동 승인의 효력은 같은 원본 파일(`Document.file.sha256`) 전체에 미친다. 같은 원본을 다시 파싱·추출·색인하여 생긴 내용을 이유로 다시 승인을 요구하지 않는다.
+- 승인·거부 결정의 대상은 문서와 그 원본 파일이다. 문서의 원본 파일은 바뀌지 않으며, 다른 파일(개정본 포함)은 다른 `Document`(2.2)이므로 이전 결정을 물려받지 않고 새로 판별·승인한다. 결정(`approved`·`rejected`)이 난 문서는 다시 판별하지 않으며, 결정은 관리자만 바꾼다. 결정이 없는 문서는 판별에 보내는 내용이 달라지면 다시 판별한다(아래 `document` 방식의 재사용).
 - 승인 대기·거부 문서는 신규 게시와 검색 제공을 하지 않는다(4.9 판정 3). 기존 접근 권한, 소유권, 원본 열람·다운로드 규칙(4.9)은 판별 방식과 관계없이 유지한다.
 
 **`SecurityAssessmentMode`** 열거값 — 판별 방식. 운영 설정 `SecurityAssessmentSettings.mode`로 정한다.
@@ -1469,19 +1437,18 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 |---|---|---|---|
 | `disabled` | 자동 판별을 하지 않는다. 판별 기록이 없는 문서에는 생략 기록을 남긴다(아래 `disabled` 방식) | 판별하지 않는다 | 구현 |
 | `document` | 문서 버전(원본 파일) 단위. 추출이 세대를 구성한 뒤, 게시 전에 문서 내용 전체를 판별한다(아래 `document` 방식) | 판별하지 않는다. 승인 상태와 접근 판정(4.9)만 확인한다 | 구현, 기본값 |
-| `content` | 요소·표 행 묶음·생성 텍스트 단위. 업로드 판별과 추출 단계 판별(아래 `content` 방식) | 판별되지 않은 실제 제공 내용을 제공 전에 판별한다(4.9 공통 제공 전 판별) | 예정. 계약만 정하며 구현 전에는 설정할 수 없다 |
 
 **`SecurityClassification`** 열거값: `general`(일반), `sensitive`(보안), `undetermined`(미확정). 등급을 더 나누지 않는다.
 
-**`SecurityAssessment`** — 판별 실행 하나의 결과. 대용량 문서는 쪽·영역·행 묶음 등 처리 단위마다 하나씩 만들 수 있다.
+**`SecurityAssessment`** — 판별 실행 하나의 결과. 문서 전체를 나눠 보내더라도 기록은 문서 버전마다 하나다.
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
 | `assessment_id` | `SecurityAssessmentId` | Y | |
 | `document_id` | `DocumentId` | Y | |
-| `trigger` | `upload` \| `reprocess` \| `query` \| `direct_read` | Y | 업로드, 재처리, 질문 중, 일반 직접 열람 |
+| `trigger` | `upload` \| `reprocess` | Y | 업로드, 재처리 |
 | `mode` | `SecurityAssessmentMode` | Y | 이 기록을 만든 판별 방식. 판별을 실행한 시점의 설정 |
-| `target` | `{ generation: Generation \| null, source_sha256: string \| null, items: { source_range: SourceRange, evidence_kind: EvidenceKind, content_hash: string, subject: AssessmentSubject }[] }` | Y | 실제로 판별한 원본 범위·근거 종류와 그 내용의 해시. `content` 방식에서는 이 범위만 판별된 것이며 문서 전체를 뜻하지 않는다. 업로드 판별은 `generation = null`. `document` 방식에서는 판별한 세대, 원본 파일 해시(텍스트 원본에 지정값이 있으면 `+`와 그 지문을 붙인다. 2.4 `SourceReading`)와 판별한 내용 단위(`subject.kind = content_unit`)이며 기록 하나가 문서 버전 전체의 판별이다. 생략 기록은 `items`가 빈 목록이다 |
+| `target` | `{ generation: Generation \| null, source_sha256: string \| null, input_hash: string \| null, items: { source_range: SourceRange, evidence_kind: EvidenceKind, content_hash: string, subject?: AssessmentSubject }[] }` | Y | 판별한 세대, 원본 파일 해시, 판별에 보낸 내용의 해시(`document` 방식의 재사용. 생략 기록은 `null`)와 실제로 판별한 원본 범위·근거 종류·내용 해시와 내용 단위(`subject.kind = content_unit`). 기록 하나가 문서 버전 전체의 판별이다. 생략 기록은 `items`가 빈 목록이다 |
 | `execution_status` | `succeeded` \| `failed` \| `skipped` | Y | 실행 결과. 분류와 별개. `skipped`는 `disabled` 방식의 생략 기록이다 |
 | `classification` | `SecurityClassification \| null` | Y? | `target` 범위의 판별 결과. `failed`·`skipped`면 `null` |
 | `provenance` | `Provenance` (1.4) | Y | 판별 출처(`model_generated`)와 결과 전체의 확실성(`confidence`) |
@@ -1489,12 +1456,11 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `criteria` | `{ base_version: string, additional_instructions_version: string \| null }` | Y | 적용한 기본 판별 지침 버전과 추가 판별 지침 버전. 추가 지침이 없으면 `null` |
 | `model` | `ModelUsage \| null` (1.10) | Y? | `TaskType.security_assessment`로 고른 모델 |
 | `error` | `Error` | N | `failed`일 때 필수 |
-| `previous_assessment_id` | `SecurityAssessmentId` | N | 같은 범위의 직전 판별(재처리·질문 중 판별이 이어받은 기록) |
-| `run_id` | `RunId` | N | `trigger = query`일 때 |
-| `requested_by` | `Actor` | Y | 업로드 판별은 업로더, 재처리는 요청자, 질문 중 판별은 실행의 요청자, 일반 직접 열람은 해당 요청자 |
+| `previous_assessment_id` | `SecurityAssessmentId` | N | 같은 문서의 직전 판별(재처리가 이어받은 기록) |
+| `requested_by` | `Actor` | Y | 업로드 판별은 업로더, 재처리는 요청자 |
 | `assessed_at` | `timestamp` | Y | |
 
-**`AssessmentSubject`**: `{ kind: element | generated | unit_label | content_unit, element_id?: ElementId, element_range?: ElementRange, representation_kind?: string, element_ids?: ElementId[] }`. 판별 항목이 어떤 대상인지(원본 범위·내용 해시와 구분). `element`는 문서 모델 요소 또는 그 일부(`element_range`, 표 행 묶음), `generated`는 문서에서 생성한 텍스트, `unit_label`은 원본 단위의 이름, `content_unit`은 `document` 방식에서 함께 판별한 내용 단위(섹션이면 `element_id`, 단위에 든 요소는 `element_ids`)다.
+**`AssessmentSubject`**: `{ kind: unit_label | content_unit, element_id?: ElementId, element_ids?: ElementId[] }`. 판별 항목이 어떤 대상인지(원본 범위·내용 해시와 구분). `unit_label`은 원본 단위의 이름, `content_unit`은 함께 판별한 내용 단위(섹션이면 `element_id`, 단위에 든 요소는 `element_ids`)다.
 
 **`SecurityFinding`**: `{ category: string, reason: string, source_locations: SourceLocation[], confidence: number | null, provenance: Provenance }`. `category`는 판별 지침이 정한 값이다. 원문 발췌는 저장하지 않고 원본 위치로 연결한다. `provenance.origin`은 `model_generated`다.
 
@@ -1524,17 +1490,16 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 
 - 위 표는 판별 방식과 관계없이 같다. 판별 결과가 아닌 사실(판별하지 않은 범위가 있음, 개요 생성 실패 등)로 승인 대기로 전환하지 않는다. `disabled` 방식의 생략은 판별 결과가 아니며 아래 `disabled` 방식 규칙을 따른다.
 
-**분류 결합과 승인 유지** — 판별 결과를 기록할 때 다음 순서로 `DocumentSecurityState`를 갱신한다. `document` 방식의 분류는 아래 `document` 방식 규칙이 정하되, 아직 게시되지 않은 재처리 세대의 판별은 서빙 중인 세대의 `classification`을 더 엄격하게만 바꾸고 완화하지 않으며(승인 판정은 판별 시점에 그대로 적용) 그 분류는 세대가 게시될 때 상태가 되고, 승인 유지(3·4)는 두 방식에 같이 적용한다. 판별 결과 기록과 상태 갱신은 한 번에 반영한다(`SecurityStore.record_assessment`, 4.5). 최초 판별용 범위의 결과가 아직 정산되지 않았으면 아래 판정은 잠정 결합에만 쓰며 승인 필요 여부는 아래 판별 실행 규칙의 최초 판별 조건에서 확정한다.
+**분류 결합과 승인 유지** — 판별 결과를 기록할 때 다음 순서로 `DocumentSecurityState`를 갱신한다. `document` 방식의 분류는 아래 `document` 방식 규칙이 정하되, 아직 게시되지 않은 재처리 세대의 판별은 서빙 중인 세대의 `classification`을 더 엄격하게만 바꾸고 완화하지 않으며(승인 판정은 판별 시점에 그대로 적용) 그 분류는 세대가 게시될 때 상태가 된다. 판별 결과 기록과 상태 갱신은 한 번에 반영한다(`SecurityStore.record_assessment`, 4.5).
 
 1. **결합:** `classification`은 성공한 판별 결과들 중 가장 제한적인 값이다(`general` < `undetermined` < `sensitive`). 재시도 후의 최종 실패는 결합에서 `undetermined`로 다룬다. 일부 범위의 결과로 분류를 낮추지 않는다.
-2. **실패·미확정 우선:** 새 판별이 최종 실패이거나 `undetermined`면, 기존 분류와 승인 상태에 관계없이 위 표의 해당 행을 적용해 `pending`으로 둔다. 분류가 이전과 같아도 생략하지 않는다.
-3. **승인 유지:** 새 판별이 성공했고(`general`·`sensitive`), 결합한 분류가 바뀌지 않았으며 새 보안 요소가 없으며 기존 승인의 근거가 된 보안 내용도 달라지지 않았으면 승인 상태를 유지하고 새 판별을 `approval_basis_assessment_ids`에 더한다. 범주·원본 위치가 같아도 그 보안 내용이 달라졌거나 동일성을 확인할 수 없으면 기존 승인을 자동 유지하지 않는다.
-4. **그 외:** 결합한 분류로 위 표를 다시 적용한다. 이전 승인만으로 바뀐 내용을 승인하지 않는다. 아직 승인되지 않은 실패·미확정 결과나 거부된 판별 근거가 유효하게 남아 있으면 다른 범위의 정상 판별만으로 승인 제한을 해제하지 않는다. 새 결정의 대상은 현재 유효한 승인 필요 근거 전체이며, 새 판별로 대체된 근거와 기존 이력은 구분한다.
+2. **실패·미확정 우선:** 새 판별이 최종 실패이거나 `undetermined`면, 기존 분류에 관계없이 위 표의 해당 행을 적용해 `pending`으로 둔다. 분류가 이전과 같아도 생략하지 않는다.
+3. **결정 전 승인 판정:** 승인·거부 결정이 없는 문서(`not_evaluated`, `not_required`, `pending`)는 새 판별의 결합한 분류에 위 표를 적용하고, 그 판별이 `approval_basis_assessment_ids`가 된다.
+4. **결정 후:** `approval_state`가 `approved`·`rejected`인 문서는 다시 판별하지 않는다. 재처리(`from_step = assess_security` 포함)와 읽기 지정 변경은 결정 때의 판별을 그대로 쓰고(판별 범위는 `document` 방식의 재사용 규칙), 저장 경계는 결정 뒤에 도착한 판별 기록(결정 전에 시작해 늦게 끝난 것 포함)을 받지 않는다(`SECURITY_ALREADY_DECIDED`). `classification`·`approval_state`·`approval_basis_assessment_ids`는 결정 때의 근거 그대로다.
 
 - 실패·미확정 후 승인된 문서의 `classification`은 결합 규칙에 따라 `undetermined` 또는 `sensitive`로 남으므로, 이전 분류가 `general`이었어도 4.9 판정 4의 제한을 받는다.
-- 일시적인 모델 호출 실패는 기존 재시도 규칙(업로드·재처리는 작업 재시도 3.12, 질문·직접 열람 중은 `model_gateway`의 재시도 1.10)으로 다시 실행한다. "최종 실패"는 재시도를 다 한 뒤의 실패다. 실패를 기록만 하고 다음 검색 때 다시 시도하는 방식으로 두지 않는다.
-- 질문·일반 열람 중 판별로 `pending`이 된 문서는 접근 판정 3(4.9)을 통과하지 못하므로 실행 중 근거에서 빠진다(8.5).
-- `rejected`는 해당 판별 결과에 대해 확정된다. 대기 시간으로 상태를 바꾸지 않는다.
+- 일시적인 모델 호출 실패는 기존 재시도 규칙(작업 재시도 3.12)으로 다시 실행한다. "최종 실패"는 재시도를 다 한 뒤의 실패다. 실패를 기록만 하고 다음 검색 때 다시 시도하는 방식으로 두지 않는다.
+- `approved`·`rejected`는 관리자의 결정으로만 바뀐다. 대기 시간으로 상태를 바꾸지 않는다.
 
 **`SecurityDecision`** — 승인·거부 결정. 바꾸지 않는 기록이다.
 
@@ -1549,9 +1514,9 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `decided_by` | `Actor` | Y | 권한에 `document_approval`이 있는 사용자 |
 | `decided_at` | `timestamp` | Y | |
 
-- 결정은 문서가 삭제되지 않았고 `approval_state = pending`이며 `assessment_ids`와 `expected_state_version`이 현재 값과 같을 때만 받는다. 이 조건과 결정 기록·상태 변경은 같은 쓰기 경계에서 검사한다. 아니면 `SECURITY_DECISION_STALE`이다.
+- 결정은 문서가 삭제되지 않았고 `approval_state`가 `pending`·`approved`·`rejected`이며 `decision`이 현재 상태와 다르고 `assessment_ids`와 `expected_state_version`이 현재 값과 같을 때만 받는다. 관리자는 같은 근거에 대해 승인을 거부로, 거부를 승인으로 바꿀 수 있으며 결정마다 `SecurityDecision`이 남는다. 이 조건과 결정 기록·상태 변경은 같은 쓰기 경계에서 검사한다. 아니면 `SECURITY_DECISION_STALE`이다.
 - `approved`면 `assessing_security` 단계의 문서는 멈춘 단계부터 재개하고(유효한 중간 산출물 재사용), 이미 게시된 세대가 있는 문서는 접근 판정(4.9)을 다시 통과한다. 승인은 게시 완료나 공개를 뜻하지 않는다.
-- `rejected`면 다음 처리 단계로 진행하지 않고 검색되지 않는다. 문서 삭제는 3.14로 요청한다.
+- `rejected`면 다음 처리 단계로 진행하지 않고 검색되지 않는다. 승인을 거부로 바꾼 경우에도 같으며, 그때 끝나지 않은 재처리는 취소한다(거부를 승인으로 바꿔도 되살리지 않으며 필요하면 다시 요청한다). 문서 삭제는 3.14로 요청한다.
 
 **`SecurityAssessmentSettings`** — 보안 판별 설정. 설정 API(10.1의 설정 접근 확인)로 바꾸며, 일반 요청의 `ModelSelection`으로 바꿀 수 없다(1.10).
 
@@ -1560,7 +1525,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `base_instructions_version` | `string` | Y | 시스템 기본 판별 지침의 버전. 지침 내용은 제품이 정하며 설정으로 바꾸지 않는다 |
 | `additional_instructions` | `string \| null` | Y? | 기업·업무별 판별 기준을 보완하는 추가 지침. 없으면 `null` |
 | `additional_instructions_version` | `string \| null` | Y? | 추가 지침을 저장할 때마다 바뀐다 |
-| `mode` | `SecurityAssessmentMode` | Y | 판별 방식. 기본값 `document`. 저장한 설정이 없으면 `document`다. `content`는 구현 전까지 저장을 `INVALID_REQUEST`로 거부한다 |
+| `mode` | `SecurityAssessmentMode` | N | 판별 방식. 기본값 `document`. 저장한 설정이 없으면 `document`다 |
 | `updated_by` | `Actor` | Y | |
 | `updated_at` | `timestamp` | Y | |
 
@@ -1576,17 +1541,17 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 - **표:** 표는 실제 표 내용으로 판별한다. 열 머리글(병합 셀 문맥 포함)과 앞 50행(`DOCUMENT_TABLE_ROWS`)의 실제 셀 값(표시값과, 다르면 저장값)을 보내고, 읽는 곳과 행을 세는 기준은 2.10과 같다(원본 셀 층, 원본 격자의 데이터 행; 작은 표와 큰 표에 같다). 그 뒤에 행이 더 있으면 생략 표시(`…`와 생략한 행 수)를 붙인다. 검색용 표 요약(행·열 수, 열 이름·자료형, 대표값)은 판별 입력으로 쓰지 않는다. 데이터셋 표와 일반 표(PDF·DOCX 등)에 같다. 생략한 행은 그 표의 행 범위(`ElementRef`와 `row_range`)로 `assessment_coverage`의 `unconfirmed_ranges`에 남긴다. 표 전체 행을 판별하지 않는다.
 - **호출:** 판별은 `TaskType.security_assessment` 모델을 모델 결정 규칙(1.10)과 문서·요청 정책 결합으로 고르는 별도 호출이다. 개요 생성 모델·정책과 묶지 않는다. 판별 지침·출력 형식·형식 검증은 아래 판별 실행 규칙과 같다. 단위를 한 호출에 넣을 수 없어 공급자가 거부하면 그 단위를 판별 단위(문단·표 행)로 나누어 판별하며, 나눈 조각 중 하나라도 `sensitive`면 그 단위는 `sensitive`이고 아니면 그 단위의 판별은 실패다(조각 사이를 함께 판별하지 못했으므로).
 - **결과 결합:** 문서의 분류는 단위 결과를 규칙으로 합친 값이다. 모델에게 문서 전체 분류를 다시 묻지 않는다. 가장 제한적인 값(`general` < `undetermined` < `sensitive`)이며, 단위 하나라도 `sensitive`면 `sensitive`다. `sensitive` 단위 없이 최종 실패한 단위가 있으면 판별은 `failed`이고, 판별할 내용이 없으면 `failed`(`SECURITY_CONTENT_UNAVAILABLE`)다. 둘 다 승인 대기다(위 표). 판별하지 않은 범위가 있는 것과 문서의 성격을 판단하지 못한 것(`undetermined`·실패)은 구분하며 후자만 승인 대기로 이끈다.
-- **판별 범위:** `assessment_coverage`는 실제로 판별에 성공한 내용만 판별한 범위로 기록한다. 현재 세대가 추출한 범위와 판별에 성공한 범위를 구분한다. 결과가 없는 단위(호출 실패·입력 초과), 단위로 보내지 않은 내용, 표의 생략한 행, 읽지 못한 내용(그림 등)은 판별하지 않은 범위다. `sensitive`로 확정한 판별에서도 결과가 없는 단위는 판별하지 않은 범위다. 판별을 재사용한 세대에서는 현재 세대의 단위 가운데 재사용한 기록에 같은 내용 해시로 있는 단위만 판별한 범위이며, 같은 원본을 다시 읽어 새로 나온 내용은 판별하지 않은 범위로 남는다(다시 판별하지 않고 승인도 유지한다). 생략 기록만 있는 문서는 다시 처리해도 `unknown`이다. 판별 범위는 기록의 정확성을 위한 것이며 승인 대기 조건이 아니다.
-- **기록:** 문서 버전의 판별 하나를 `SecurityAssessment` 하나(`mode = document`)로 기록한다. 보안 요소(`findings`)는 모든 단위의 것을 원본 위치와 함께 담는다. 상태의 `classification`은 가장 최근의 유효한 `document` 판별의 분류다. 문서 전체의 판별이므로 이전 `document` 판별을 대체하며, 결합 1의 "일부 범위의 결과로 분류를 낮추지 않는다"는 적용하지 않는다. 승인 필요 여부는 최초 판별이면 위 표를, 이후 판별이면 승인 유지 3·4를 따른다.
-- **재판별 시점:** 문서를 다시 판별하는 경우는 셋뿐이다. (1) 판별 방식 설정이 바뀌어 판별이 필요해진 경우(아래 방식 전환), (2) 이미 판별한 문서의 내용이 바뀐 경우: 원본 파일이 바뀌었거나(새 문서 버전) 사용자가 직접 입력한 내용(`manual_review`, 예: OCR이 읽지 못한 그림의 설명)이 추가·변경된 경우 — 입력한 내용은 제공되기 전에 판별한다, (3) 사용자가 요청한 경우(재처리 `from_step = assess_security`, 3.12).
-- **재사용:** 원본 파일이 같으면(`Document.file.sha256`) 문서가 바뀌지 않은 것이다. 같은 원본을 다시 파싱·추출·색인·재처리하여 추출 결과가 달라져도 다시 판별하지 않고 확정 판별(성공 또는 최종 실패)과 승인 상태를 유지한다(새로 나온 내용은 위 판별 범위 규칙대로 판별하지 않은 범위로 기록한다). 지침이 바뀌어도 자동으로 다시 판별하지 않는다.
+- **판별 범위:** `assessment_coverage`는 실제로 판별에 성공한 내용만 판별한 범위로 기록한다. 현재 세대가 추출한 범위와 판별에 성공한 범위를 구분한다. 결과가 없는 단위(호출 실패·입력 초과), 단위로 보내지 않은 내용, 표의 생략한 행, 읽지 못한 내용(그림 등)은 판별하지 않은 범위다. `sensitive`로 확정한 판별에서도 결과가 없는 단위는 판별하지 않은 범위다. 판별을 재사용한 세대에서는 현재 세대의 단위 가운데 재사용한 기록에 같은 내용 해시로 있는 단위만 판별한 범위다. 결정이 난 문서와 `disabled` 방식의 재처리에서 새로 나오거나 달라진 내용은 판별하지 않은 범위로 남는다(다시 판별하지 않고 승인도 유지한다). 생략 기록만 있는 문서는 다시 처리해도 `unknown`이다. 판별 범위는 기록의 정확성을 위한 것이며 승인 대기 조건이 아니다.
+- **기록:** 문서 버전의 판별 하나를 `SecurityAssessment` 하나(`mode = document`)로 기록한다. 보안 요소(`findings`)는 모든 단위의 것을 원본 위치와 함께 담는다. 상태의 `classification`은 가장 최근의 유효한 `document` 판별의 분류다. 문서 전체의 판별이므로 이전 `document` 판별을 대체하며, 결합 1의 "일부 범위의 결과로 분류를 낮추지 않는다"는 적용하지 않는다. 승인 상태는 위 「분류 결합과 승인 유지」 3·4를 따른다.
+- **재판별 시점:** 문서를 다시 판별하는 경우는 셋뿐이다. (1) 판별 방식 설정이 바뀌어 판별이 필요해진 경우(아래 방식 전환), (2) 이미 판별한 문서의 내용이 바뀐 경우: 승인·거부 결정이 없는 문서를 다시 처리(재파싱·재처리·읽기 지정 변경)하여 판별에 보내는 내용이 달라졌거나(아래 재사용. 원본 파일이 다르면 다른 `Document`의 최초 판별이다) 사용자가 직접 입력한 내용(`manual_review`, 예: OCR이 읽지 못한 그림의 설명)이 추가·변경된 경우 — 입력한 내용은 제공되기 전에 판별한다, (3) 사용자가 요청한 경우(재처리 `from_step = assess_security`, 3.12). 승인·거부 결정이 난 문서는 (1)·(3)에 해당해도 다시 판별하지 않는다(결합 4).
+- **재사용:** 판별에 보내는 내용이 같으면 기존 판별을 다시 쓴다. *판별에 보내는 내용*은 그 세대에서 만든 모든 판별 항목(단위의 제목 경로와 본문, 그 밖의 텍스트, 원본 단위 이름; 표는 위의 행)의 `content_hash`(근거 종류와 보낼 텍스트)를 중복을 포함해 정렬한 목록이며, 그 해시를 판별 기록의 `target.input_hash`에 남긴다. 판별 결과를 얻지 못한 항목도 보낸 내용이다. 순서·원본 위치·요소 식별자만 다르면 같은 내용이고, 항목이 새로 나오거나 사라지거나 글자가 하나라도 달라지면 다른 내용이다(임계값이나 유사도로 판단하지 않는다). 승인·거부 결정이 없는 문서(`pending`, `not_required`)는 가장 최근 `document` 판별(성공 또는 최종 실패)의 `input_hash`가 현재와 같으면 그 판별과 승인 상태를 유지하고, 다르면 다시 판별한다(결합 3). 결정이 난 문서는 내용이 달라져도 다시 판별하지 않는다(결합 4). 지침이 바뀌어도 자동으로 다시 판별하지 않는다.
 - **질문·열람 시점:** 판별 모델을 호출하지 않는다. 접근 판정(4.9 판정 1–5)을 통과한 게시 문서의 내용은 개별 판별 기록을 제공 조건으로 쓰지 않는다.
 - **동시 실행과 재시도:** 같은 문서 버전의 판별은 문서 단위 임대 하나로 한 번만 실행한다. 임대를 얻은 뒤 재사용할 확정 판별이 생겼는지 다시 확인하며, 결과는 그 임대의 토큰으로 검증하여 기록한다. 일시 오류는 작업 재시도(3.12)로 다시 하며, 마지막 시도가 최종 실패를 기록한다.
 
 **`disabled` 방식** (#51)
 
 - 판별 기록이 없는 문서는 자동 판별을 하지 않고 생략 기록(`execution_status = skipped`, `mode = disabled`, `classification = null`, 빈 `findings`)을 남긴다. 상태는 `assessment_state = skipped`, `classification = null`, `assessment_coverage = unknown`, `approval_state = not_required`이며 승인 대기 없이 처리·게시한다. 판별하지 않은 문서를 `general`이나 판별 완료로 기록하지 않는다.
-- 이미 판별 기록이 있는 문서(판별·승인·거부)는 그 상태와 기록을 유지한다. 재처리에서도 새로 판별하지 않는다. 같은 원본 파일의 `document` 판별 기록이 있으면 재처리한 세대의 판별 범위는 재사용 규칙(위 판별 범위)대로 정한다. 그런 기록이 없으면(요소 단위 `content` 판별 기록(#61)만 있거나 생략 기록만 있는 문서) 상태의 판별 범위도 그대로 둔다. 판별 방식이 바뀌었다는 이유로 기존 판별 상태를 바꾸지 않는다.
+- 이미 판별 기록이 있는 문서(판별·승인·거부)는 그 상태와 기록을 유지한다. 재처리에서도 새로 판별하지 않는다. 같은 원본 파일의 `document` 판별 기록이 있으면 재처리한 세대의 판별 범위는 재사용 규칙(위 판별 범위)대로 정한다. 그런 기록이 없으면(생략 기록만 있는 문서) 상태의 판별 범위도 그대로 둔다. 판별 방식이 바뀌었다는 이유로 기존 판별 상태를 바꾸지 않는다.
 - 질문·열람 시점에도 판별하지 않는다.
 
 **방식 전환**
@@ -1597,19 +1562,11 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
   - 일반 처리 작업(최초 처리, 사용자 재처리)이 판별 전에 실패로 끝났으면 등록한다.
   - 자동 재판별 작업 자체(판별 단계를 담은 추출 작업)가 실패로 끝났으면 등록하지 않는다. 같은 실패가 반복 등록되는 것을 막기 위해서다. 그 문서는 `skipped`(판별하지 않은 문서)로 남고 재처리 상태는 실패로 보이며, 사용자가 재처리(`from_step = assess_security`, 3.12)로 다시 판별한다.
 - `document` → `disabled`: 기존 문서의 판별·승인·거부 상태를 유지한다.
-- `content`(예정)와의 전환은 `content` 방식을 구현할 때 정한다. `content`로 바꾸면 요소 단위 판별 기록이 없는 문서는 재처리로 판별하는 것을 원칙으로 한다.
 
-**판별 실행 규칙** (방식 공통. "`content` 방식"이라고 적은 항목은 그 방식에만 적용한다)
+**판별 실행 규칙** (방식 공통)
 
-- 모든 판별은 `TaskType.security_assessment` 모델을 모델 결정 규칙(1.10)으로 고르며, 문서·요청의 `DataPolicy`를 결합해 적용한다. 문서 자체의 정책과 설정으로 고를 모델이 없으면 `execution_status = failed`다. 질문·직접 열람 요청에만 추가된 정책 제한으로 호출할 모델이 없으면 해당 요청에서 필요한 확인을 미완료로 두고, 실행하지 않은 판별을 문서의 최종 판별 실패로 기록하지 않는다. 실제 판별의 최종 실패·미확정은 기존 승인 규칙을 따른다. 판별 요청에는 현재 `SecurityAssessmentSettings`의 지침과 버전을 쓴다.
-- **판별 여부와 재사용(`content` 방식):** 어떤 내용이 판별 절차를 통과했는지는 원본 범위·근거 종류·내용 해시가 모두 같은 확정 판별 결과 또는 그 범위·내용을 대상으로 유효하게 승인된 실패·미확정 결과가 있는지로 정한다(`SecurityStore.is_assessed(document_id, source_range, evidence_kind, content_hash)`). 위치와 근거 종류가 같아도 재파싱·사용자 수정·정밀 처리로 내용 해시가 바뀌면 판별되지 않은 것이다. 승인된 실패·미확정은 성공 판별로 변경하지 않되 같은 내용에 대해 자동으로 다시 승인 대기로 전환하지 않는다. 판별 기준 버전이 달라도 내용이 같으면 기존 결과를 쓰며, 결과의 `criteria`로 과거 기준과 현재 기준의 결과를 구분한다. 현재 지침으로 다시 판별하려면 재처리에서 `from_step = assess_security`를 고른다(3.12).
-- (`content` 방식) 같은 문서·범위·내용의 동시 추가 판별은 유효한 진행 중 판별 또는 확정 결과를 공유한다. 완료 결과는 현재 유효한 대상 내용과 상태 버전으로 다시 확인하여 기록한다. 오래된 판별 결과가 더 새로운 승인·거부나 삭제 상태를 덮어쓰거나 같은 결과를 반복 등록해 재승인 대기를 만들지 않는다. 현재 게시와 준비 중 세대에 필요한 판별 기록은 범위·내용·세대로 구분한다.
-- **업로드(`content` 방식):** `assess_security` 작업이 판별용 내용(원본 구조·텍스트 계층 글자, 필요하면 기본 OCR)을 추출해 처리 단위별로 판별한다. 업로드 때 추출한 범위의 판별이 모두 끝나면 승인 필요 판정을 한다. 추출 결과는 `extract`가 재사용한다. 승인 필요 판정 전에는 `extract` 이후 작업을 만들지 않는다.
-- (`content` 방식) 최초 판별에서는 업로드 판별용으로 확정한 모든 처리 단위의 판별 결과가 정산되기 전까지 `approval_state = not_evaluated`를 유지한다. 개별 묶음의 성공만으로 `not_required`·`approved`가 되지 않는다. 모든 묶음의 결과가 정산되면 결합 분류와 실패·미확정 우선 규칙으로 승인 필요 여부를 한 번 확정한다. 이는 최초 판별용 범위의 완료를 뜻하며 아직 추출하지 않은 원본 전체의 완전성을 요구하지 않는다. 이후 추가 판별은 기존 승인 유지 규칙을 따른다.
-- **재처리(`content` 방식):** 재처리로 이미 판별한 범위의 내용 해시가 바뀌면 바뀐 내용을 판별한다. 그 세대의 게시 목록은 이 판별이 끝나고 승인 상태가 `not_required`·`approved`일 때만 확정한다(4.2).
-- **판별되지 않은 내용의 제공 전 판별(`content` 방식):** 일반 검색·직접 열람·인용 및 모델 입력(재순위 5.5, Agent 판정, 답변 생성 등)은 4.9의 공통 제공 전 판별을 적용한다. 실제 제공하려는 내용 및 파생 결과의 원본 의존 내용에 대해 `is_assessed`로 확인하고 필요한 저장된 내용만 `trigger = query` 또는 `direct_read`로 판별한다. 문서 접근 판정(4.9)을 먼저 통과해야 하며 질문 중 원본을 재파싱하지 않는다. 결과는 위 "분류 결합과 승인 유지"를 따른다.
+- 모든 판별은 `TaskType.security_assessment` 모델을 모델 결정 규칙(1.10)으로 고르며, 문서·요청의 `DataPolicy`를 결합해 적용한다. 문서 자체의 정책과 설정으로 고를 모델이 없으면 `execution_status = failed`다. 실제 판별의 최종 실패·미확정은 기존 승인 규칙을 따른다. 판별 요청에는 현재 `SecurityAssessmentSettings`의 지침과 버전을 쓴다.
 - **하위 문서:** 하위 문서마다 따로 판별·승인한다. 상위 문서의 승인 상태를 상속하지 않는다.
-- **표 데이터셋(`content` 방식):** 업로드 판별 범위는 표 데이터셋 도입으로 바뀌지 않는다. 원본에서 직접 추출한 표는 표 전체를, 스트리밍으로 읽는 큰 시트는 머리글과 표본을 판별하며, 문서 분석 모델이 읽은 표는 업로드 시점에 없으므로 기존 범위 갱신 경로를 따른다. 표 데이터셋에서 모델이나 사용자에게 가는 값은 모두 제공 전 판별(4.9)을 거친다. 표 카드의 대표값·질문과 일치하는 저장값·각주 표시(6.5), 질의 결과 보기(6.5), 큰 표의 머리글 셀, 큰 표의 범위 열람 셀과 대조로 찾은 셀(6.4)은 그 표의 원본 단위의 `table_value` 항목으로, 카드와 결과에 붙는 주변 문맥(캡션·연결된 각주·주변 글)은 그 요소 단위로 판별한다. 통과하지 못한 카드 값은 빼고 카드에 `values_withheld`만 표시하며, 통과하지 못한 문맥 요소는 뺀다. 큰 표의 전체 행을 판별하려고 읽지 않는다.
 
 **판별 결과의 열람:** `SecurityAssessment`·`SecurityDecision`은 `document_approval` 권한 사용자만 관리 경로(4.9)로 본다. 문서 소유자는 보안 판별 정보 중 자기 문서의 `assessment_state`·`approval_state`만 본다. 원본 자체의 열람·다운로드는 4.9의 별도 원본 제공 규칙을 따른다. 일반 검색 경로는 이 정보를 쓰지 않는다.
 
@@ -1647,7 +1604,8 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `STALE_WORKER` | `conflict` | 임대가 회수된 작업자의 늦은 결과 |
 | `TYPE_BUNDLE_INVALID` | `invalid_request` | 유형 묶음 등록 검사 실패 |
 | `SECURITY_APPROVAL_REQUIRED` | `conflict` | 승인 대기·거부 문서를 다음 처리 단계로 진행시키거나 그 세대를 활성화하려 함 |
-| `SECURITY_DECISION_STALE` | `conflict` | 승인 대기가 아니거나 현재 기준 판별이 아닌 판별 결과에 대한 결정 |
+| `SECURITY_DECISION_STALE` | `conflict` | 3.13의 결정 조건에 맞지 않는 결정. 문서가 삭제됨, `approval_state`가 `pending`·`approved`·`rejected`가 아님, `decision`이 현재 상태와 같음, `assessment_ids`·`expected_state_version`이 현재 값과 다름 |
+| `SECURITY_ALREADY_DECIDED` | `conflict` | 승인·거부 결정이 난 문서에 뒤에 도착한 판별 기록(3.13) |
 | `CONTROL_NOT_ALLOWED` | `conflict` | 현재 단계에서 받을 수 없는 수집 제어, 또는 처리 중인 문서의 접근 권한 변경(4.9 처리 중 접근 권한 변경) |
 
 - 변환기가 결과를 만들지 못한 파일은 기존 `INVALID_DOCUMENT`(`corrupted`)이다. 변환기는 암호와 손상을 구분하지 못한다. 암호는 업로드 검사에서 `ENCRYPTED_FILE`로 거부한다.
@@ -1683,7 +1641,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `base_generation` | `Generation \| null` | Y? | 준비를 시작할 때의 활성 세대. 활성화 시 비교 대상 |
 | `model_version` | `ModelVersion` (2.2) | Y | |
 | `embedding_spaces` | `{ embedding_model_id: ModelId, embedding_contract: string, document_model: ModelRef, document_connection_version: integer, query_model: ModelRef, query_connection_version: integer }[]` | Y | 이 세대를 색인한 임베딩 공간(1.10). 기본은 하나이며 업로드에서 여러 모델을 고르면 여러 개다. BM25만 게시하면 빈 목록. `embedding_model_id`는 기존 임베딩 프로필 식별자를 이전한 값이다. 문서·질의 모델 참조는 호환 인코더를 가리킨다 |
-| `components` | `{ elements: boolean, datasets: boolean, entities: boolean, relations: boolean, evidence_coverage: boolean, capabilities: boolean, lineage: boolean }` | Y | 이 세대가 제공한다고 선언한 구성 요소. 문서에 해당하지 않는 구성 요소는 `false`다 |
+| `components` | `{ elements: boolean, datasets: boolean, relations: boolean, evidence_coverage: boolean, capabilities: boolean, lineage: boolean }` | Y | 이 세대가 제공한다고 선언한 구성 요소. 문서에 해당하지 않는 구성 요소는 `false`다 |
 | `representation_count` | `integer` | Y | 구성원 표현 수. 구성원 목록 자체는 별도 저장 |
 | `channels` | `ChannelPublication[]` | Y | 5.2. `dense`는 임베딩 공간마다 하나다 |
 | `status` | `PublicationStatus` | Y | |
@@ -1748,7 +1706,7 @@ preparing → ready → committing → active → superseded → retired
 - **접근 기준:** 스냅샷 안의 모든 읽기는 접근 판정(4.9)을 `request_context`로 수행한다. 실행 중 요청자의 역할·권한·허용 범위 변경은 반영하지 않는다(향후 확장, 13.3).
 - **우선 규칙:** 문서 삭제(`deleted_at`)와 문서 보안 상태(`DocumentSecurityState`)는 스냅샷보다 우선한다. 4.9 판정 1·3, 판정 2의 앞단 허용 범위에 대한 현재 문서 속성, 판정 4의 문서 쪽 값, 판정 5는 매 도구 호출과 답변 확정 전에 현재 값으로 판정한다. 시작 시 접근 가능한 대상 집합을 상한으로 고정하며 새로 허용되거나 실행 중 한 번 제외된 문서는 기존 실행에 추가하지 않는다. 질문 범위에 쓰는 일반 태그·컬렉션 등은 스냅샷 값으로 판정한다.
 - 필터 구현 정보(세대 표식 집합 또는 전역 순번)는 게시 저장소 내부 값이다. 도구·Agent는 `snapshot_id`만 전달한다.
-- **읽기 일관성:** 요소 외에 질문 결과에 영향을 주는 정보도 같은 스냅샷으로 읽는다. 개체 등장·관계·원본 처리 범위(`EvidenceCoverage`)·능력 정보는 `visible_generation`에 속한 값을, 개체의 명칭·식별자·별칭·병합은 2.8의 규칙을, 범위 판정에 쓰는 문서 메타데이터는 아래 `DocumentVisibility`에 고정한 값을 쓴다. 영역(`Region`)의 처리 상태는 운영 정보이며 도구는 읽지 않는다. 질문은 세대에 기록된 품질·범위 정보를 쓴다.
+- **읽기 일관성:** 요소 외에 질문 결과에 영향을 주는 정보도 같은 스냅샷으로 읽는다. 관계·원본 처리 범위(`EvidenceCoverage`)·능력 정보는 `visible_generation`에 속한 값을, 범위 판정에 쓰는 문서 메타데이터는 아래 `DocumentVisibility`에 고정한 값을 쓴다. 영역(`Region`)의 처리 상태는 운영 정보이며 도구는 읽지 않는다. 질문은 세대에 기록된 품질·범위 정보를 쓴다.
 
 **`DocumentVisibility`** — 스냅샷 기준 문서 목록의 한 항목. 대상 범위 확정(7.6)에 쓴다.
 
@@ -1773,8 +1731,8 @@ preparing → ready → committing → active → superseded → retired
 | 인터페이스 | 연산 | 계약 |
 |---|---|---|
 | `DocumentStore` | `get_document(document_id)`, `list_documents(access_filter, cursor)`, `list_source_units(document_id)`, `get_processing_state(document_id)`, `set_tags(document_id, tags, actor)`, `set_access_tags(document_id, access_tags, actor)`, `record_change(event: DocumentChangeEvent)` | 개별 조회 결과의 접근 확인은 호출자가 `access`로 한다 |
-| `SecurityStore` | `record_assessment(assessment, expected_state_version, fencing_token?)`, `record_decision(decision)`, `get_state(document_id)`, `is_assessed(document_id, source_range, evidence_kind, content_hash)`, `list_pending(access_filter, cursor)`, `get_settings()`, `put_settings(settings)` | 기록은 추가만 한다. `record_assessment`는 판별 기록과 `DocumentSecurityState` 갱신(3.13)을 한 번에 반영한다. 상태 갱신은 `state_version` 비교 후 교체. 요청자에게 보이는 값은 4.9의 관리 경로로만 나간다 |
-| `ModelStore` | `write_generation(document_id, generation, elements, relations, mentions, entity_updates, evidence_coverage, overview, lineage, fencing_token)`, `get_element(snapshot_id, ref)`, `list_elements(snapshot_id, access_filter, document_id, filter, cursor)`, `get_lineage(snapshot_id, document_id, from, to)` | 한 세대의 구성 요소를 비노출 상태로 적재한다. `evidence_coverage`는 원본 단위 ID별 `EvidenceCoverage[]`이며, `overview`는 해당 세대의 `DocumentOverview`, `lineage`는 이전 세대와의 대응(첫 세대는 없음)이다. `entity_updates`는 실제 개체와 등장 근거의 변경이다. 분할 적재를 허용하되 제공 선언된 데이터와 검증이 모두 확정되기 전에는 노출하지 않는다. 확정된 세대는 바뀌지 않으며 정규 개체의 변경도 2.8·4.4의 스냅샷 일관성을 따른다 |
+| `SecurityStore` | `record_assessment(assessment, expected_state_version, fencing_token?)`, `record_decision(decision)`, `get_state(document_id)`, `list_pending(access_filter, cursor)`, `get_settings()`, `put_settings(settings)` | 기록은 추가만 한다. `record_assessment`는 판별 기록과 `DocumentSecurityState` 갱신(3.13)을 한 번에 반영한다. 상태 갱신은 `state_version` 비교 후 교체. 요청자에게 보이는 값은 4.9의 관리 경로로만 나간다 |
+| `ModelStore` | `write_generation(document_id, generation, elements, relations, evidence_coverage, overview, lineage, fencing_token)`, `get_element(snapshot_id, ref)`, `list_elements(snapshot_id, access_filter, document_id, filter, cursor)`, `get_lineage(snapshot_id, document_id, from, to)` | 한 세대의 구성 요소를 비노출 상태로 적재한다. `evidence_coverage`는 원본 단위 ID별 `EvidenceCoverage[]`이며, `overview`는 해당 세대의 `DocumentOverview`, `lineage`는 이전 세대와의 대응(첫 세대는 없음)이다. 분할 적재를 허용하되 제공 선언된 데이터와 검증이 모두 확정되기 전에는 노출하지 않는다. 확정된 세대는 바뀌지 않는다 |
 | `TableDatasetStore` | `register(dataset, fencing_token) → boolean`, `record_generation(summary, fencing_token)`, `get(dataset_id)`, `list_generation(document_id, generation)`, `generation(document_id, generation)`, `generations()`, `delete_generation(document_id, generation) → object_key[]`, `delete_document(document_id) → object_key[]` | 표 데이터셋 카탈로그(2.5.8). `register`는 `ready`·`failed` 데이터셋을 파일·열과 함께 한 번에 기록하며, 같은 `content_hash`가 이미 있으면 바꾸지 않고 `false`, 같은 `dataset_id`에 다른 내용이면 `DATASET_CONFLICT`(4.8)다. `record_generation`은 세대의 기록 완료 요약(`DatasetGeneration`)이며 게시 준비 검증(4.2)이 본다. `get`은 없으면 `RESOURCE_NOT_FOUND`. 삭제 연산은 카탈로그만 지우고 그 데이터셋들의 객체 키를 돌려준다(객체 삭제는 호출자, 4.6). 이 저장소는 질의를 실행하지 않는다. 질의는 `datasets.QueryService`가 검증한 SQL만 격리된 질의 프로세스에서 실행한다(6.5) |
 | `PublicationStore` | `prepare(document_id, generation, fencing_token)`, `record_channel(publication_id, channel, embedding_contract?, state, fencing_token)`, `verify_components(publication_id, fencing_token)`, `mark_ready(publication_id, fencing_token)`, `commit(document_id, publication_id, expected_active, fencing_token)`, `abort(publication_id, fencing_token)`, `capture_snapshot(request_context, embedding_model_ids)`, `visible_generation(snapshot_id, document_id)`, `list_documents(snapshot_id, access_filter, requested_scope, cursor)`, `evidence_coverage(snapshot_id, document_id)` | `verify_components`는 제공 선언된 구성 요소별 적재·검증 상태를 실제 저장 결과로 확인하며 `mark_ready`는 그 결과와 필수 채널 준비를 검사한다(4.2). `commit`은 비교 후 교체(CAS)이며 멱등이다(4.2). 기대 세대 충돌은 `GENERATION_MISMATCH`, 보안 조건·준비 실패 등은 해당 오류를 반환한다 |
 | `RunStore` | `create_run(run)`, `save_ledger(run_id, ledger, expected_state_version, fencing_token)`, `save_tool_result(run_id, result, fencing_token)`, `get_run(run_id)`, `get_tool_result(run_id, tool_call_id)`, `request_cancel(run_id, actor)`, `finish_run(run_id, terminal_status, stop_reason, answer, expected_state_version, fencing_token)`, `get_answer(run_id)`, `append_event(run_id, event, fencing_token?)` | 실행·근거 장부·도구 실행 이력·체크포인트·답변의 영속 기준(구조 방안 5.5). 동일 도구 호출 참조는 불변이며, 끝 상태와 답변은 8.6에 따라 함께 기록한다 |
@@ -1818,29 +1776,23 @@ preparing → ready → committing → active → superseded → retired
 | 1 | `DocumentGenerationState.deleted_at = null` | 현재 |
 | 2 | 문서가 `context.access_scope`(1.7)와 요청 범위(`collection_ids`·`document_ids`·`tags`)를 만족 | 요청자 쪽 값은 실행 시작 시점, 앞단 허용 범위에 대한 문서 접근 속성은 현재, 질문 범위 조건은 스냅샷 시점(4.4) |
 | 3 | `security.approval_state ∈ { not_required, approved }` | 현재 |
-| 4 | 보안 분류와 관계없이 `owner.user_id = context.actor.user_id`, 또는 요청자의 권한에 `other_document_access`(향후 앞단이 문서별 검색 권한을 전달하면 그 권한도 포함, 13.3). 소유자 미확정은 소유자 일치로 보지 않는다 | 문서 쪽 값은 현재, 요청자 쪽 값은 실행 시작 시점 |
+| 4 | 보안 분류와 관계없이 `owner.user_id = context.actor.user_id`, 또는 요청자의 권한에 `other_document_access`(향후 앞단이 문서별 검색 권한을 전달하면 그 권한도 포함, 13.3) | 문서 쪽 값은 현재, 요청자 쪽 값은 실행 시작 시점 |
 | 5 | 하위 문서면 상위 문서도 1, 2의 `access_scope` 조건, 3, 4를 만족. 상위 문서가 요청 범위(`requested_scope`)에 들어 있는지는 보지 않는다 | 현재 |
 
 - 검색 경로는 요청자의 권한에 `document_search`가 있어야 한다. 없으면 요청 전체를 `PERMISSION_DENIED`로 거부한다.
 - 접근할 수 있는 것과 검색 가능한 것은 다르다. 접근할 수 있으나 `visible_generation = null`인 문서는 문서 목록(4.4)에 남아 원본 처리 완전성(7.6)에 반영된다. 접근할 수 없는 문서는 목록에도 넣지 않는다.
 
-**판별 방식별 제공 조건 (#51)** — `document`·`disabled` 방식(3.13)에서는 `can_access`(판정 1–5, 승인 상태 포함)를 통과한 문서의 게시 내용을 제공하며, 개별 내용의 판별 기록을 제공 조건으로 쓰지 않고 검색·열람·표 질의·인용·모델 입력 과정에서 보안 판별 모델을 호출하지 않는다. 아래 공통 제공 전 판별은 `content` 방식(예정)의 규칙이다.
-
-**공통 제공 전 판별** (`content` 방식) — 구조 방안 5.4와 3.13. `can_access`는 문서 단위의 허용 여부이며 실제 내용의 제공 조건을 대신하지 않는다. 최초 판별 완료 전에는 판정 3을 통과하지 않는다. 기존 게시 문서가 추가 판별 중이면 이미 판별·승인된 내용은 계속 사용하되, 아직 판별되지 않은 실제 제공 내용과 그 파생 정보는 제공 전에 3.13의 판별 또는 해당 범위의 유효한 승인을 확인한다. 이 규칙은 검색·직접 열람·인용·이미지·모델 입력·캐시·이력·진행 이벤트의 실제 문서 내용 및 파생 정보에 적용한다. 새로운 영역별·셀별 접근 권한을 도입하지 않는다. 개별 원본 파일 자체의 열람·다운로드는 아래 별도 접근 규칙을 따른다. 결과의 사용자 제공 직전에는 현재 문서 접근 상태를 다시 확인한다. 별도로 정의한 단순 진행 상태·승인 상태 조회는 문서 내용 제공이 아니다. 승인 검토 경로는 예외이며 검색 근거로 사용하지 않는다.
-
-- 직접 제공할 이미지·구조값 등 실제 내용에 유효한 판별 또는 승인이 있는지 확인한다. 저장된 내용만으로 확인할 수 없으면 해당 내용의 제공을 보류한다. 일반 직접 조회에서 안전하게 분리할 수 없으면 해당 요청만 `DOCUMENT_NOT_FOUND`(근거는 `EVIDENCE_NOT_FOUND`)로 처리한다. 판별 자체가 실패·미확정이면 3.13의 승인 대기 규칙을 따른다. 아직 판별용 내용이 없다는 사실만으로 문서 전체를 자동 승인 대기로 전환하지 않는다. 파일의 바이트·비내용 자산 전체에 대한 판별을 요구하지 않는다. 개별 원본 파일 자체의 열람·다운로드는 아래 별도 접근 규칙을 따른다. 기본 게시·검색의 조건을 강화하지 않는다.
-- 과거 세대의 근거·구조화 내용을 다시 제공할 때도 현재 문서 접근 판정과 실제 제공 내용의 유효한 판별·승인을 함께 확인한다. 새로운 내용이 일반으로 분류되었다는 이유만으로 다른 과거 내용의 보안 제한을 해제하지 않는다. 같은 범위·내용에 대해 유효한 보안·미확정 판별이 남아 있으면 승인 조건을 적용한다. 원본 파일 자체는 아래 별도 규칙을 따른다.
-- 검색·구조 질의에서는 미판별 내용이나 그 파생 결과를 먼저 제공하지 않는다. 특히 부분 행만 판별한 상태에서 전체 집계·분포·최대값 등을 확정하지 않는다. 질문의 조건 평가·대상 선정·계산 결과에 실제 영향을 주는 입력 내용의 판별 여부를 확인한 후 결과를 확정한다. 이미 판별한 내용이나 결과에 무관한 속성·행의 반복 판별, 전체 문서 재판별을 요구하지 않는다. 문서 접근 제한이 달라지면 유효 범위로 다시 수행하거나 확인 불가로 처리한다. 입력의 판별이 필요한 파생 결과는 파생 결과 자체의 판별로 대신하지 않는다. 접근 가능한 범위에 아직 확인하지 못한 내용이 있으면 6.1·7.6의 미확인 범위에 반영한다. 문서 전체가 승인 대기 등으로 접근 불가가 된 경우에는 비노출 규칙에 따라 그 문서를 범위에서 제외한다.
+**제공 조건 (#51)** — `can_access`(판정 1–5, 승인 상태 포함)를 통과한 문서의 게시 내용을 제공한다. 개별 내용의 판별 기록은 제공 조건으로 쓰지 않으며, 판별하지 않은 범위가 있다는 사실은 제공을 막지 않는다. 검색·열람·표 질의·인용·모델 입력 과정에서 보안 판별 모델을 호출하지 않는다. 이 조건은 검색·직접 열람·인용·이미지·모델 입력·캐시·이력·진행 이벤트의 문서 내용 및 파생 정보에 적용하며, 결과의 사용자 제공 직전에는 현재 문서 접근 상태를 다시 확인한다. 승인 검토 경로는 예외이며 검색 근거로 사용하지 않는다. 개별 원본 파일 자체의 열람·다운로드는 아래 별도 접근 규칙을 따른다.
 
 **개별 원본 파일 열람·다운로드** (구조 방안 5.4)
 
-- 전체 문서 일괄 다운로드 기능은 제공하지 않는다. 개별 원본 파일 자체의 제공은 원본 저장 완료와 판정 1·2의 앞단 허용 범위(요청 범위 없음)를 만족하고, 추가로 `owner.user_id = context.actor.user_id` 또는 `other_document_download` 권한 중 하나를 만족해야 한다. 소유자 미확정은 소유자 일치로 처리하지 않는다. 현재 다른 사용자 원본 제공 권한은 Admin·팀장에게만 있다(1.7). 문서별 검색·근거 열람 권한은 원본 제공 권한을 대신하지 않는다. 이 판정은 `access`가 수행한다.
-- 원본 제공은 `can_access`의 검색 승인 조건(판정 3), 게시 여부, 최초·추가 판별 완료에 의존하지 않는다. 승인 대기 중에도 원본 열람·다운로드는 가능하다. 승인 거부도 수집·검색의 거부이며 원본 제공 권한 자체를 바꾸지 않는다. 하위 문서를 직접 제공할 때는 상위 문서에도 동일한 원본 제공 조건을 적용하고, 하위 원본이 포함된 파일은 포함된 원본에도 동일 조건을 적용한다. 조건을 충족하지 않으면 `DOCUMENT_NOT_FOUND`로 처리한다. 원본 제공은 Agent의 도구·근거·모델 입력 경로와 구분되며 검색·근거 열람의 허용 여부를 변경하지 않는다. 객체 저장소 키·직접 접근 URL·다른 원본 제공 API를 통해 이 판정을 우회할 수 없도록 한다. 승인 검토용 원본 자체도 이 원본 제공 경로로 열며 판별 결과·구조화 내용은 아래 승인 검토 경로로 제공한다.
+- 전체 문서 일괄 다운로드 기능은 제공하지 않는다. 개별 원본 파일 자체의 제공은 원본 저장 완료와 판정 1·2의 앞단 허용 범위(요청 범위 없음)를 만족하고, 추가로 `owner.user_id = context.actor.user_id` 또는 `other_document_download` 권한 중 하나를 만족해야 한다. 현재 다른 사용자 원본 제공 권한은 Admin·팀장에게만 있다(1.7). 문서별 검색·근거 열람 권한은 원본 제공 권한을 대신하지 않는다. 이 판정은 `access`가 수행한다.
+- 원본 제공은 `can_access`의 검색 승인 조건(판정 3), 게시 여부, 판별 완료에 의존하지 않는다. 승인 대기 중에도 원본 열람·다운로드는 가능하다. 승인 거부도 수집·검색의 거부이며 원본 제공 권한 자체를 바꾸지 않는다. 하위 문서를 직접 제공할 때는 상위 문서에도 동일한 원본 제공 조건을 적용하고, 하위 원본이 포함된 파일은 포함된 원본에도 동일 조건을 적용한다. 조건을 충족하지 않으면 `DOCUMENT_NOT_FOUND`로 처리한다. 원본 제공은 Agent의 도구·근거·모델 입력 경로와 구분되며 검색·근거 열람의 허용 여부를 변경하지 않는다. 객체 저장소 키·직접 접근 URL·다른 원본 제공 API를 통해 이 판정을 우회할 수 없도록 한다. 승인 검토용 원본 자체도 이 원본 제공 경로로 열며 판별 결과·구조화 내용은 아래 승인 검토 경로로 제공한다.
 
 **검색 범위와 직접 조회** (구조 방안 5.4)
 
 - **질문 범위:** `RunRequest.requested_scope`(7.1)의 `document_ids`·`collection_ids`·`tags`로 고른 문서 중 `can_access`를 통과하지 못한 문서(존재하지 않는 문서 포함)는 범위에서 빼고 실행한다. 이 때문에 실행을 거부하거나 오류·경고를 내지 않는다. 남은 문서가 없으면 대상 범위는 빈 집합으로 확정되고 기존 미발견 규칙(7.2 판정 6, 9.2 순서 6)을 적용한다. 요청한 컬렉션이 `access_scope.collection_ids`에 없는 경우의 `out_of_scope` 판정(9.2 순서 1)은 그대로다.
-- **직접 조회:** 문서·요소·영역 이미지·인용처럼 대상을 지정해 여는 요청과 도구 입력의 `ElementRef`·`EntityId`·`RelationEndpoint`가 `can_access`를 통과하지 못하면 `DOCUMENT_NOT_FOUND`(근거는 `EVIDENCE_NOT_FOUND`)다. 일반 경로의 실제 내용 제공에는 위 공통 제공 전 판별도 적용한다. 원본 파일 자체의 열람·다운로드는 별도 원본 제공 조건을 적용한다.
+- **직접 조회:** 문서·요소·영역 이미지·인용처럼 대상을 지정해 여는 요청과 도구 입력의 `ElementRef`·`RelationEndpoint`가 `can_access`를 통과하지 못하면 `DOCUMENT_NOT_FOUND`(근거는 `EVIDENCE_NOT_FOUND`)다. 원본 파일 자체의 열람·다운로드는 별도 원본 제공 조건을 적용한다.
 
 **관리 경로** — 일반 검색과 구분되는 두 경로. `can_access`와 같은 판정 함수를 쓰며 별도 권한 체계를 두지 않는다.
 
@@ -1849,7 +1801,7 @@ preparing → ready → committing → active → superseded → retired
 | 진행 상태 확인 | 판정 1·2(요청 범위 없음)를 만족하고, 소유자이거나 `document_approval` 권한이 있거나 `can_access`가 참 | `DocumentStatusView`만 |
 | 승인 검토 | 판정 1·2(요청 범위 없음)를 만족하고 `document_approval` 권한. 이 시스템은 팀 소속에 따른 제한을 따로 두지 않는다(구조 방안 1.3) | `SecurityAssessment`·`SecurityDecision`, 영역·요소 열람. 원본 자체는 별도 원본 제공 경로 |
 
-- 문서 내용과 구조(원본 단위, 영역, 영역 이미지, 요소, 개정 후보)는 일반 경로의 `can_access` 및 공통 제공 전 판별 또는 승인 검토를 통과해야 연다. 원본 파일 자체는 위 개별 원본 제공 규칙을 적용한다. 업로더 본인은 승인 전에도 진행 상태 확인 및 개별 원본 열람·다운로드가 가능하지만 구조화 내용·검색 근거·판별 상세는 제공하지 않는다.
+- 문서 내용과 구조(원본 단위, 영역, 영역 이미지, 요소, 개정 후보)는 일반 경로의 `can_access` 또는 승인 검토를 통과해야 연다. 원본 파일 자체는 위 개별 원본 제공 규칙을 적용한다. 업로더 본인은 승인 전에도 진행 상태 확인 및 개별 원본 열람·다운로드가 가능하지만 구조화 내용·검색 근거·판별 상세는 제공하지 않는다.
 - 문서 목록은 `can_access`를 통과한 문서와, 진행 상태 확인이 허용된 문서의 `DocumentStatusView`만 돌려준다.
 - 관리 경로의 결과는 검색·답변에 쓰지 않는다.
 
@@ -1867,7 +1819,15 @@ preparing → ready → committing → active → superseded → retired
 | `assessment_state` | `pending` \| `running` \| `succeeded` \| `failed` | N | 소유자와 `document_approval` 권한 사용자에게만 |
 | `approval_state` | `ApprovalState` | N | 소유자와 `document_approval` 권한 사용자에게만 |
 | `reading` | `ReadingSummary \| null` | N | 활성 세대를 만든 추출의 판독 요약(쪽 읽기나 읽을 그림이 있었던 문서는 호출이 없어도 있다). `unplaced_pages`는 꺼낼 수 없는 그림이 있는 쪽의 수. 쪽·그림 단위 개수, 미처리 범위와 함께 `page_ocr: { whole_document, ocr, dpi, parser: ModelUsage }`(적용값, 2.4)와 이미지 분석의 상태(`image_ocr: { model: ModelUsage \| null, deferred: integer, reason: no_model \| external_denied \| null }`. `deferred`는 OCR 모델을 쓸 수 없어 읽지 못한 그림 수, `reason`은 그 이유: `no_model`은 쓸 수 있는 OCR 모델이 없음(미지정·미등록·비활성·부적합), `external_denied`는 문서의 데이터 정책이 외부 전송을 금지함)를 보인다 |
+| `warnings` | `string[]` | Y | 문서의 `quality_warnings`(3.1). 없으면 빈 목록 |
+| `reprocess` | `ReprocessStatus \| null` | N | 가장 최근 재처리(3.12). 활성 세대의 검색 가능 상태와 별개다. 재처리한 적이 없으면 보내지 않는다 |
+| `extraction` | `ExtractionProgress \| null` | N | 진행 중인 추출의 파서 호출 현황. 진행 중인 추출이 없으면 보내지 않는다 |
+| `pause_state` | `stopping` \| `stopped` | N | `paused`일 때: 실행 중인 작업이 현재 단계를 마치는 중(`stopping`)인지 멈춘(`stopped`) 상태인지 |
 | `updated_at` | `timestamp` | Y | |
+
+**`ReprocessStatus`**: `{ state: waiting | running | publishing | approval_required | held_for_review | paused | completed | failed | cancelled | rejected, job_id: JobId, updated_at: timestamp }`.
+
+**`ExtractionProgress`**: `{ units: integer, done: integer, failed: integer, waiting: integer, calling_since?: timestamp | null, last_progress_at?: timestamp | null, last_error?: string | null }`. 계획한 파서 호출 수와 읽음·실패·남은 수다. 호출 하나의 진행률은 파서가 알려 주지 않으므로 추정하지 않는다.
 
 **변경 요청** — 수집 제어(3.14), 재처리(3.12), 태그·접근 태그, 사용자 수정, 검토 대기열 처리, 개정 관계, 영구 전환. 모델·설정 변경은 문서 변경 요청이 아니며 10.1의 설정 접근 확인을 따른다.
 
@@ -1893,12 +1853,12 @@ preparing → ready → committing → active → superseded → retired
 
 **적용 지점과 비노출**
 
-- 도구 실행기(6.9)는 결과의 모든 항목을 `can_access`와 공통 제공 전 판별로 다시 확인한다. 이 확인은 사전 필터를 대신하지 않는 안전 확인이다. 사전 필터 이후 상태가 바뀌지 않았다면 문서 접근 판정에서 빠지는 항목이 없어야 한다.
+- 도구 실행기(6.9)는 결과의 모든 항목을 `can_access`로 다시 확인한다. 이 확인은 사전 필터를 대신하지 않는 안전 확인이다. 사전 필터 이후 상태가 바뀌지 않았다면 문서 접근 판정에서 빠지는 항목이 없어야 한다.
 - **제한과 실패의 구분:** 접근 판정을 처음부터 통과하지 못한 문서는 검색·완전성 판정의 대상이 아니다. 접근 가능한 문서의 처리 중 생긴 실패(도구 오류, 원본 미처리, 확인 방법 중단)는 `ToolOutcome`(`error`·`partial`)과 `CoverageGapReason`으로 그대로 남기며 `empty`나 `not_found`로 바꾸지 않는다. 실행 중 보안 판별·승인 상태가 바뀌어 접근할 수 없게 된 문서는 8.5의 근거 재확인과 7.6의 범위 재계산으로 처리한다.
 - 건수(`total_count`, `SearchCounts`, `ExactMatchCoverage.scanned_document_count`), 완전성(`Completeness`, `CoverageReport`), 능력 정보(`child_documents`)는 접근 가능한 대상만 계산한다. 접근 판정 때문에 빠졌다는 사실을 나타내는 필드·이유 코드·메시지를 두지 않는다.
 - 캐시 키에는 `access_fingerprint`(1.7)와 관련 문서들의 `DocumentSecurityState.state_version`을 넣는다. 둘 중 하나라도 다르면 캐시를 쓰지 않는다. 일치하더라도 반환 전 문서 삭제·현재 접근 속성·상위 문서 접근 및 스냅샷에 대한 공통 판정을 적용한다.
-- 모델 입력에는 `can_access`와 공통 제공 전 판별을 통과한 내용만 넣는다(6.2). 보안 판별 자체의 입력은 3.13에 따라 접근 가능한 판별 대상 내용만 허용한다. 수집 단계의 모델 호출은 1.7과 3.13의 수집 규칙을 따른다.
-- **관계·개체:** 관계는 관계를 소유한 문서·세대, 양 끝 문서와 `Relation.evidence_locations`의 문서(관계를 추출한 출처)가 모두 `can_access`를 통과할 때만 돌려준다. 개체의 명칭·식별자·별칭·병합은 2.8의 규칙대로 접근 가능한 문서의 등장으로 확인된 값만 쓴다.
+- 모델 입력에는 `can_access`를 통과한 내용만 넣는다(6.2). 보안 판별 자체의 입력은 3.13에 따라 접근 가능한 판별 대상 내용만 허용한다. 수집 단계의 모델 호출은 1.7과 3.13의 수집 규칙을 따른다.
+- **관계:** 관계는 관계를 소유한 문서·세대, 양 끝 문서와 `Relation.evidence_locations`의 문서(관계를 추출한 출처)가 모두 `can_access`를 통과할 때만 돌려준다.
 - **파생 결과:** 질의·계산 결과처럼 여러 문서에 의존하는 결과는 `EvidenceRef.document_ids`(1.2)의 문서가 모두 `can_access`를 통과할 때만 돌려주며, 외부 전송 정책도 그 문서들로 결합한다(1.7).
 - 직접 조회의 미발견 오류는 없는 문서와 같은 코드·메시지로 응답하며 `details`에 사유를 넣지 않는다.
 
@@ -1948,7 +1908,7 @@ preparing → ready → committing → active → superseded → retired
 
 ### 5.2 검색 채널
 
-**`SearchChannel`** 열거값: `lexical`(BM25·부분 문자열), `dense`(벡터), `entity`(개체 색인), `exact_match`(정확 식별자·명칭 전체 일치).
+**`SearchChannel`** 열거값: `lexical`(BM25·부분 문자열), `dense`(벡터), `exact_match`(정확 식별자·명칭 전체 일치).
 
 **`SearchChannelState`**: `{ channel: SearchChannel, embedding_model_id?: ModelId, embedding_contract?: string, state: CapabilityState, reason?: string }`. `dense`는 임베딩 공간마다 하나다. 임베딩 준비 전 BM25만 가능한 문서는 `dense`가 `unavailable`이다. 그 공간으로 색인하지 않은 문서도 그 공간은 `unavailable`이다. 모델·색인 장애는 이 값이 아니라 오류(`DEPENDENCY_UNAVAILABLE`)다(3.10).
 
@@ -1981,7 +1941,7 @@ preparing → ready → committing → active → superseded → retired
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
-| `target` | `identifier` \| `name` \| `text` | Y | 등록 식별자, 개체·제목 명칭, 저장 원문 |
+| `target` | `identifier` \| `name` \| `text` | Y | 등록 식별자, 명칭·제목, 저장 원문 |
 | `values` | `string[]` | Y | 정규화 용어와 확정 별칭. 의미상 관련된 확장 용어는 `expansion_values`에 따로 둔다 |
 | `expansion_values` | `string[]` | N | 검색 확장 용어. 일치해도 확정 별칭으로 간주하지 않는다(구조 방안 7.5 규칙 4) |
 | `normalization` | `Normalization[]` | Y | 적용할 정규화 |
@@ -2000,6 +1960,7 @@ preparing → ready → committing → active → superseded → retired
 | `channels_used` | `ChannelExecution[]` | Y | 적용한 채널·공간별 실제 실행 결과(5.2) |
 | `counts` | `SearchCounts` | Y | |
 | `exact_coverage` | `ExactMatchCoverage` | N | `exact_match`에서 필수 |
+| `rerank_error` | `Error` (1.8) | N | 재정렬 모델 실패. 검색 결과는 검색 순서대로 유지하고 `counts`의 재정렬 건수는 `null`이다 |
 
 **`SearchHit`**
 
@@ -2036,21 +1997,20 @@ preparing → ready → committing → active → superseded → retired
 - 적용되는 채널·공간 중 일부에서 장애가 생기면 정상 결과를 반환할 수 있으나 `ToolOutcome = partial` 및 해당 `ChannelExecution`의 오류를 기록한다. 정상 결과가 전혀 없고 적용 채널이 모두 실패하면 `error`다. 정상 조회 결과가 0건이더라도 적용 채널의 미완료가 있으면 `empty`로 처리하지 않는다. `ranked_search`의 완료 여부는 적용 채널·공간별 정상 수행을 확인한다(7.4).
 - 재순위나 다른 모델에 넘길 후보 중 보안 판별되지 않은 내용은 넘기기 전에 판별한다(3.13). 판별로 접근할 수 없게 된 후보는 뺀다.
 - 질의 재작성은 질의의 정확 식별자를 지우지 않는다.
-- 기존 구현의 순위 검색 설정값: 검색 후보 수(`retrieval_top_n`) 기본 25(XLSX 명시 범위 50, 최대 100), 재순위 뒤 남기는 결과 수(`rerank_top_n`) 기본 5(XLSX 명시 범위 10, 최대 20, 후보 수 이하), 반환 수 상한 20. 재순위는 후보 전체를 입력으로 받는다. 이 값은 순위 검색(`mode = ranked`) 한 번의 후보·결과 수일 뿐이며, 정확 일치 조회·개체 전체 등장 조회·구조 질의·범위 대조의 완료 조건이나 Agent의 전체 탐색 범위를 제한하지 않는다(그런 조회는 이어 받기로 끝까지 확인한다, 7.4).
+- 기존 구현의 순위 검색 설정값: 검색 후보 수(`retrieval_top_n`) 기본 25(XLSX 명시 범위 50, 최대 100), 재순위 뒤 남기는 결과 수(`rerank_top_n`) 기본 5(XLSX 명시 범위 10, 최대 20, 후보 수 이하), 반환 수 상한 20. 재순위는 후보 전체를 입력으로 받는다. 이 값은 순위 검색(`mode = ranked`) 한 번의 후보·결과 수일 뿐이며, 정확 일치 조회·구조 질의·범위 대조의 완료 조건이나 Agent의 전체 탐색 범위를 제한하지 않는다(그런 조회는 이어 받기로 끝까지 확인한다, 7.4).
 - 재순위 모델은 `TaskType.reranking`의 모델 결정 규칙(1.10)으로 고르며, 후보 문서들의 결합 `DataPolicy`(1.7)를 만족하는 모델이 없으면 재순위를 건너뛰고 `reranked_count = null`로 둔다.
 
 ---
 
 ## 6. 도구 계약
 
-구조 방안 7.3의 도구 6개를 정한다. 구조 방안과 같은 이름을 쓴다.
+구조 방안 7.3의 도구 5개를 정한다. 구조 방안과 같은 이름을 쓴다.
 
 | 도구 | 하는 일 |
 |---|---|
 | `search` | 순위 검색, 정확 조건의 전체 일치 조회 |
 | `read` | 요소 열람, 확정 범위의 코드 대조 |
 | `query` | 표 데이터셋에 대한 구조화 질의(모델이 쓴 SQL의 검증·격리 실행) |
-| `lookup_entity` | 개체 해소, 전체 등장 조회 |
 | `get_relations` | 관계 조회 |
 | `calculate` | 확인된 값의 계산 |
 
@@ -2062,7 +2022,7 @@ preparing → ready → committing → active → superseded → retired
 |---|---|---|---|
 | `tool_call_id` | `ToolCallId` | Y | |
 | `run_id` | `RunId` | Y | |
-| `tool` | `ToolName` | Y | 열거값 `search`, `read`, `query`, `lookup_entity`, `get_relations`, `calculate` |
+| `tool` | `ToolName` | Y | 열거값 `search`, `read`, `query`, `get_relations`, `calculate` |
 | `snapshot_id` | `SnapshotId` | Y | 실행의 스냅샷. 도구마다 바꿀 수 없다 |
 | `request_context` | `RequestContext` (1.7) | Y | 실행 시작 때 고정한 접근 정보. 도구마다 바꿀 수 없다 |
 | `action_id` | `ActionId` | N | 이 호출을 실행한 작업(8.3). 결과를 쓰는 확인 방법은 `Action.check_ids`가 가리킨다 |
@@ -2119,22 +2079,20 @@ preparing → ready → committing → active → superseded → retired
 
 ### 6.2 LLM에 전달하는 정보
 
-- 실행기는 `ToolResult`를 근거 장부에 저장하고, LLM에는 `ModelView`만 전달한다.
-- **`ModelView`**: `{ tool_call_id, tool: ToolName, outcome: ToolOutcome, performed: { method: CheckType, exhaustive: boolean, has_more: boolean, unprocessed: boolean }, summary: string, items: ModelViewItem[], truncated: boolean }`. 공통 정보(결과 상태, 확인 범위, 근거 참조, 품질·출처)와 도구별 결과를 나눈다.
-- **`ModelViewItem`**: `{ item_ref: string, element_refs: ElementRef[], origin: Origin, confidence: number | null, quality_status: QualityStatus, generated: boolean, content: 도구별 내용 }`. 계산값·그룹 집계처럼 요소 하나의 발췌로 나타낼 수 없는 결과는 `element_refs`를 근거 범위로 두고 `content`에 값을 담는다.
+- 실행기는 `ToolResult`를 근거 장부에 저장하고, LLM에는 근거 장부에서 만든 입력만 전달한다. 근거 항목은 장부의 식별자(답변 입력에서는 그 순번), 발췌, 품질과 필요한 요소 참조·구조값을 담는다.
+- 계산값·그룹 집계처럼 요소 하나의 발췌로 나타낼 수 없는 결과는 저장된 도구 결과의 항목 내용(아래 `query`·`calculate`의 `content`)을 함께 담는다.
 
 | 도구 | `content` |
 |---|---|
 | `search` | `{ excerpt, rank?, matched_conditions? }`. 순위 또는 확인 범위는 `performed`로 |
 | `read` | `{ text?, structure? }`. `structure`는 필요한 셀·축·노드·간선·양식 항목만, 주변 문맥은 별도 항목으로 |
 | `query` | `{ sql, interpretation, columns: { name, type, unit?, unit_state? }[], rows, row_count, truncated, lineage, warnings, conditions, unmatched_values?, row_headers?, table_context? }`. `rows`는 반환한 행 전체(최대 100행)이며 값은 확정 단위면 기준 단위의 수치, 아니면 원문이다. `lineage`는 계보 수준(`row` \| `group` \| `table`), `conditions`는 SQL 조건의 리터럴(6.5)이다 |
-| `lookup_entity` | `{ entity_id, canonical_name, identifiers, match_basis, occurrence_refs? }` |
 | `get_relations` | `{ relation_type, direction, endpoint, evidence_excerpt? }` |
 | `calculate` | `{ result, unit, operation, operand_refs }` |
 
-- `item_ref`는 실행 안에서 근거를 가리키는 짧은 참조(예: `E12`)이며 LLM이 근거를 지목할 때 쓴다. LLM은 `item_ref`로만 근거를 인용하고 근거 내용을 만들지 않는다.
-- 처리 경로·공급자·판별 신호·원본 형식은 `ModelView`에 넣지 않는다. 문서 내용은 데이터로만 전달하고 지시로 취급하지 않는다.
-- `truncated = true`면 요약에서 예외·단서가 빠졌을 수 있다는 표시이며, 필요한 범위는 `read`로 다시 연다.
+- LLM은 입력에 있는 근거 식별자(또는 순번)로만 근거를 지목·인용하고 근거 내용을 만들지 않는다.
+- 처리 경로·공급자·판별 신호·원본 형식은 LLM 입력에 넣지 않는다. 문서 내용은 데이터로만 전달하고 지시로 취급하지 않는다.
+- 입력 한도에 맞춰 잘랐거나 뺀 부분은 그 항목에 `truncated`로 표시한다. 요약에서 예외·단서가 빠졌을 수 있다는 표시이며, 필요한 범위는 `read`로 다시 연다.
 
 ### 6.3 `search`
 
@@ -2179,7 +2137,6 @@ preparing → ready → committing → active → superseded → retired
 - `view`: 작은 표는 요소가 가진 모든 셀로 보인다. 큰 표는 요소(머리글 셀과 요약)와 데이터셋의 열 정보(이름·타입·단위·역할, 행 수, 모양, 구조 상태)를 보이고, `ElementRef.range`(`row_range`·`cell_range`, 원본 격자 좌표)를 주면 그 범위의 셀을 `cells` 층에서 읽어 최대 200행까지 보인다.
 - `scan`의 `ExactMatchCondition`은 데이터셋 표의 원본 셀을 5.4의 데이터셋 정확 일치 규칙으로 대조한다. 후보가 상한을 넘어 정확히 대조할 수 없는 표는 미처리 범위로 남긴다.
 - `scan`의 `ValueCondition`은 표의 질의 뷰(6.5)에서 SQL로 실행하므로 수치는 열의 기준 단위로 비교한다. `field`는 열 표시 이름이며 없는 열이면 `TOOL_INPUT_INVALID`다. 값의 확정 단위가 열의 확정 단위와 다르거나, 백분율 값을 백분율이 아닌 열과 비교하면 `TOOL_INPUT_INVALID`다. `cell_range` 밖의 열에 대한 조건은 정확히 지킬 수 없으므로 미처리 범위다.
-- 판별: 큰 표의 범위 열람은 보이는 셀을, 대조는 머리글 셀과 일치한 셀을 제공 전 판별한다(3.13). 읽은 모든 행을 판별하지 않는다.
 
 ### 6.5 `query`
 
@@ -2280,29 +2237,20 @@ preparing → ready → committing → active → superseded → retired
 
 **규칙**
 
-- **표 카드(질의 전):** 모델이 SQL을 쓰기 전에 실행기가 후보 표마다 카드를 만든다(한 요청에 4개까지). 카드는 별칭, 캡션, 모양, 구조 상태, 행 수, 열(이름·타입·역할·다단 머리글 경로·확정 단위와 단위 상태·합계 열 구분·빈 값과 해석 실패 수·대표값 5개. 교차표의 단위 배율 열은 뷰가 적용하므로 넣지 않는다), 질문의 어절을 `cells` 층 `norm`에서 찾은 일치 저장값(`matching_values`), 표 주변 문맥(`linked`·`nearby`, 위와 같은 규칙), 각주 표시(`cell_notes`)를 담는다. 카드의 값과 문맥은 제공 전 판별(3.13)을 통과할 때만 넣고, 값을 넣지 못하면 `values_withheld`로 표시한다. 뷰와 SQL 작성 규칙(각 뷰의 내용, 여러 행이면 `ORDER BY`, 나눗셈·평균의 반올림 등)을 함께 준다.
+- **표 카드(질의 전):** 모델이 SQL을 쓰기 전에 실행기가 후보 표마다 카드를 만든다(한 요청에 4개까지). 카드는 별칭, 캡션, 모양, 구조 상태, 행 수, 열(이름·타입·역할·다단 머리글 경로·확정 단위와 단위 상태·합계 열 구분·빈 값과 해석 실패 수·대표값 5개. 교차표의 단위 배율 열은 뷰가 적용하므로 넣지 않는다), 질문의 어절을 `cells` 층 `norm`에서 찾은 일치 저장값(`matching_values`), 표 주변 문맥(`linked`·`nearby`, 위와 같은 규칙), 각주 표시(`cell_notes`)를 담는다. 뷰와 SQL 작성 규칙(각 뷰의 내용, 여러 행이면 `ORDER BY`, 나눗셈·평균의 반올림 등)을 함께 준다.
 - **단위 판단:** 확정 단위가 아닌 단위(1.6)는 모델이 카드와 결과의 문맥으로 판단해 그 단위와 출처를 해석문에 적고, 판단한 단위로 수치를 환산하지 않는다. 결과의 `row_headers`·`table_context`는 질의 뒤의 확인과 답변의 단위 근거로 쓴다(9.4).
 - **교정:** 검증·실행 오류(`SQL_INVALID`, `SQL_NOT_ALLOWED`)와 확정을 막는 경고는 사유와 함께 모델에 돌려주어 SQL을 다시 쓰게 한다(교정 라운드, 최대 2회). 결과가 한도를 넘으면 집계로 다시 쓰거나 범위를 좁히는 것이 교정 사유다.
 - **합계 행:** 검증된 합계 행·열은 기본 뷰에서 빠지고 `t__all`에서 `_kind`로 볼 수 있다. 합계인지 확정하지 못한 행은 기본 뷰에 남고 읽으면 `ambiguous_total_rows`다. 일반 행은 값이 같아도 중복으로 빼지 않는다.
 - **빈 결과:** 결과가 비었거나 집계가 0행을 읽었으면 글자 조건의 리터럴을 한 번 더 확인한다(위 `filter_value_not_found`·`empty_result_unverified`). 값이 하나도 없는 집계는 SQL 규칙대로 `count`는 0, 그 밖은 0이 아니라 `NULL`이다.
 - **수행 범위:** `performed.method = structured_query`, `conditions = [sql]`, `target_ranges`는 입력의 표, `completed_ranges = checked_ranges`, `exhaustive = TableQueryResult.exhaustive`. 결과 행이 없으면 `outcome = empty`, 있으면 `ok`이며 연속 조회는 없다(6.1).
 - **근거:** 결과는 `EvidenceRef(kind = query_result)`이며 `query_plan_hash = query_hash`, `inputs`는 `source_ranges`의 표 요소 범위(발췌는 머리글), `values`는 결과 값(최대 50개), `excerpt`는 앞 행 요약이다.
-- **제공 전 판별:** 사용한 표마다 검색 결과로 줄 때와 같은 항목(작은 표는 요소 내용, 큰 표는 머리글 셀)과, 읽은 표마다 결과 보기(값·행·문맥·비슷한 저장값)를 그 표의 원본 단위의 `table_value` 항목으로 판별한다(3.13). 집계에 쓰인 행 전체를 판별하려고 읽지 않는다. 저장된 결과를 다시 제공할 때는 저장된 출력에서 같은 항목을 다시 만든다(9.5).
 - `tables`의 각 `target` 문서는 접근 판정(4.9)을 통과해야 한다. 질의 프로세스 풀은 저장소 묶음마다 하나이며 검색·Agent·API가 같은 풀을 쓴다.
-
-### 6.6 `lookup_entity`
-
-**입력**: `{ mode: resolve | occurrences, name?: string, identifier?: string, entity_id?: EntityId, entity_kind?: string, filter?: SearchFilter, cursor?: string }`. `resolve`는 `name`·`identifier` 중 하나, `occurrences`는 `entity_id`가 필수다.
-
-**출력 — `resolve`**: `{ candidates: { entity_id: EntityId, canonical_name: string, entity_kind: string, match_basis: identifier | canonical_name | alias, confidence: number | null }[] }`. 후보가 여러 개면 모두 돌려주며 하나로 확정하지 않는다.
-
-**출력 — `occurrences`**: `{ mentions: Page<Mention>, coverage: Completeness }`. 모든 페이지를 소비하고 `coverage.state = complete`일 때만 `performed.exhaustive = true`, `method = entity_occurrence_scan`. 등장과 `coverage`는 접근 가능한 문서만 대상으로 한다. `resolve`의 후보도 접근 가능한 문서에 등장이 있는 개체만 돌려주며, `canonical_name`·별칭은 그 문서들에서 확인된 값만 보인다.
 
 ### 6.7 `get_relations`
 
-**입력**: `{ from: RelationEndpoint, relation_types?: RelationType[], layers?: RelationLayer[], direction: outgoing | incoming | both, cursor?: string }`. `layers` 생략 시 `structural`, `entity`만 조회한다.
+**입력**: `{ from: RelationEndpoint, relation_types?: RelationType[], layers?: RelationLayer[], direction: outgoing | incoming | both, cursor?: string }`. `layers` 생략 시 `structural`만 조회한다.
 
-**출력**: `Page<Relation>`. `semantic` 관계는 `usable_as_evidence = false`로 반환하며 근거 장부에 근거로 등록하지 않는다. 관계를 돌려줄지는 4.9의 "관계·개체" 규칙으로 정하며, 통과하지 못한 관계는 끝점 존재 여부를 포함해 반환하지 않는다. `attachment_of`·`contains`로 접근할 수 없는 하위 문서를 드러내지 않는다.
+**출력**: `Page<Relation>`. `semantic` 관계는 `usable_as_evidence = false`로 반환하며 근거 장부에 근거로 등록하지 않는다. 관계를 돌려줄지는 4.9의 "관계" 규칙으로 정하며, 통과하지 못한 관계는 끝점 존재 여부를 포함해 반환하지 않는다. `attachment_of`·`contains`로 접근할 수 없는 하위 문서를 드러내지 않는다.
 
 ### 6.8 `calculate`
 
@@ -2334,7 +2282,7 @@ preparing → ready → committing → active → superseded → retired
 
 ### 6.9 실행기 검사와 도구 오류
 
-실행기는 호출 전에 입력 계약, 스냅샷 유효성, 접근 판정(4.9), 데이터 정책, 대상 요소의 능력(3.10), 실행 한도 예약(8.2)을 검사한다. 결과를 장부·모델에 넘기기 전에 모든 항목에 접근 판정을 다시 적용하고, 판별되지 않은 내용은 질문 중 보안 판별(3.13)을 거친다. 요청에만 추가된 정책 제한 때문에 판별할 수 없는 내용은 그 요청의 미확인 범위로 남기고 반환하지 않는다. 판별 결과로 문서가 `pending`이 되면 그 문서의 항목은 접근 판정으로 빠지며, 이것은 실행 실패나 빈 결과가 아니다(4.9 제한과 실패의 구분). 도구 자체의 실패는 `error`·`partial`로 돌려주며 `empty`로 바꾸지 않는다. 모델 제안이라는 이유로 검사를 생략하지 않는다. 결과 캐시는 4.9의 캐시 키 규칙을 따른다.
+실행기는 호출 전에 입력 계약, 스냅샷 유효성, 접근 판정(4.9), 데이터 정책, 대상 요소의 능력(3.10), 실행 한도 예약(8.2)을 검사한다. 결과를 장부·모델에 넘기기 전에 모든 항목에 접근 판정을 다시 적용한다. 그 사이 문서가 `pending`이 되면 그 문서의 항목은 접근 판정으로 빠지며, 이것은 실행 실패나 빈 결과가 아니다(4.9 제한과 실패의 구분). 도구 자체의 실패는 `error`·`partial`로 돌려주며 `empty`로 바꾸지 않는다. 모델 제안이라는 이유로 검사를 생략하지 않는다. 결과 캐시는 4.9의 캐시 키 규칙을 따른다.
 
 | 코드 | 범주 | 뜻 |
 |---|---|---|
@@ -2384,13 +2332,13 @@ preparing → ready → committing → active → superseded → retired
 | `statement` | `string` | Y | 확인할 대상·속성·질문의 정규화 서술 |
 | `conditions` | `Condition[]` | Y | |
 | `depends_on` | `GoalId[]` | Y | 결과가 필요한 선행 목표 |
-| `candidates` | `{ description: string, element_refs: ElementRef[], entity_ids: EntityId[] }[]` | Y | 미확정 대상의 후보. 확정되면 1개 |
+| `candidates` | `{ description: string, element_refs: ElementRef[] }[]` | Y | 미확정 대상의 후보. 확정되면 1개 |
 | `verdict` | `GoalVerdict` | Y | |
 | `verdict_reason` | `string` | N | |
 | `outputs` | `GoalOutput[]` | Y | 이 목표에서 현재 유효하게 확정한 대상·값·결과. 후속 목표의 확인 방법이 `Check.parameters.inputs`로 쓴다. 없으면 빈 목록 |
 | `history` | `{ state_version: integer, change: string, reason: string, affected_goal_ids: GoalId[] }[]` | Y | 목표 추가·구체화·재개와 계획 조정의 기록. 원래 사용자 목표·명시 조건을 줄이는 변경은 기록하지 않고 거부한다 |
 
-**`GoalOutput`**: `{ key: string, values: TypedValue[], element_refs: ElementRef[], entity_ids: EntityId[], evidence_ids: EvidenceId[], document_ids: DocumentId[], result_ref?: { run_id: RunId, tool_call_id: ToolCallId } }`. 예: "최대 증가 사업" 목표의 출력 `key = target_project`에 사업 식별자 값·요소·근거를 담아, 추진 배경을 찾는 후속 목표가 이름 문자열이 아닌 실제 식별자로 탐색한다.
+**`GoalOutput`**: `{ key: string, values: TypedValue[], element_refs: ElementRef[], evidence_ids: EvidenceId[], document_ids: DocumentId[], result_ref?: { run_id: RunId, tool_call_id: ToolCallId } }`. 예: "최대 증가 사업" 목표의 출력 `key = target_project`에 사업 식별자 값·요소·근거를 담아, 추진 배경을 찾는 후속 목표가 이름 문자열이 아닌 실제 식별자로 탐색한다.
 
 - **초기 계획:** 목표 분석(LLM)이 최상위·하위 목표, 근거 요구, 확인 방법(`Check`, 예상 순서는 `sequence`), 의존 관계(`depends_on`), 완료 조건을 한 번에 등록한다. 별도 계획 타입을 두지 않는다. 실행 중 조정은 위 타입을 추가·수정하고 `history`에 남긴다(구조 방안 7.4).
 - `GoalOutput.key`는 목표 안에서 유일하다. 후속 입력 연결은 선행 목표의 현재 유효한 출력, 선택한 `output_field`와 필요한 `output_index`, 대상 도구의 `input_field`(허용된 필드 또는 그 하위 필드 경로)를 확인한다(7.4). 사용자 명시 조건·이미 확정한 범위와 충돌하는 연결은 거부하며 단순히 기존 입력을 덮어쓰지 않는다. 배열 전체와 단일 항목은 입력 타입에 따라 구분하고, 여러 값 중 어떤 값을 쓸지 불명확하거나 입력 타입·조건이 맞지 않으면 임의로 고르지 않는다. 필요한 의미 판단 또는 확인을 다시 수행한다. 결과 참조는 실제 저장된 결과와 그 접근 가능한 근거를 확인하여 해석한다.
@@ -2475,7 +2423,7 @@ preparing → ready → committing → active → superseded → retired
 | `sequence` | `integer` | Y | 실행 안에서 등록 순서. 선택 정렬에 쓴다(8.4) |
 | `necessity` | `required` \| `not_applicable` | Y | 구조 방안 7.5 표의 조건부 필수 방법은 등록할 때 조건을 평가해 둘 중 하나로 정한다 |
 | `not_applicable_reason` | `string` | N | `not_applicable`이면 필수. 목표 조건상 불필요한 경우에만 쓰며, 채널 장애·실패·한도 소진은 사유가 될 수 없다 |
-| `parameters` | `{ terms?: string[], expansion_terms?: string[], scope?: CheckedRange[], conditions?: string[], channels?: SearchChannelState[], tool_input?: object, inputs?: { from_goal: GoalId, output_key: string, output_field: values \| element_refs \| entity_ids \| result_ref, output_index?: integer, input_field: string }[] }` | Y | 검색 용어·범위·조건 및 필요한 검색 채널·공간. 확정된 도구 입력은 해당 도구의 입력 계약(6장)을 따르며 `inputs`는 선행 목표의 유효한 `GoalOutput`에서 실제 값·식별자를 받아 연결한다. 내부 확인은 해당 `CheckType`에 필요한 값만 쓴다 |
+| `parameters` | `{ terms?: string[], expansion_terms?: string[], scope?: CheckedRange[], conditions?: string[], channels?: SearchChannelState[], tool_input?: object, inputs?: { from_goal: GoalId, output_key: string, output_field: values \| element_refs \| result_ref, output_index?: integer, input_field: string }[] }` | Y | 검색 용어·범위·조건 및 필요한 검색 채널·공간. 확정된 도구 입력은 해당 도구의 입력 계약(6장)을 따르며 `inputs`는 선행 목표의 유효한 `GoalOutput`에서 실제 값·식별자를 받아 연결한다. 내부 확인은 해당 `CheckType`에 필요한 값만 쓴다 |
 | `state` | `CheckState` | Y | |
 | `substitutes_check_id` | `CheckId` | N | 대체 방법일 때 원래 방법 |
 | `tool_call_ids` | `ToolCallId[]` | Y | |
@@ -2486,10 +2434,9 @@ preparing → ready → committing → active → superseded → retired
 | 값 | 확인 내용 | 수행 도구 |
 |---|---|---|
 | `scope_resolution` | 대상 범위 확정 | 실행기(게시 저장소 문서 목록), `read` |
-| `target_identification` | 대상 식별 | `lookup_entity`(resolve), `search` |
+| `target_identification` | 대상 식별 | `search` |
 | `ranked_search` | 후보 발견 | `search`(ranked) |
 | `exact_match_scan` | 정확 조건 전체 일치 | `search`(exact_match) |
-| `entity_occurrence_scan` | 개체 전체 등장 | `lookup_entity`(occurrences) |
 | `structured_query` | 구조 질의 | `query` |
 | `range_scan` | 확정 범위의 코드 대조 | `read`(scan) |
 | `content_read` | 원문·구조 열람 | `read`(view) |
@@ -2511,10 +2458,10 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 ```
 
 - `necessity = not_applicable`인 확인 방법은 상태를 가지지만 선택과 완전성 판정에서 제외한다.
-- `scope_resolution`·`candidate_judgment`처럼 공개 도구가 아닌 확인은 내부 작업(`Action.tool = internal`, 8.3)으로 수행한다. 공개 도구는 6장의 6개뿐이다.
+- `scope_resolution`·`candidate_judgment`처럼 공개 도구가 아닌 확인은 내부 작업(`Action.tool = internal`, 8.3)으로 수행한다. 공개 도구는 6장의 5개뿐이다.
 - 순위 검색 뒤 후보가 생기면 그 요구에 `candidate_judgment`를 `required`로 등록하거나 다시 연다. 후보가 없으면 등록하지 않는다. 대상·조건·선행 결과가 바뀌면 이전 작업 결과의 유효성을 다시 확인하고 필요한 확인 방법만 재개한다. 순위 검색의 채널별 정상 제공 여부와 장애를 구분한다.
 
-- 완료 조건은 구조 방안 7.5 확인 방법 규칙 2를 따른다. 전체 확인 방법(`exact_match_scan`, `entity_occurrence_scan`, `structured_query`, `range_scan`)은 `performed.exhaustive = true`이고 `unprocessed_ranges`가 비어야 `completed`다. `ranked_search`는 적용되는 채널·공간 모두가 정상 결과(`ok`·`empty`)를 반환하면 `completed`다. 정상적인 미제공만 미적용으로 처리하고 채널 오류·부분 결과는 재시도 또는 동등 대체 전까지 미완료다(5.2·5.5). `candidate_judgment`는 필요한 후보 판정이 모두 끝나면 `completed`다. 후보가 없으면 등록하지 않는다.
+- 완료 조건은 구조 방안 7.5 확인 방법 규칙 2를 따른다. 전체 확인 방법(`exact_match_scan`, `structured_query`, `range_scan`)은 `performed.exhaustive = true`이고 `unprocessed_ranges`가 비어야 `completed`다. `ranked_search`는 적용되는 채널·공간 모두가 정상 결과(`ok`·`empty`)를 반환하면 `completed`다. 정상적인 미제공만 미적용으로 처리하고 채널 오류·부분 결과는 재시도 또는 동등 대체 전까지 미완료다(5.2·5.5). `candidate_judgment`는 필요한 후보 판정이 모두 끝나면 `completed`다. 후보가 없으면 등록하지 않는다.
 - `structured_query`는 위 조건에 더해 실행이 성공하고(`ok`·`empty`) 결과에 확정을 막는 경고(6.5: `filter_value_not_found`, `empty_result_unverified`, `unprocessed_cells_used`, `truncated`, `mixed_units`, `ambiguous_total_rows`, `values_excluded`)가 없어야 `completed`다. 실행은 성공했으나 `exhaustive = false`이거나 그런 경고가 있으면 `exhausted`다. `calculation`도 결과에 확정을 막는 경고(질의 결과에서 옮긴 경고, `unconfirmed_unit`, `formula_not_calculated`)가 있으면 `exhausted`다. 정보 경고(`unconfirmed_unit`(질의), `structure_inferred`, `formula_cached`, `approximate`)는 질의의 완료를 막지 않는다.
 - 복수 검색 채널의 누적 완료는 같은 채널·공간 및 조건에 대해 `ChannelExecution`별로 판단한다. 한 공간에서 완료한 범위를 다른 공간의 완료로 합치지 않는다. 정상 채널의 후보를 재사용할 수 있으나 일부 채널만 성공한 결과는 전체 순위 검색 확인을 완료시키지 않는다. 범위가 달라져 이전 결과가 유효하지 않으면 해당 채널의 누적 확인도 다시 계산한다.
 - 대체는 같은 요구·조건·범위를 보장하는 방법만 인정한다(규칙 3). 전체 범위의 의미 조건은 대체할 수 없다.
@@ -2526,7 +2473,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 
 | 필드 | 타입 | 필수 | 설명 |
 |---|---|---|---|
-| `evidence_id` | `EvidenceId` | Y | 근거 장부의 식별자. 모델에 전달하는 근거는 `ModelView.item_ref`(6.2)로 연결한다. 내부 확인 결과도 동일한 ID로 식별하며 별도 도구 호출을 만들지 않는다 |
+| `evidence_id` | `EvidenceId` | Y | 근거 장부의 식별자. 모델에 전달하는 근거는 이 식별자(답변 입력에서는 그 순번, 6.2)로 연결한다. 내부 확인 결과도 동일한 ID로 식별하며 별도 도구 호출을 만들지 않는다 |
 | `evidence_ref` | `EvidenceRef` (1.2) | Y | |
 | `tool_call_id` | `ToolCallId` | N | 근거를 가져온 도구 호출. 코드가 완료한 확인 결과(`check_result`)는 호출 하나로 표현할 수 없으므로 생략 가능. 모델이 만든 근거는 없다 |
 | `assessments` | `EvidenceAssessment[]` | Y | 요구별 판정 |
@@ -2553,7 +2500,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 
 **`RelevantSource`**: `{ ranges: SourceRange[], evidence_kinds: EvidenceKind[], required_properties: string[], exclusions: { range: SourceRange, reason: string }[] }`. `required_properties`는 이 요구의 판정에 필요한 속성(예: 셀 값과 축은 필요하지만 채움 색은 필요 없음)이며, 대상이 확정되기 전에는 근거 종류 전체로 본다. 제외는 `EvidenceCoverage.may_contain = no`인 범위만 허용한다. 검색 미발견이나 추출 값 없음은 제외 사유가 아니다. `ranges`는 처음부터 접근 가능한 문서만 담으므로 접근 제한은 제외 사유로 기록하지 않는다. 하위 문서로 분리된 원본 단위(`attachment`·`embedded_object`)는 상위 문서의 범위가 아니라 하위 문서의 범위로 다룬다. 하위 문서가 접근 가능하면 그 문서를 `ranges`에 넣고, 접근할 수 없으면 상위 문서의 해당 단위도 `ranges`·`exclusions`에 넣지 않는다(`attachment_pending`으로 기록하지 않음).
 
-- 실행 중 문서가 삭제되거나 문서 쪽 접근 판정(4.4·4.9의 현재 상태 기준)을 통과하지 못하게 되면 그 문서를 `ranges`·근거·확인 방법 결과에서 빼고, `GoalOutput`의 근거·결과 참조, `Check.parameters.inputs`, 목표·요구 의존 관계 및 `Claim`의 근거를 따라 직접·간접 의존 결과와 조건을 재판정한다. 유효하지 않은 집계·계산·출력·후속 조건·확인 결과는 현재 판정에 쓰지 않고 관련 목표를 다시 연다. 접근 가능한 독립 근거는 유지하되 무효화된 전제를 기준으로 얻은 결론은 재사용하지 않는다. 현재 유효한 범위의 세 완전성을 다시 계산한다. 문서 접근 제한 자체는 `CoverageGapReason`으로 남기지 않는다. 단, 문서 단위 접근은 허용되지만 필요한 내용의 판별을 완료할 수 없는 경우는 공통 제공 전 판별(4.9)에 따라 해당 확인을 미완료로 유지한다. 이미 저장한 원본 실행 이력은 변경하지 않으며 외부 반환에는 9.5를 적용한다.
+- 실행 중 문서가 삭제되거나 문서 쪽 접근 판정(4.4·4.9의 현재 상태 기준)을 통과하지 못하게 되면 그 문서를 `ranges`·근거·확인 방법 결과에서 빼고, `GoalOutput`의 근거·결과 참조, `Check.parameters.inputs`, 목표·요구 의존 관계 및 `Claim`의 근거를 따라 직접·간접 의존 결과와 조건을 재판정한다. 유효하지 않은 집계·계산·출력·후속 조건·확인 결과는 현재 판정에 쓰지 않고 관련 목표를 다시 연다. 접근 가능한 독립 근거는 유지하되 무효화된 전제를 기준으로 얻은 결론은 재사용하지 않는다. 현재 유효한 범위의 세 완전성을 다시 계산한다. 문서 접근 제한 자체는 `CoverageGapReason`으로 남기지 않는다. 이미 저장한 원본 실행 이력은 변경하지 않으며 외부 반환에는 9.5를 적용한다.
 
 ### 7.7 근거 장부
 
@@ -2569,6 +2516,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 | `checks` | `Check[]` | Y | |
 | `evidence` | `EvidenceItem[]` | Y | |
 | `actions` | `Action[]` (8.3) | Y | |
+| `excluded_document_ids` | `DocumentId[]` | Y | 실행 중 제외된 문서(삭제, 문서 쪽 접근 판정 실패: 4.9). 늘기만 하며 재개한 실행도 유지한다 |
 
 - 장부 갱신은 코드만 한다. LLM 출력은 판정 입력이 될 뿐 장부를 직접 바꾸지 않는다.
 
@@ -2582,7 +2530,7 @@ completed | failed | unsupported | exhausted | substituted ──(대상·조건
 | `owner` | `Actor` | Y | 대화를 만든 사용자. 조회 허용 여부는 앞단이 판단한다(10.2) |
 | `turns` | `ConversationTurn[]` | Y | |
 
-**`ConversationTurn`**: `{ run_id: RunId, question: string, answer_status: AnswerStatus | null, focus: { entity_ids: EntityId[], element_refs: ElementRef[], conditions: Condition[] }, clarifications: Clarification[], citations: CitationId[] }`. 답변이 없는 실행(검색 중단으로 답변을 만들지 않았거나 `failed`)은 `answer_status = null`이다. `Clarification`은 9.1에서 정한다.
+**`ConversationTurn`**: `{ run_id: RunId, question: string, answer_status: AnswerStatus | null, focus: { element_refs: ElementRef[], conditions: Condition[] }, clarifications: Clarification[], citations: CitationId[] }`. 답변이 없는 실행(검색 중단으로 답변을 만들지 않았거나 `failed`)은 `answer_status = null`이다. `Clarification`은 9.1에서 정한다.
 
 - 다음 질문은 이전 턴의 `focus`와 `clarifications`를 대상 후보와 조건으로 쓸 수 있으나, 새 실행의 스냅샷과 새 요청의 `RequestContext`로 다시 해석한다. 이전 턴의 `ElementRef`는 과거 인용으로 표시하고 최신 탐색과 구분한다.
 - **모호성 후속 질문:** 직전 턴이 `ambiguous`로 끝났고 사용자가 조건을 보내면, 목표 분석은 직전 턴의 `clarifications`와 새 질문을 결합해 새 실행의 `Condition`(`origin = user_explicit`)을 만든다. 이전 실행을 다시 열지 않는다.
@@ -2675,7 +2623,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | 규칙 식별자 | 구조 방안 7.6 |
 |---|---|
 | `common.continue_page` · `common.retry` · `common.resolve_prerequisite` · `common.substitute` | 공통 실행 규칙 1–4 |
-| `tool.lookup_entity` · `tool.exact_search` · `tool.query` · `tool.calculate` · `tool.get_relations` · `tool.read` · `tool.ranked_search` | 도구 선택 규칙 1–7 |
+| `tool.exact_search` · `tool.query` · `tool.calculate` · `tool.get_relations` · `tool.read` · `tool.ranked_search` | 도구 선택 규칙 1–6 |
 
 - 입력은 미충족 요구와 종료되지 않은 `Check`(`pending`, `awaiting_continuation`, 재시도가 남은 `failed`, 대체가 필요한 `unsupported`·`exhausted`)다. 같은 상태·설정·시도 이력이면 같은 작업 묶음을 같은 순서로 고른다. 정렬 키는 (규칙 우선순위, 목표 등록 순서, 요구 등록 순서, `Check.sequence`)다.
 
@@ -2706,7 +2654,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 
 - 목표 판정(7.2)과 종료 사유를 섞지 않는다. 예: 한도가 소진되면 `stop_reason = limit_exhausted`이고 미충족 목표는 `insufficient`로 남는다.
 - 핵심 근거가 `degraded`·`unprocessed`면 `ReprocessRequest`(3.12, `reason = query_time`)를 보내고 현재 스냅샷으로 답한다.
-- 답변 조립 직전에 다음을 차례로 한다. (1) 아직 판별되지 않은 근거 내용이 있으면 질문 중 보안 판별(3.13)을 한다. 최종 실패·미확정이면 3.13에 따라 문서가 `pending`이 되고 (2)에서 빠진다. (2) 모든 근거에 접근 판정 및 공통 제공 전 판별(4.9)을 다시 적용한다(판정 1~5의 시점은 4.4·4.9를 따름). 요청에만 추가된 정책 제한 등으로 필요한 판별을 완료하지 못한 내용은 해당 요청의 미확인 범위로 남긴다. (3) 통과하지 못한 근거와 그 근거에 의존하는 결과·조건·주장을 7.6에 따라 직접·간접으로 무효화하고 목표를 다시 판정한다. 이 과정은 요청자의 접근 정보를 바꾸지 않는다.
+- 답변 조립 직전에 다음을 차례로 한다. (1) 모든 근거에 접근 판정(4.9)을 다시 적용한다(판정 1~5의 시점은 4.4·4.9를 따름). (2) 통과하지 못한 근거와 그 근거에 의존하는 결과·조건·주장을 7.6에 따라 직접·간접으로 무효화하고 목표를 다시 판정한다. 이 과정은 요청자의 접근 정보를 바꾸지 않는다.
 - 답변 검증과 생성이 끝난 뒤 확정 출력 직전에도 동일한 접근 판정을 적용한다. 그 사이 사용할 수 없게 된 근거에 의존하는 내용은 제외하고 필요한 목표를 재판정한다. 최종 출력과 이벤트는 이 확인을 통과한 결과만 사용한다.
 
 **검색 중단** — `POST /v1/runs/{run_id}/cancel`(10.2)이 `cancel_requested`를 기록한다.
@@ -2836,8 +2784,8 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 
 구조 방안 5.4 "과거 답변과 이력"을 정한다. 저장된 `Answer`를 다시 내보내는 모든 경로, 즉 실행·대화 이력 조회(10.2), 진행 이벤트 재전송(10.3), 다음 실행의 대화 문맥(7.8)이 이 규칙 하나를 쓴다. 인용 하나를 여는 경로는 9.3을 쓴다. 저장된 답변과 실행 이력 자체는 바꾸지 않는다.
 
-1. 새 요청의 `RequestContext`로 각 `Citation.evidence_ref`와 실제 의존 내용에 문서 접근 판정 및 공통 제공 전 판별(4.9)을 적용한다. 근거가 삭제·보존 만료된 경우도 통과하지 못한 것으로 본다. `query` 결과의 판별 항목은 다시 실행하거나 데이터셋을 다시 읽지 않고, 저장된 출력(`TableQueryResult`의 `tables`·결과 보기)과 그 표 요소에서 처음 실행 때와 같은 항목을 다시 만든다(6.5). 표 요소나 데이터셋이 더 이상 없으면 통과하지 못한 것으로 본다. 데이터셋 표 요소의 인용은 요소가 가진 내용(작은 표는 모든 셀, 큰 표는 머리글 셀과 요약)으로 판별하며 데이터셋의 전체 행을 읽지 않는다.
-2. 통과하지 못한 인용을 쓰거나 저장된 `dependency_document_ids`의 문서 중 하나라도 현재 접근 불가인 주장, 또는 `dependency_evidence_ids`가 가리키는 실제 의존 내용이 유효한 판별·승인이나 보존 조건을 통과하지 못한 주장을 "의존 주장"으로 둔다. 인용하지 않은 선행 결과·전수 확인의 의존 내용도 확인한다. 실제 의존 범위를 확정할 수 없는 과거 기록은 안전하게 분리 가능한 부분만 제공한다.
+1. 새 요청의 `RequestContext`로 각 `Citation.evidence_ref`와 실제 의존 내용에 문서 접근 판정(4.9)을 적용한다. 근거가 삭제·보존 만료된 경우도 통과하지 못한 것으로 본다. `query` 결과는 그 실행 계획의 표마다 요소와 데이터셋이 남아 있고 문서가 접근 판정을 통과해야 하며, `calculate` 결과는 모든 입력이 통과해야 한다.
+2. 통과하지 못한 인용을 쓰거나 저장된 `dependency_document_ids`의 문서 중 하나라도 현재 접근 불가인 주장, 또는 `dependency_evidence_ids`가 가리키는 실제 의존 내용이 접근 판정이나 보존 조건을 통과하지 못한 주장을 "의존 주장"으로 둔다. 인용하지 않은 선행 결과·전수 확인의 의존 내용도 확인한다. 실제 의존 범위를 확정할 수 없는 과거 기록은 안전하게 분리 가능한 부분만 제공한다.
 3. 의존 주장이 없더라도 인용, 목표·확인 범위·후속 확인 질문 등 모든 파생 정보에 접근 판정을 적용한다. 제한 정보가 전혀 없을 때만 그대로 내보낸다.
 4. 의존 주장이 있으면 그 주장의 `body_spans`, 인용, `steps`의 해당 항목을 빼고, 그 주장이나 통과하지 못한 근거에 기대는 `goals`(`statement`·`missing` 포함)·`coverage`(범위·이유 포함)·`clarifications` 항목도 뺀 뒤, 남은 인용 번호와 `Claim.citation_numbers`, `body_spans`를 제공할 본문에 맞춰 갱신하고(9.3) 내보낸다. 제거된 주장·근거를 참조하는 항목도 남기지 않는다.
 5. 다음 중 하나면 안전하게 분리할 수 없으므로 `answer = null`로 내보낸다. 의존 주장의 `body_spans`가 비었거나 다른 주장과 겹친다. 의존 주장을 뺀 뒤 `body`의 남은 부분에 그 인용 번호가 남는다. 남는 주장이 하나도 없다.
@@ -2861,7 +2809,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 
 ### 10.2 새 엔드포인트
 
-"접근" 열의 이름은 4.9의 판정을 뜻한다. **검색**: 권한에 `document_search`가 있고 대상 문서가 `can_access`를 통과. **진행 상태**: 진행 상태 확인. **내용**: `can_access` 및 일반 경로의 공통 제공 전 판별 또는 승인 검토. **검토**: 승인 검토(`document_approval`). **원본 제공**: 4.9의 개별 원본 파일 자체의 열람·다운로드 조건. **변경**: 변경 요청 규칙. **설정**: 10.1의 설정 접근 확인. **이력 조회**: 실행·대화 이력 조회. 허용 여부는 앞단이 판단하며 내용에는 9.5를 적용한다. 대상이 보이지 않으면 `DOCUMENT_NOT_FOUND`·`RUN_NOT_FOUND`, 보이지만 `document_approval` 같은 기능 권한이 없으면 `PERMISSION_DENIED`다.
+"접근" 열의 이름은 4.9의 판정을 뜻한다. **검색**: 권한에 `document_search`가 있고 대상 문서가 `can_access`를 통과. **진행 상태**: 진행 상태 확인. **내용**: `can_access` 또는 승인 검토. **검토**: 승인 검토(`document_approval`). **원본 제공**: 4.9의 개별 원본 파일 자체의 열람·다운로드 조건. **변경**: 변경 요청 규칙. **설정**: 10.1의 설정 접근 확인. **이력 조회**: 실행·대화 이력 조회. 허용 여부는 앞단이 판단하며 내용에는 9.5를 적용한다. 대상이 보이지 않으면 `DOCUMENT_NOT_FOUND`·`RUN_NOT_FOUND`, 보이지만 `document_approval` 같은 기능 권한이 없으면 `PERMISSION_DENIED`다.
 
 | 메서드·경로 | 요청 | 응답 | 접근 | 화면(구조 방안 12장) |
 |---|---|---|---|---|
@@ -2876,7 +2824,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET /v1/documents/{document_id}/events` | 동일 | `text/event-stream`, 10.3 | 진행 상태 | 업로드·문서 상태 |
 | `GET /v1/documents/{document_id}/source-units` | `cursor` | `Page<SourceUnit>` | 내용 | 문서 상태 |
 | `GET /v1/documents/{document_id}/regions` | `status?`, `content_type?`, `cursor` | `Page<Region>` | 내용 | 영역 목록 |
-| `GET /v1/documents/{document_id}/regions/{region_id}/image` | `?generation=` | 영역 이미지(PNG). PDF 쪽·이미지 파일은 영역 상자만큼, Office·HWP는 그 영역을 읽은 그림(어느 그림인지 정해지지 않으면 없음). 보여 줄 그림이 없으면 `EVIDENCE_NOT_FOUND`. 일반 경로는 그 원본 단위의 모든 요소가 공통 제공 전 판별을 통과해야 한다 | 내용 | 영역 목록·근거·보안 승인 |
+| `GET /v1/documents/{document_id}/regions/{region_id}/image` | `?generation=` | 영역 이미지(PNG). PDF 쪽·이미지 파일은 영역 상자만큼, Office·HWP는 그 영역을 읽은 그림(어느 그림인지 정해지지 않으면 없음). 보여 줄 그림이 없으면 `EVIDENCE_NOT_FOUND`. 일반 경로는 문서가 공통 제공 조건(4.9)을 통과해야 한다 | 내용 | 영역 목록·근거·보안 승인 |
 | `GET /v1/documents/{document_id}/elements/{element_id}` | `generation?`, `range?` | `ReadView`(6.4) | 내용 | 표·도식 확인·보안 승인 |
 | `POST /v1/documents/{document_id}/cancel` · `/pause` · `/resume` · `/retry` | `{ context, reason? }` (`/retry`는 `source_reading?`, `page_ocr?` 추가) | `DocumentStatusView` (`cancel`은 `202`) | 변경 | 업로드·문서 상태 (3.14) |
 | `POST /v1/documents/{document_id}/reprocess` | `{ context, region_ids?, requested_route?, from_step?, model_selection?, source_reading?, page_ocr?, scope?, reason }` | `202` 3.12 응답 | 변경 | 문서 상태·영역 목록 |
@@ -2886,7 +2834,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET /v1/documents/{document_id}/revision-candidates` | — | `{ candidates: { document_id: DocumentId, similarity: number }[] }` | 내용. 후보도 `can_access`인 문서만 | 개정판 |
 | `PUT /v1/documents/{document_id}/revision` | `{ context, revises_document_id: DocumentId \| null, effective_date: date \| null }` | `{ document_id, revises_document_id, effective_date }` | 변경 | 개정판(개정 관계 확정, 시행일 수정) |
 | `POST /v1/documents/{document_id}/persist` | `{ context, collection_id }` | `{ document_id, collection_id }` | 변경 | 대화 중 올린 임시 문서를 영구 문서로 전환 |
-| `GET /v1/security-reviews` | `approval_state?`(기본 `pending`), `cursor` | `Page<{ document_id, title, owner: Actor \| null, security: DocumentSecurityState, latest_assessment: SecurityAssessment }>` | 검토 | 보안 승인 |
+| `GET /v1/security-reviews` | `approval_state?`(기본 `pending`), `cursor` | `Page<{ document_id, title, owner: Actor, security: DocumentSecurityState, latest_assessment: SecurityAssessment }>` | 검토 | 보안 승인 |
 | `GET /v1/documents/{document_id}/security` | — | `{ state: DocumentSecurityState, assessments: SecurityAssessment[], decisions: SecurityDecision[] }` | 검토 | 보안 승인 |
 | `POST /v1/documents/{document_id}/security/decisions` | `{ context, assessment_ids: SecurityAssessmentId[], expected_state_version: integer, decision, reason }` | `DocumentStatusView` | 검토 | 보안 승인 (3.13) |
 | `GET /v1/review-items` | `status?`, `document_id?`, `cursor` | `Page<ReviewItem>` | 내용 접근이 있는 문서의 항목만 | 검토 대기열(추출 품질) |
@@ -2981,7 +2929,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 |---|---|---|
 | `api` | HTTP 입출력, `RequestContext` 수신, 기능 권한 확인, 기존 API 호환 변환 | 10장 |
 | `access` | 검색·근거 열람 접근 판정, 개별 원본 제공 판정, 관리 경로 판정, `AccessFilter` 생성, `access_fingerprint` 계산 | 4.9, 1.7 |
-| `security` | 보안 판별 실행(판별 여부 확인·재사용 포함), 분류 결합과 승인 필요 판정, 승인·거부 기록, 보안 판별 설정, 판별 결과에 따른 색인 접근 속성 갱신 요청 | 3.13 |
+| `security` | 보안 판별 실행(재사용 포함), 분류 결합과 승인 필요 판정, 승인·거부 기록, 보안 판별 설정, 판별 결과에 따른 색인 접근 속성 갱신 요청 | 3.13 |
 | `ingestion.scheduler` | 작업 생성·우선순위·임대·재시도·재처리 요청 접수, 승인 대기·일시 중단 문서의 임대 제한, 수집 제어 처리 | `Job`, `ReprocessRequest` (3.12), 3.14 |
 | `ingestion.workers` | 사전 검사, 변환, 판별용 추출, 영역 판별, 경로 실행, 모델 구성, 표현 생성, 임베딩, 게시 | 3장 |
 | `ingestion.routing` | 정책 적재·검사, 영역별 경로·대체·시도 한도 결정 | `RoutingPolicy` (3.9) |
@@ -2990,7 +2938,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `model_gateway` | 모든 모델 호출의 모델 결정 규칙 적용, 공급자 어댑터 호출, 동시성·차단기, 외부 전송 정책 결합·확인, `ModelUsage` 기록 | 1.10, 내부 호출 인터페이스 |
 | `model_registry` | 공급자 연결·등록 모델·작업 유형별 기본 모델 관리, 연결 검증, 인증 정보 참조 | `ModelRegistryStore` (4.5), 1.10 |
 | `store.documents` | 문서·원본 단위·처리 상태 | `DocumentStore` (4.5) |
-| `store.model` | 문서 모델·관계·개체·세대 간 대응(4.3) | `ModelStore` |
+| `store.model` | 문서 모델·관계·세대 간 대응(4.3) | `ModelStore` |
 | `store.datasets` | 표 데이터셋 카탈로그 | `TableDatasetStore` (4.5) |
 | `tables` | 형식 공통 표 격자, 구조 해석, 값 문법, `cells`·`records` 두 층 변환(모델 호출 없는 결정적 함수) | 2.5.8 |
 | `datasets` | 표 데이터셋 생성(Parquet 쓰기·파일 검증·카탈로그 기록), 질의 뷰, SQL 허용 목록 검증, 격리된 질의 프로세스 풀, 계보, 값 연결, 각주 표시·셀 범위 조회 | 2.5.8, 6.5 (`QueryService`) |
@@ -2999,7 +2947,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `store.security` | 보안 판별·승인 기록과 문서 보안 상태 | `SecurityStore` |
 | `store.runs` | 실행·근거 장부·도구 실행 이력·체크포인트·대화 상태 | `RunStore`, `ConversationStore` |
 | `search` | 색인 쓰기(접근 속성 포함), 순위 검색, 정확 조회. `AccessFilter`를 후보 생성 전에 적용 | 5장 |
-| `tools` | 도구 6개와 실행기 검사, `ModelView` 생성 | 6장 |
+| `tools` | 도구 5개와 실행기 검사 | 6장 |
 | `agent` | 목표 분석, 근거 장부, 작업 선택, 실행 제어, 판정, 답변 조립·검증 | 7–9장 |
 | `observability` | 실행 기록, 처리 지표 | 실행 기록은 장부와 도구 결과를 `run_id`로 묶는다 |
 
@@ -3009,7 +2957,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 api ──> agent ──> tools ──> search ──> store.publication, store.model
   │       │         └────> store.model, store.publication, store.documents
   │       ├──> ingestion.scheduler (ReprocessRequest만)
-  │       ├──> security (질문 중 판별만)
+  │       ├──> security (제공 가능 여부 확인)
   │       └──> store.runs
   ├──> security ──> store.security, model_gateway
   ├──> model_registry ──> store (ModelRegistryStore)
@@ -3027,7 +2975,7 @@ api, tools, search ──> access ──> store.documents, store.security
 - 유형별 확장 데이터는 `element_types`의 해당 묶음만 해석한다. `search`·`tools`·화면은 묶음에 위임한다.
 - 저장소 모듈은 상위 모듈과 `access`에 의존하지 않는다. 저장소는 `access`가 만든 `AccessFilter`와 스냅샷을 조회에 적용할 뿐 접근을 판정하지 않는다.
 - 위 그림은 모듈의 호출 방향이다. 0.1의 계약 간 참조(타입 참조)와 같지 않다. 예를 들어 1.10의 `ModelUsage`는 3장·8장 계약이 참조하지만 `agent`·`ingestion`은 `model_gateway`를 호출할 뿐 `model_registry`를 직접 호출하지 않는다.
-- 보안 판별이 필요한 곳(`api`의 일반 직접 열람·인용(개별 원본 파일 자체의 제공 제외), `search`의 재순위 전, `tools`의 실행기, `agent`의 답변·이력 제공 전, 수집 작업자)은 `security`만 호출한다. 판별 여부 확인과 결과 기록을 각자 구현하지 않는다.
+- 보안 판별(수집 작업자)과 제공 가능 여부 확인(`api`의 직접 열람·인용, `tools`의 실행기, `agent`의 답변·이력 제공 전)은 `security`를 호출한다. 판별 여부 확인과 결과 기록을 각자 구현하지 않는다.
 - 접근 판정은 `access` 하나만 구현한다. `search`·`tools`·`api`·저장소가 판정 조건을 따로 구현하지 않는다.
 - 공급자·모델 정보는 `model_registry`·`model_gateway` 밖으로 나가지 않는다. 다른 모듈은 `TaskType`과 `ModelSelection`, 필요하면 읽기 스냅샷의 호환 모델·연결 참조와 실제 입력의 원본 의존 정보를 넘기고 `ModelUsage`를 받는다. 공급자 인증 정보와 구체적인 호출 방식은 보지 않는다.
 
@@ -3096,7 +3044,6 @@ api, tools, search ──> access ──> store.documents, store.security
 ### 12.4 즉시 확인이 필요한 사항
 
 - `ingestion_service.py`가 `parser_config.json`에 `asdict(ParserConfig)`를 저장하며, 여기에 공급자 `api_key`가 포함된다. 4.7("원시 산출물과 처리 이력에 비밀값을 저장하지 않는다")과 충돌하며 계약과 무관하게 현재 코드의 비밀값 노출 문제다. 새로 저장하지 않게 하는 수정은 별도 브랜치에 있으나 이 체크아웃에는 반영되지 않았고, 이미 저장된 산출물의 키는 남아 있다. 모델 등록 이전(1.10) 때 `credential_ref`로 옮긴다.
-- 기존 문서에는 소유자·보안 판별 결과가 없다. 기존 문서의 소유자 확인과 보안 상태 이행 방식은 구현계획에서 정한다.
 - 웹 `api.ts`의 `Job`·`DocumentItem` 타입에 백엔드가 반환하지 않는 필드가 있고 `Status`에 `parsed`가 없다. 10.4 호환 변환 때 함께 정리한다.
 
 ---
@@ -3113,7 +3060,6 @@ api, tools, search ──> access ──> store.documents, store.security
 | 공급자별 어댑터 | 모델 등록 구현 |
 | 추가 판별 지침 설정 화면, 모델 등록·선택 화면(Dify의 모델 관리 화면을 참고하되 종속되지 않음) | 화면 구현 |
 | 영역별 인식·검증 알고리즘, 형식별 파싱·표 인식 알고리즘 | 유형별 기능 구현 |
-| 기존 문서의 소유자·보안 상태의 실제 이행(12.4) | 데이터 이행 계획 |
 | 기능 플래그와 전환·롤백 절차 | 구현계획 |
 | 성능 병목과 최적화 | 실제 측정과 구현 |
 | 게시 스냅샷 필터 방식(구조 방안 5.2 후보 A·B) | 두 후보 실측 비교 후(단계 1-B) |
@@ -3181,7 +3127,7 @@ v0.1에서 확인이 필요하다고 남긴 쟁점 6개와 이후 원본 제공�
 | 유형 묶음 | `TypeBundle` |
 | 덧씌움 | `Override` |
 | 처리 경로 `R_native`·`R_convert`·`R_pdf_tags`·`R_container`·`R_layout`·`R_table_geom`·`R_table_vlm`·`R_ocr_hi`·`R_chart_native`·`R_chart_vlm`·`R_diagram_native`·`R_diagram_geom`·`R_diagram_vlm`·`R_graph`·`R_form`·`R_math`·`R_meta`·`R_describe`·`R_dataset`·`R_exclude`·`R_review` | `native_extraction`·`format_conversion`·`pdf_tag_extraction`·`container_extraction`·`layout_analysis`·`table_geometry`·`table_vlm`·`high_res_ocr`·`chart_native`·`chart_vlm`·`diagram_native`·`diagram_geometry`·`diagram_vlm`·`semantic_relation_extraction`·`form_extraction`·`formula_extraction`·`metadata_only`·`image_description`·`dataset_load`·`exclusion`·`manual_review` |
-| 관계 층 L0·L1·L3 | `layer`: `structural`·`entity`·`semantic` |
+| 관계 층 L0·L3 | `layer`: `structural`·`semantic` |
 | 표 데이터셋(원본 셀 층·해석한 행 층) / 데이터셋 카탈로그 | `cells`·`records` 층(`DatasetFile.layer`) / `TableDataset`, `TableDatasetStore` |
 | 구조화 질의 / 질의 결과 / 계보 | `TableQuery` / `TableQueryResult` / `Lineage` |
 | 1차 게시 / 2차 정밀 처리 | `ProcessingPhase.basic_published` / `refining` |

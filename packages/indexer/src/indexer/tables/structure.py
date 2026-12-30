@@ -67,11 +67,6 @@ class TableStructure:
     def data_rows(self) -> list[int]:
         return [row for row, kind in enumerate(self.row_kinds) if kind in ("data", "total", "uncertain_total")]
 
-    @property
-    def row_header_cols(self) -> list[int]:
-        return [column.col for column in self.columns if column.row_header]
-
-
 def parsed(cell: GridCell | None) -> Parsed:
     if cell is None:
         return EMPTY

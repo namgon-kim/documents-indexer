@@ -7,8 +7,7 @@ The cited evidence is read into statements, each a set of target words bound to 
   between digits stays inside a number). The words before a clause's last quantity are its targets (Korean
   places the target before the value; the predicate after it is not a target). Typed values join the clause that
   writes them, otherwise a statement without targets;
-- `query`/`calculate` results: the immutable tool result the executor rebuilds (`Item.content`, the same content
-  as the `ModelView`), never only the bare `EvidenceRef.values`: one statement per group (its key), bucket (its
+- `query`/`calculate` results: the immutable tool result the executor rebuilds (`Item.content`), never only the bare `EvidenceRef.values`: one statement per group (its key), bucket (its
   label) and row (its text cells and column names), and one for the whole-result value or range. The excerpt
   is a summary generated from that result and is never read as a number source of its own. Filter values and
   the operation are shared targets of the result. The numbers of its filters are conditions, kept apart from

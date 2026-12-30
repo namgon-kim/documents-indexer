@@ -101,13 +101,8 @@ def test_large_data_sheet_is_published_as_a_dataset(loaded):
     assert "학과 값:" in table.text and all(name in table.text for name in DEPARTMENTS)
     summary = world.stores.table_datasets.generation(document_id, 1)
     assert summary.complete and summary.table_count == summary.ready_count >= 2
-    # The dataset records the check items of every block of rows it stores (#61 review R08, R09); the document
-    # itself is judged by what its elements hold — the large table's header and sample — so the rest of the sheet
-    # stays unconfirmed without holding the publication (3.13 #51 `document` mode).
-    from indexer.security.elements import TABLE_BLOCK_ROWS
-
-    blocks = [item for item in data["check_items"] if item["evidence_kind"] == "table_value"]
-    assert len(blocks) == -(-data["row_count"] // TABLE_BLOCK_ROWS)
+    # The document itself is judged by what its elements hold — the large table's header and sample — so the rest
+    # of the sheet stays unconfirmed without holding the publication (3.13 #51 `document` mode).
     state = world.ingestion.security.state(document_id)
     assert state.assessment_state == "succeeded" and state.approval_state == "not_required"
     assert state.assessment_coverage.state == "partial"

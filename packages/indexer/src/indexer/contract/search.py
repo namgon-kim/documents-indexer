@@ -20,7 +20,7 @@ from indexer.contract.common import (
     SnapshotId,
 )
 from indexer.contract.documents import Validity
-from indexer.contract.enums import ElementType
+from indexer.contract.enums import ElementType, ReadElementType
 from indexer.contract.errors import Error
 from indexer.contract.values import (
     CharSpan,
@@ -31,8 +31,8 @@ from indexer.contract.values import (
     Page,
     Provenance,
     QualityStatus,
+    RequestInput,
     SourceLocation,
-    SourceRange,
 )
 
 # 5.1
@@ -45,7 +45,7 @@ class Representation(ContractModel):
     element_ids: Annotated[list[ElementId], Field(min_length=1)]
     text: str
     representation_version: str
-    element_type: ElementType
+    element_type: ReadElementType
     section_element_id: ElementId | None
     page_numbers: list[int] | None = None
     excluded_from_fact_search: bool
@@ -123,7 +123,7 @@ class PageNumberRange(ContractModel):
     end: Annotated[int, Field(ge=1)]
 
 
-class SearchFilter(ContractModel):
+class SearchFilter(RequestInput):
     document_ids: list[DocumentId] | None = None
     collection_ids: list[CollectionId] | None = None
     tags_any: list[str] | None = None
@@ -139,7 +139,7 @@ class SearchFilter(ContractModel):
 MAX_RANKED_LIMIT = 20
 
 
-class SearchRequest(ContractModel):
+class SearchRequest(RequestInput):
     snapshot_id: SnapshotId
     request_context: RequestContext
     mode: Literal["ranked", "exact_match"]
@@ -216,14 +216,9 @@ class SearchResponse(ContractModel):
     channels_used: list[ChannelExecution]
     counts: SearchCounts
     exact_coverage: ExactMatchCoverage | None = None
-    # Implementation field (not in contract 5.5): the reranking model's failure; the search results are kept
+    # The reranking model's failure (contract 5.4); the search results are kept
     # in their search order with `reranked_count = null`.
     rerank_error: Error | None = None
-    # Implementation fields (#61 review R06-1): the documents whose candidates were left out because their
-    # pre-provision check before reranking did not complete, and that check's error (`SECURITY_CHECK_INCOMPLETE`,
-    # retryable as the checks were). Such a result is not a verified absence: the tool reports it as `partial`.
-    unchecked_ranges: list[SourceRange] | None = None
-    check_error: Error | None = None
 
     @model_validator(mode="after")
     def _check(self):

@@ -6,8 +6,8 @@
 - XLSX sheets beyond the direct-extraction limits (`office_inspection.SheetLimits`; design T4 "대용량") are not
   given to `NativeExtractor`: a uniform data sheet is read as a stream (`parsing.xlsx_stream`) into a heading,
   and a table element that holds the header and a sample of rows with the scan in `_xlsx_region.stream`; its rows
-  are loaded into a dataset by `extract` straight from the source. The sample is what the upload assessment
-  reads, so the sheet stays an unconfirmed range (`notes.partial_sheets`, 3.13 판별 범위). The other sheets go to
+  are loaded into a dataset by `extract` straight from the source. The sample is all the local reading holds,
+  so the sheet stays an unconfirmed range (`notes.partial_sheets`, 3.13 판별 범위). The other sheets go to
   `NativeExtractor` (on a copy of the package without the streamed sheets). A large sheet that is not a uniform
   data sheet fails the document as `extraction_limit_exceeded`, naming why.
 - TXT/Markdown: paragraphs split at blank lines; Markdown `#` headings become headings. The text is read in the
@@ -17,10 +17,10 @@
   the direct-extraction limits is one table element of all its cells; a larger one is read as a stream like a
   streamed XLSX sheet: a table element that holds the header and a sample of rows with the scan in
   `_xlsx_region.stream` (`format = csv`), its rows loaded into a dataset by `extract` from the source, and the
-  rest unconfirmed by the upload assessment (`notes.partial_whole_file`). Its location is a range of the file's
+  rest not read here (`notes.partial_whole_file`). Its location is a range of the file's
   rows and columns (`csv_range`, as A1 ranges count).
 - PDF: the text layer and the images each page draws, in drawing order, with the placement notes of each
-  page (`routes.pdf_pages`). The security assessment reads the text; the pages holding images
+  page (`routes.pdf_pages`). The pages holding images
   (`notes.image_pages`) stay unassessed. `extract` sends the pages to a parser and each drawn image alone for OCR
   (`routes.layout`); a page the parser could not read keeps this text layer.
 - PNG/JPEG: nothing is read locally.
@@ -45,6 +45,7 @@ from indexer.contracts import IndexerError
 from indexer.ingestion.failures import DocumentFailed
 from indexer.ingestion.formats import NATIVE_FORMATS, PLAIN_TEXT_FORMATS, TABULAR_TEXT_FORMATS, TEXT_FORMATS
 from indexer.ingestion.routes.pdf_pages import read_pdf
+from indexer.observability import log_event
 from indexer.parsing.native_documents import (
     UNCONVERTED_CHART_WARNING,
     NativeExtractor,
@@ -298,16 +299,16 @@ def _xlsx(path: Path) -> LocalContent:
             streamed: dict[str, list[dict[str, Any]]] = {}
             for part in large:
                 ordinal = order.index(part.name) + 1
-                LOG.info("xlsx sheet %s is beyond the direct-extraction limits (%s bytes); reading it as a stream",
-                         ordinal, part.size)
+                log_event(LOG, "xlsx sheet is beyond the direct-extraction limits; reading it as a stream",
+                          sheet=ordinal, bytes=part.size)
                 profiles: list = []
                 try:
                     sheet = book.scan_data_sheet(part, profiler(profiles))
                 except NotUniform as error:
                     raise _limit_failure("NATIVE_TABLE_LIMIT", f"{ordinal}번째 시트가 직접 추출 한도를 넘고, 데이터셋으로 "
                                          f"바로 적재할 수 있는 데이터 시트가 아닙니다: {error}") from error
-                LOG.info("xlsx sheet %s scanned: %s data rows x %s columns", ordinal, sheet.row_count,
-                         len(sheet.headers))
+                log_event(LOG, "xlsx sheet scanned", sheet=ordinal, data_rows=sheet.row_count,
+                          columns=len(sheet.headers))
                 streamed[part.name] = _sheet_elements(sheet, profiles)
             rest = [name for name in order if name not in streamed]
             native_groups: dict[str, list[dict[str, Any]]] = {}
@@ -410,8 +411,8 @@ def _delimited(path: Path, document_format: DocumentFormat, reading=None) -> Loc
             except NotUniform as error:
                 raise _limit_failure("NATIVE_TABLE_LIMIT", "표가 직접 추출 한도를 넘고, 데이터셋으로 바로 적재할 수 있는 "
                                      f"데이터 표가 아닙니다: {error}") from error
-            LOG.info("%s table is beyond the direct-extraction limits; read as a stream: %s data rows x %s columns",
-                     document_format.value, sheet.row_count, len(sheet.headers))
+            log_event(LOG, "table is beyond the direct-extraction limits; read as a stream",
+                      format=document_format.value, data_rows=sheet.row_count, columns=len(sheet.headers))
             element = _sheet_elements(sheet, profiles, kind="csv_range")[-1]
             element["_xlsx_region"]["stream"]["format"] = "csv"
             notes.setdefault("limitations", []).append(_PARTIAL_LIMITATION)

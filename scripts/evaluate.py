@@ -1,7 +1,7 @@
 """Measure retrieval of annotated evidence: runs the `search` tool of the tool executor over the production stores.
 
     uv run --locked --env-file .env python -m scripts.evaluate cases.json --context context.json \\
-        --objects-root DIR --base-instructions FILE [--channels all] [--rerank both] [--output result.json]
+        --objects-root DIR [--channels all] [--rerank both] [--output result.json]
 
 The database is the operator setting `INDEXER_DATABASE_URL` (migrated by the services; this does not migrate).
 `--context` is the requester's `RequestContext` JSON as a front end would send it: the evaluation sees what that
@@ -9,7 +9,6 @@ requester would be given. The cases are described in `indexer.evaluation.cases`;
 `--output`) with a summary on stderr. See docs/user-guide/03-integration.md.
 """
 import argparse
-import hashlib
 import json
 import logging
 import os
@@ -25,11 +24,9 @@ from indexer.evaluation.cases import CaseError, load_cases
 from indexer.evaluation.content import ElementContent
 from indexer.evaluation.runner import evaluate, variants
 from indexer.evaluation.session import EvaluationError, EvaluationSession, ModelUseLog
-from indexer.ingestion.assembly import assemble, postgres_stores, vector_index
-from indexer.ingestion.runtime import IngestionSettings
+from indexer.ingestion.assembly import postgres_stores, query_services, vector_index
 from indexer.model_gateway.factory import build_gateway
-from indexer.security import BaseInstructions
-from indexer.security.gateway_assessor import GatewayAssessor
+from indexer.observability import configure_logging
 from indexer.store.db import DATABASE_URL_ENV, Database
 from indexer.store.registry.postgres import PostgresModelRegistryStore
 
@@ -39,8 +36,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("cases", type=Path, help="JSON cases: id, query, group (optional), evidence [...]")
     parser.add_argument("--context", type=Path, required=True, help="the requester's RequestContext (JSON file)")
     parser.add_argument("--objects-root", type=Path, required=True, help="object store root directory")
-    parser.add_argument("--base-instructions", type=Path, required=True,
-                        help="security assessment base instructions file (as for run-worker)")
     parser.add_argument("--secrets-dir", type=Path, default=None)
     parser.add_argument("--qdrant-url", default=os.environ.get("INDEXER_QDRANT_URL", ""),
                         help="Qdrant server of the dense channel (default INDEXER_QDRANT_URL; none: lexical only)")
@@ -78,7 +73,7 @@ def summary(report: dict) -> str:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    logging.basicConfig(level=logging.WARNING)
+    configure_logging(logging.WARNING)
     try:
         cases = load_cases(args.cases)
         context = RequestContext.model_validate_json(args.context.read_text(encoding="utf-8"))
@@ -92,10 +87,8 @@ def main(argv: list[str] | None = None) -> int:
                                  vectors=vector_index(args.qdrant_url) if args.qdrant_url else None)
         gateway = build_gateway(PostgresModelRegistryStore(db), stores.documents, secrets_dir=args.secrets_dir)
         models = gateway.usage_sink = ModelUseLog()
-        text = args.base_instructions.read_text(encoding="utf-8")
-        base = BaseInstructions(version=hashlib.sha256(text.encode()).hexdigest()[:16], text=text)
-        ingestion = assemble(stores, IngestionSettings(), base, assessor=GatewayAssessor(gateway), gateway=gateway)
-        agent = evaluation_agent(stores, ingestion.search, ingestion.security, gateway)
+        search, security = query_services(stores, gateway)
+        agent = evaluation_agent(stores, search, security, gateway)
         session = EvaluationSession(agent, context, embedding_model_ids=args.embedding_models)
         report = evaluate(session, cases, args.top_k, variants(args.channels, args.rerank),
                           ElementContent(agent.deps.models, agent.deps.datasets), models)

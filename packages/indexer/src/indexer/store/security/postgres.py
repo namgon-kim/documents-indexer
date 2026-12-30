@@ -1,5 +1,4 @@
 """PostgreSQL SecurityStore (schema `security`; reads `documents.documents.deleted_at`)."""
-from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -22,15 +21,10 @@ from indexer.store.jobs.postgres import verify_fence
 from indexer.store.lease import LeaseTable, PostgresLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
-    ItemKey,
-    ItemState,
-    TargetResult,
     apply_decision,
-    assessment_target_key,
     check_assessment_write,
-    identity_key,
     initial_state,
-    item_states,
+    lease_key_of,
     next_version,
     published_changes,
     settings_revision,
@@ -93,29 +87,22 @@ class PostgresSecurityStore:
             return read_state(self._db, conn, document_id)
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_tokens: Sequence[int] | None = None
+                          next_state: DocumentSecurityState, fencing_token: int | None = None
                           ) -> DocumentSecurityState:
         document_id = assessment.document_id
-        target_key = assessment_target_key(document_id, assessment.target)
         with self._db.transaction() as conn:
             deleted_at = self._deleted_at(conn, document_id)
             state = read_state(self._db, conn, document_id, lock="FOR UPDATE")
             if check_assessment_write(
                     assessment, self._assessment(conn, assessment.assessment_id), state, deleted_at,
-                    expected_state_version, next_state, fencing_tokens,
-                    lambda key, token: self.assessment_leases.verify(conn, (document_id, key), token),
-                    lambda key: self.assessment_leases.current((document_id, key)) is not None):
+                    expected_state_version, next_state, fencing_token,
+                    lambda key, token: self.assessment_leases.verify(conn, (document_id, key), token)):
                 return state
             self._db.run(conn, """INSERT INTO {security}.assessments (assessment_id, document_id, target_key,
                 execution_status, classification, record, assessed_at) VALUES (%s, %s, %s, %s, %s, %s, %s)""",
-                         (assessment.assessment_id, document_id, target_key, assessment.execution_status,
+                         (assessment.assessment_id, document_id, lease_key_of(assessment), assessment.execution_status,
                           assessment.classification and assessment.classification.value,
                           jsonb(assessment.to_contract()), assessment.assessed_at))
-            for index, item in enumerate(assessment.target.items):
-                self._db.run(conn, """INSERT INTO {security}.targets (assessment_id, item_index, document_id,
-                    source_range_key, evidence_kind, content_hash) VALUES (%s, %s, %s, %s, %s, %s)""",
-                             (assessment.assessment_id, index, document_id, identity_key(item)[0],
-                              item.evidence_kind, item.content_hash))
             new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),
                                      self._clock())
             write_state(self._db, conn, document_id, new_state)
@@ -177,26 +164,6 @@ class PostgresSecurityStore:
             rows = self._db.all(conn, """SELECT record FROM {security}.decisions WHERE document_id = %s
                 ORDER BY decided_at, decision_id""", (document_id,))
             return [SecurityDecision.model_validate(row["record"]) for row in rows]
-
-    def item_states(self, document_id: DocumentId, keys: Sequence[ItemKey]) -> list[ItemState]:
-        if not keys:
-            return []
-        ranges = sorted({range_key for range_key, _, _ in keys})
-        hashes = sorted({content_hash for _, _, content_hash in keys})
-        with self._db.transaction() as conn:
-            # the target and result columns only (`targets_lookup` index), never whole records
-            rows = self._db.all(conn, """SELECT t.source_range_key, t.evidence_kind, t.content_hash, a.assessment_id,
-                    a.execution_status, a.classification,
-                    EXISTS (SELECT 1 FROM {security}.decision_assessments da
-                            JOIN {security}.decisions d ON d.decision_id = da.decision_id
-                            WHERE da.assessment_id = a.assessment_id AND d.decision = 'approved') AS approved
-                FROM {security}.targets t JOIN {security}.assessments a ON a.assessment_id = t.assessment_id
-                WHERE t.document_id = %s AND t.source_range_key = ANY(%s) AND t.content_hash = ANY(%s)""",
-                                (document_id, ranges, hashes))
-            results = [TargetResult(row["source_range_key"], row["evidence_kind"], row["content_hash"],
-                                    row["assessment_id"], row["execution_status"], row["classification"])
-                       for row in rows]
-            return item_states(keys, results, {row["assessment_id"] for row in rows if row["approved"]})
 
     def skipped_documents(self) -> list[DocumentId]:
         with self._db.transaction() as conn:
