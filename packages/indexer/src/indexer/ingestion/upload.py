@@ -41,6 +41,7 @@ from indexer.contract.common import (
 from indexer.contract.documents import DocumentFormat, PageOcr, SourceReading, Validity
 from indexer.contract.errors import make_error
 from indexer.contract.model_refs import ModelSelection
+from indexer.contract.review import RefinementSelection
 from indexer.ingestion import page_ocr
 from indexer.ingestion.errors import IngestionError, ingestion_error
 from indexer.ingestion.formats import detect_format
@@ -67,6 +68,7 @@ class UploadRequest:
     conversation_id: ConversationId | None = None
     allow_duplicate: bool = False
     page_ocr: PageOcr | Mapping[str, Any] | None = None  # contract 2.4: the OCR of the page reading
+    refinement: RefinementSelection | None = None  # contract 3.16: the review stages asked for
     source_reading: SourceReading | Mapping[str, Any] | None = None  # contract 2.4: how a text source is read  # existing upload option (10.4): register even when a duplicate is visible
 
 
@@ -227,6 +229,8 @@ class UploadService:
             values["source_reading"] = declared
         if declared_ocr := page_ocr.declare(request.page_ocr, document_format):
             values["page_ocr"] = declared_ocr
+        if request.refinement is not None:
+            values["refinement"] = request.refinement
         if request.conversation_id is not None:
             values["conversation_id"] = request.conversation_id
         meta = DocumentMeta.model_validate(values)

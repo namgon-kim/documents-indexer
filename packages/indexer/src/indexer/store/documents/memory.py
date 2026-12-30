@@ -128,6 +128,9 @@ class MemoryDocumentStore:
             return current
         return self._change(document_id, language=language)
 
+    def set_refinement(self, document_id: DocumentId, refinement) -> DocumentRecord:
+        return self._change(document_id, refinement=refinement)
+
     def set_page_ocr(self, document_id: DocumentId, page_ocr) -> DocumentRecord:
         return self._change(document_id, page_ocr=page_ocr)
 

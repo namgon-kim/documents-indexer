@@ -217,6 +217,12 @@ class RegistryVlm:
         arguments = (provider.base_url, secret.reveal() if secret else "", model.provider_model_name,
                      dict(model.settings), client)
         self._pages, self._images = OpenAIVisionPageReader(*arguments), OpenAIVisionOcrReader(*arguments)
+        self._chat = OpenAICompatibleLLM(client, provider.base_url, secret, model.provider_model_name,
+                                         dict(model.settings))
+
+    def complete(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+        """A question about page images (3.16 `image_review`)."""
+        return self._chat.complete(payload, timeout=timeout)
 
     def parser(self) -> Parser:
         return self._pages

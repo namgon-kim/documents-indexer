@@ -474,7 +474,7 @@ export const TASK_LABELS: Record<string, string> = {
   query_rewrite: "질의 재작성", reranking: "재순위", security_assessment: "보안 판별", table_recognition: "표 인식",
   chart_recognition: "차트 인식", diagram_recognition: "도식 인식", formula_recognition: "수식 인식",
   image_description: "이미지 설명", form_recognition: "서식 인식", semantic_relation_extraction: "의미 관계 추출",
-  table_structure_inference: "표 구조 추론", document_summarization: "문서 개요 생성",
+  table_structure_inference: "표 구조 추론", image_review: "자동 교정(이미지 대조)", text_review: "품질 개선·오탈자 추천", document_summarization: "문서 개요 생성",
 };
 
 export function formatBytes(value: number) {

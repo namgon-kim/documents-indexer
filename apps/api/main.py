@@ -30,6 +30,7 @@ from indexer.contract.common import ConversationId, DocumentId, RunId, permissio
 from indexer.contract.documents import PageOcr, SourceReading, SourceReadingChange
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.model_refs import ModelSelection
+from indexer.contract.review import RefinementSelection
 from indexer.contracts import IndexerError
 from indexer.datasets.access import close_shared
 from indexer.failures import error_of
@@ -60,6 +61,7 @@ LOG = logging.getLogger(__name__)
 _MODEL_SELECTION = TypeAdapter(ModelSelection)
 _SOURCE_READING = TypeAdapter(SourceReading)
 _PAGE_OCR = TypeAdapter(PageOcr)
+_REFINEMENT = TypeAdapter(RefinementSelection)
 _TAGS = TypeAdapter(list[Annotated[str, Field(min_length=1, max_length=128)]])
 # Multipart framing around the file (boundaries, headers, the context and option parts).
 _UPLOAD_FRAMING_BYTES = 65536
@@ -335,6 +337,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
                      document_policy: Annotated[str | None, Form()] = None,
                      source_reading: Annotated[str | None, Form()] = None,
                      page_ocr: Annotated[str | None, Form()] = None,
+                     refinement: Annotated[str | None, Form()] = None,
                      conversation_id: Annotated[str | None, Form(min_length=1, max_length=256)] = None,
                      allow_duplicate: Annotated[bool, Form()] = False):
         """Multipart: `file`, `context` (JSON), optional `collection_id` (omitted: the single allowed collection,
@@ -342,6 +345,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
         `model_selection` (JSON object, 1.10), `document_policy` (JSON `{external_transfer?: "denied"}`),
         `source_reading` (JSON `{text_encoding?, delimiter?, header?}`, 2.4: how a text source is read),
         `page_ocr` (JSON `{ocr?: auto|force, dpi?}`, 2.4: the OCR of the page reading),
+        `refinement` (JSON `{a, b}`, 3.16: the review stages),
         `conversation_id`, `allow_duplicate` (10.4)."""
         policy = _parse_json_part(document_policy, _DOCUMENT_POLICY, "document_policy")
         request = UploadRequest(
@@ -351,6 +355,7 @@ def create_app(config: Config | None = None, *, ingestion: Ingestion | None = No
             document_external_transfer=policy.external_transfer if policy else None,
             source_reading=_parse_json_part(source_reading, _SOURCE_READING, "source_reading"),
             page_ocr=_parse_json_part(page_ocr, _PAGE_OCR, "page_ocr"),
+            refinement=_parse_json_part(refinement, _REFINEMENT, "refinement"),
             conversation_id=conversation_id, allow_duplicate=allow_duplicate)
         result = await run_in_threadpool(ingestion.upload.register, request)
         view = await run_in_threadpool(ingestion.control.status, context, result.document_id)

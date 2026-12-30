@@ -49,9 +49,12 @@ from indexer.contract.jobs import (
     ReprocessRequest,
     ReprocessRequester,
 )
+from indexer.contract.review import RefinementSelection, ReviewStage
 from indexer.ingestion import page_ocr as page_ocr_setting
+from indexer.ingestion import review_record
 from indexer.ingestion.conversion import content_identity
 from indexer.ingestion.errors import IngestionError, ingestion_error
+from indexer.ingestion.review_record import ReviewRecord
 from indexer.ingestion.routes.layout import parser_available
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import (
@@ -64,6 +67,7 @@ from indexer.ingestion.scheduler.pipeline import (
     replaced_extract,
     reprocess_extract,
     reprocess_status,
+    requested_review,
     retry_inspect,
 )
 from indexer.ingestion.scheduler.reassess import skipped_reassessment
@@ -82,7 +86,7 @@ from indexer.ingestion.workers.layout_run import (
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError, store_error
-from indexer.store.jobs.interface import JobRecord
+from indexer.store.jobs.interface import GATED_APPROVALS, JobRecord
 from indexer.store.publication.interface import ABORTABLE
 
 PAUSABLE = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY,
@@ -248,8 +252,9 @@ class IngestionControl:
         jobs = stores.jobs.list_for_document(document_id)
         replaced = [job for job in jobs if job.status in _WAITING
                     and job.job.job_kind not in (JobKind.INSPECT, JobKind.DELETE_DOCUMENT)]
-        takeover = None
+        takeover, refine = None, None
         for job in replaced:  # in creation order: the latest wins
+            refine = job.payload.get("refine", refine)
             if found := job.payload.get("data_policy"):
                 data_policy = combined_policy(DataPolicy.model_validate(found), data_policy)
             if source_reading is None and "source_reading" in job.payload:
@@ -269,7 +274,7 @@ class IngestionControl:
         if facts.processing.phase in REPROCESSABLE:
             return stores.jobs.enqueue(reprocess_extract(
                 document_id, event_id, request, data_policy, actor.to_contract(), source_reading=source_reading,
-                page_ocr=page_ocr, takeover=takeover))
+                page_ocr=page_ocr, takeover=takeover, refine=refine))
         # first pass: nothing is published, so what the request declares is the document's from here (like `retry`)
         settled, settled_ocr = declared
         if settled:
@@ -277,7 +282,7 @@ class IngestionControl:
         if settled_ocr:
             stores.documents.set_page_ocr(document_id, settled_ocr[0][0])
         payload = {"data_policy": data_policy.to_contract(), **(page_ocr or {}),
-                   **({"takeover": takeover} if takeover else {})}
+                   **({"takeover": takeover} if takeover else {}), **({"refine": refine} if refine else {})}
         inspecting = next((job for job in jobs if job.job.job_kind == JobKind.INSPECT and job.status in _WAITING), None)
         if inspecting is not None:  # its extraction is not queued yet: the inspection hands the policy on
             stores.jobs.update_waiting_payload(inspecting.job_id, {**inspecting.payload, **payload})
@@ -361,6 +366,85 @@ class IngestionControl:
 
         self._control(context, document_id, DocumentControlAction.RETRY, apply, rule)
         return self.status(context, document_id)
+
+    # --- review (3.16) ---
+
+    def review_record(self, document_id: DocumentId) -> tuple[int, ReviewRecord] | None:
+        """The active generation and what is kept beside it for review; None without either."""
+        state = self.runtime.stores.publication.generation_state(document_id)
+        if state is None or state.active_generation is None:
+            return None
+        record = review_record.load(self.runtime.stores.objects, document_id, state.active_generation)
+        return None if record is None else (state.active_generation, record)
+
+    def refinement(self, context: RequestContext, document_id: DocumentId) -> dict[str, Any]:
+        """What the active generation's review holds (3.16 `RefinementStageState`)."""
+        view = self.status(context, document_id)  # `DOCUMENT_NOT_FOUND` as the progress-status path says
+        document = self.facts(view.document_id).document
+        found = self.review_record(document_id)
+        jobs = self.runtime.stores.jobs.list_for_document(document_id)
+        return {"selection": (document.refinement or RefinementSelection(a=False, b=False)).to_contract(),
+                "generation": found[0] if found else None,
+                "waiting": any(job.job.job_kind == JobKind.REFINE_REGION and job.status in UNFINISHED for job in jobs),
+                "stages": [state.to_contract() for state in review_record.stage_states(found[1])] if found else []}
+
+    def refine(self, context: RequestContext, document_id: DocumentId, *, stages: Sequence[str],
+               confirm_rerun_b: bool = False) -> dict[str, Any]:
+        """Run the chosen stages on the document (3.16): merged into an extraction that waits, otherwise a review of
+        the latest generation in the place of the waiting review and publication."""
+        stores = self.runtime.stores
+        chosen = {ReviewStage(stage) for stage in stages}
+
+        def rule(facts: DocumentFacts) -> Error | None:
+            if not chosen:
+                return ingestion_error("INVALID_REQUEST", "실행할 단계를 골라 주세요.")
+            if facts.document.security.approval_state in GATED_APPROVALS:
+                return ingestion_error("SECURITY_APPROVAL_REQUIRED", "승인을 기다리거나 거부된 문서입니다.")
+            found = self.review_record(document_id)
+            if found is None or facts.processing.phase not in REPROCESSABLE:
+                return _not_allowed()
+            done = found[1].stages
+            if ReviewStage.A in chosen and done == [ReviewStage.B] and not confirm_rerun_b:
+                return ingestion_error("CONTROL_NOT_ALLOWED",
+                                       "품질 개선만 한 문서입니다. 자동 교정을 하면 품질 개선을 다시 판정합니다.")
+            return None
+
+        def apply(facts: DocumentFacts, event_id: str) -> dict[str, Any]:
+            done = self.review_record(document_id)[1].stages
+            wanted = chosen | ({ReviewStage.B} if ReviewStage.A in chosen and ReviewStage.B in done else set())
+            jobs = stores.jobs.list_for_document(document_id)
+            waiting = [job for job in jobs if job.status in _WAITING and job.job.job_kind != JobKind.DELETE_DOCUMENT]
+            for job in waiting:
+                earlier = job.payload.get("refine") or {}
+                wanted |= {ReviewStage(stage) for stage, on in earlier.items() if on}
+            selection = {stage.value: stage in wanted for stage in ReviewStage}
+            stores.documents.set_refinement(document_id, RefinementSelection.model_validate(selection))
+            extracting = next((job for job in waiting if job.job.job_kind == JobKind.EXTRACT), None)
+            if extracting is not None:  # its generation is reviewed when it is built
+                stores.jobs.update_waiting_payload(extracting.job_id, {**extracting.payload, "refine": selection})
+                return {"accepted": True, "merged_into": extracting.job_id}
+            replaced = [job for job in waiting if job.job.job_kind in (JobKind.PUBLISH, JobKind.REFINE_REGION)]
+            state = stores.publication.generation_state(document_id)
+            base, pending = state.active_generation, None
+            for job in replaced:  # the latest wins: what waits to be published is what the review reads
+                if job.job.job_kind == JobKind.PUBLISH:
+                    base = job.job.expected_generation
+                    pending = {key: value for key, value in job.payload.items() if key != "refine"}
+                else:
+                    base, pending = job.payload["base_generation"], job.payload.get("publish")
+            discarded = stores.jobs.discard_waiting([job.job_id for job in replaced], {"cancel_reason": SUPERSEDED})
+            if discarded != len(replaced):
+                raise store_error("PHASE_MISMATCH", "a waiting job started meanwhile")
+            generations = {job.job.expected_generation for job in replaced if job.job.job_kind == JobKind.PUBLISH}
+            for manifest in stores.publication.list_for_document(document_id):
+                if manifest.generation in generations and manifest.status in ABORTABLE:
+                    stores.publication.discard(manifest.publication_id)
+            payload = {"refine": selection, "base_generation": base, "data_policy": context.data_policy.to_contract(),
+                       "reprocess": {"reason": "user_request"}, **({"publish": pending} if pending else {})}
+            job = stores.jobs.enqueue(requested_review(document_id, event_id, payload))
+            return {"accepted": True, "job_ids": [job.job_id]}
+
+        return self._control(context, document_id, "reprocess", apply, rule)
 
     # --- reprocess (3.12) ---
 

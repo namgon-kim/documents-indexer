@@ -593,6 +593,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `model_selection` | `ModelSelection` (1.10) | N | 업로드 때 사용자가 고른 모델. 재처리 요청의 선택이 이보다 우선한다 |
 | `source_reading` | `SourceReading` | N | 텍스트 원본(`txt`·`md`·`csv`·`tsv`)을 어떻게 읽을지 사용자가 **지정한** 값. 없으면 파일에서 판별한 값으로 읽는다. 아래 "`SourceReading`" |
 | `page_ocr` | `PageOcr` | N | 쪽 문서(`pdf`·`png`·`jpeg`)를 어떻게 읽을지 사용자가 **지정한** 값(정밀 분석을 쓸지, 쓰면 OCR 옵션). 없으면 운영자 기본값은 `whole_document`를 정하지 못하므로(`ocr`·`dpi`만) 지정이 없으면 정밀 분석을 쓰지 않는다. 아래 "`PageOcr`" |
+| `refinement` | `RefinementSelection` | N | 이 문서에 요청한 보조 판정 단계(3.16) |
 | `created_at` | `timestamp` | Y | 업로드 시각 |
 | `retention` | `{ retention_expires_at: timestamp \| null, legal_hold: boolean }` | Y | 보존 정책(4.6) |
 | `conversation_id` | `ConversationId` | N | 대화 중 올린 임시 문서일 때. 대화가 끝나면 삭제하거나 영구 문서로 전환한다(구조 방안 4.4) |
@@ -663,6 +664,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `provenance` | `Provenance` | Y | |
 | `quality_status` | `QualityStatus` | Y | |
 | `purpose` | `ElementPurpose` | N | `content`(기본, 원본 내용) \| `notice`(원본 내용이 아니라 시스템이 붙인 안내: 읽지 않은 것의 표시, 슬라이드 번호 라벨) |
+| `corrections` | `{ item_id, kind, before, after, origin }[]` | N | 보조 판정이 바꾼 글과 원래 글(3.16). 바꾸지 않았으면 빈 목록 |
 | `extension` | `ElementExtension` | N | 유형별 확장 |
 
 **안내 요소(`purpose = notice`)** — 원본 위치에 연결해 문서 열람과 상태 표시에 제공하고, 원본 내용이나 근거로 쓰지 않는다. 공통 골격 1.1.0에서 추가했다.

@@ -62,7 +62,8 @@ def extract_after(document_id: DocumentId, parent_job: JobId, priority: int = PR
 def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[str, Any],
                       data_policy: DataPolicy, requested_by: dict[str, Any] | None = None, *,
                       source_reading: Mapping[str, Any] | None = None,
-                      page_ocr: Mapping[str, Any] | None = None, takeover: str | None = None) -> NewJob:
+                      page_ocr: Mapping[str, Any] | None = None, takeover: str | None = None,
+                      refine: Mapping[str, Any] | None = None) -> NewJob:
     """A reprocess of the whole document from `extract` (3.12); the request fields are the merge key and the
     requester's policy (`data_policy`) applies to the whole reprocess. `source_reading`: the declaration this
     reprocess reads the source with (the document's own after the request's change; empty: none), when the request
@@ -75,7 +76,8 @@ def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[s
                                                          if source_reading is not None else {}),
                                                       **(dict(page_ocr) if page_ocr is not None else {}),
                                                       **({"requested_by": requested_by} if requested_by else {}),
-                                                      **({"takeover": takeover} if takeover else {})})
+                                                      **({"takeover": takeover} if takeover else {}),
+                                                      **({"refine": dict(refine)} if refine else {})})
 
 
 def replaced_extract(document_id: DocumentId, event_id: str, payload: Mapping[str, Any],
@@ -89,6 +91,18 @@ def publish_after(document_id: DocumentId, extract_job: JobId, generation: Gener
                   payload: Mapping[str, Any], priority: int = PRIORITY_UPLOAD) -> NewJob:
     return _job(JobKind.PUBLISH, document_id, f"publish:{extract_job}", parent=extract_job, generation=generation,
                 payload=payload, priority=priority)
+
+
+def refine_after(document_id: DocumentId, parent_job: JobId, payload: Mapping[str, Any],
+                 priority: int = PRIORITY_UPLOAD) -> NewJob:
+    """The review of the generation `payload.base_generation` (3.16)."""
+    return _job(JobKind.REFINE_REGION, document_id, f"refine:{parent_job}", parent=parent_job, payload=payload,
+                priority=priority)
+
+
+def requested_review(document_id: DocumentId, event_id: str, payload: Mapping[str, Any]) -> NewJob:
+    return _job(JobKind.REFINE_REGION, document_id, f"refine:{document_id}:{event_id}", payload=payload,
+                priority=PRIORITY_REPROCESS)
 
 
 def delete_document(document_id: DocumentId) -> NewJob:
@@ -106,9 +120,12 @@ def reprocess_status(jobs: list[JobRecord], approval: ApprovalState) -> Reproces
     if not extracts:
         return None
     extract = extracts[-1]
+    reviews = [record for record in jobs if record.job.job_kind == JobKind.REFINE_REGION
+               and record.job.parent_job_id == extract.job_id]  # 3.16: between the extraction and the publication
+    parents = {extract.job_id, *(record.job_id for record in reviews)}
     publishes = [record for record in jobs if record.job.job_kind == JobKind.PUBLISH
-                 and record.job.parent_job_id == extract.job_id]
-    current = publishes[-1] if publishes else extract
+                 and record.job.parent_job_id in parents]
+    current = publishes[-1] if publishes else reviews[-1] if reviews else extract
     status = current.job.status
     if status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT):
         state = "approval_required" if publishes and approval_waiting else "publishing" if publishes else "waiting"

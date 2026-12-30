@@ -343,6 +343,24 @@ def element(context: RequestContextDep, s: ServicesDep, doc: UUID, element_id: s
 # --- changes -------------------------------------------------------------------------------------------------
 
 
+class RefinementBody(Body):
+    """3.16: the review stages to run. `confirm_rerun_b`: the person knows that correcting after quality improvement
+    judges that again."""
+    stages: list[Literal["a", "b"]] = Field(min_length=1)
+    confirm_rerun_b: bool = False
+
+
+@router.get("/v1/documents/{doc}/refinement")
+def refinement(context: RequestContextDep, s: ServicesDep, doc: UUID):
+    return s.ingestion.control.refinement(context, document_id(doc))
+
+
+@router.post("/v1/documents/{doc}/refinement", status_code=202)
+def refine(context: RequestContextDep, s: ServicesDep, doc: UUID, body: RefinementBody):
+    return s.ingestion.control.refine(context, document_id(doc), stages=body.stages,
+                                      confirm_rerun_b=body.confirm_rerun_b)
+
+
 @router.post("/v1/documents/{doc}/reprocess", status_code=202)
 def reprocess(context: RequestContextDep, s: ServicesDep, doc: UUID, body: ReprocessBody):
     return s.ingestion.control.reprocess(context, document_id(doc), reason=body.reason, region_ids=body.region_ids,

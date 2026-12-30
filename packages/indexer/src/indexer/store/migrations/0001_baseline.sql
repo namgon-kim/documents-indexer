@@ -34,6 +34,8 @@ CREATE TABLE {documents}.documents (
     source_reading jsonb,
     -- The OCR of the page reading the document declares (contract 2.4 `page_ocr`).
     page_ocr jsonb,
+    -- The review stages the document asks for (contract 3.16 `RefinementSelection`).
+    refinement jsonb,
     CHECK ((parent_document_id IS NULL) = (attachment_path IS NULL))
 );
 -- No unique constraint on the source hash: inaccessible duplicates still get their own DocumentId (plan F-03).

@@ -66,6 +66,8 @@ class IngestionSettings:
     layout_unit_attempts: int = 2  # attempts of one unit before it is recorded as failed (a range is split first)
     layout_retry_pages: int = 200  # pages one extraction may send again after failures
     control_poll_seconds: float = 2.0  # how often a job waiting for a call checks pause, deletion and its lease
+    refinement_call_limit: int = 200  # model calls one review of a document may make (3.16; unmeasured)
+    refinement_deadline_seconds: float = 1800.0  # items not asked by then are failed
 
     def __post_init__(self):
         if not 1 <= self.layout_range_pages <= SYNC_PAGE_LIMIT:  # a longer range would take an asynchronous API

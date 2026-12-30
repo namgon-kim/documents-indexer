@@ -44,18 +44,21 @@ from indexer.contract.enums import ElementType
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ProcessingPhase
 from indexer.contract.model import TableFragment
+from indexer.contract.review import RefinementSelection
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Completeness, CoverageGapReason, ElementRange, ElementRef, RowRange
 from indexer.datasets.build import DatasetBuilder, StreamSource
 from indexer.datasets.elements import dataset_element
+from indexer.ingestion import refinement
 from indexer.ingestion.conversion import record_generation_source
 from indexer.ingestion.failures import RetryLater
 from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
+from indexer.ingestion.review_record import ReviewRecord, record_key
 from indexer.ingestion.routes.native_images import local_images
-from indexer.ingestion.scheduler.pipeline import publish_after
+from indexer.ingestion.scheduler.pipeline import publish_after, refine_after
 from indexer.ingestion.source_reading import effective
 from indexer.ingestion.table_preview import table_previews
 from indexer.ingestion.table_sources import continuation_chains, table_sources
@@ -335,6 +338,13 @@ def run(ctx: JobContext) -> None:
         # active generation stays as it is, and what the job read or failed stays in its progress
         ctx.finish({"unchanged": True, "no_model": missing} if missing else {"unchanged": True})
         return
+    build_generation(ctx, record, output, missing, reading)
+
+
+def build_generation(ctx: JobContext, record: DocumentRecord, output: ParserOutput, missing: dict, reading: dict | None,
+                     *, apply=None, review: ReviewRecord | None = None) -> None:
+    """A new generation of `output`, judged and handed to its publication. A review (`workers.refine`) gives the
+    answers as `apply(build_of, options)` and what to keep beside the generation as `review`."""
     models = ctx.runtime.stores.models
     generation = models.issue_generation(ctx.document_id)
     lease = models.generation_leases.acquire((ctx.document_id, generation), ctx.owner,
@@ -345,7 +355,10 @@ def run(ctx: JobContext) -> None:
     options = BuildOptions(generation=generation, attempt_id=AttemptId(new_uuid7()), title=record.document.title,
                            validity=record.document.validity, effective_date=record.document.effective_date,
                            phase=ProcessingPhase.BASIC_PUBLISHED)
-    build = build_or_fail(output, options)
+    build = build_or_fail(output, options) if apply is None else apply(build_or_fail, options)
+    if review is None:
+        review = ReviewRecord(output, refinement.collect(output, build), missing=missing, provenance=reading)
+    ctx.put_object(record_key(ctx.document_id, generation), review.stream())
     datasets = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)
     ready = {element_id for element_id, item in datasets.items() if item.dataset.status == "ready"}
     if ready:
@@ -396,10 +409,20 @@ def run(ctx: JobContext) -> None:
         return
     reprocess = {key: ctx.payload[key] for key in ("reprocess", "data_policy", "source_reading", "page_ocr",
                                                            "page_ocr_requested") if key in ctx.payload}
-    publish = publish_after(ctx.document_id, ctx.record.job_id, generation, {
-        "quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
-        "assessment_coverage": coverage.to_contract(),
-        **({"assessment_id": judged} if judged and reprocess else {}), **reprocess}, priority=ctx.record.job.priority)
+    publishing = {"quality_warnings": warnings, "relations": bool(build.relations), "datasets": bool(datasets),
+                  "assessment_coverage": coverage.to_contract(),
+                  **({"assessment_id": judged} if judged and reprocess else {}), **reprocess}
+    selection = ctx.payload.get("refine") or (record.document.refinement
+                                         or RefinementSelection(a=False, b=False)).to_contract()
+    wanted = [stage for stage, on in selection.items() if on]
+    if apply is None and any(item.stage.value in wanted for item in review.items):
+        # 3.16: the review runs on this sealed generation and its result is what gets published
+        publish = refine_after(ctx.document_id, ctx.record.job_id, {
+            "refine": selection, "base_generation": generation, "publish": publishing, **reprocess},
+            priority=ctx.record.job.priority)
+    else:
+        publish = publish_after(ctx.document_id, ctx.record.job_id, generation, publishing,
+                                priority=ctx.record.job.priority)
     # 3.13 #51: a first pass whose judgment waits for a decision stays in `assessing_security`; its `publish` job is
     # not leased before it (3.12 임대 조건). A reprocess's publish embeds under the same policy and reports progress
     ctx.finish(result, next_jobs=[publish], quality_warnings=warnings)

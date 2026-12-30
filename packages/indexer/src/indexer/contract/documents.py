@@ -10,6 +10,7 @@ from indexer.contract.common import Actor, CollectionId, ConversationId, DataPol
 from indexer.contract.ingestion import DocumentSecurityState
 from indexer.contract.model_refs import ModelSelection
 from indexer.contract.placeholders import CategorySegment
+from indexer.contract.review import RefinementSelection
 
 
 class DocumentFormat(StrEnum):
@@ -143,6 +144,7 @@ class Document(ContractModel):
     model_selection: ModelSelection | None = None
     source_reading: SourceReading | None = None
     page_ocr: PageOcr | None = None
+    refinement: RefinementSelection | None = None
     created_at: datetime
     retention: DocumentRetention
     conversation_id: ConversationId | None = None

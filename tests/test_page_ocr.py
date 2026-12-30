@@ -318,13 +318,11 @@ def test_the_same_change_requested_twice_is_one_reprocess(world):
                                               page_ocr={"ocr": "force"})
     second = world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
                                                page_ocr={"ocr": "force"})
-    other = None
-    try:
-        other = world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
-                                                  page_ocr={"ocr": "force", "dpi": 100})
-    except IngestionError:
-        pass  # a different request while one waits is refused: never run beside it
-    assert second["merged_into"] == first["job_ids"][0] and other is None
+    other = world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
+                                              page_ocr={"ocr": "force", "dpi": 100})
+    assert second["merged_into"] == first["job_ids"][0]
+    # 3.16: a different request takes the place of the waiting one, never runs beside it
+    assert world.stores.jobs.get(first["job_ids"][0]).status == "cancelled" and other["job_ids"] != first["job_ids"]
 
 
 # --- the model that is called is the one the OCR in force was checked against ----------------------------------------

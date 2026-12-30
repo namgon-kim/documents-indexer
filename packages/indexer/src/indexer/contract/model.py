@@ -34,6 +34,7 @@ from indexer.contract.enums import (
     TextRole,
     table_complexity,
 )
+from indexer.contract.review import Correction
 from indexer.contract.values import (
     BoundingBox,
     CellRange,
@@ -99,6 +100,7 @@ class Element(ContractModel):
     quality_status: QualityStatus
     purpose: ElementPurpose = ElementPurpose.CONTENT  # `notice`: the system's words, shown, never evidence
     extension: ElementExtension | None = None
+    corrections: list[Correction] = Field(default_factory=list)  # what a review changed, with the text as it was read (3.16)
 
     @model_validator(mode="before")
     @classmethod

@@ -145,6 +145,8 @@ class ModelBuild:
     # The provider that read an element, for the elements a parser read (`Block.reader`).
     readers: dict[ElementId, str] = field(default_factory=dict)
     unsupported_regions: frozenset[RegionId] = frozenset()  # left unread for want of a reading (`Block.unsupported`)
+    # The parser element (`ParserOutput.elements` index) each element was built from (3.16 review).
+    raw_of: dict[ElementId, int] = field(default_factory=dict)
 
 
 def _digest(value) -> str:
@@ -603,7 +605,8 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
                       frozenset(regions[block.index].region_id for block in blocks if block.picture),
                       frozenset(regions[block.index].region_id for block in blocks if block.structural),
                       {by_block[block.index].element_id: block.reader for block in built if block.reader},
-                      frozenset(regions[block.index].region_id for block in blocks if block.unsupported))
+                      frozenset(regions[block.index].region_id for block in blocks if block.unsupported),
+                      {element_id: block.index for block in built for element_id in ids_by_block[block.index]})
 
 
 def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOptions, elements: list[Element],
@@ -614,7 +617,7 @@ def replace_elements(build: ModelBuild, output: ParserOutput, options: BuildOpti
         output, options, elements, build.relations, build.source_units, registry)})
     return ModelBuild(build.source_units, build.regions, build.candidates, elements, build.relations,
                       build.evidence_coverage, overview, build.model_version, build.picture_regions,
-                      build.structural_regions, build.readers, build.unsupported_regions)
+                      build.structural_regions, build.readers, build.unsupported_regions, build.raw_of)
 
 
 def _mark(text: str) -> str:

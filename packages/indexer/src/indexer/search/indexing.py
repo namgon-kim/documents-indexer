@@ -130,7 +130,8 @@ class IndexWriter:
             self.publication.record_representations(manifest.publication_id, [item], [membership(item)], fence)
 
         overview = self.models.get_overview(manifest.document_id, manifest.generation)
-        representations = represent_elements(elements, registry.get)
+        representations = represent_elements(elements, registry.get,
+                                            self.models.list_relations(manifest.document_id, manifest.generation))
         texts = self.table_texts(elements) if self.table_texts is not None else None
         earlier: list[tuple[Representation, OverviewAnalysis]] = []  # read once, in one order, for both uses
 

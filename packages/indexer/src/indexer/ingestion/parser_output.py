@@ -13,7 +13,7 @@ units the blocks name, which cannot see sheets or slides without content.
 """
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, fields, replace
 from typing import Any
 
 from indexer.contract.base import canonical_hash
@@ -363,3 +363,28 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
                                            "asset": asset_id})
         blocks.append(block)
     return units.all(), blocks
+
+
+def output_to_json(output: ParserOutput) -> dict[str, Any]:
+    """The reading as it is stored with a generation, so a review (3.16) builds on it without parsing again."""
+    data = {field.name: getattr(output, field.name) for field in fields(output)}
+    for name in ("failed_pages", "absent_kinds", "incomplete_pages", "layout_pages"):
+        data[name] = sorted(data[name])
+    data["elements"] = [dict(element) for element in output.elements]
+    data["format"] = output.format.value
+    data["units"] = None if output.units is None else [
+        {**asdict(unit), "unit_kind": unit.unit_kind.value,
+         "source_layer": getattr(unit.source_layer, "value", unit.source_layer)} for unit in output.units]
+    return data
+
+
+def output_from_json(data: Mapping[str, Any]) -> ParserOutput:
+    values = dict(data)
+    for name in ("failed_pages", "absent_kinds", "incomplete_pages", "layout_pages"):
+        values[name] = frozenset(values[name])
+    values["format"] = DocumentFormat(values["format"])
+    if values["units"] is not None:
+        values["units"] = [UnitSpec(**{**unit, "unit_kind": SourceUnitKind(unit["unit_kind"]),
+                                       "source_layer": unit["source_layer"] and SourceLayer(unit["source_layer"])})
+                           for unit in values["units"]]
+    return ParserOutput(**values)

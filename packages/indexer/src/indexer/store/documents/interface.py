@@ -44,6 +44,7 @@ from indexer.contract.jobs import DocumentChangeEvent
 from indexer.contract.model_refs import ModelSelection
 from indexer.contract.placeholders import CategorySegment
 from indexer.contract.regions import SourceUnit
+from indexer.contract.review import RefinementSelection
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Page
 from indexer.store.base import AccessPredicate, ensure_not_deleted
@@ -76,6 +77,7 @@ class DocumentMeta(ContractModel):
     model_selection: ModelSelection | None = None
     source_reading: SourceReading | None = None
     page_ocr: PageOcr | None = None
+    refinement: RefinementSelection | None = None
     created_at: datetime
     retention: DocumentRetention
     conversation_id: ConversationId | None = None
@@ -139,6 +141,10 @@ class DocumentStore(Protocol):
         `access_fingerprint`, plus any filter); the cursor is bound to it (`CURSOR_INVALID`, contract 1.9)."""
 
     def set_tags(self, document_id: DocumentId, tags: list[str], actor: Actor) -> DocumentRecord: ...
+
+    def set_refinement(self, document_id: DocumentId, refinement: RefinementSelection | None) -> DocumentRecord:
+        """Replace the review stages the document asks for (3.16)."""
+        ...
 
     def set_page_ocr(self, document_id: DocumentId, page_ocr: PageOcr | None) -> DocumentRecord:
         """Replace what was declared about the OCR of the page reading (contract 2.4 `page_ocr`; None: nothing declared)."""

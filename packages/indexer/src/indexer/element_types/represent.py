@@ -24,8 +24,8 @@ from dataclasses import dataclass
 from indexer.contract.base import canonical_hash
 from indexer.contract.capabilities import RepresentationKind
 from indexer.contract.common import DocumentId, ElementId, RepresentationId
-from indexer.contract.enums import ElementType, TextRole
-from indexer.contract.model import Element, TableExtension
+from indexer.contract.enums import ElementType, RelationType, TextRole
+from indexer.contract.model import Element, Relation, TableExtension
 from indexer.contract.search import Representation
 from indexer.contract.values import ElementPurpose
 from indexer.embedding_input import (
@@ -192,8 +192,28 @@ def heading_text(section: Element) -> str:
     return "" if section.purpose == ElementPurpose.NOTICE else section.text or ""
 
 
-def represent_elements(elements: Sequence[Element], bundle_for: Callable[[str], object | None]
-                       ) -> list[Representation]:
+def text_chains(elements: Sequence[Element], relations: Sequence[Relation]) -> dict[str, list[tuple[str, str]]]:
+    """Body texts a review found to run on across a boundary (3.16 `continues`): first element id →
+    [(following element id, what goes between)]."""
+    texts = {element.element_id for element in elements if element.element_type == ElementType.TEXT}
+    following = {}
+    for relation in relations:
+        source, target = relation.source.element_ref, relation.target.element_ref
+        if relation.relation_type == RelationType.CONTINUES and source and target \
+                and source.element_id in texts and target.element_id in texts:
+            following[target.element_id] = (source.element_id, " " if relation.relation_id.endswith("_space") else "")
+    chains = {}
+    for head in set(following) - {later for later, _ in following.values()}:
+        chain, current = [], head
+        while current in following and following[current][0] not in {head, *(item for item, _ in chain)}:
+            chain.append(following[current])
+            current = following[current][0]
+        chains[head] = chain
+    return chains
+
+
+def represent_elements(elements: Sequence[Element], bundle_for: Callable[[str], object | None],
+                       relations: Sequence[Relation] = ()) -> list[Representation]:
     """Representations of a whole generation, in element order: each element through its bundle's `represent`
     (unknown types and bundles without it use the default), with its section path and caption resolved here."""
     by_id = {element.element_id: element for element in elements}
@@ -208,10 +228,19 @@ def represent_elements(elements: Sequence[Element], bundle_for: Callable[[str], 
             parent = by_id.get(parent.parent_element_id) if parent.parent_element_id else None
         return chain[::-1]
 
+    chains = text_chains(elements, relations)
+    joined = {element_id for chain in chains.values() for element_id, _ in chain}
     result: dict[RepresentationId, Representation] = {}
     for element in elements:
-        if element.purpose == ElementPurpose.NOTICE:  # not the source's content: nothing to search
+        if element.purpose == ElementPurpose.NOTICE or element.element_id in joined:  # nothing to search on its own
             continue
+        parts = [element]
+        if element.element_id in chains:  # one representation of the whole run of text (5.4); citations stay apart
+            text = element.text
+            for element_id, between in chains[element.element_id]:
+                parts.append(by_id[element_id])
+                text += between + by_id[element_id].text
+            element = element.model_copy(update={"text": text})
         chain = sections(element)
         caption_id = ((element.extension.data.get("caption_element_id") if element.extension else None)
                       if element.known_type else None)
@@ -221,6 +250,11 @@ def represent_elements(elements: Sequence[Element], bundle_for: Callable[[str], 
         bundle = bundle_for(element.element_type) if element.known_type else None
         represent = getattr(bundle, "represent", None)
         produced = represent(element, context) if represent is not None else default_represent(element, context)
+        if len(parts) > 1:
+            pages = sorted({page for part in parts for page in page_numbers(part) or ()}) or None
+            produced = [representation(item.document_id, item.kind, [part.element_id for part in parts], item.text,
+                                       item.element_type, item.section_element_id, pages,
+                                       item.excluded_from_fact_search) for item in produced]
         for item in produced:
             result.setdefault(item.representation_id, item)
     return list(result.values())

@@ -30,7 +30,7 @@ from indexer.ingestion.errors import refused_error
 from indexer.ingestion.failures import DocumentFailed, JobStopped, RetryLater
 from indexer.ingestion.runtime import IngestionRuntime
 from indexer.ingestion.scheduler.pipeline import FAILABLE_PHASES, reprocess_status
-from indexer.ingestion.workers import delete, extract, inspect, publish
+from indexer.ingestion.workers import delete, extract, inspect, publish, refine
 from indexer.ingestion.workers.context import JobContext
 from indexer.ingestion.workers.datasets_cleanup import CLEANUP_INTERVAL, cleanup_datasets
 from indexer.observability import log_context, log_event
@@ -45,6 +45,7 @@ HANDLERS: dict[JobKind, Handler] = {
     JobKind.INSPECT: inspect.run,
     JobKind.EXTRACT: extract.run,
     JobKind.PUBLISH: publish.run,
+    JobKind.REFINE_REGION: refine.run,
     JobKind.DELETE_DOCUMENT: delete.run,
 }
 

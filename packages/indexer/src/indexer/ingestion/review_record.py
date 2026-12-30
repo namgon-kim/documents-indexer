@@ -1,0 +1,66 @@
+"""What is kept beside a generation for review (3.16): the original reading, every usable answer given about it and
+the generation's items with their states. A later review applies the answers to the same reading again, so nothing is
+parsed or asked twice."""
+import json
+from dataclasses import dataclass, field
+from io import BytesIO
+from typing import Any
+
+from indexer.contract.review import ItemState, RefinementStageState, ReviewStage, StageState, UnresolvedItem
+from indexer.ingestion.parser_output import ParserOutput, output_from_json, output_to_json
+from indexer.ingestion.refinement import Answer
+
+
+def record_key(document_id: str, generation: int) -> str:
+    return f"documents/{document_id}/review/{generation}.json"
+
+
+@dataclass
+class ReviewRecord:
+    output: ParserOutput
+    items: list[UnresolvedItem]
+    answers: list[Answer] = field(default_factory=list)
+    stages: list[ReviewStage] = field(default_factory=list)  # the stages that have run
+    # how the reading was made (`extract`): what the parser could not use, and who read what (2.4)
+    missing: dict[str, str] = field(default_factory=dict)
+    provenance: dict[str, Any] | None = None
+
+    def stream(self) -> BytesIO:
+        return BytesIO(json.dumps({
+            "reading": output_to_json(self.output), "items": [item.to_contract() for item in self.items],
+            "answers": [answer.to_json() for answer in self.answers],
+            "stages": [stage.value for stage in self.stages], "missing": self.missing,
+            "provenance": self.provenance}, ensure_ascii=False).encode())
+
+
+def load(objects, document_id: str, generation: int) -> ReviewRecord | None:
+    key = record_key(document_id, generation)
+    if key not in objects.list_keys(f"documents/{document_id}/review"):
+        return None
+    with objects.get(key) as stream:
+        data: dict[str, Any] = json.loads(stream.read())
+    return ReviewRecord(output_from_json(data["reading"]),
+                        [UnresolvedItem.model_validate(item) for item in data["items"]],
+                        [Answer.from_json(answer) for answer in data["answers"]],
+                        [ReviewStage(stage) for stage in data["stages"]], data["missing"], data["provenance"])
+
+
+def stage_states(record: ReviewRecord) -> list[RefinementStageState]:
+    states = []
+    for stage in ReviewStage:
+        items = [item for item in record.items if item.stage == stage]
+        counts = {state: sum(item.state == state for item in items) for state in ItemState}
+        if stage == ReviewStage.B and record.output.layout_pages:
+            state = StageState.NOT_APPLICABLE
+        elif not items:
+            state = StageState.NONE
+        elif stage not in record.stages or counts[ItemState.OPEN] == len(items):
+            state = StageState.NOT_RUN
+        elif counts[ItemState.FAILED] == len(items):
+            state = StageState.FAILED
+        elif counts[ItemState.FAILED] or counts[ItemState.OPEN]:
+            state = StageState.PARTIAL
+        else:
+            state = StageState.COMPLETED
+        states.append(RefinementStageState(stage=stage, state=state, item_counts=counts))
+    return states
