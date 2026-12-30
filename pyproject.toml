@@ -9,7 +9,12 @@ requires-python = ">=3.12"
 dependencies = [
   "beautifulsoup4>=4.12,<5",
   "charset-normalizer>=3.4,<4",
-  "docling-slim[convert-core,format-pdf,models-local]>=2.159,<3",
+  # the parts of docling-slim's `models-local` extra the PDF reading uses. Not the extra itself: it brings `accelerate`
+  # (never imported), whose `psutil` made `pytest -n auto` count physical cores and run CI on one worker.
+  "docling-slim[convert-core,format-pdf]>=2.159,<3",
+  "docling-ibm-models>=4.0.6,<5",
+  "huggingface-hub>=0.23,<3",
+  "defusedxml>=0.7.1,<0.8",
   "duckdb==2.0.1",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
