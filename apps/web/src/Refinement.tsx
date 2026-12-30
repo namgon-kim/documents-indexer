@@ -17,8 +17,11 @@ export function Refinement({ id, session, canChange, onError }: {
   // Only the latest read is shown: an older one arriving late would bring back what a request has since changed.
   const latest = useRef(0);
   const timer = useRef<number>(undefined);
+  const mounted = useRef(true);
+  const [pending, setPending] = useState(0);
 
   async function load() {
+    if (!mounted.current) return;  // a request that ended after the panel closed starts no new polling
     const request = ++latest.current;
     window.clearTimeout(timer.current);
     try {
@@ -27,6 +30,7 @@ export function Refinement({ id, session, canChange, onError }: {
       if (request !== latest.current) return;
       setView(state);
       setUnits(found.units);
+      setPending(found.pending);
       setFailure("");
       const offered = new Set(found.units.flatMap(unit => unit.suggestions.map(item => item.suggestion_id)));
       setChosen(current => new Set([...current].filter(item => offered.has(item))));
@@ -39,8 +43,9 @@ export function Refinement({ id, session, canChange, onError }: {
     }
   }
   useEffect(() => {
+    mounted.current = true;
     void load();
-    return () => { latest.current++; window.clearTimeout(timer.current); };
+    return () => { mounted.current = false; latest.current++; window.clearTimeout(timer.current); };
   }, [id, session]);
 
   async function act(action: () => Promise<unknown>) {
@@ -84,6 +89,7 @@ export function Refinement({ id, session, canChange, onError }: {
             {state.state === "not_run" || state.state === "none" ? "실행" : "다시 실행"}</button>}
       </li>)}
     </ul>
+    {pending > 0 && !view.waiting && <p className="hint">고른 수정 {pending}건이 아직 문서에 반영되지 않았습니다. 보조 판정을 다시 실행하면 반영합니다.</p>}
     {total > 0 && <section aria-label="오탈자 추천">
       <h4>오탈자 추천 {total}건</h4>
       <p className="hint">작성자가 쓴 글은 자동으로 바꾸지 않습니다. 바꿀 것만 골라 주세요.</p>

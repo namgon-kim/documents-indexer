@@ -55,7 +55,9 @@ from indexer.contract.review import (
     RefinementSelection,
     ReviewStage,
     TypoState,
+    TypoSuggestion,
 )
+from indexer.contract.values import CharSpan
 from indexer.ingestion import page_ocr as page_ocr_setting
 from indexer.ingestion import review_record
 from indexer.ingestion.conversion import content_identity
@@ -287,9 +289,11 @@ class IngestionControl:
             stores.documents.set_source_reading(document_id, settled[0])
         if settled_ocr:
             stores.documents.set_page_ocr(document_id, settled_ocr[0][0])
+        inspecting = next((job for job in jobs if job.job.job_kind == JobKind.INSPECT and job.status in _WAITING), None)
+        if inspecting is not None and (found := inspecting.payload.get("data_policy")):
+            data_policy = combined_policy(DataPolicy.model_validate(found), data_policy)
         payload = {"data_policy": data_policy.to_contract(), **(page_ocr or {}),
                    **({"takeover": takeover} if takeover else {}), **({"refine": refine} if refine else {})}
-        inspecting = next((job for job in jobs if job.job.job_kind == JobKind.INSPECT and job.status in _WAITING), None)
         if inspecting is not None:  # its extraction is not queued yet: the inspection hands the policy on
             stores.jobs.update_waiting_payload(inspecting.job_id, {**inspecting.payload, **payload})
             return stores.jobs.get(inspecting.job_id)
@@ -422,10 +426,10 @@ class IngestionControl:
         return self._control(context, document_id, "reprocess", apply, rule)
 
     def _queue_review(self, context: RequestContext, document_id: DocumentId, event_id: str,
-                      wanted: set[ReviewStage], choose: Callable[[ReviewRecord], None] | None = None
+                      wanted: set[ReviewStage], choose: Callable[[], None] | None = None
                       ) -> dict[str, Any]:
         """A review in the place of the document's waiting review and publication (3.16); merged into an extraction
-        that waits. `choose` changes what is kept beside the generation the review reads."""
+        that waits. `choose` records the person's choices the review applies."""
         stores = self.runtime.stores
         jobs = stores.jobs.list_for_document(document_id)
         waiting = [job for job in jobs if job.status in _WAITING and job.job.job_kind != JobKind.DELETE_DOCUMENT]
@@ -437,14 +441,21 @@ class IngestionControl:
         replaced = [] if extracting else [job for job in waiting
                                           if job.job.job_kind in (JobKind.PUBLISH, JobKind.REFINE_REGION)]
         state = stores.publication.generation_state(document_id)
-        base, pending, overrides = state.active_generation, None, choose is not None
+        base, pending, takeover = state.active_generation, None, None
+        data_policy, carried = context.data_policy, {}
+        for job in [*replaced, *([extracting] if extracting else [])]:
+            if found := job.payload.get("data_policy"):  # the stricter wins (1.7)
+                data_policy = combined_policy(DataPolicy.model_validate(found), data_policy)
         for job in replaced:  # the latest wins: what waits to be published is what the review reads
+            carried |= {key: job.payload[key] for key in ("reprocess", "source_reading", "page_ocr",
+                                                          "page_ocr_requested") if key in job.payload}
+            if job.job.job_kind == JobKind.REFINE_REGION:
+                takeover = job.job_id if job.progress else job.payload.get("takeover")
             if job.job.job_kind == JobKind.PUBLISH:
                 base = job.job.expected_generation
                 pending = {key: value for key, value in job.payload.items() if key != "refine"}
             else:
                 base, pending = job.payload["base_generation"], job.payload.get("publish")
-                overrides = overrides or bool(job.payload.get("overrides"))
         if stores.jobs.discard_waiting([job.job_id for job in replaced],
                                        {"cancel_reason": SUPERSEDED}) != len(replaced):
             raise store_error("PHASE_MISMATCH", "a waiting job started meanwhile")
@@ -455,31 +466,45 @@ class IngestionControl:
         if choose is None and wanted:
             stores.documents.set_refinement(document_id, RefinementSelection.model_validate(selection))
         if extracting is not None:  # its generation is reviewed when it is built
-            stores.jobs.update_waiting_payload(extracting.job_id, {**extracting.payload, "refine": selection})
+            stores.jobs.update_waiting_payload(extracting.job_id, {
+                **extracting.payload, "refine": selection, "data_policy": data_policy.to_contract()})
             result = {"accepted": True, "merged_into": extracting.job_id}
         else:
             result = None
-        payload = {"refine": selection, "base_generation": base, "data_policy": context.data_policy.to_contract(),
-                   "reprocess": {"reason": "user_request"}, **({"overrides": True} if overrides else {}),
+        payload = {"refine": selection, "base_generation": base, "reprocess": {"reason": "user_request"}, **carried,
+                   "data_policy": data_policy.to_contract(), **({"takeover": takeover} if takeover else {}),
                    **({"publish": pending} if pending else {})}
         if result is None:
             job = stores.jobs.enqueue(requested_review(document_id, event_id, payload))
             result = {"accepted": True, "job_ids": [job.job_id]}
-        if choose is not None:  # last: the record is written only when the request stands
-            self._keep_choices(document_id, base, choose)
+        if choose is not None:  # last: choices are written only when the request stands
+            choose()
         return result
 
-    def _keep_choices(self, document_id: DocumentId, generation: int,
-                      choose: Callable[[ReviewRecord], None]) -> None:
-        objects = self.runtime.stores.objects
-        record = review_record.load(objects, document_id, generation)
-        choose(record)
-        objects.put(review_record.next_key(objects, document_id, generation), record.stream())
-
-    def suggestions(self, context: RequestContext, document_id: DocumentId) -> tuple[int, ReviewRecord] | None:
-        """The active generation's suggestions, for a caller that has checked content access."""
+    def suggestions(self, context: RequestContext, document_id: DocumentId
+                    ) -> tuple[int, list[TypoSuggestion], int] | None:
+        """(active generation, the suggestions still to be chosen with their place in the element's text as it is now,
+        how many accepted ones the generation does not hold yet), for a caller that has checked content access."""
         self.status(context, document_id)
-        return self.review_record(document_id)
+        found = self.review_record(document_id)
+        if found is None:
+            return None
+        generation, record = found
+        choices = review_record.load_choices(self.runtime.stores.objects, document_id)
+        applied = {item.override_id for item in record.overrides if item.application_state == "applied"}
+        changes = [(item.target.element_id, item.target.range, item.value or "")
+                   for item in record.overrides if item.override_id in applied]
+        remaining = []
+        for item in record.suggestions:
+            if item.state != TypoState.OPEN or item.suggestion_id in choices.decided:
+                continue
+            mine = [(span, value) for element_id, span, value in changes if element_id == item.element_id]
+            if any(span.start < item.range.end and item.range.start < span.end for span, _ in mine):
+                continue  # its words were changed by another choice
+            shift = sum(len(value) - (span.end - span.start) for span, value in mine if span.end <= item.range.start)
+            remaining.append(item.model_copy(update={"range": CharSpan(start=item.range.start + shift,
+                                                                       end=item.range.end + shift)}))
+        return generation, remaining, sum(item.override_id not in applied for item in choices.overrides)
 
     def decide_suggestions(self, context: RequestContext, document_id: DocumentId, *, accept: Sequence[str],
                            reject: Sequence[str]) -> dict[str, Any]:
@@ -492,30 +517,35 @@ class IngestionControl:
             found = self.review_record(document_id)
             if found is None or facts.processing.phase not in REPROCESSABLE:
                 return _not_allowed()
-            open_ids = {item.suggestion_id for item in found[1].suggestions if item.state == TypoState.OPEN}
+            decided = review_record.load_choices(self.runtime.stores.objects, document_id).decided
+            open_ids = {item.suggestion_id for item in found[1].suggestions
+                        if item.state == TypoState.OPEN and item.suggestion_id not in decided}
             if not accepted | rejected or accepted & rejected or not accepted | rejected <= open_ids:
                 return ingestion_error("INVALID_REQUEST", "고를 수 있는 추천이 아닙니다. 목록을 다시 불러와 주세요.")
             return None
 
-        def decide(record: ReviewRecord) -> None:
+        def decide() -> None:
+            record = self.review_record(document_id)[1]
+            objects = self.runtime.stores.objects
+            choices = review_record.load_choices(objects, document_id)
             regions = {item.element_id: item.region_key for item in record.items}
             now = self.runtime.clock()
-            for index, item in enumerate(record.suggestions):
+            for item in record.suggestions:
                 if item.suggestion_id in rejected:
-                    record.suggestions[index] = item.model_copy(update={"state": TypoState.REJECTED})
+                    choices.decided[item.suggestion_id] = "rejected"
                 elif item.suggestion_id in accepted:
-                    record.suggestions[index] = item.model_copy(update={"state": TypoState.ACCEPTED})
-                    record.overrides.append(Override(
+                    choices.decided[item.suggestion_id] = "accepted"
+                    choices.overrides.append(Override(
                         override_id=new_uuid7(), document_id=document_id,
                         region_key=regions.get(item.element_id, item.element_id), input_hash=item.input_hash,
                         target=OverrideTarget(element_id=item.element_id, range=item.range), operation="set",
-                        value=item.after,
-                        created_by=context.actor, created_at=now, application_state="applied"))
+                        value=item.after, created_by=context.actor, created_at=now, application_state="applied"))
+            review_record.save_choices(objects, document_id, choices)
 
         def apply(facts: DocumentFacts, event_id: str) -> dict[str, Any]:
             if accepted:
                 return self._queue_review(context, document_id, event_id, set(), decide)
-            self._keep_choices(document_id, self.review_record(document_id)[0], decide)
+            decide()
             return {"accepted": True}
 
         return self._control(context, document_id, "reprocess", apply, rule)

@@ -44,7 +44,7 @@ from indexer.contract.enums import ElementType
 from indexer.contract.errors import make_error
 from indexer.contract.ingestion import ProcessingPhase
 from indexer.contract.model import TableFragment
-from indexer.contract.review import RefinementSelection
+from indexer.contract.review import RefinementSelection, ReviewStage
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import Completeness, CoverageGapReason, ElementRange, ElementRef, RowRange
 from indexer.datasets.build import DatasetBuilder, StreamSource
@@ -56,7 +56,7 @@ from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
-from indexer.ingestion.review_record import ReviewRecord, load, next_key
+from indexer.ingestion.review_record import ReviewRecord, load, load_choices, next_key
 from indexer.ingestion.routes.native_images import local_images
 from indexer.ingestion.scheduler.pipeline import publish_after, refine_after
 from indexer.ingestion.source_reading import effective
@@ -364,7 +364,14 @@ def build_generation(ctx: JobContext, record: DocumentRecord, output: ParserOutp
         if previous is not None:  # 3.16: choices made before a reprocess are kept, or asked to be confirmed again
             review.suggestions = refinement.stale(build, previous.suggestions)
             review.asked_texts = previous.asked_texts
-            elements, review.overrides = refinement.apply_overrides(build.elements, previous.overrides)
+            # answers about the same input are not asked again; one about another input is dropped
+            current = {item.item_id: item.input_hash for item in review.items}
+            review.answers = [answer for answer in previous.answers
+                              if answer.item.stage == ReviewStage.B
+                              or current.get(answer.item.item_id) == answer.item.input_hash]
+        chosen = load_choices(ctx.runtime.stores.objects, ctx.document_id)
+        if chosen.overrides:
+            elements, review.overrides = refinement.apply_overrides(build.elements, chosen.overrides)
             build = replace_elements(build, output, options, elements)
     ctx.put_object(next_key(ctx.runtime.stores.objects, ctx.document_id, generation), review.stream())
     datasets = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)

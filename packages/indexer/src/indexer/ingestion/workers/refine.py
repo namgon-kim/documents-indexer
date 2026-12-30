@@ -18,13 +18,14 @@ from indexer.contract.review import (
     ItemState,
     RefinementSelection,
     ReviewStage,
+    TypoSuggestion,
     UnresolvedItem,
     UnresolvedKind,
 )
 from indexer.ingestion import refinement
 from indexer.ingestion.model_build import BuildOptions, ModelBuild
 from indexer.ingestion.region_image import IMAGE_FORMATS, render
-from indexer.ingestion.review_record import ReviewRecord, load, next_key
+from indexer.ingestion.review_record import ReviewRecord, load, load_choices, next_key
 from indexer.ingestion.scheduler.pipeline import publish_after
 from indexer.ingestion.workers import extract
 from indexer.ingestion.workers.context import JobContext
@@ -92,8 +93,9 @@ def run(ctx: JobContext) -> None:
                           stored.provenance, suggestions, stored.overrides, asked_texts)
     changing = [answer for answer in review.answers
                 if answer.verdict not in ("undetermined", "unchanged", "confirmed", "separate", "outside", "none")]
-    waiting = [item for item in stored.overrides if item.application_state == "applied" and ctx.payload.get("overrides")]
-    if not changing and not waiting:
+    chosen = load_choices(ctx.runtime.stores.objects, ctx.document_id).overrides
+    held = {item.override_id for item in stored.overrides if item.application_state == "applied"}
+    if not changing and {item.override_id for item in chosen} <= held:
         _keep(ctx, base, review)
         return
 
@@ -106,7 +108,7 @@ def run(ctx: JobContext) -> None:
         text_first, links = refinement.apply_text(built, [a for a in answers if a.item.stage == ReviewStage.A])
         elements, links = refinement.apply_text(_with(built, text_first, links),
                                                 [a for a in answers if a.item.stage == ReviewStage.B])
-        elements, review.overrides = refinement.apply_overrides(elements, review.overrides)
+        elements, review.overrides = refinement.apply_overrides(elements, chosen)
         return _with(built, elements, links)
 
     extract.build_generation(ctx, record, output, stored.missing, stored.provenance, apply=apply, review=review)
@@ -125,6 +127,7 @@ def _with(build: ModelBuild, elements, relations) -> ModelBuild:
 def _keep(ctx: JobContext, base: int, review: ReviewRecord | None = None) -> None:
     """Nothing to change: the generation reviewed stays. It is published when it has not been."""
     if review is not None:
+        ctx.checkpoint(approval_gate=False)  # a worker that lost the job lease writes no record
         ctx.put_object(next_key(ctx.runtime.stores.objects, ctx.document_id, base), review.stream())
     pending = ctx.payload.get("publish")
     if pending is None:
@@ -138,7 +141,13 @@ def _keep(ctx: JobContext, base: int, review: ReviewRecord | None = None) -> Non
 class _Reviewer:
     def __init__(self, ctx: JobContext, record, stored: ReviewRecord, original: ModelBuild):
         self.ctx, self.record, self.stored, self.original = ctx, record, stored, original
-        saved = (ctx.record.progress or {}).get(PROGRESS_KEY) or {}
+        saved = (ctx.record.progress or {}).get(PROGRESS_KEY)
+        if saved is None and ctx.payload.get("takeover"):  # the review this one replaced (3.16 row 8)
+            replaced = ctx.runtime.stores.jobs.get(ctx.payload["takeover"])
+            saved = (replaced.progress or {}).get(PROGRESS_KEY) if replaced is not None else None
+        saved = saved or {}
+        self.suggested = [TypoSuggestion.model_validate(item) for item in saved.get("suggestions", [])]
+        self.asked: set[str] = set(saved.get("asked", []))
         self.answers: dict[str, refinement.Answer] = {
             answer.item.item_id: answer for answer in stored.answers}
         self.answers |= {data["item"]["item_id"]: refinement.Answer.from_json(data)
@@ -185,8 +194,8 @@ class _Reviewer:
 
     def suggest(self, elements, asked: set[str]):
         """(typo suggestions, the text hashes asked about): one call per source unit, with its text alone."""
-        pending = [element for element in elements if refinement.text_hash(element) not in asked]
-        found, done = [], set()
+        found, done = list(self.suggested), set(self.asked)
+        pending = [element for element in elements if refinement.text_hash(element) not in asked | done]
         gateway = self.ctx.runtime.gateway
         if not pending or gateway is None:
             return found, done
@@ -229,6 +238,8 @@ class _Reviewer:
                         found += [item for raw in given if raw.get("element_id") in by_id
                                   and (item := refinement.suggestion(by_id[raw["element_id"]], raw))]
                         done |= {refinement.text_hash(item) for item in batch}
+                        self.suggested, self.asked = list(found), set(done)
+                        self._save()
                     batch, size = [], 0
                 if element is not None:
                     batch.append(element)
@@ -321,9 +332,13 @@ class _Reviewer:
             else:
                 self.failed.discard(item.item_id)
                 self.answers[item.item_id] = answer
+        self._save()
+
+    def _save(self) -> None:
         self.ctx.update_progress({PROGRESS_KEY: {
             "answers": [answer.to_json() for answer in self.answers.values()], "failed": sorted(self.failed),
-            "calls": self.calls, "prompt": PROMPT_VERSION}})
+            "calls": self.calls, "prompt": PROMPT_VERSION,
+            "suggestions": [item.to_contract() for item in self.suggested], "asked": sorted(self.asked)}})
 
 
 def _order(output, original: ModelBuild, answers) -> list[int]:

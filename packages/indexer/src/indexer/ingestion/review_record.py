@@ -39,6 +39,7 @@ class ReviewRecord:
     missing: dict[str, str] = field(default_factory=dict)
     provenance: dict[str, Any] | None = None
     suggestions: list[TypoSuggestion] = field(default_factory=list)
+    # the person's choices as they stand in this generation (`Choices` is what is in force)
     overrides: list[Override] = field(default_factory=list)
     asked_texts: list[str] = field(default_factory=list)  # text hashes suggestions were already asked about
 
@@ -84,3 +85,28 @@ def stage_states(record: ReviewRecord) -> list[RefinementStageState]:
             state = StageState.COMPLETED
         states.append(RefinementStageState(stage=stage, state=state, item_counts=counts))
     return states
+
+
+@dataclass
+class Choices:
+    """What the person chose about a document's suggestions (3.16, 3.11). Kept per document, apart from any
+    generation: a generation that fails, is held or is replaced takes no choice with it. Every build applies them.
+    Written only by a request, under the document's lock."""
+    overrides: list[Override] = field(default_factory=list)
+    decided: dict[str, str] = field(default_factory=dict)  # suggestion id → accepted | rejected
+
+
+def load_choices(objects, document_id: str) -> Choices:
+    versions = objects.list_keys(f"documents/{document_id}/choices")
+    if not versions:
+        return Choices()
+    with objects.get(versions[-1]) as stream:
+        data = json.loads(stream.read())
+    return Choices([Override.model_validate(item) for item in data["overrides"]], data["decided"])
+
+
+def save_choices(objects, document_id: str, choices: Choices) -> None:
+    number = len(objects.list_keys(f"documents/{document_id}/choices"))
+    objects.put(f"documents/{document_id}/choices/{number:06d}.json", BytesIO(json.dumps(
+        {"overrides": [item.to_contract() for item in choices.overrides], "decided": choices.decided},
+        ensure_ascii=False).encode()))

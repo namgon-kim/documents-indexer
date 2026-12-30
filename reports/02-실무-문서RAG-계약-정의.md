@@ -664,7 +664,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 | `provenance` | `Provenance` | Y | |
 | `quality_status` | `QualityStatus` | Y | |
 | `purpose` | `ElementPurpose` | N | `content`(기본, 원본 내용) \| `notice`(원본 내용이 아니라 시스템이 붙인 안내: 읽지 않은 것의 표시, 슬라이드 번호 라벨) |
-| `corrections` | `{ item_id, kind, before, after, origin }[]` | N | 보조 판정이 바꾼 글과 원래 글(3.16). 바꾸지 않았으면 빈 목록 |
+| `corrections` | `{ item_id, kind, before, after, origin }[]` | N | 보조 판정이 바꾼 글과 원래 글(3.16). 바꾸지 않았으면 빈 목록. 사용자가 고른 오탈자 수정은 `kind = typo`, `origin = user`, `item_id`는 `override_id`다 |
 | `extension` | `ElementExtension` | N | 유형별 확장 |
 
 **안내 요소(`purpose = notice`)** — 원본 위치에 연결해 문서 열람과 상태 표시에 제공하고, 원본 내용이나 근거로 쓰지 않는다. 공통 골격 1.1.0에서 추가했다.
@@ -1689,6 +1689,8 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 **오탈자 추천** — `file` 글만 대상이며 미판별 항목이 아니다. 원본 단위(3.2)마다 글(텍스트)만 LLM에 보내고 `{ element_id, before, after, start, end }` 목록을 받는다. `before`가 요소의 그 범위와 일치하지 않는 추천은 버린다. 원문의 표기에는 작성자의 의도가 있을 수 있으므로 자동으로 반영하지 않는다.
 
 **`TypoSuggestion`**: `{ suggestion_id, document_id, source_unit_id, element_id, range, before, after, input_hash, state: open | accepted | rejected | stale }`. 사용자가 고른 것만 `Override`(3.11, `property = text`)로 저장해 새 세대에 반영한다. 원본 단위별로 묶어 원래 글과 함께 보여 준다. 선택을 기다리는 상태는 처리 중이 아니다. 재처리로 입력이 바뀌면 열린 추천은 `stale`, 적용한 수정은 `needs_reconfirmation`이다.
+
+**선택의 보관.** 사용자의 선택(`Override`와 거절)은 세대가 아니라 **문서** 단위로 보관한다. 게시가 실패하거나 보류되거나 대기 작업이 대체되어도 사라지지 않고, 이후 만드는 모든 세대에 다시 적용한다. 아직 활성 세대에 없는 선택은 그 수를 알린다.
 
 **`RefinementSelection`**: `{ a: boolean, b: boolean }`. 값의 순서는 요청 → 문서에 저장한 값 → 운영자 설정 `refinement_default`(제품 기본값은 둘 다 `false`). 켜지 않았던 문서도 나중에 실행할 수 있고, 단계마다 따로 다시 시도한다.
 

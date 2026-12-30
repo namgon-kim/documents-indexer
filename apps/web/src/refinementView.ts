@@ -11,7 +11,7 @@ export interface Suggestion {
   suggestion_id: string; range: { start: number; end: number }; before: string; after: string; text: string;
 }
 export interface SuggestionUnit { source_unit_id: string; unit_kind: string; ordinal: number; suggestions: Suggestion[] }
-export interface Suggestions { generation: number | null; units: SuggestionUnit[] }
+export interface Suggestions { pending: number; generation: number | null; units: SuggestionUnit[] }
 
 export const STAGE_LABELS: Record<Stage, string> = { a: "자동 교정", b: "품질 개선" };
 export const STAGE_HINTS: Record<Stage, string> = {

@@ -374,19 +374,19 @@ def typo_suggestions(context: RequestContextDep, s: ServicesDep, doc: UUID,
     content_access(s, context, document_id(doc))
     found = s.ingestion.control.suggestions(context, document_id(doc))
     if found is None:
-        return {"generation": None, "units": []}
-    generation, record = found
+        return {"generation": None, "units": [], "pending": 0}
+    generation, suggestions, pending = found
     models = s.ingestion.runtime.stores.models
     ordinals = {unit.source_unit_id: (unit.unit_kind.value, unit.ordinal)
                 for unit in models.list_source_units(document_id(doc), generation)}
     units: dict[str, list] = {}
-    for item in record.suggestions:
-        if item.state != "open" or source_unit_id not in (None, item.source_unit_id):
+    for item in suggestions:
+        if source_unit_id not in (None, item.source_unit_id):
             continue
         element = models.get_element(document_id(doc), generation, item.element_id)
         if element is not None:
             units.setdefault(item.source_unit_id, []).append({**item.to_contract(), "text": element.text})
-    return {"generation": generation, "units": [
+    return {"generation": generation, "pending": pending, "units": [
         {"source_unit_id": unit, "unit_kind": ordinals[unit][0], "ordinal": ordinals[unit][1], "suggestions": items}
         for unit, items in sorted(units.items(), key=lambda pair: ordinals[pair[0]])]}
 

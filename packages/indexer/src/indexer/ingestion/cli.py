@@ -30,6 +30,10 @@ from indexer.security.gateway_assessor import GatewayAssessor
 from indexer.store.db import DATABASE_URL_ENV, Database, migrate
 from indexer.store.registry.postgres import PostgresModelRegistryStore
 
+# every job kind the worker has a handler for (`scheduler.runner.HANDLERS`)
+DEFAULT_QUEUES = ",".join(kind.value for kind in (
+    JobKind.INSPECT, JobKind.EXTRACT, JobKind.REFINE_REGION, JobKind.PUBLISH, JobKind.DELETE_DOCUMENT))
+
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(prog="ingest-worker", description="Run ingestion jobs from the queue.")
@@ -39,8 +43,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--quality-failure", choices=["publish_with_warnings", "hold_for_review"], required=True)
     parser.add_argument("--max-missing-unit-ratio", type=float, required=True)
     parser.add_argument("--max-failed-region-ratio", type=float, required=True)
-    parser.add_argument("--queues", default=",".join(kind.value for kind in (
-        JobKind.INSPECT, JobKind.EXTRACT, JobKind.PUBLISH, JobKind.DELETE_DOCUMENT)))
+    parser.add_argument("--queues", default=DEFAULT_QUEUES)
     parser.add_argument("--secrets-dir", type=Path, default=None)
     parser.add_argument("--qdrant-url", default=os.environ.get("INDEXER_QDRANT_URL", ""),
                         help="Qdrant server of the dense channels (default INDEXER_QDRANT_URL; none: lexical only)")

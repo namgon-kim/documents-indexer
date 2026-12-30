@@ -183,7 +183,7 @@ def _suggester(world, *, offset=0):
 
 
 def _suggestions(w, document_id):
-    return w.ingestion.control.suggestions(context(USER), document_id)[1].suggestions
+    return w.ingestion.control.suggestions(context(USER), document_id)[1]
 
 
 def _correct(w, document_id):
@@ -251,3 +251,119 @@ def test_the_review_endpoints(world, tmp_path):
         assert started.status_code == 202, started.text
     finally:
         client.__exit__(None, None, None)
+
+
+# --- defects found by review ------------------------------------------------------------------------------------
+
+def test_the_worker_takes_every_kind_of_job_by_default():
+    from indexer.ingestion import cli
+    from indexer.ingestion.scheduler.runner import HANDLERS
+
+    assert set(cli.DEFAULT_QUEUES.split(",")) == {kind.value for kind in HANDLERS}
+
+
+def _denied(actor=USER):
+    from indexer.contract.common import DataPolicy
+
+    base = context(actor)
+    return base.model_copy(update={"data_policy": DataPolicy(external_transfer="denied",
+                                                             policy_version=base.data_policy.policy_version)})
+
+
+def test_a_review_that_replaces_waiting_work_keeps_its_denial_and_declarations(world):
+    Reviewer(world, _join_lines)
+    document_id = _published(world, "first\nsecond")
+    world.ingestion.control.reprocess(_denied(), document_id, reason="user_request", page_ocr={"ocr": "auto"})
+    worker = world.ingestion.worker(owner="w")
+    while not [job for job in _jobs(world, document_id, JobKind.PUBLISH) if job.status == JobStatus.QUEUED]:
+        worker.run_once()
+    world.ingestion.control.refine(context(USER), document_id, stages=["b"])
+    [review] = [job for job in _jobs(world, document_id, JobKind.REFINE_REGION) if job.status == JobStatus.QUEUED]
+    assert review.payload["data_policy"]["external_transfer"] == "denied"
+    assert "page_ocr" in review.payload
+
+
+def test_a_review_merged_into_a_waiting_extraction_keeps_its_denial(world):
+    document_id = _published(world, "first")
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.ingestion.control.refine(_denied(), document_id, stages=["b"])
+    [extract] = [job for job in _jobs(world, document_id, JobKind.EXTRACT) if job.status == JobStatus.QUEUED]
+    assert extract.payload["data_policy"]["external_transfer"] == "denied"
+
+
+def test_a_rejection_survives_a_reprocess_that_waits_to_be_published(world):
+    _suggester(world)
+    document_id = _published(world, "please recieve this")
+    _correct(world, document_id)
+    [suggestion] = _suggestions(world, document_id)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    worker = world.ingestion.worker(owner="w")
+    while not [job for job in _jobs(world, document_id, JobKind.REFINE_REGION) if job.status == JobStatus.QUEUED]:
+        worker.run_once()
+    world.ingestion.control.decide_suggestions(context(USER), document_id, accept=[],
+                                               reject=[suggestion.suggestion_id])
+    world.run()
+    assert _suggestions(world, document_id) == []
+
+
+def test_suggestions_left_after_one_is_applied_point_at_their_words(world):
+    _suggester_of(world, {"teh": "the", "recieve": "i did receive"})
+    document_id = _published(world, "recieve teh end")
+    _correct(world, document_id)
+    first = next(item for item in _suggestions(world, document_id) if item.before == "recieve")
+    world.ingestion.control.decide_suggestions(context(USER), document_id, accept=[first.suggestion_id], reject=[])
+    world.run()
+    [left] = _suggestions(world, document_id)
+    text = _elements(world, document_id)[0].text
+    assert text[left.range.start:left.range.end] == "teh"
+
+
+def _suggester_of(world, words):
+    class Suggester(Reviewer):
+        def run(self, decision, call, operation):
+            if decision != TaskType.TEXT_REVIEW:
+                return super().run(decision, call, operation)
+
+            class Adapter:
+                def complete(_, payload, *, timeout):
+                    texts = json.loads(payload["messages"][-1]["content"])["texts"]
+                    self.calls.append(texts)
+                    found = [{"element_id": item["element_id"], "start": item["text"].index(before),
+                              "end": item["text"].index(before) + len(before), "before": before, "after": after}
+                             for item in texts for before, after in words.items() if before in item["text"]]
+                    return {"choices": [{"message": {"content": json.dumps({"suggestions": found})}}]}
+
+            class Result:
+                value = operation(Adapter())
+
+            return Result()
+
+    suggester = Suggester(world, lambda item: {"verdict": "undetermined"})
+    suggester.calls = []
+    return suggester
+
+
+def test_suggestion_calls_already_made_are_not_made_again(world):
+    suggester = _suggester_of(world, {"recieve": "receive"})
+    document_id = _published(world, "please recieve this")
+    failed = []
+    world.ingestion.control.refine(context(USER), document_id, stages=["a"])
+    from indexer.ingestion.workers import refine
+
+    keep = refine._keep
+
+    def interrupted(*args):
+        if not failed:
+            failed.append(True)
+            raise RuntimeError("interrupted after the calls")
+        return keep(*args)
+
+    refine._keep = interrupted
+    try:
+        world.run()
+        world.clock.advance(minutes=10)
+        world.run()
+    finally:
+        refine._keep = keep
+    assert failed and len(suggester.calls) == 1
+    assert [item.before for item in _suggestions(world, document_id)] == ["recieve"]
