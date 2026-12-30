@@ -1,11 +1,9 @@
 """OpenAI-compatible LLM parameters from the registered model's settings (`reasoning_effort`, `temperature`,
-`max_output_tokens`), the output cap a provider states when it refuses `max_tokens`, and the rejection error the
-question runtime reports instead of a generic provider failure."""
+`max_output_tokens`), the output cap a provider states when it refuses `max_tokens`, and no other retry."""
 import json
 
 import httpx
 import pytest
-from indexer.agent.llm import rejected_error
 from indexer.model_gateway.adapters import catalog
 from indexer.model_gateway.adapters.catalog import SPECS, OpenAICompatibleLLM
 
@@ -60,14 +58,11 @@ def test_a_stated_output_cap_is_applied_once_and_remembered():
     assert [body["max_tokens"] for body in sent] == [199000, 128000, 128000]
 
 
-def test_other_refusals_are_raised_and_reported_with_the_providers_reason():
+def test_other_refusals_are_raised_and_never_sent_again_with_other_parameters():
     model, sent = llm(lambda _body: httpx.Response(400, json=REFUSED_TEMPERATURE), {"temperature": 0})
-    with pytest.raises(httpx.HTTPStatusError) as caught:
+    with pytest.raises(httpx.HTTPStatusError):
         model.complete({"messages": [], "max_tokens": 100}, timeout=5)
     assert len(sent) == 1  # never sent again with other parameters behind the operator's back
-    error = rejected_error(caught.value)
-    assert error.code == "MODEL_REQUEST_REJECTED" and error.details["status"] == 400
-    assert "temperature=0" in error.details["provider_message"]
 
 
 def test_the_llm_settings_are_declared_for_registration():

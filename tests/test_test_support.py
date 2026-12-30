@@ -25,10 +25,3 @@ store = implementations(memory=lambda request: {"kind": "memory"}, skipped=lambd
 
 def test_contract_suite_runs_each_implementation(store):
     assert store["kind"] == "memory"
-
-
-@pytest.mark.postgres
-def test_pg_conn_isolated_schema(pg_conn):
-    pg_conn.execute("CREATE TABLE t (id int PRIMARY KEY)")
-    pg_conn.execute("INSERT INTO t VALUES (1)")
-    assert pg_conn.execute("SELECT count(*) FROM t").fetchone()[0] == 1

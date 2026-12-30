@@ -8,7 +8,7 @@ from indexer.config import Config
 from indexer.contract.common import Actor
 
 from apps.api.main import create_app
-from tests.support.api import Api, error_of, signed_in, without_request_id
+from tests.support.api import ACCESS_KEY, Api, error_of, signed_in, without_request_id
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, OTHER, USER, context, docx_bytes, memory_world, postgres_world
 
@@ -70,7 +70,7 @@ def test_decision_approves_and_resumes_and_stale_decisions_are_refused(api, worl
     assert approved.json()["approval_state"] == "approved" and approved.json()["phase"] == "extracting"
     again = api.send("POST", path, ADMIN, assessment_ids=state["approval_basis_assessment_ids"],
                      expected_state_version=state["state_version"], decision="rejected", reason="다시")
-    error_of(again, 409, "SECURITY_DECISION_STALE")  # no longer pending
+    error_of(again, 409, "SECURITY_DECISION_STALE")  # the state moved since it was read
     world.run()
     view = api.get(f"/v1/documents/{document_id}/processing").json()
     assert view["phase"] == "basic_published" and view["searchable"] is True
@@ -78,6 +78,19 @@ def test_decision_approves_and_resumes_and_stale_decisions_are_refused(api, worl
     error_of(api.get(f"/v1/documents/{document_id}/processing", OTHER), 404, "DOCUMENT_NOT_FOUND")
     decisions = api.get(f"/v1/documents/{document_id}/security", ADMIN).json()["decisions"]
     assert [item["decision"] for item in decisions] == ["approved"]
+
+
+def test_an_admin_turns_an_approval_into_a_rejection_and_back(api, world):
+    document_id = pending_document(api, world)
+    path = f"/v1/documents/{document_id}/security/decisions"
+    for verdict in ("approved", "rejected", "approved"):
+        state = api.get(f"/v1/documents/{document_id}/security", ADMIN).json()["state"]
+        changed = api.send("POST", path, ADMIN, assessment_ids=state["approval_basis_assessment_ids"],
+                           expected_state_version=state["state_version"], decision=verdict, reason="변경")
+        assert changed.status_code == 200, changed.text
+        assert changed.json()["approval_state"] == verdict
+        listed = api.get(f"/v1/security-reviews?approval_state={verdict}", ADMIN).json()["items"]
+        assert [item["document_id"] for item in listed] == [document_id]
 
 
 def test_review_outside_the_front_end_scope_is_not_found(api, world):
@@ -123,3 +136,20 @@ def test_assessment_settings_stale_edits_do_not_replace_current_instructions(api
     error_of(api.send("PUT", path, ADMIN, additional_instructions="이전 편집", expected_updated_at=revision),
              409, "STATE_VERSION_MISMATCH")
     assert api.client.get(path, headers=api.headers()).json()["additional_instructions"] is None
+
+
+def test_an_api_without_the_base_instructions_holds_none_and_saves_no_settings(tmp_path):
+    """Contract 3.13: the base instructions are the product's; a process without the file has no version of them to
+    judge or save with, and composes its security service without a stand-in."""
+    app = create_app(Config(tmp_path / "data", access_key=ACCESS_KEY, web_dir=tmp_path / "no-web"))
+    client, csrf = signed_in(app)
+    api = Api(client, csrf)
+    try:
+        with pytest.raises(RuntimeError, match="base instructions"):
+            app.state.services.ingestion.security.criteria()
+        view = api.client.get("/v1/security-assessment-settings", headers=api.headers())
+        assert view.status_code == 200 and view.json()["base_instructions_version"] == "not-loaded"
+        error_of(api.send("PUT", "/v1/security-assessment-settings", ADMIN, additional_instructions="x"),
+                 503, "DEPENDENCY_UNAVAILABLE")
+    finally:
+        client.__exit__(None, None, None)

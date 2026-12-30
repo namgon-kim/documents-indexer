@@ -18,7 +18,8 @@ from indexer.store.datasets.memory import MemoryTableDatasetStore
 from indexer.store.errors import StoreError, store_error
 from indexer.store.objects.filesystem import FileSystemObjectStore
 from indexer.store.publication.interface import ComponentCheck
-from indexer.tables.grid import grid_from_html, grid_from_rows
+
+from tests.support.grid import grid_from_html, grid_from_rows
 
 LOCATION = SourceLocation(document_id="doc1", source_unit_id="u1", unit_kind=SourceUnitKind.PAGE, page_number=1)
 HTML = ('<table><tr><th>학과</th><th>입학생(명)</th><th>장학금(천원)</th></tr>'
@@ -95,13 +96,8 @@ def test_a_table_that_cannot_be_built_is_recorded_failed(builder, monkeypatch):
     assert store.get(built.dataset.dataset_id).status == "failed"
 
 
-def test_large_tables_are_not_small():
-    grid = grid_from_rows([["번호", "값"]] + [[str(index), str(index * 2)] for index in range(300)])
-    assert grid.rows > build_module.SMALL_TABLE_ROWS
-
-
 def test_publication_needs_every_table_dataset():
-    components = PublicationComponents(elements=True, datasets=True, entities=False, relations=False,
+    components = PublicationComponents(elements=True, datasets=True, relations=False,
                                        capabilities=False, evidence_coverage=False, search_channels=[],
                                        lineage=False)
     incomplete = ComponentCheck(True, 0, 0, 0, (), datasets_complete=False)
@@ -155,3 +151,14 @@ def test_datasets_of_abandoned_generations_are_cleaned(builder, tmp_path):
     assert builder.objects.list_keys("documents/doc1/datasets/3") == []
     assert store.get(newer.dataset.dataset_id).status == "ready" and old.dataset.dataset_id != newer.dataset.dataset_id
     assert cleanup_datasets(runtime) == 0  # nothing left; a sealed generation is kept
+
+
+def test_a_dependency_failure_is_not_recorded_as_the_tables_own(builder, monkeypatch):
+    builder, _ = builder
+
+    def lost(*args, **kwargs):
+        raise ConnectionError("lost")
+
+    monkeypatch.setattr(builder, "_upload", lost)
+    with pytest.raises(ConnectionError):
+        builder.build("doc1", 1, "el1", LOCATION, grid_from_html(HTML, origin="parser"), 1)

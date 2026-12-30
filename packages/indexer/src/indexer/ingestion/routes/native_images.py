@@ -42,11 +42,6 @@ def is_image(element: Mapping[str, Any]) -> bool:
     return element.get("_origin") == "native_image"
 
 
-def image_index(element: Mapping[str, Any]) -> int:
-    """The picture's order among the images of the reading (`NativeExtractor`: `image-N`)."""
-    return int(str(element["_visual_id"]).removeprefix("image-"))
-
-
 _OFFICE_PACKAGES = frozenset({DocumentFormat.DOCX, DocumentFormat.PPTX, DocumentFormat.XLSX})
 
 

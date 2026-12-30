@@ -37,24 +37,14 @@ def memory_stores(request) -> StoreSet:
 
 
 def postgres_database(request):
-    """A migrated `Database` whose store schemas are prefixed with the test's isolated schema name."""
-    dsn = request.getfixturevalue("pg_dsn")
-    conn = request.getfixturevalue("pg_conn")
-    from indexer.store.db import Database, migrate
+    """A `Database` over the test process's migrated store schemas, empty at the start of the test (a second call
+    in one test sees the same data). Each call has a pool of its own, closed after the test, so work a test leaves
+    behind cannot write into the next one. A test must not change the schema: later tests share it."""
+    from indexer.store.db import Database
 
-    schema = conn.execute("SELECT current_schema()").fetchone()[0]
-    conn.commit()
-    db = Database.from_url(dsn, schema_prefix=f"{schema}_", max_size=4)
-
-    def cleanup():
-        db.close()
-        conn.rollback()
-        for name in db.schemas.values():
-            conn.execute(f'DROP SCHEMA IF EXISTS "{name}" CASCADE')
-        conn.commit()
-
-    request.addfinalizer(cleanup)
-    migrate(db)
+    db = Database.from_url(request.getfixturevalue("pg_dsn"),
+                           schema_prefix=request.getfixturevalue("pg_schema_prefix"), max_size=4)
+    request.addfinalizer(db.close)
     return db
 
 
@@ -72,3 +62,17 @@ def postgres_stores(request) -> StoreSet:
                     PostgresRunStore(db, clock=clock.now), PostgresConversationStore(db, clock=clock.now),
                     PostgresModelRegistryStore(db, clock=clock.now), models,
                     PostgresTableDatasetStore(db, models, clock=clock.now))
+
+
+def change_events(documents, document_id: str) -> list:
+    """The recorded `DocumentChangeEvent`s of a document, in the order they were recorded."""
+    from indexer.contract.jobs import DocumentChangeEvent
+    from indexer.store.documents.memory import CHANGES, MemoryDocumentStore
+
+    db = documents._db
+    with db.transaction() as conn:
+        if isinstance(documents, MemoryDocumentStore):
+            return list(db.table(CHANGES).get(document_id, ()))
+        rows = db.all(conn, """SELECT record FROM {documents}.change_events WHERE document_id = %s
+            ORDER BY recorded_seq""", (document_id,))
+        return [DocumentChangeEvent.model_validate(row["record"]) for row in rows]

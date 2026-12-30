@@ -17,7 +17,7 @@ from indexer.model_registry.secrets import (
 from indexer.model_registry.service import ModelRegistryService, NoExternalReferences
 
 from tests.support.contract_suite import implementations
-from tests.support.models import SECRET, make_world, model, provider
+from tests.support.models import SECRET, make_world, model, provider, put_task_default
 from tests.support.store_data import ADMIN
 from tests.support.stores import memory_stores, postgres_stores
 
@@ -136,15 +136,15 @@ def test_1_10_task_default_requires_matching_type(world):
     world.service.put_model(model("m1"))
     world.service.put_model(model("e1", model_type="embedding"))
     with pytest.raises(ModelError) as caught:
-        world.service.put_task_default(TaskType.ANSWER_GENERATION, "e1", [], ADMIN, None)
+        put_task_default(world.service, TaskType.ANSWER_GENERATION, "e1", [], ADMIN, None)
     assert caught.value.code == "MODEL_TYPE_MISMATCH"
     with pytest.raises(ModelError) as caught:
-        world.service.put_task_default(TaskType.ANSWER_GENERATION, "missing", [], ADMIN, None)
+        put_task_default(world.service, TaskType.ANSWER_GENERATION, "missing", [], ADMIN, None)
     assert caught.value.code == "MODEL_NOT_FOUND"
     with pytest.raises(ModelError) as caught:
-        world.service.put_task_default(TaskType.ANSWER_GENERATION, "m1", ["m1"], ADMIN, None)
+        put_task_default(world.service, TaskType.ANSWER_GENERATION, "m1", ["m1"], ADMIN, None)
     assert caught.value.code == "INVALID_REQUEST"
-    default = world.service.put_task_default(TaskType.ANSWER_GENERATION, "m1", [], ADMIN, None)
+    default = put_task_default(world.service, TaskType.ANSWER_GENERATION, "m1", [], ADMIN, None)
     assert world.service.task_default(TaskType.ANSWER_GENERATION) == default
 
 
@@ -152,7 +152,7 @@ def test_1_10_embedding_takes_no_fallback_models(world):
     world.service.put_provider(provider("ext"))
     world.service.put_model(model("e1", model_type="embedding"))
     world.service.put_model(model("e2", model_type="embedding"))
-    for save in (lambda: world.service.put_task_default(TaskType.EMBEDDING, "e1", ["e2"], ADMIN, None),
+    for save in (lambda: put_task_default(world.service, TaskType.EMBEDDING, "e1", ["e2"], ADMIN, None),
                  lambda: world.service.put_task_defaults([(TaskType.EMBEDDING, "e1", ["e2"])], ADMIN)):
         with pytest.raises(ModelError) as caught:
             save()
@@ -218,7 +218,7 @@ def test_1_10_delete_refused_while_referenced(world):
     world.service.put_model(model("m1"))
     world.service.put_model(model("m2"))
     world.service.put_model(model("m3"))
-    world.service.put_task_default(TaskType.ANSWER_GENERATION, "m3", ["m1"], ADMIN, None)
+    put_task_default(world.service, TaskType.ANSWER_GENERATION, "m3", ["m1"], ADMIN, None)
     for model_id, reference in (("m1", "task_default"), ("m3", "task_default"), ("m2", "processing_history")):
         with pytest.raises(ModelError) as caught:
             world.service.delete_model(model_id)
@@ -542,11 +542,13 @@ def test_a_new_connection_resets_the_confirmed_capabilities(world):  # R21-1
 # --- API review round 4: races between real transactions (two connections on PostgreSQL) -----------------------
 
 
-def _race(first, second, hook_target, hook_names, pause=0.5, at=1):
+def _race(stores, first, second, hook_target, hook_names, at=1):
     """Run `first` and `second` in two threads (two connections on PostgreSQL). `first` pauses right after its
-    `at`-th call of one of `hook_names` on `hook_target`, while `second` starts. Returns their results or errors."""
+    `at`-th call of one of `hook_names` on `hook_target`, until `second` waits for a lock or has ended. Returns their
+    results or errors."""
     import threading
-    import time
+
+    from tests.support.races import lock_watch
     started, results = threading.Event(), {}
     owner, calls = {}, []
 
@@ -560,7 +562,7 @@ def _race(first, second, hook_target, hook_names, pause=0.5, at=1):
                 if len(calls) < at:
                     return value
                 started.set()
-                time.sleep(pause)  # `first` keeps whatever it holds now
+                waited_for(threads[1])  # `first` keeps whatever it holds now
             return value
         owner[name] = original
         setattr(hook_target, name, hooked)
@@ -578,10 +580,11 @@ def _race(first, second, hook_target, hook_names, pause=0.5, at=1):
             results[name] = error
     threads = [threading.Thread(target=run, args=("first", first), name="first"),
                threading.Thread(target=run, args=("second", second), name="second")]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join(20)
+    with lock_watch(stores.db) as waited_for:
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(40)
     for name, original in owner.items():
         setattr(hook_target, name, original)
     # Both threads must have ended and recorded a result: a thread still waiting (a lock cycle the database did
@@ -597,7 +600,7 @@ def test_a_validation_and_a_connection_change_do_not_deadlock(stores, world):  #
     service = _service_on(stores, world)
     connection = service.put_provider(provider("ext"))
     read = service.put_model(model("m1"))
-    results = _race(lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+    results = _race(stores, lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
                     lambda: stores.registry.record_validation(read, connection,
                                                               availability("ready", world.clock.now())),
                     stores.registry, ["put_provider"])
@@ -610,7 +613,7 @@ def test_a_model_written_during_a_connection_change_runs_with_its_hash(stores, w
     from indexer.model_registry.service import settings_hash
     service = _service_on(stores, world)
     service.put_provider(provider("ext"))
-    results = _race(lambda: service.put_model(model("m1")),
+    results = _race(stores, lambda: service.put_model(model("m1")),
                     lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
                     stores.registry, ["lock_provider", "get_provider"])
     assert not any(isinstance(value, Exception) for value in results.values()), results
@@ -621,7 +624,7 @@ def test_a_model_written_during_a_connection_change_runs_with_its_hash(stores, w
 def test_a_concurrent_edit_never_restores_a_replaced_credential(stores, world):  # R20-2
     service = _service_on(stores, world)
     service.put_provider(provider("ext"), credential=SECRET)
-    results = _race(lambda: service.put_provider(provider("ext", display_name="새 이름")),
+    results = _race(stores, lambda: service.put_provider(provider("ext", display_name="새 이름")),
                     lambda: service.put_provider(provider("ext"), credential="the-replacing-secret"),
                     stores.registry, ["lock_provider", "get_provider"])
     assert not any(isinstance(value, Exception) for value in results.values()), results
@@ -660,7 +663,7 @@ def test_concurrent_model_writes_never_undo_each_other(stores, world):  # review
     service.put_provider(provider("ext"))
     service.put_model(model("m1", settings={"context_tokens": 8192}))
     # `first` pauses after the read it writes from (inside its transaction), `second` edits meanwhile.
-    results = _race(lambda: service.set_model_enabled("m1", False),
+    results = _race(stores, lambda: service.set_model_enabled("m1", False),
                     lambda: service.put_model(model("m1", settings={"context_tokens": 4096})),
                     stores.registry, ["get_model", "lock_model"], at=2)
     assert not any(isinstance(value, Exception) for value in results.values()), results
@@ -675,7 +678,7 @@ def test_task_defaults_and_a_connection_change_do_not_deadlock(stores, world):  
     service.put_model(model("m2"))
     service.set_model_enabled("m1", False)
     service.set_model_enabled("m1", True)  # the m1 row now lies after m2: an unordered scan locks m2 first
-    results = _race(lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+    results = _race(stores, lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
                     lambda: service.put_task_defaults([(TaskType.ANSWER_GENERATION, "m2", ["m1"])], ADMIN),
                     stores.registry, ["record_validation"])
     assert not any(isinstance(value, Exception) for value in results.values()), results
@@ -715,7 +718,7 @@ def test_a_model_locked_while_its_version_changes_is_still_found(stores, world):
     service.put_provider(provider("ext"))
     service.put_model(model("m1", settings={"context_tokens": 8192}))
     # `first` holds the model's lock and makes a new current version; `second` waits for the lock meanwhile.
-    results = _race(lambda: service.put_model(model("m1", settings={"context_tokens": 4096})),
+    results = _race(stores, lambda: service.put_model(model("m1", settings={"context_tokens": 4096})),
                     lambda: service.set_model_enabled("m1", False),
                     stores.registry, ["lock_model"])
     assert not any(isinstance(value, Exception) for value in results.values()), results
@@ -726,7 +729,7 @@ def test_a_model_locked_while_its_version_changes_is_still_found(stores, world):
 def test_a_provider_locked_while_its_connection_changes_is_still_found(stores, world):  # R19-3
     service = _service_on(stores, world)
     service.put_provider(provider("ext"))
-    results = _race(lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
+    results = _race(stores, lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
                     lambda: service.put_model(model("m1")),
                     stores.registry, ["lock_provider"])
     assert not any(isinstance(value, Exception) for value in results.values()), results
@@ -757,7 +760,7 @@ def test_a_call_runs_with_a_model_and_connection_of_one_moment(stores, world):  
                      data_policy=DataPolicy(external_transfer="allowed", policy_version="p1"),
                      request_selection={TaskType.ANSWER_GENERATION: ["m1"]})
     # The decision pauses after its first registry read; a connection change commits meanwhile.
-    results = _race(lambda: gateway.decide(call),
+    results = _race(stores, lambda: gateway.decide(call),
                     lambda: service.put_provider(provider("ext", base_url="https://other.example/v1")),
                     stores.registry, ["get_model", "get_model_with_provider"])
     assert not any(isinstance(value, Exception) for value in results.values()), results

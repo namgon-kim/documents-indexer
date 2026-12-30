@@ -1,7 +1,7 @@
 """Operator settings of the question runtime (contract 8.2, 13.1; plan 3장 결정 대기 항목).
 
 The numbers are operator settings, not product constants: the defaults below only make a development setup run
-and are to be replaced by measured values (`ExecutionLimits`, the `no_progress` batch count, the ModelView and
+and are to be replaced by measured values (`ExecutionLimits`, the `no_progress` batch count, the assist and
 answer input budgets). A request cannot change them.
 """
 from dataclasses import dataclass, field
@@ -21,7 +21,7 @@ class AgentSettings:
     limits: ExecutionLimits = field(default_factory=default_limits)
     no_progress_batches: int = 2  # consecutive batches without progress before `no_progress` (8.5)
     lease_ttl: timedelta = timedelta(minutes=2)
-    view_budget_bytes: int = 24_000  # one ModelView (6.2)
+    view_budget_bytes: int = 24_000  # evidence given to one assist call (6.2)
     answer_budget_bytes: int = 48_000  # evidence given to answer generation
     search_limit: int = 10  # ranked results per search call (≤ 20, 5.3)
     exact_limit: int = 20  # exact-match hits per page

@@ -1,21 +1,18 @@
-"""Spreadsheet structure proposals and validation against native cells."""
+"""Spreadsheet structure inference and validation against native cells."""
 
-import hashlib
-import json
 import logging
-import traceback
 from collections import Counter, defaultdict
-from itertools import combinations, product
+from itertools import combinations
 from typing import Annotated, Literal
 
 from openpyxl.utils import get_column_letter
 from openpyxl.utils.cell import coordinate_to_tuple, range_boundaries
 from pydantic import BaseModel, ConfigDict, Field
 
+from indexer.observability import log_event
 from indexer.office_locations import valid_cell
 
 LOG = logging.getLogger(__name__)
-STRUCTURE_VERSION = 2
 MAX_HEADER_ROWS = 5
 # Blank rows tolerated inside one inferred table. Larger gaps start a new block.
 MAX_INNER_BLANK_ROWS = 2
@@ -37,7 +34,6 @@ class RegionProposal(BaseModel):
 class SheetProposal(BaseModel):
     model_config = ConfigDict(extra='forbid', strict=True)
     regions: list[RegionProposal] = Field(max_length=500)
-    excluded: dict[Address, Annotated[str, Field(min_length=1, max_length=500)]] = Field(max_length=25000)
 
 
 def address(row, column):
@@ -63,10 +59,6 @@ def verification(region):
     origin = region.get('origin')
     if origin == 'explicit' and region.get('table_name'):
         return 'explicit'
-    if origin == 'user' and region.get('status') == 'verified' and not region.get('uncertain'):
-        return 'user_verified'
-    if origin == 'llm':
-        return 'llm_validated'
     if origin == 'uniform' and region.get('status') == 'verified':
         # A whole sheet checked row by row as one header row and uniform data rows (`parsing.xlsx_stream`).
         return 'uniform_verified'
@@ -74,7 +66,7 @@ def verification(region):
 
 
 def confirmed(region):
-    return verification(region) in {'explicit', 'user_verified', 'uniform_verified'}
+    return verification(region) in {'explicit', 'uniform_verified'}
 
 
 def value_kind(cell):
@@ -130,25 +122,12 @@ def header_layout(headers, cells, merged, area):
     return first, last, paths
 
 
-def review_basis(sheet):
-    """Fingerprint the source structure a review is validated against."""
-    cells = occupied(sheet)
-    payload = {'version': STRUCTURE_VERSION, 'bounds': list(sheet['bounds']),
-               'merged': sorted(sheet['merged_ranges']),
-               'tables': sorted([table['name'], table['ref'], list(table['headers']), table.get('totals_rows', 0)]
-                                for table in sheet['tables']),
-               'cells': sorted([key, bool(cell['hidden_merged']), bool(cell['display_text'].strip())]
-                               for key, cell in cells.items())}
-    return hashlib.sha256(json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()).hexdigest()
-
-
 def safe_local_structure(sheet):
     try:
         return local_structure(sheet)
-    except (KeyError, ValueError, IndexError, TypeError) as error:
+    except (KeyError, ValueError, IndexError, TypeError):
         # Log stack frames and exception type without echoing workbook contents.
-        LOG.warning('XLSX structure inference failed (%s)\n%s', type(error).__name__,
-                    ''.join(traceback.format_tb(error.__traceback__)))
+        log_event(LOG, "XLSX structure inference failed", logging.WARNING, exc_info=True)
         return fallback_structure(sheet), []
 
 
@@ -159,16 +138,13 @@ def fallback_structure(sheet):
             {'origin': 'inferred', 'status': 'unverified', 'verification': 'inferred'}]
 
 
-def validate(sheet, proposal, origin):
+def validate(sheet, proposal):
     cells = occupied(sheet)
     positions = {key: coordinate_to_tuple(key) for key in cells}
     bounds = tuple(sheet['bounds'])
     merged_by_ref = {ref: range_boundaries(ref) for ref in sheet['merged_ranges']}
     merged = list(merged_by_ref.values())
     registered = {range_boundaries(table['ref']): table for table in sheet['tables']}
-    excluded = proposal.excluded
-    if set(excluded) - cells.keys() or any(not reason.strip() for reason in excluded.values()):
-        raise ValueError('실제 원본 셀 주소와 제외 이유를 지정해 주세요')
     seen, claimed, output = [], set(), []
     for region in proposal.regions:
         if not valid_cell(region.start) or not valid_cell(region.end):
@@ -185,7 +161,7 @@ def validate(sheet, proposal, origin):
             raise ValueError('Excel에 등록된 표 범위를 변경할 수 없습니다')
         if table and (region.kind != 'table' or region.headers != table['headers']):
             raise ValueError('Excel에 등록된 표의 종류와 헤더를 유지해 주세요')
-        members = {key for key, position in positions.items() if key not in excluded and contains(area, position)}
+        members = {key for key, position in positions.items() if contains(area, position)}
         headers = region.headers
         if (not members and not table) or (headers and region.kind != 'table'):
             raise ValueError('영역의 종류와 셀 내용을 확인해 주세요')
@@ -214,16 +190,14 @@ def validate(sheet, proposal, origin):
                 raise ValueError('항목·값 영역의 각 행에는 짝수 개의 셀이 필요합니다')
         seen.append(area)
         claimed.update(members)
-        validated = {**region.model_dump(), 'origin': 'explicit' if table else origin,
-                     'status': 'verified' if table or (origin == 'user' and not region.uncertain
-                                                       and region.kind != 'unknown') else 'unverified',
+        validated = {**region.model_dump(), 'origin': 'explicit' if table else 'inferred',
+                     'status': 'verified' if table else 'unverified',
                      'table_name': table['name'] if table else None,
                      'totals_rows': table['totals_rows'] if table else 0,
-                     'totals_rows_basis': (table.get('totals_rows_basis', 'legacy' if table['totals_rows'] else 'none')
-                                           if table else 'none')}
+                     'totals_rows_basis': table['totals_rows_basis'] if table else 'none'}
         output.append({**validated, 'verification': verification(validated)})
-    if registered.keys() - set(seen) or set(excluded) != cells.keys() - claimed:
-        raise ValueError('각 원본 셀을 한 영역에 포함하거나 제외 이유를 지정해 주세요')
+    if registered.keys() - set(seen) or cells.keys() - claimed:
+        raise ValueError('각 원본 셀을 한 영역에 포함해 주세요')
     return sorted(output, key=lambda item: coordinate_to_tuple(item['start']))
 
 
@@ -555,58 +529,7 @@ def local_structure(sheet):
     fallback = [_region(box) for box in free if any(contains(box, coordinate_to_tuple(key)) for key in cells)]
     for regions in (fragments, blocks, fallback):
         try:
-            return validate(sheet, SheetProposal(regions=declared + regions, excluded={}), 'inferred'), candidates
+            return validate(sheet, SheetProposal(regions=declared + regions)), candidates
         except ValueError:
             continue
     return fallback_structure(sheet), candidates
-
-
-def identity_rows(sheet, cells=None):
-    """Read the legacy ID/name identity columns from confirmed tables."""
-    aliases = {'id': 'id', 'code': 'id', 'identifier': 'id', '번호': 'id', '코드': 'id', '학번': 'id',
-               'name': 'name', '이름': 'name', '명칭': 'name', '성명': 'name'}
-    cells = occupied(sheet) if cells is None else cells
-    for region in sheet['regions']:
-        if not confirmed(region) or not region['headers']:
-            continue
-        labels = defaultdict(list)
-        for key in region['headers']:
-            row, col = coordinate_to_tuple(key)
-            label = aliases.get(cells[key]['display_text'].strip().casefold())
-            if label:
-                labels[label].append(col)
-        if set(labels) != {'id', 'name'} or any(len(cols) != 1 for cols in labels.values()):
-            continue
-        end, _ = coordinate_to_tuple(region['end'])
-        for data_row in range(row + 1, end - region['totals_rows'] + 1):
-            keys = [address(data_row, labels[label][0]) for label in ('id', 'name')]
-            if any(key not in cells or key in sheet['excluded'] or cells[key]['hidden_merged'] or cells[key].get('merged_range')
-                   or cells[key].get('cache_status') == 'missing' for key in keys):
-                continue
-            values = tuple(cells[key]['display_text'].strip().casefold() for key in keys)
-            if all(values):
-                yield values[0], {'sheet': sheet['name'], 'row': data_row, 'cells': keys,
-                                  'region_start': region['start'], 'name_key': values[1]}
-
-
-def row_candidates(sheets):
-    """Find exact matches and identifier conflicts under confirmed headers."""
-    index = defaultdict(lambda: defaultdict(list))
-    for sheet in sheets:
-        for identifier, point in identity_rows(sheet):
-            index[identifier][sheet['name']].append(point)
-    relations = []
-    # Bound ambiguous fan-out. Preserve both original row addresses on each candidate.
-    for by_sheet in index.values():
-        for left, right in combinations(by_sheet.values(), 2):
-            ambiguous = len(left) != 1 or len(right) != 1
-            for a, b in product(left, right):
-                if len(relations) == 5000:
-                    return relations, False
-                same_name = a['name_key'] == b['name_key']
-                relations.append({'left': {key: value for key, value in a.items() if key != 'name_key'},
-                                  'right': {key: value for key, value in b.items() if key != 'name_key'},
-                                  'status': 'unverified', 'conflict': not same_name,
-                                  'ambiguous': ambiguous or not same_name, 'matching_rows': [len(left), len(right)],
-                                  'evidence': ['id', 'name'] if same_name else ['id']})
-    return relations, True

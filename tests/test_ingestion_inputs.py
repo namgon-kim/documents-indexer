@@ -11,13 +11,13 @@ from indexer.contract.values import SourceRange
 from indexer.ingestion.errors import IngestionError
 from indexer.ingestion.formats import detect_format
 from indexer.security import AssessmentRequest, assessment_value, make_item
-from indexer.security.gateway_assessor import GatewayAssessor, require_content
+from indexer.security.gateway_assessor import GatewayAssessor
 from indexer.security.service import parse_output
 from openpyxl import Workbook
 from pptx import Presentation
 
 from tests.support.ingestion import BASE, docx_bytes, memory_world
-from tests.support.models import ALLOWED, make_world, model, provider
+from tests.support.models import ALLOWED, make_world, model, provider, put_task_default
 from tests.support.store_data import ADMIN
 
 
@@ -53,16 +53,8 @@ def test_archive_limit_is_checked_before_opening(tmp_path, monkeypatch):
     assert error.value.code == "ARCHIVE_LIMIT"
 
 
-class _Request:
-    def __init__(self, tmp_path):
-        self.tmp_path = tmp_path
-
-    def getfixturevalue(self, name):
-        return self.tmp_path
-
-
-def test_xlsx_and_pptx_units_come_from_pre_inspection_including_empty_ones(tmp_path):
-    w = memory_world(_Request(tmp_path))
+def test_xlsx_and_pptx_units_come_from_pre_inspection_including_empty_ones(request):
+    w = memory_world(request)
     workbook = Workbook()
     workbook.active.title = "요약"
     workbook.active["A1"], workbook.active["B1"] = "항목", "값"
@@ -98,11 +90,11 @@ def _item(text):
 
 
 def _request(*items, request_policy=None):
-    return AssessmentRequest(document_id="d1", trigger="upload" if request_policy is None else "query",
+    return AssessmentRequest(document_id="d1", trigger="upload" if request_policy is None else "reprocess",
                              items=tuple(items), document_policy=DataPolicy(external_transfer="allowed",
                                                                             policy_version="p1"),
                              request_policy=request_policy, base_instructions=BASE, additional_instructions="추가",
-                             criteria=None, run_id="r1" if request_policy else None)
+                             criteria=None)
 
 
 POLICIES = {"d1": ALLOWED}  # the source document's stored policy
@@ -113,7 +105,7 @@ def model_world(tmp_path):
     w = make_world(tmp_path)
     w.service.put_provider(provider("ext"), credential="sk-test")
     w.service.put_model(model("sec-1", "ext", capabilities=["text_generation", "structured_output"]))
-    w.service.put_task_default(TaskType.SECURITY_ASSESSMENT, "sec-1", [], ADMIN, None)
+    put_task_default(w.service, TaskType.SECURITY_ASSESSMENT, "sec-1", [], ADMIN, None)
     return w
 
 
@@ -146,4 +138,3 @@ def test_gateway_assessor_failures_and_missing_models(model_world):
     reply = GatewayAssessor(model_world.gateway(POLICIES))(_request(_item("")))
     assert reply.status == "failed" and reply.error.code == "SECURITY_CONTENT_UNAVAILABLE"
     assert len(model_world.http.requests) == calls  # nothing sent
-    assert require_content(lambda request: 1 / 0)(_request(_item(" "))).status == "failed"

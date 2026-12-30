@@ -213,6 +213,11 @@ def test_an_unreachable_provider_is_retried_without_counting_against_the_units(w
     assert _extract(world, document_id).status == JobStatus.RETRY_WAIT
     state = _layout(world, document_id)
     assert state["failures"] == {} and state["failed"] == [] and state["last_error"] == "PARSER_CONNECTION_FAILED"
+    for _ in range(2):  # down to the last attempt: built from what was read, not failed
+        world.clock.advance(minutes=1)
+        world.run()
+    assert world.phase(document_id) != "failed"
+    assert _layout(world, document_id)["failed"] == ["pages-1-2"]
 
 
 def test_a_parser_timeout_is_not_sent_again_nor_split(world):
@@ -224,7 +229,8 @@ def test_a_parser_timeout_is_not_sent_again_nor_split(world):
     assert _layout(world, document_id)["failed"] == ["pages-1-2", "pages-3-3"]
 
 
-def test_an_attempt_that_ended_inside_a_call_does_not_send_it_again(world):
+@pytest.mark.parametrize("running", [0.0, 0.2], ids=["right after the send", "once recorded as sent"])
+def test_an_attempt_that_ended_inside_a_call_does_not_send_it_again(world, running):
     world.parser.pages = {2: "scan two"}
     document_id = world.upload(pdf_bytes("one", ""), name="p.pdf").document_id
     _to_extract(world, document_id)
@@ -234,14 +240,13 @@ def test_an_attempt_that_ended_inside_a_call_does_not_send_it_again(world):
     from indexer.ingestion.workers.context import JobContext
 
     def crash(request):  # the worker dies while the parser runs the request it received
-        threading.Event().wait(0.2)  # long enough for the job to record it as sent
+        threading.Event().wait(running)
         raise SystemExit()
 
     world.parser._parse = crash
     with pytest.raises(SystemExit):
         extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
     world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
-    stores.jobs.reclaim_expired()
     world.parser._parse = type(world.parser)._parse.__get__(world.parser)
     world.run()
     assert world.parser.requests == []  # started, never seen completed: not sent again
@@ -414,6 +419,7 @@ def test_a_call_still_waiting_for_its_turn_is_withdrawn_unsent_and_sent_later(wo
     assert world.parser.requests == []
     state = _layout(world, document_id)
     assert state["failed"] == [] and state["failures"] == {}  # nothing was sent: nothing to hold against it
+    assert (state["sent_pages"], state["resent_pages"], state["image_bytes"]) == ([], 0, 0)
     assert _extract(world, document_id).status == JobStatus.RETRY_WAIT
     world.parser.invoke = original
     world.clock.advance(minutes=1)
@@ -578,19 +584,6 @@ def test_an_empty_ocr_keeps_the_figure_text_the_parser_read(world):
     assert _texts(world, document_id) == ["Body", "label read by parser"]
 
 
-def test_a_call_withdrawn_unsent_uses_nothing_of_the_resend_limits(world):
-    _settings(world, layout_call_deadline_seconds=0.05)
-    world.parser.pages = {1: "one"}
-    original = world.parser.invoke
-    turn = threading.Event()
-    world.parser.invoke = lambda call, operation: (turn.wait(10), original(call, operation))[1]
-    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
-    world.run()
-    turn.set()
-    state = _layout(world, document_id)
-    assert (state["sent_pages"], state["resent_pages"], state["image_bytes"]) == ([], 0, 0)
-
-
 def test_a_pause_while_a_call_waits_for_its_turn_sends_nothing(world):
     world.parser.pages = {1: "one"}
     original = world.parser.invoke
@@ -705,29 +698,6 @@ def test_a_pause_that_lands_just_before_the_send_withdraws_the_call(world):
     assert world.parser.requests == [] and _extract(world, document_id).status == JobStatus.PAUSED
 
 
-def test_a_worker_dying_right_after_the_send_does_not_send_it_again(world):
-    world.parser.pages = {1: "one"}
-    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
-    _to_extract(world, document_id)
-    stores, settings = world.stores, world.ingestion.runtime.settings
-    record, fence = stores.jobs.claim("old", settings.lease_ttl, {JobKind.EXTRACT})
-    from indexer.ingestion.workers import extract
-    from indexer.ingestion.workers.context import JobContext
-
-    def die(request):  # at once: no poll of the waiting job comes in between
-        raise SystemExit()
-
-    world.parser._parse = die
-    with pytest.raises(SystemExit):
-        extract.run(JobContext(world.ingestion.runtime, record, fence, "old"))
-    world.clock.advance(seconds=settings.lease_ttl.total_seconds() + 1)
-    stores.jobs.reclaim_expired()
-    world.parser._parse = type(world.parser)._parse.__get__(world.parser)
-    world.run()
-    assert world.parser.requests == []  # it may have reached the parser: not sent again
-    assert _layout(world, document_id)["failed"] == ["pages-1-1"]
-
-
 def test_an_image_whose_ocr_failed_stays_as_a_failed_region_on_a_read_page(world):
     world.parser.pages = {1: "Body"}  # the page read reports no figure
     original = world.parser._parse
@@ -745,16 +715,6 @@ def test_an_image_whose_ocr_failed_stays_as_a_failed_region_on_a_read_page(world
         world.clock.advance(minutes=1)
     image_text = _coverage(world, document_id, 1, "image_text")
     assert "failed" in image_text.extracted.reasons
-
-
-def test_a_provider_down_to_the_last_attempt_builds_from_what_was_read(world):
-    _failing(world, IndexerError("PARSER_CONNECTION_FAILED", "down", 503))
-    document_id = world.upload(pdf_bytes("one"), name="p.pdf").document_id
-    for _ in range(3):
-        world.run()
-        world.clock.advance(minutes=1)
-    assert world.phase(document_id) != "failed"
-    assert _layout(world, document_id)["failed"] == ["pages-1-1"]
 
 
 # --- review R01-2, R09-1, R11-R13 ------------------------------------------------------------------------------
@@ -1207,3 +1167,20 @@ def test_a_table_reading_with_another_header_direction_is_kept(world):
     document_id = world.upload(with_image(pdf_bytes("Report body"), 1, box=_IMAGE_AT_TOP), name="t.pdf").document_id
     world.run()
     assert _tables(world, document_id) == 2
+
+
+def test_a_refused_request_ends_its_unit_without_another_call_or_failing_the_document(world):
+    sent = _failing(world, IndexerError("PARSER_REQUEST_REJECTED", "refused", 422))
+    document_id = world.upload(pdf_bytes("Quarterly report"), name="p.pdf").document_id
+    world.run()
+    assert len(sent) == 1 and world.phase(document_id) == "basic_published"
+    failed = _layout(world, document_id)
+    assert failed["failed"] == ["pages-1-1"] and failed["last_error"] == "PARSER_REQUEST_REJECTED"
+
+
+def test_a_parser_refusing_the_connection_settings_is_an_unusable_parser_not_a_failing_one(world):
+    sent = _failing(world, IndexerError("MODEL_UNAVAILABLE", "refused", 422))
+    document_id = world.upload(pdf_bytes("Quarterly report"), name="p.pdf").document_id
+    world.run()
+    assert len(sent) == 1 and world.phase(document_id) == "basic_published"
+    assert _extract(world, document_id).result["no_model"] == {"parser": "MODEL_UNAVAILABLE"}

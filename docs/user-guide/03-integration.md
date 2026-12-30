@@ -124,16 +124,15 @@ iframe은 코드를 `POST /v1/auth/embed/exchange`로 15분짜리 토큰과 교�
 
 ```sh
 uv run --locked --env-file .env python -m scripts.evaluate cases.json \
-  --context context.json --objects-root ./data/objects --base-instructions ./base-instructions.md \
+  --context context.json --objects-root ./data/objects \
   --top-k 5 --channels all --rerank off --output result.json
 ```
 
-- 저장소는 운영과 같은 조립(`INDEXER_DATABASE_URL`, 선택 `INDEXER_QDRANT_URL`)을 쓰고, 검색은 질문 실행과 같은 `search` 도구 실행기를 거친다. 접근 검사와 제공 전 판별을 통과해 사용자가 받는 결과만 채점하므로, 접근할 수 없는 문서나 판별 전 내용은 결과에도 지표에도 나오지 않는다. 평가는 질문·실행 기록을 DB에 남기지 않는다.
+- 저장소는 운영과 같은 조립(`INDEXER_DATABASE_URL`, 선택 `INDEXER_QDRANT_URL`)을 쓰고, 검색은 질문 실행과 같은 `search` 도구 실행기를 거친다. 접근 검사를 통과해 사용자가 받는 결과만 채점하므로, 접근할 수 없는 문서(승인 대기 포함)는 결과에도 지표에도 나오지 않는다. 벡터·재순위 비교는 선택한 모델 서비스에 질의를 보낸다. 평가는 질문·실행 기록을 DB에 남기지 않는다.
 - `--context`는 요청자의 `RequestContext` JSON이다(웹이 보내는 것과 같은 형식). 이 요청자가 읽을 수 있는 문서가 평가 대상이다.
 - 시작할 때 읽기 스냅샷을 한 번 만들고(문서별 게시 세대 고정) 모든 질의·비교가 그 스냅샷을 쓴다. 평가 중 스냅샷이나, 요청자가 읽을 수 있는 스냅샷 문서(삭제·승인·범위 변경)가 바뀌면 중단한다. 접근 권한을 고정하지는 않고 변경을 감지한다.
 - 비교: `--channels lexical|hybrid|all`(어휘만 / 어휘+벡터 / 둘 다)과 `--rerank off|on|both`. 임베딩 모델은 `--embedding-model`(반복 가능)로 고른다. 결과에는 두 가지 지표를 구분해 남긴다. `variants[].overall`은 **전체 사례** 기준으로 각 방식이 실제로 낸 결과(약한 검색으로 되돌아간 사례 포함)의 운영 성능이고, `comparison`은 모든 방식이 요청대로 실행된 **같은 사례 집합**에서 방식별 지표를 나란히 둔 것이다. 방식 간 우열은 `comparison`으로만 판단한다.
 - 사례마다 요청한 방식과 실제 완료된 채널·재순위를 대조해 `execution`을 `completed`(모두 실행) / `not_applicable`(적용할 대상 없음: 벡터 공간에 색인된 문서 없음, 재순위할 후보 없음) / `partial`(일부 대상만 실행: 한 벡터 공간만 성공, 채널 일부 실패) / `failed`(요청한 채널·공간·재순위가 실행되지 않음)로 분류한다. `completed`·`not_applicable`이면서 판정하지 못한 근거가 없는 사례만 `comparison`에 들어가고 나머지는 `comparison.excluded`에 방식별 상태·판정 불가 수와 함께 남는다. 호출 하나가 시간 초과나 의존 서비스 장애로 실패한 사례는 `failed`로 남고 평가는 계속된다. 어떤 사례도 `completed`가 아닌 방식은 중단한다.
-- 판별이 끝나지 않은 문서가 있어 일부만 제공된 질의(`partial`)는 받은 그대로 채점하고, 결과의 `outcomes`에 센다. 판별되지 않은 내용의 판별 요청이 발생할 수 있어 모델 호출 비용이 든다. 벡터·재순위 비교는 선택한 모델 서비스에 질의를 보낸다.
 
 결과 JSON에는 비교에 필요한 것만 남긴다: 스냅샷과 문서별 게시 세대, 요청 문맥, 임베딩 공간, 비교별 사용 채널과 실제 호출된 모델(이름·버전), 사례 목록 파일의 지문. 질의·발췌·셀 텍스트는 넣지 않고 반환한 문서·요소 ID와 순위만 있다.
 

@@ -6,7 +6,7 @@ requests, history views with re-exposure (9.5), progress events, conversations (
   inline runner of a development setup) lease and execute runs (8.6).
 - History views never serialize stored records: a run shows `run_id`, `status`, `stop_reason`, `started_at`,
   `finished_at`; answers, turns and events pass `redaction.redact` with the requester's context (9.5).
-- Opening a citation judges its evidence with the new request's context and the pre-provision check; missing,
+- Opening a citation judges its evidence with the new request's context (access and provision, 4.9); missing,
   expired and inaccessible evidence give the same `EVIDENCE_NOT_FOUND` without details (9.3). Re-exposure applies
   the same check to every cited and depended-on evidence and to the inputs of derived results (9.5 rule 1-2).
 """
@@ -45,8 +45,8 @@ from indexer.contract.runs import (
     RunStatus,
 )
 from indexer.contract.values import EvidenceRef
+from indexer.observability import log_context, log_event
 from indexer.search.service import SearchError
-from indexer.security.elements import element_check_items
 from indexer.store.errors import STORE_CODES, StoreError
 from indexer.tools import query as query_tool
 from indexer.tools.common import Facts, RunScope, accessible
@@ -168,19 +168,24 @@ class AgentService:
         return True
 
     def _execute(self, run: Run, token: int) -> None:
+        with log_context(run_id=run.run_id):  # every record of the run's steps carries it (plan F-11)
+            self._run_leased(run, token)
+
+    def _run_leased(self, run: Run, token: int) -> None:
         started = time.monotonic()
-        LOG.info("run %s started: status=%s token=%s", run.run_id, run.status.value, token)
+        log_event(LOG, "run started", run_id=run.run_id, status=run.status.value, fence=token)
         try:
             RunExecution(self.deps, run, token).execute()
         except LostRun:
-            LOG.info("run %s lost its lease", run.run_id)
+            log_event(LOG, "run lost its lease", run_id=run.run_id)
             return
-        except Exception:
-            LOG.exception("run %s stopped with an error", run.run_id)
+        except Exception:  # noqa: BLE001 - logged with its stack
+            log_event(LOG, "run stopped with an error", logging.ERROR, exc_info=True, run_id=run.run_id)
         done = self.runs.get_run(run.run_id)
         if done is not None:  # the question and the answer are content: only the outcome is logged
-            LOG.info("run %s ended: status=%s stop_reason=%s seconds=%.1f", run.run_id, done.status.value,
-                     done.stop_reason.value if done.stop_reason else None, time.monotonic() - started)
+            log_event(LOG, "run ended", run_id=run.run_id, status=done.status.value,
+                      stop_reason=done.stop_reason.value if done.stop_reason else None,
+                      seconds=round(time.monotonic() - started, 1))
 
     def wait(self, run_id: RunId, timeout_seconds: float, poll_seconds: float = 0.2) -> Run:
         deadline = time.monotonic() + timeout_seconds
@@ -217,12 +222,10 @@ class AgentService:
         return lambda documents: accessible(context, facts, documents)
 
     def _alive(self, context: RequestContext):
-        """9.5 rule 1 for one evidence reference with the new request's context (4.9 common pre-provision check,
-        reusing the recorded assessments):
-        - a `query` result: the check items the first run checked — the target element and the cells the plan
-          read — rebuilt from the run's immutable plan and saved output (`query_check_items`), never the target
-          element's summary alone; a result whose table or dataset is gone fails;
-        - an element: it still exists and passes (a range of it is checked as the whole element, a superset);
+        """9.5 rule 1 for one evidence reference with the new request's context (4.9 provision, current values):
+        - a `query` result: every table of the run's immutable plan still has its element and dataset, and their
+          documents are still provided; a result whose table or dataset is gone fails;
+        - an element: it still exists (and, for a dataset table, its dataset) and its document is provided;
         - a `calculate` result: every input it was computed from passes (9.4: never independent of its inputs);
         - a verified empty result (`check_result`): the saved calls that performed its check are rebuilt and
           checked again for the new context — the content they concluded about included — and still complete every
@@ -260,41 +263,21 @@ class AgentService:
         if stored is None or not stored.get("output"):
             return False
         query = query_tool.parse_query(action["input"])
-        items = query_tool.query_check_items(self.deps.models, self.deps.datasets, query, stored["output"])
-        if items is None:
-            return False
-        if self.security is None:
-            return True
-        by_document: dict[str, list] = {}
-        for item in items:
-            by_document.setdefault(item.source_range.document_id, []).append(item)
-        generations = {table.target.document_id: table.target.generation for table in query.tables}
-        return all(status == "provisionable" for document_id, found in by_document.items()
-                   for status in self.security.ensure_assessed(document_id, found, "direct_read", context,
-                                                               generation=generations.get(document_id)).statuses)
+        targets = query_tool.stored_targets(self.deps.models, self.deps.datasets, query)
+        return targets is not None and all(self._provisionable(target.element.document_id) for target in targets)
 
     def _element_provisionable(self, context: RequestContext, ref) -> bool:
         element = self.deps.models.get_element(ref.document_id, ref.generation, ref.element_id)
         if element is None:
             return False
-        items = self._element_items(element, ref)
-        if items is None:
-            return False
-        if self.security is None:
-            return True
-        check = self.security.ensure_assessed(element.document_id, items, "direct_read", context,
-                                              generation=element.generation)
-        return all(status == "provisionable" for status in check.statuses)
-
-    def _element_items(self, element, ref) -> list | None:
-        """The check items of an element citation: the element's check items (`security.elements`), which also
-        cover any range of it a citation names (a dataset table's items cover all its rows). None: the dataset of
-        a dataset table is gone."""
         extension = element.extension.data if element.extension and element.element_type == ElementType.TABLE \
             else {}
         if extension.get("representation") == "dataset" and self.deps.datasets.dataset(element) is None:
-            return None
-        return element_check_items(element)
+            return False
+        return self._provisionable(element.document_id)
+
+    def _provisionable(self, document_id: str) -> bool:
+        return self.security is None or self.security.provisionable(document_id)
 
     def _evidence_lookup(self, run_id: RunId):
         ledger = self.runs.get_ledger(run_id) or {}
@@ -368,7 +351,7 @@ class AgentService:
         citations = {citation.citation_id for citation in answer.citations} if answer else set()
         clarifications = answer.clarifications if answer else []
         return {"run_id": turn["run_id"], "question": turn["question"], "answer_status": turn.get("answer_status"),
-                "focus": {"entity_ids": [], "element_refs": refs, "conditions": conditions},
+                "focus": {"element_refs": refs, "conditions": conditions},
                 "clarifications": [item.to_contract() for item in clarifications],
                 "citations": [citation for citation in turn.get("citations", []) if citation in citations]}
 

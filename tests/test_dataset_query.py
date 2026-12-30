@@ -10,7 +10,8 @@ from indexer.datasets.query import QueryService, QueryTarget
 from indexer.store.base import MemoryDatabase
 from indexer.store.datasets.memory import MemoryTableDatasetStore
 from indexer.store.objects.filesystem import FileSystemObjectStore
-from indexer.tables.grid import grid_from_html
+
+from tests.support.grid import grid_from_html
 
 HTML = ('<table><tr><th>학과</th><th>입학년도</th><th>입학생(명)</th><th>장학금(천원)</th></tr>'
         '<tr><td>토목공학과(3)</td><td>2019</td><td>23</td><td>1,200</td></tr>'
@@ -49,6 +50,7 @@ def test_sums_are_in_base_units_with_group_lineage(run):
     result = run('select "학과", sum("장학금(천원)") as m from t1 group by 1 order by 1')
     assert raw(result) == [["Seoul", "1500000"], ["건축공학과", "800000"], ["토목공학과(3)", "1200000"]]
     assert result.columns[1].unit == "원" and result.lineage.level == "group"
+    assert result.columns[1].unit_state == "confirmed" and result.row_headers is None
     assert [[(item.ranges[0].start_row, item.row_count) for item in row] for row in result.lineage.rows] == [
         [(3, 1)], [(2, 1)], [(1, 1)]]
 
@@ -87,11 +89,6 @@ def test_case_folded_conditions_are_probed_as_written(run):
 def test_empty_results_of_having_are_unverified(run):
     result = run('select "학과", count(*) from t1 group by 1 having "학과" = \'없는값\' order by 1')
     assert result.row_count == 0 and "empty_result_unverified" in result.warnings
-
-
-def test_cells_view_numbers_are_in_the_base_unit(run):
-    result = run("select sum(num) from t1__cells where unit = '원'")
-    assert raw(result) == [["3500000"]]
 
 
 def test_tables_read_in_a_subquery_are_evidence_as_whole_tables(run):
@@ -176,11 +173,6 @@ def test_numbers_of_no_unit_carry_the_row_headers_of_the_rows_read(tmp_path):
     assert {item.column: item.values for item in rows.row_headers}["단위 #2"] == ["억원", "명"]
     assert raw(ratio) == [["100"]]  # as written: whether 억원 applies to a ratio is the model's judgment
     assert [(item.column, item.values) for item in ratio.row_headers] == [("구분", ["매출"]), ("단위", ["억원"])]
-
-
-def test_numbers_of_a_confirmed_unit_carry_no_row_headers(run):
-    result = run('select "학과", sum("장학금(천원)") as m from t1 group by 1 order by 1')
-    assert result.columns[1].unit_state == "confirmed" and result.row_headers is None
 
 
 def test_footnote_marks_are_read_from_the_cells_layer_of_a_large_table(tmp_path, monkeypatch):

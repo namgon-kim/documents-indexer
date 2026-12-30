@@ -61,16 +61,6 @@ def check() -> None:
         raise DeadlineExceeded()
 
 
-def request_timeout(default: float) -> float:
-    """A request timeout in seconds: `default`, but never more than the time left (raises when none is left)."""
-    left = remaining()
-    if left is None:
-        return default
-    if left <= 0:
-        raise DeadlineExceeded()
-    return min(default, left)
-
-
 def whole_seconds() -> int | None:
     """The time left in whole seconds for services that take no fraction (Qdrant): rounded up, at least 1;
     `None` outside a call. Raises when no time is left."""

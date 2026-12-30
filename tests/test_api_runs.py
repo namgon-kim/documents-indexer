@@ -2,10 +2,12 @@
 stores with the fake LLM (no provider is reached)."""
 import base64
 import json
+import logging
 
 import pytest
 from fastapi.testclient import TestClient
 from indexer.config import Config
+from indexer.observability import ContextFilter
 
 from apps.api.main import create_app
 from tests.support.agent import agent_world, goal
@@ -96,6 +98,19 @@ def test_a_waited_run_returns_its_answer_and_the_history_shows_it_again(api, wor
         error = error_of(item, 404, "EVIDENCE_NOT_FOUND")
         assert "details" not in error
     assert api.get(f"/v1/runs/{run['run_id']}", OTHER).json()["answer"] is None  # 9.5 for the other requester
+
+
+@pytest.mark.parametrize("wait", [False, True])  # after the response, or before it
+def test_the_log_records_of_a_run_the_api_executes_carry_its_run_id(api, world, caplog, wait):
+    publish(world, BUDGET)
+    world.llm.analysis = {"goals": [goal("교육혁신 사업 예산")]}
+    caplog.set_level(logging.INFO, logger="indexer")
+    caplog.handler.addFilter(ContextFilter())
+    response = api.ask("교육혁신 사업 예산은?", wait=wait)
+    run_id = response.json()["run"]["run_id"] if wait else response.json()["run_id"]
+    executed = [record for record in caplog.records if record.name.startswith("indexer.agent")]
+    assert executed and {(record.run_id, record.request_id) for record in executed} == {
+        (run_id, response.headers["X-Request-ID"])}
 
 
 def test_a_run_without_wait_is_accepted_and_its_events_stream_in_order(api, world):

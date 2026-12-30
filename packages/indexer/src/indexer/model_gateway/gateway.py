@@ -10,7 +10,7 @@ the gateway only enforces the external-transfer policy of that input's source do
 """
 import logging
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import TypeVar
 
@@ -19,8 +19,10 @@ import httpx
 from indexer.contract.common import DataPolicy, DocumentId
 from indexer.contract.documents import PageOcr
 from indexer.contract.model_refs import ModelRef, ModelSelection, ModelUsage, TaskType
-from indexer.contract.model_registry import ModelType, PageOcrSupport
+from indexer.contract.model_registry import PageOcrSupport
+from indexer.contracts import status_cause
 from indexer.model_gateway.adapters.catalog import CONSTRUCTION_ERRORS, ProviderAdapters
+from indexer.model_gateway.adapters.clients import InvalidAnswer, UnreadableAnswer
 from indexer.model_gateway.decision import Decision, Phase, RegistryView, check, decide, decide_all
 from indexer.model_gateway.embedding import embedding_contract
 from indexer.model_gateway.limits import CircuitBreaker, ProviderLimiter
@@ -28,6 +30,7 @@ from indexer.model_gateway.policy import DocumentPolicies, combine_input_policy
 from indexer.model_registry.errors import ModelError, model_error
 from indexer.model_registry.secrets import SecretUnavailable
 from indexer.model_registry.service import ModelRegistryService
+from indexer.observability import log_event
 
 T = TypeVar("T")
 LOG = logging.getLogger(__name__)
@@ -38,14 +41,41 @@ _TOO_LONG = re.compile(r"too long|too many tokens|maximum context|context length
 
 
 def input_too_long(error: BaseException) -> bool:
-    """A provider's refusal of an input for its length (HTTP 400/413/422 whose message says so)."""
-    if not isinstance(error, httpx.HTTPStatusError) or error.response.status_code not in (400, 413, 422):
-        return False
+    """A provider refused an input for its length (the gateway's error, `details.reason`)."""
+    found = getattr(error, "error", None)
+    return bool(found is not None and (found.details or {}).get("reason") == "input_too_long")
+
+
+def _provider_message(response: httpx.Response) -> str:
+    """The provider's own error message (`error.message`, `error` or `message`), to decide the cause from. It is
+    read and never kept: a provider may quote the request (document or question text) in it, and an error is
+    returned by the API, stored with jobs and logged (contract 1.3)."""
     try:
-        text = error.response.text
-    except Exception:  # noqa: BLE001 - an unreadable body is not a length error
-        return False
-    return bool(_TOO_LONG.search(text or ""))
+        body = response.json()
+    except Exception:  # noqa: BLE001 - a body that is not JSON has no error message field
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    found = body.get("error", body)
+    message = found.get("message") if isinstance(found, dict) else found
+    return " ".join(message.split()) if isinstance(message, str) else ""
+
+
+def _status_error(error: httpx.HTTPStatusError, model_id: str) -> ModelError:
+    """The contract error of a provider's HTTP error answer, by its cause. A request refusal is the request's
+    (`INVALID_REQUEST`), a transient status the provider's (`DEPENDENCY_UNAVAILABLE`), and any other answer
+    (credential, address, model name) the connection's or model's settings (`MODEL_UNAVAILABLE`)."""
+    status = error.response.status_code
+    cause = status_cause(status)
+    if cause == "transient":
+        return model_error("DEPENDENCY_UNAVAILABLE", "the model provider failed", model_id=model_id, status=status)
+    details: dict = {"model_id": model_id, "status": status}
+    if cause == "request":
+        too_long = _TOO_LONG.search(_provider_message(error.response) or error.response.text or "")
+        return model_error("INVALID_REQUEST", "the model provider refused the request; check the input and the model "
+                           "settings", reason="input_too_long" if too_long else "provider_rejected", **details)
+    return model_error("MODEL_UNAVAILABLE", "the model provider refused the call; check the connection and model "
+                       "settings", reason="provider_refused_connection", **details)
 
 
 @dataclass(frozen=True)
@@ -149,27 +179,45 @@ class ModelGateway:
     def embed_texts(self, decision: Decision, call: ModelCall, texts: list[str], *, query: bool = False
                     ) -> GatewayResult[list[list[float]]]:
         """Embeddings in the adapter's batch size under one call of the decided model; `query` selects the query
-        encoder (documents and queries keep their own encoders, one batching rule).
-
-        A provider rejecting an input as too long (`input_too_long`) is `INVALID_REQUEST` with
-        `details.reason = "input_too_long"`, so the caller can split further instead of failing the space."""
+        encoder (documents and queries keep their own encoders, one batching rule). A refused input and an unusable
+        answer are told apart (`_answered`)."""
         def operation(adapter) -> list[list[float]]:
             size = max(1, int(getattr(adapter, "batch_size", 24)))
             vectors: list[list[float]] = []
             for start in range(0, len(texts), size):
                 vectors += adapter.embed(texts[start:start + size], query=query)
             return vectors
-        try:
-            return self.run(decision, call, operation)
-        except httpx.HTTPStatusError as error:
-            if input_too_long(error):
-                raise model_error("INVALID_REQUEST", "the embedding provider rejected an input as too long",
-                                  model_id=decision.model.model_id, reason="input_too_long") from error
-            raise
+        return self._answered(decision, call, operation)
 
     def embed_documents(self, decision: Decision, call: ModelCall, texts: list[str]) -> GatewayResult[list[list[float]]]:
         """Document embeddings (`embed_texts` with the document encoder)."""
         return self.embed_texts(decision, call, texts)
+
+    def rerank(self, decision: Decision, call: ModelCall, query: str, documents: list[str], limit: int
+               ) -> GatewayResult[list[tuple[int, float]]]:
+        """(document index, relevance score) best first, at most `limit`, each index once. A refused input and an
+        unusable answer are told apart (`_answered`)."""
+        def operation(adapter) -> list[tuple[int, float]]:
+            ranked = adapter.rerank(query, documents, limit)[:limit]
+            indexes = [index for index, _ in ranked]
+            if len(set(indexes)) != len(indexes) or not all(0 <= index < len(documents) for index in indexes):
+                raise InvalidAnswer("the reranker returned an invalid candidate")
+            return ranked
+        return self._answered(decision, call, operation)
+
+    def _answered(self, decision: Decision, call: ModelCall, operation: Callable[[object], T]) -> GatewayResult[T]:
+        """`run` for a call whose input and answer the adapter checks. An answer that is not a valid result is the
+        model's as it is set up (`MODEL_UNAVAILABLE`: its vector size, its model name, its API), not the input's;
+        what the adapter refuses to send is the input's (`INVALID_REQUEST`)."""
+        model_id = decision.model.model_id
+        try:
+            return self.run(decision, call, operation)
+        except InvalidAnswer as error:
+            raise model_error("MODEL_UNAVAILABLE", "the model gave an invalid result", model_id=model_id,
+                              reason="invalid_result") from error
+        except (ValueError, TypeError) as error:  # the adapter's checks of the input
+            raise model_error("INVALID_REQUEST", "the model could not take the input", model_id=model_id,
+                              reason="invalid_input") from error
 
     def pinned(self, call: ModelCall, model_ref: ModelRef, connection_version: int,
                expected_embedding_contract: str | None = None, selected_by: str = "request") -> Decision:
@@ -212,15 +260,15 @@ class ModelGateway:
         """Call the decided model. The input's policy is checked again first (`_verify_call`); settings the
         adapter cannot be built from become `MODEL_UNAVAILABLE` for this model. Throttling (429,
         timeout) is retried with backoff under the provider's cap; a failure that remains counts for the
-        circuit breaker and becomes `DEPENDENCY_UNAVAILABLE` or `DEADLINE_EXCEEDED`. Other errors (rejected
-        request, invalid response) reach the caller unchanged and say nothing about the provider's health."""
+        circuit breaker and becomes `DEPENDENCY_UNAVAILABLE` or `DEADLINE_EXCEEDED`. Every HTTP error answer is
+        classified here by its cause (`_status_error`), so each caller reports the same one."""
         self._verify_call(decision, call)
         # The operator's trace of which registered versions served the call (never the credential): a connection
         # or model edited in the settings shows here as its new version. Embedding batches are many: debug.
-        LOG.log(logging.DEBUG if call.task_type == TaskType.EMBEDDING else logging.INFO,
-                "model call: task=%s model=%s v%s connection=%s v%s (%s)", call.task_type.value,
-                decision.model.model_id, decision.model.model_version, decision.provider.provider_id,
-                decision.provider.connection_version, decision.selected_by)
+        log_event(LOG, "model call", logging.DEBUG if call.task_type == TaskType.EMBEDDING else logging.INFO,
+                  task=call.task_type.value, model_id=decision.model.model_id,
+                  model_version=decision.model.model_version, connection=decision.provider.provider_id,
+                  connection_version=decision.provider.connection_version, selected_by=decision.selected_by)
         try:
             secret = self.registry.credential(decision.provider)
         except SecretUnavailable:
@@ -243,13 +291,14 @@ class ModelGateway:
             raise model_error("DEADLINE_EXCEEDED", "the model call timed out",
                               model_id=decision.model.model_id) from error
         except httpx.HTTPStatusError as error:
-            status = error.response.status_code
-            if status == 429 or status >= 500:
-                self.breaker.failure(key)
-                raise model_error("DEPENDENCY_UNAVAILABLE", "the model provider failed",
-                                  model_id=decision.model.model_id, status=status) from error
-            self.breaker.success(key)  # the provider answered: the request itself was rejected
-            raise
+            failure = _status_error(error, decision.model.model_id)
+            # a transient failure counts against the provider; any other status says it answered
+            (self.breaker.failure if failure.error.retryable else self.breaker.success)(key)
+            raise failure from error
+        except (UnreadableAnswer, httpx.DecodingError) as error:  # not the answer's format, or not its encoding
+            self.breaker.failure(key)
+            raise model_error("DEPENDENCY_UNAVAILABLE", "the model provider gave an unreadable answer",
+                              model_id=decision.model.model_id) from error
         except httpx.TransportError as error:
             self.breaker.failure(key)
             raise model_error("DEPENDENCY_UNAVAILABLE", "the model provider could not be reached",
@@ -268,32 +317,3 @@ class ModelGateway:
         if call.task_type == TaskType.EMBEDDING and len((call.request_selection or {}).get(TaskType.EMBEDDING, [])) > 1:
             raise model_error("INVALID_REQUEST", "use decide_embeddings and run for several embedding models")
         return self.run(self.decide(call), call, operation)
-
-    def embed_with(self, decisions: Sequence[Decision], call: ModelCall, texts: list[str], *, query: bool = False
-                   ) -> dict[str, GatewayResult[list[list[float]]] | ModelError]:
-        """Rule 5 at search time: each space is called separately; a failed space is reported as a contract
-        error and the other spaces still run, never replaced by another model or space. Keyed by
-        `embedding_contract`."""
-        results: dict[str, GatewayResult | ModelError] = {}
-        for decision in decisions:
-            if decision.model.model_type != ModelType.EMBEDDING:
-                raise model_error("MODEL_TYPE_MISMATCH", "not an embedding model")
-            space = self.embedding_contract(decision)
-            if space in results:
-                continue  # same space under another id: vectors are interchangeable (contract 1.10)
-            try:
-                results[space] = self.run(decision, call, lambda adapter: adapter.embed(texts, query=query))
-            except ModelError as error:
-                results[space] = error
-            except httpx.HTTPStatusError as error:  # a rejected request (4xx other than 429)
-                results[space] = model_error("INVALID_REQUEST", "the embedding provider rejected the request",
-                                             model_id=decision.model.model_id, status=error.response.status_code)
-            except httpx.HTTPError:
-                results[space] = model_error("DEPENDENCY_UNAVAILABLE", "the embedding provider failed",
-                                             model_id=decision.model.model_id)
-            except ValueError:  # input over the space's limits, or a response that is not a valid vector set
-                results[space] = model_error("INVALID_REQUEST",
-                                             "the embedding space could not embed this input or returned an "
-                                             "invalid result", model_id=decision.model.model_id,
-                                             reason="embedding_rejected")
-        return results

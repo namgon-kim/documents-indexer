@@ -118,15 +118,12 @@ class MemoryJobStore:
 
     # --- leasing ---
 
-    def _housekeeping(self, now: datetime) -> int:
-        reclaimed = 0
+    def _housekeeping(self, now: datetime) -> None:
         for row in list(self._rows().values()):
             if row.status == JobStatus.LEASED and (state := reclaim(row.lease, now)) is not None:
                 self._save(row, status=JobStatus.QUEUED, lease=state)
-                reclaimed += 1
             elif row.status == JobStatus.RETRY_WAIT and row.lease.available_at <= now:
                 self._save(row, status=JobStatus.QUEUED)
-        return reclaimed
 
     def _eligible(self, row: _Job) -> bool:
         if row.new.job_kind == JobKind.DELETE_DOCUMENT:
@@ -251,7 +248,3 @@ class MemoryJobStore:
                 self._save(row, status=JobStatus.CANCELLED, lease=lease,
                            result=dict(result) if result is not None else row.result)
             return len(rows)
-
-    def reclaim_expired(self) -> int:
-        with self._db.transaction():
-            return self._housekeeping(self._clock())

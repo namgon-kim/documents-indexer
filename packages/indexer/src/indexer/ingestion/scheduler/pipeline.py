@@ -1,21 +1,23 @@
 """The first-pass job chain and its idempotency keys (contract 3.12; group 1 I-05 스케줄러 구체화).
 
-`inspect → assess_security → extract → publish` per document in the `content` assessment mode, and
-`inspect → extract → publish` in the `document` and `disabled` modes, whose extraction judges the document (3.13
-#51); each job is the child of the one before it
+`inspect → extract → publish` per document; the extraction judges the document (3.13 #51); each job is the child of
+the one before it
 (`parent_job_id`). A successor is enqueued in the same transaction that completes its parent, keyed by the
 parent's job id, so a crash between the two is repaired by re-running the parent and the successor is never
-enqueued twice. `extract` follows the assessment only when approval is `not_required`/`approved` (3.13: no
-`extract` before the approval decision); the approval hook enqueues the same key later.
+enqueued twice. A first pass whose assessment needs approval queues its `publish` job, which is not leased before
+the decision (`follow_approval`: the document waits in `assessing_security` while approval blocks a first-pass job).
 """
 from collections.abc import Mapping
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from indexer.contract.access import ReprocessStatus
 from indexer.contract.common import DataPolicy, DocumentId, Generation, JobId
 from indexer.contract.ingestion import ApprovalState, ProcessingPhase
 from indexer.contract.jobs import JobKind, JobStatus
-from indexer.store.jobs.interface import JobRecord, NewJob
+from indexer.store.jobs.interface import GATED_APPROVALS, JobRecord, NewJob
+
+if TYPE_CHECKING:
+    from indexer.ingestion.runtime import IngestionStores
 
 # Contract 3.12 priority: waiting uploads > reprocessing > bulk rebuilds. Deletion runs first: it only removes.
 # A successor job (`*_after`) takes the priority of the job that enqueues it: a reprocess stays a reprocess
@@ -50,13 +52,8 @@ def retry_inspect(document_id: DocumentId, event_id: str) -> NewJob:
     return _job(JobKind.INSPECT, document_id, f"inspect:{document_id}:retry:{event_id}")
 
 
-def assess_after(document_id: DocumentId, inspect_job: JobId, priority: int = PRIORITY_UPLOAD) -> NewJob:
-    return _job(JobKind.ASSESS_SECURITY, document_id, f"assess_security:{inspect_job}", parent=inspect_job,
-                priority=priority)
-
-
 def extract_after(document_id: DocumentId, parent_job: JobId, priority: int = PRIORITY_UPLOAD) -> NewJob:
-    """The extraction after the upload assessment (`content` mode) or right after the inspection (3.13 #51)."""
+    """The extraction right after the inspection."""
     return _job(JobKind.EXTRACT, document_id, f"extract:{parent_job}", parent=parent_job, priority=priority)
 
 
@@ -121,3 +118,32 @@ def reprocess_status(jobs: list[JobRecord], approval: ApprovalState) -> Reproces
         if status == JobStatus.CANCELLED and (current.result or {}).get("cancel_reason") == REJECTED:
             state = "rejected"  # recorded when the job was cancelled by the rejection, never inferred later
     return ReprocessStatus(state=state, job_id=current.job_id, updated_at=current.job.updated_at)
+
+
+def follow_approval(stores: "IngestionStores", document_id: DocumentId, quality_warnings: list[str] | None = None) -> None:
+    """A document with an unfinished first-pass job is in `assessing_security` exactly while its approval blocks
+    that job (contract 3.1, 3.12 임대 조건): no lease is granted on it until the decision, whichever job it is and
+    however far it got. Out of the wait it is in the phase of that job: `inspecting` for an inspection,
+    `extracting` for the extraction and the publication. Called in every transaction that changes either side — the
+    recording of an assessment, a decision, or the end of a job — so what the job does afterwards (retry, park,
+    a lost lease) needs no phase change of its own. The approval is read with the processing row locked (the stores'
+    lock order) and never from a judgment made earlier."""
+    with stores.db.transaction():
+        processing = stores.documents.get_processing_state(document_id, lock=True)
+        first_pass = {ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY,
+                      ProcessingPhase.EXTRACTING}
+        if processing is None or processing.phase not in first_pass:
+            return
+        pending = {job.job.job_kind for job in stores.jobs.list_for_document(document_id)
+                   if job.job.job_kind != JobKind.DELETE_DOCUMENT and job.status in UNFINISHED
+                   and job.payload.get("reprocess") is None}
+        if not pending:
+            return
+        security = stores.security.get_state(document_id)
+        phase = processing.phase
+        if security is not None and security.approval_state in GATED_APPROVALS:
+            phase = ProcessingPhase.ASSESSING_SECURITY
+        elif phase == ProcessingPhase.ASSESSING_SECURITY:
+            phase = ProcessingPhase.INSPECTING if JobKind.INSPECT in pending else ProcessingPhase.EXTRACTING
+        stores.documents.transition(document_id, phase, expected={processing.phase},
+                                    quality_warnings=quality_warnings, exact=True)

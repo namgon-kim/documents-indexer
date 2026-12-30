@@ -18,7 +18,7 @@ from indexer.contract.common import DocumentId
 from indexer.contract.documents import READ_AS, DocumentFormat, reading_format
 from indexer.contract.enums import SourceLayer
 from indexer.contract.errors import ErrorCategory, make_error
-from indexer.contract.ingestion import FailureReason, ProcessingPhase, SecurityAssessmentMode, UserAction
+from indexer.contract.ingestion import FailureReason, ProcessingPhase, UserAction
 from indexer.contract.regions import SourceUnit
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contracts import IndexerError
@@ -27,7 +27,7 @@ from indexer.ingestion.errors import ingestion_error
 from indexer.ingestion.failures import DocumentFailed
 from indexer.ingestion.formats import TEXT_FORMATS
 from indexer.ingestion.parser_output import UnitSpec, default_source_layer
-from indexer.ingestion.scheduler.pipeline import assess_after, extract_after
+from indexer.ingestion.scheduler.pipeline import extract_after, follow_approval
 from indexer.ingestion.workers.context import JobContext
 from indexer.inspection import inspect as inspect_package
 from indexer.office_inspection import inspect_office
@@ -135,8 +135,12 @@ def specs_of(units: list[SourceUnit]) -> list[UnitSpec]:
 def run(ctx: JobContext) -> None:
     record = ctx.checkpoint()
     stores = ctx.runtime.stores
-    stores.documents.transition(ctx.document_id, ProcessingPhase.INSPECTING,
-                                expected={ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING}, fence=ctx.fence)
+    # a decision may move a retried inspection into or out of the approval wait while it runs (`follow_approval`)
+    with stores.db.transaction():
+        stores.documents.transition(ctx.document_id, ProcessingPhase.INSPECTING,
+                                    expected={ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING,
+                                              ProcessingPhase.ASSESSING_SECURITY}, fence=ctx.fence)
+        follow_approval(stores, ctx.document_id)
     with ctx.source_file(record) as path:
         specs = unit_specs(path, reading_format(record.document.format))
     if record.document.format in READ_AS:
@@ -145,11 +149,7 @@ def run(ctx: JobContext) -> None:
     stores.documents.put_source_units(ctx.document_id, units, ctx.fence)
     ctx.checkpoint()
     result = {"source_unit_count": len(units)}
-    if ctx.runtime.security.mode() == SecurityAssessmentMode.CONTENT:
-        # the content mode assesses the locally read content before anything is extracted (3.13)
-        ctx.finish(result, phase=ProcessingPhase.ASSESSING_SECURITY, expected={ProcessingPhase.INSPECTING},
-                   next_jobs=[assess_after(ctx.document_id, ctx.record.job_id, ctx.record.job.priority)])
-        return
-    # the document and disabled modes extract first and judge the document before its publication (3.13 #51)
-    ctx.finish(result, phase=ProcessingPhase.EXTRACTING, expected={ProcessingPhase.INSPECTING},
+    # extract first, then judge the document before its publication (3.13 #51)
+    ctx.finish(result, phase=ProcessingPhase.EXTRACTING,
+               expected={ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY},
                next_jobs=[extract_after(ctx.document_id, ctx.record.job_id, ctx.record.job.priority)])

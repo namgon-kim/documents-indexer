@@ -51,7 +51,6 @@ from indexer.contract.values import (
     ValueType,
 )
 from indexer.datasets import lineage as lineage_module
-from indexer.datasets.errors import SQL_NOT_ALLOWED, DatasetQueryError
 from indexer.datasets.pool import QueryPool
 from indexer.datasets.sandbox import QueryJob, QueryLimits, QueryOutput, SourceFile
 from indexer.datasets.sql_check import CheckedSql, check_sql, require_order
@@ -90,7 +89,7 @@ class QueryService:
     def run(self, targets: Sequence[QueryTarget], sql: str, interpretation: str) -> TableQueryResult:
         tables = [table_views(target.alias, target.dataset, index) for index, target in enumerate(targets)]
         by_view = {name: table.alias for table in tables for name in table.names}
-        checked = check_sql(sql, by_view)
+        checked = check_sql(sql, by_view, tuple(name for table in tables for name in table.columns))
         require_order(checked)
         plan = lineage_module.plan(sql, by_view)
         tables = [_needed(table, checked.tables) for table in tables]
@@ -657,7 +656,3 @@ def _literals(where: dict) -> tuple[list[tuple[str, str, str]], bool]:
 
     walk(where)
     return found, complete
-
-
-def not_allowed(message: str) -> DatasetQueryError:
-    return DatasetQueryError(SQL_NOT_ALLOWED, message)

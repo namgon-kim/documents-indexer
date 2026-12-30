@@ -2,7 +2,6 @@
 combined by topic, one synthesized summary unless the question asks for documents one by one, only the range the
 evidence covers — in the first generation and in the revision alike, with each evidence item naming its document."""
 import pytest
-from indexer.agent import answer as answer_module
 from indexer.agent.answer import REVISE, RULES, SYSTEM
 
 from tests.support.agent import agent_world, ask, goal
@@ -45,7 +44,6 @@ def test_every_principle_is_written_into_the_generation_and_the_revision(prompt,
 def test_the_two_prompts_share_one_text_of_the_rules_and_keep_their_task_marker_first():
     assert RULES in SYSTEM and RULES in REVISE
     assert SYSTEM.startswith("[answer_generation]") and REVISE.startswith("[answer_revision]")
-    assert answer_module.SYSTEM is SYSTEM  # what the runtime sends is this text
 
 
 def test_evidence_items_tell_which_are_from_one_document_by_a_letter_never_by_the_name(world):

@@ -83,12 +83,10 @@ def test_cast_errors_do_not_carry_cell_values(source):
 
 
 def test_bind_errors_keep_known_names():
-    message = mask_message('Binder Error: Referenced column "학번" not found in FROM clause! Candidate bindings: '
-                           '"학과"\nLINE 1: ...', names=("학과",), runtime=False)
-    assert '"학과"' in message and "LINE" not in message
-    runtime = mask_message("Conversion Error: Could not convert string '홍길동' to INT32 when casting from "
-                           "source column 비고 (value 12,345)", runtime=True)
-    assert "홍길동" not in runtime and "12,345" not in runtime and MASK in runtime and "INT32" in runtime
+    error = 'Binder Error: Referenced column "학번" not found in FROM clause!\nCandidate bindings: "학과"\nLINE 1: ...'
+    assert '"학번"' in mask_message(error, names=("학번",))
+    message = mask_message(error, names=("학과",))
+    assert "학번" not in message and MASK in message and "LINE" not in message
 
 
 def test_long_result_cells_are_refused(source):

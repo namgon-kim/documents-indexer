@@ -3,7 +3,9 @@ import logging
 import threading
 
 import httpx
+import psycopg
 import pytest
+from indexer.agent.llm import AgentModelError, ModelCaller
 from indexer.contract.common import DataPolicy
 from indexer.contract.model_refs import ModelRef, TaskType
 from indexer.model_gateway.decision import validate_selection
@@ -16,7 +18,7 @@ from indexer.model_registry.service import ModelRegistryService
 from indexer.store.registration import register_document
 
 from tests.support.contract_suite import implementations
-from tests.support.models import ALLOWED, DENIED, SECRET, make_world, model, provider
+from tests.support.models import ALLOWED, DENIED, SECRET, make_world, model, provider, put_task_default
 from tests.support.store_data import ADMIN, USER, meta
 from tests.support.stores import memory_stores, postgres_stores
 
@@ -34,8 +36,8 @@ def world(tmp_path):
         s.put_model(model(model_id, provider_id))
     s.put_model(model("emb-ext", "ext", "embedding"))
     s.put_model(model("emb-loc", "loc", "embedding"))
-    s.put_task_default(A, "ext-1", ["ext-2", "loc-1"], ADMIN, None)
-    s.put_task_default(E, "emb-ext", [], ADMIN, None)
+    put_task_default(s, A, "ext-1", ["ext-2", "loc-1"], ADMIN, None)
+    put_task_default(s, E, "emb-ext", [], ADMIN, None)
     return w
 
 
@@ -208,8 +210,9 @@ def test_1_10_throttling_backs_off_then_failures_open_the_breaker(world, caplog)
             assert SECRET not in text
     assert gateway.decide(call()).model.model_id == "ext-2"  # breaker open → next default candidate
     world.http.responses["/chat/completions"] = [(400, {"error": "rejected"})]
-    with pytest.raises(httpx.HTTPStatusError):  # a rejected request reaches the caller unchanged
+    with pytest.raises(ModelError) as caught:  # a rejected request says nothing about the provider's health
         gateway.invoke(call(request_selection={A: ["loc-1"]}), lambda llm: llm.complete({}, timeout=5))
+    assert caught.value.code == "INVALID_REQUEST" and not gateway.breaker.is_open("loc/loc-1")
     assert SECRET not in caplog.text
 
 
@@ -248,22 +251,6 @@ def test_1_10_embedding_contract_and_version_fixed_query_encoder(world):
     assert caught.value.code == "MODEL_UNAVAILABLE"
 
 
-def test_1_10_search_embeds_each_space_separately_without_substitution(world):
-    gateway = world.gateway()
-    decisions = gateway.decide_embeddings(call(E, request_selection={E: ["emb-ext", "emb-loc"]}))
-    world.http.responses["/embeddings"] = [(200, {"model": "query", "data": [{"index": 0, "embedding": [0, 1, 0]}]})]
-
-    def handler(request):
-        if request.url.host == "llm.internal":
-            return httpx.Response(503, json={})
-        return world.http.handler(request)
-    world.adapters.client = httpx.Client(transport=httpx.MockTransport(handler))
-    results = gateway.embed_with(decisions, call(E), ["질문"], query=True)
-    ext, loc = (results[gateway.embedding_contract(item)] for item in decisions)
-    assert ext.value == [[0, 1, 0]] and isinstance(loc, ModelError) and loc.code == "DEPENDENCY_UNAVAILABLE"
-
-
-
 # Review fixes R06, R07, R09, R13 --------------------------------------------------------------------------
 
 def test_1_7_run_rechecks_the_input_policy_right_before_the_call(world):
@@ -298,27 +285,6 @@ def test_1_7_deleted_source_document_counts_as_denied(stores):
     stores.documents.mark_deleted("d1", USER)
     assert lookup(["d1"]) == {}
     assert combine_input_policy(ALLOWED, ["d1"], lookup).external_transfer == "denied"
-
-
-def test_1_10_rule5_errors_of_one_space_do_not_stop_the_others(world):
-    """R07: invalid input/response (ValueError) and rejected requests (HTTPStatusError) become contract errors
-    of that space only."""
-    gateway = world.gateway()
-    decisions = gateway.decide_embeddings(call(E, request_selection={E: ["emb-ext", "emb-loc"]}))
-    ok = {"model": "query", "data": [{"index": 0, "embedding": [0, 1, 0]}]}
-    for local_reply, code in (({"model": "query", "data": [{"index": 0, "embedding": [1, 0]}]}, "INVALID_REQUEST"),
-                              ({"error": "bad"}, "INVALID_REQUEST")):
-        def handler(request, local_reply=local_reply):
-            if request.url.host == "llm.internal":
-                status = 400 if "error" in local_reply else 200
-                return httpx.Response(status, json=local_reply)
-            return httpx.Response(200, json=ok)
-        world.adapters.client = httpx.Client(transport=httpx.MockTransport(handler))
-        results = gateway.embed_with(decisions, call(E), ["질문"], query=True)
-        ext, loc = (results[gateway.embedding_contract(item)] for item in decisions)
-        assert ext.value == [[0, 1, 0]] and isinstance(loc, ModelError) and loc.code == code
-    results = gateway.embed_with(decisions, call(E), ["가" * 5000], query=True)  # over max_input_bytes everywhere
-    assert all(isinstance(value, ModelError) and value.code == "INVALID_REQUEST" for value in results.values())
 
 
 def test_1_10_half_open_breaker_allows_one_trial_at_a_time():
@@ -373,7 +339,7 @@ def test_1_10_rule4_error_names_the_causes_and_request_only_restriction(world):
                                                                        policy_version="d")})
     error = rejected(world, task=S)
     assert error.code == "MODEL_UNAVAILABLE" and error.details["causes"] == "NO_TASK_DEFAULT"
-    world.service.put_task_default(S, "ext-1", ["loc-1"], ADMIN, None)
+    put_task_default(world.service, S, "ext-1", ["loc-1"], ADMIN, None)
     query = call(S, DENIED, source_document_ids=("doc",))
     world.service.set_model_enabled("loc-1", False)
     with pytest.raises(ModelError) as caught:
@@ -392,9 +358,9 @@ def test_1_10_rule4_error_names_the_causes_and_request_only_restriction(world):
     assert not gateway.request_only_restriction(query)
 
 
-def test_1_10_rule5_adapter_construction_failure_is_that_spaces_error(stores, tmp_path):
+def test_1_10_rule5_adapter_construction_failure_is_that_models_error(stores, tmp_path):
     """R07-1: settings the adapter cannot be built from (e.g. changed in the store, bypassing registration)
-    are that space's contract error; the other spaces still run."""
+    are that model's contract error; the other models still run."""
     world = make_world(tmp_path)
     service = ModelRegistryService(stores.registry, world.adapters, world.service.secrets,
                                    secret_writer=world.service.secret_writer, clock=world.clock.now)
@@ -409,11 +375,129 @@ def test_1_10_rule5_adapter_construction_failure_is_that_spaces_error(stores, tm
                    good.settings | {"dimension_count": "three"}):  # ValueError
         stores.registry.put_model(good.model_copy(update={"settings": broken}))
         decisions = gateway.decide_embeddings(call(E, request_selection={E: ["emb-ext", "emb-loc"]}))
-        results = gateway.embed_with(decisions, call(E), ["질문"], query=True)
-        ext, loc = (results[gateway.embedding_contract(item)] for item in decisions)
-        assert ext.value == [[0, 1, 0]]
-        assert isinstance(loc, ModelError) and loc.code == "MODEL_UNAVAILABLE"
-        assert loc.error.details == {"model_id": "emb-loc", "reason": "adapter_settings_rejected"}
-        with pytest.raises(ModelError) as caught:  # the single-model path converts it the same way
-            gateway.run(decisions[1], call(E), lambda adapter: adapter.embed(["질문"]))
+        assert gateway.embed_texts(decisions[0], call(E), ["질문"], query=True).value == [[0, 1, 0]]
+        with pytest.raises(ModelError) as caught:
+            gateway.embed_texts(decisions[1], call(E), ["질문"], query=True)
         assert caught.value.code == "MODEL_UNAVAILABLE"
+        assert caught.value.error.details == {"model_id": "emb-loc", "reason": "adapter_settings_rejected"}
+
+
+# What a provider's answer says about its cause (contract 1.8, 1.10) ------------------------------------------
+
+ANSWERS = [
+    # the request itself (its input, or a parameter the answer's message names): the same request is refused again
+    (400, {"error": {"message": "bad parameter"}}, "INVALID_REQUEST", "provider_rejected"),
+    (413, {}, "INVALID_REQUEST", "provider_rejected"),
+    (422, {}, "INVALID_REQUEST", "provider_rejected"),
+    (400, {"error": {"message": "maximum context length exceeded"}}, "INVALID_REQUEST", "input_too_long"),
+    # the connection or model settings: the credential, the address, the model name
+    (401, {"error": {"message": f"wrong key {SECRET}"}}, "MODEL_UNAVAILABLE", "provider_refused_connection"),
+    (403, {}, "MODEL_UNAVAILABLE", "provider_refused_connection"),
+    (404, {"error": {"message": "no such model"}}, "MODEL_UNAVAILABLE", "provider_refused_connection"),
+    # transient
+    (408, {}, "DEPENDENCY_UNAVAILABLE", None),
+    (409, {}, "DEPENDENCY_UNAVAILABLE", None),
+    (429, {}, "DEPENDENCY_UNAVAILABLE", None),
+    (503, {}, "DEPENDENCY_UNAVAILABLE", None),
+    (200, "<html>gateway</html>", "DEPENDENCY_UNAVAILABLE", None),
+]
+
+
+@pytest.mark.parametrize("status,body,code,reason", ANSWERS)
+@pytest.mark.parametrize("path", ["invoke", "embed", "rerank", "agent"])
+def test_1_8_a_providers_answer_is_classified_by_its_cause_on_every_path(world, path, status, body, code, reason):
+    world.service.put_provider(provider("rr", provider_kind="cohere"), credential=SECRET)
+    world.service.put_model(model("rank-1", "rr", "reranker"))
+    put_task_default(world.service, TaskType.RERANKING, "rank-1", [], ADMIN, None)
+    gateway = world.gateway()
+    world.http.responses = {suffix: [(status, body)] for suffix in ("/chat/completions", "/embeddings", "/rerank")}
+    with pytest.raises((ModelError, AgentModelError)) as caught:
+        if path == "invoke":
+            gateway.invoke(call(), lambda llm: llm.complete({}, timeout=5))
+        elif path == "embed":
+            gateway.embed_texts(gateway.decide_embeddings(call(E))[0], call(E), ["q"], query=True)
+        elif path == "rerank":
+            rerank = call(TaskType.RERANKING)
+            gateway.rerank(gateway.decide(rerank), rerank, "q", ["d"], 1)
+        else:
+            ModelCaller(gateway).text(A, ALLOWED, None, [], "system", {})
+    error = caught.value.error
+    assert error.code == code and error.retryable == (code == "DEPENDENCY_UNAVAILABLE")
+    assert (error.details or {}).get("reason") == reason
+    assert SECRET not in error.model_dump_json()
+
+
+@pytest.mark.parametrize("path,body", [
+    ("embed", {"error": "bad"}), ("rerank", {"results": [{"index": 9, "relevance_score": 1.0}]})])
+def test_1_8_an_unusable_answer_is_not_blamed_on_the_input(world, path, body):
+    world.service.put_provider(provider("rr", provider_kind="cohere"), credential=SECRET)
+    world.service.put_model(model("rank-1", "rr", "reranker"))
+    put_task_default(world.service, TaskType.RERANKING, "rank-1", [], ADMIN, None)
+    gateway = world.gateway()
+    world.http.responses = {"/embeddings": [(200, body)], "/rerank": [(200, body)]}
+    with pytest.raises(ModelError) as caught:
+        if path == "embed":
+            gateway.embed_texts(gateway.decide_embeddings(call(E))[0], call(E), ["q"], query=True)
+        else:
+            rerank = call(TaskType.RERANKING)
+            gateway.rerank(gateway.decide(rerank), rerank, "q", ["d"], 1)
+    assert caught.value.code == "MODEL_UNAVAILABLE" and caught.value.error.details["reason"] == "invalid_result"
+
+
+@pytest.mark.parametrize(("failure", "code"), [(psycopg.OperationalError("lost"), "DEPENDENCY_UNAVAILABLE"),
+                                              (KeyError("a bug"), "INTERNAL_ERROR")])
+def test_an_agent_call_that_fails_outside_the_gateway_is_classified_by_what_failed(failure, code):
+    class Gateway:
+        def invoke(self, call, operation):
+            raise failure
+
+    with pytest.raises(AgentModelError) as error:
+        ModelCaller(Gateway()).text(TaskType.ANSWER_GENERATION, DataPolicy(external_transfer="allowed",
+                                                                          policy_version="p"), None, [], "s", {})
+    assert error.value.error.code == code
+
+
+def test_1_10_the_length_cause_is_read_from_the_whole_message_and_only_the_kept_one_is_cut(world):
+    message = "The request was refused. " + "detail " * 40 + "Reduce it: maximum context length exceeded."
+    world.http.responses["/chat/completions"] = [(400, {"error": {"message": message}})]
+    with pytest.raises(ModelError) as caught:
+        world.gateway().invoke(call(), lambda llm: llm.complete({}, timeout=5))
+    assert caught.value.error.details["reason"] == "input_too_long"
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413, 422, 429, 503])
+@pytest.mark.parametrize("body", [lambda echo: {"error": {"message": echo}}, lambda echo: {"error": echo},
+                                  lambda echo: {"message": echo}, lambda echo: {"error": {"code": echo}}])
+def test_4_1_a_refusal_keeps_nothing_the_provider_wrote(world, status, body):
+    """A provider may quote the request (document or question text) in its answer; an error is returned by the API,
+    stored with jobs and logged."""
+    echo = "인건비 총액 12,345,000원"
+    world.http.responses["/chat/completions"] = [(status, body(f"refused input: {echo}"))] * 2
+    with pytest.raises(ModelError) as caught:
+        world.gateway().invoke(call(), lambda llm: llm.complete({}, timeout=5))
+    assert "인건비" not in caught.value.error.model_dump_json() and "인건비" not in str(caught.value)
+    assert set(caught.value.error.details) <= {"model_id", "status", "reason", "task_type", "selected_by", "rule"}
+
+
+@pytest.mark.parametrize("path", ["invoke", "embed", "rerank", "agent"])
+def test_1_8_an_answer_that_cannot_be_decoded_is_the_providers_failure(world, path):
+    world.service.put_provider(provider("rr", provider_kind="cohere"), credential=SECRET)
+    world.service.put_model(model("rank-1", "rr", "reranker"))
+    put_task_default(world.service, TaskType.RERANKING, "rank-1", [], ADMIN, None)
+    gateway = world.gateway()
+
+    def garbled(request):
+        raise httpx.DecodingError("incorrect header check", request=request)
+
+    world.http.handlers = dict.fromkeys(("/chat/completions", "/embeddings", "/rerank"), garbled)
+    with pytest.raises((ModelError, AgentModelError)) as caught:
+        if path == "invoke":
+            gateway.invoke(call(), lambda llm: llm.complete({}, timeout=5))
+        elif path == "embed":
+            gateway.embed_texts(gateway.decide_embeddings(call(E))[0], call(E), ["q"], query=True)
+        elif path == "rerank":
+            rerank = call(TaskType.RERANKING)
+            gateway.rerank(gateway.decide(rerank), rerank, "q", ["d"], 1)
+        else:
+            ModelCaller(gateway).text(A, ALLOWED, None, [], "s", {})
+    assert caught.value.error.code == "DEPENDENCY_UNAVAILABLE"

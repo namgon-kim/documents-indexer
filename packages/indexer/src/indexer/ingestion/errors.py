@@ -1,5 +1,6 @@
 """Ingestion error codes (contract 3.15, 1.8) and the exception the ingestion services raise."""
 from indexer.contract.errors import COMMON_CODES, Error, ErrorCategory, make_error
+from indexer.contracts import LEAF_CODES
 
 INGESTION_CODES: dict[str, ErrorCategory] = {
     "ENCRYPTED_FILE": ErrorCategory.UNSUPPORTED,
@@ -22,8 +23,9 @@ INGESTION_CODES: dict[str, ErrorCategory] = {
 
 def refused_error(code: str, message: str, *, retryable: bool) -> Error:
     """A leaf reader's or parser adapter's refusal (`IndexerError`) as the contract error: its own code and message,
-    so the operator and the user see why it failed."""
-    return make_error(code, message, category=ErrorCategory.UNAVAILABLE).model_copy(update={"retryable": retryable})
+    so the operator and the user see why it failed. The category is the code's own (1.8), wherever it is raised."""
+    category = INGESTION_CODES.get(code) or COMMON_CODES.get(code) or LEAF_CODES.get(code, ErrorCategory.INTERNAL)
+    return make_error(code, message, category=category).model_copy(update={"retryable": retryable})
 
 
 def ingestion_error(code: str, message: str, **details) -> Error:

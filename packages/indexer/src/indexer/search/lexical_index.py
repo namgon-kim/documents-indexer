@@ -34,10 +34,6 @@ class ScopedLexical(Protocol):
     def members(self) -> list[str]:
         """Every representation id in the scope."""
 
-    def scan(self, skeleton_value: str | None, identifier: str | None) -> list[str]:
-        """Every representation in the scope whose skeleton contains `skeleton_value` (all when None) and,
-        when given, whose identifiers include `identifier`; no ranking, no limit (exact match, 5.4)."""
-
 
 class LexicalIndex(Protocol):
     def add(self, entries: Sequence[LexicalEntry]) -> None: ...
@@ -144,12 +140,6 @@ class _MemoryScoped:
 
     def members(self) -> list[str]:
         return list(self._keys)
-
-    def scan(self, skeleton_value: str | None, identifier: str | None) -> list[str]:
-        with self._index._lock:
-            return [key for key in self._keys
-                    if (skeleton_value is None or skeleton_value in self._index._entries[key][2])
-                    and (identifier is None or identifier in self._index._entries[key][3])]
 
 
 # --- PostgreSQL ----------------------------------------------------------------------------------------------
@@ -267,13 +257,3 @@ class _PostgresScoped:
 
     def members(self) -> list[str]:
         return [row["representation_id"] for row in self._select("0", "TRUE", [], None)]
-
-    def scan(self, skeleton_value: str | None, identifier: str | None) -> list[str]:
-        match, params = ["TRUE"], []
-        if skeleton_value is not None:
-            match.append("strpos(l.skeleton, %s) > 0")
-            params.append(skeleton_value)
-        if identifier is not None:
-            match.append("%s = ANY(l.identifiers)")
-            params.append(identifier)
-        return [row["representation_id"] for row in self._select("0", " AND ".join(match), params, None)]

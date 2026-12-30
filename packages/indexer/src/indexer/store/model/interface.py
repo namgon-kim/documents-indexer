@@ -163,7 +163,7 @@ class ModelStore(Protocol):
                          evidence_coverage: Mapping[SourceUnitId, Sequence[EvidenceCoverage]] | None = None,
                          overview: DocumentOverview | None = None, model_version: ModelVersion | None = None,
                          lineage: ElementLineage | None = None) -> None:
-        """Contract 4.5 `write_generation` (entities and mentions come with plan P-16)."""
+        """Contract 4.5 `write_generation` ."""
 
     def seal_generation(self, document_id: DocumentId, generation: Generation, fencing_token: int) -> None:
         """Ends preparation (idempotent). Needs the model version and the overview (with capabilities)."""

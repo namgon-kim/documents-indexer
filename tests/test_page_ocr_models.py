@@ -18,7 +18,7 @@ from indexer.parsing.upstage_ocr_adapter import UpstageOcrReader
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, USER, context, pdf_bytes, registry_worlds, with_image
-from tests.support.models import make_world, model, provider
+from tests.support.models import make_world, model, provider, put_task_default
 
 
 def _form(request: httpx.Request) -> dict[str, str]:
@@ -61,10 +61,10 @@ def _register(models, *, parser=True, ocr=True, location="external"):
     if parser:
         models.service.put_model(model("parser-1", "up", model_type="document_parser",
                                        provider_model_name="document-parse"))
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
+        put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
     if ocr:
         models.service.put_model(model("ocr-1", "up", model_type="ocr", provider_model_name="ocr"))
-        models.service.put_task_default(TaskType.OCR, "ocr-1", [], ADMIN, None)
+        put_task_default(models.service, TaskType.OCR, "ocr-1", [], ADMIN, None)
     _serve(models)
 
 
@@ -159,10 +159,10 @@ def test_the_ocr_api_and_document_parse_are_models_of_different_types_over_one_c
     assert models.service.options(TaskType.OCR)[0].model_id == "ocr-1"
     assert [item.model_id for item in models.service.options(TaskType.LAYOUT_ANALYSIS)] == ["parser-1"]
     with pytest.raises(ModelError) as error:  # the parser is no OCR model, and the OCR model no parser
-        models.service.put_task_default(TaskType.OCR, "parser-1", [], ADMIN, None)
+        put_task_default(models.service, TaskType.OCR, "parser-1", [], ADMIN, None)
     assert error.value.code == "MODEL_TYPE_MISMATCH"
     with pytest.raises(ModelError) as error:
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None,)
+        put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None,)
     assert error.value.code == "MODEL_TYPE_MISMATCH"
 
 
@@ -188,11 +188,11 @@ def test_the_operator_default_is_checked_against_what_the_default_model_declares
                                 credential=None if kind == "paddle_vl" else "sk-test")
     models.service.put_model(model("m", "p", model_type="document_parser"))
     if code is None:
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "m", [], ADMIN, None, page_ocr=page)
+        put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "m", [], ADMIN, None, page_ocr=page)
         assert models.service.task_default(TaskType.LAYOUT_ANALYSIS).page_ocr == page
     else:
         with pytest.raises(ModelError) as error:
-            models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "m", [], ADMIN, None, page_ocr=page)
+            put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "m", [], ADMIN, None, page_ocr=page)
         assert error.value.code == code
 
 
@@ -200,7 +200,7 @@ def test_the_operator_default_belongs_to_the_layout_task_alone(tmp_path):
     models = make_world(tmp_path)
     _register(models)
     with pytest.raises(ModelError) as error:
-        models.service.put_task_default(TaskType.OCR, "ocr-1", [], ADMIN, None, page_ocr=PageOcr(ocr="force"))
+        put_task_default(models.service, TaskType.OCR, "ocr-1", [], ADMIN, None, page_ocr=PageOcr(ocr="force"))
     assert error.value.code == "INVALID_REQUEST"
     with pytest.raises(ModelError):
         models.service.put_task_defaults([(TaskType.OCR, "ocr-1", [], PageOcr(dpi=100))], ADMIN)
@@ -209,11 +209,11 @@ def test_the_operator_default_belongs_to_the_layout_task_alone(tmp_path):
 def test_saving_the_default_again_without_the_page_ocr_takes_it_back(tmp_path):
     models = make_world(tmp_path)
     _register(models)
-    first = models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN,
+    first = put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN,
                                             models.service.task_default(TaskType.LAYOUT_ANALYSIS).updated_at,
                                             page_ocr=PageOcr(ocr="force"))
     assert models.service.task_default(TaskType.LAYOUT_ANALYSIS).page_ocr == PageOcr(ocr="force")
-    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, first.updated_at)
+    put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, first.updated_at)
     assert models.service.task_default(TaskType.LAYOUT_ANALYSIS).page_ocr is None
 
 
@@ -283,7 +283,7 @@ def test_a_reprocess_of_unprocessed_images_reads_them_once_an_ocr_model_is_set(p
     w.run()
     models = w.models
     models.service.put_model(model("ocr-1", "up", model_type="ocr", provider_model_name="ocr"))
-    models.service.put_task_default(TaskType.OCR, "ocr-1", [], ADMIN, None)
+    put_task_default(models.service, TaskType.OCR, "ocr-1", [], ADMIN, None)
     w.ingestion.control.reprocess(context(USER), document_id, reason="user_request", scope="unprocessed")
     w.run()
     assert _calls(w) == [("ocr", None, None)]  # the page text is from the source: the image is the only thing read
@@ -447,8 +447,8 @@ def test_the_page_reader_takes_a_pdf_or_an_image_file_only(tmp_path):
 def _vlm_world(models):
     models.service.put_provider(provider("llm", base_url="https://llm.example/v1"), credential="sk-llm")
     models.service.put_model(model("vlm-1", "llm", model_type="vlm", provider_model_name="gpt-vision"))
-    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None)
-    models.service.put_task_default(TaskType.OCR, "vlm-1", [], ADMIN, None)
+    put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None)
+    put_task_default(models.service, TaskType.OCR, "vlm-1", [], ADMIN, None)
 
     def reply(request):
         import json
@@ -496,9 +496,9 @@ def test_the_vision_model_registers_for_both_tasks_with_its_declared_settings_an
     assert [item.model_id for item in models.service.options(TaskType.LAYOUT_ANALYSIS)] == ["vlm-1"]
     with pytest.raises(ModelError):  # a key the adapter does not declare for this type
         models.service.put_model(model("vlm-2", "llm", model_type="vlm", settings={"mode": "x"}))
-    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None, page_ocr=PageOcr(dpi=200))
+    put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN, None, page_ocr=PageOcr(dpi=200))
     with pytest.raises(ModelError) as error:  # it always reads the picture: there is no forced OCR to ask for
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN,
+        put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "vlm-1", [], ADMIN,
                                         models.service.task_default(TaskType.LAYOUT_ANALYSIS).updated_at,
                                         page_ocr=PageOcr(ocr="force"))
     assert error.value.code == "CAPABILITY_UNAVAILABLE"
@@ -508,7 +508,7 @@ def test_a_model_of_the_wrong_type_is_told_as_that_before_the_page_ocr_is_judged
     models = make_world(tmp_path)
     _register(models)
     with pytest.raises(ModelError) as error:
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None,
+        put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "ocr-1", [], ADMIN, None,
                                         page_ocr=PageOcr(ocr="force"))
     assert error.value.code == "MODEL_TYPE_MISMATCH"
 
@@ -590,7 +590,7 @@ def test_the_operator_default_cannot_say_whether_the_whole_document_parser_is_us
     models = make_world(tmp_path)
     _register(models)
     with pytest.raises(ModelError) as error:
-        models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN,
+        put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN,
                                         models.service.task_default(TaskType.LAYOUT_ANALYSIS).updated_at,
                                         page_ocr=PageOcr(whole_document=True))
     assert error.value.code == "INVALID_REQUEST"

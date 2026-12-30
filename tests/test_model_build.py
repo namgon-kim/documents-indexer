@@ -161,7 +161,7 @@ def test_overview_capabilities_and_model_version():
     assert capabilities.element_counts["table"] == {"degraded": 1}
     assert capabilities.operations["enumerate"].state == "available"
     assert capabilities.operations["aggregate"].state == "unavailable"
-    assert capabilities.entity_index.state == "unavailable" and capabilities.relation_layers == ["structural"]
+    assert capabilities.relation_layers == ["structural"]
     assert [item.model_dump() for item in capabilities.source_units] == [{"unit_kind": "page", "count": 14}]
     assert build.overview.summary is None and build.overview.issuer is None
     assert set(build.model_version.extensions) == {ElementType.SECTION, ElementType.TABLE}

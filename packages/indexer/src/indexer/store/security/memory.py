@@ -1,5 +1,4 @@
 """In-memory SecurityStore."""
-from collections.abc import Sequence
 from datetime import datetime
 from typing import Any
 
@@ -21,14 +20,9 @@ from indexer.store.jobs.memory import verify_fence
 from indexer.store.lease import MemoryLeases
 from indexer.store.security.interface import (
     LIST_PENDING,
-    ItemKey,
-    ItemState,
-    TargetResult,
     apply_decision,
     check_assessment_write,
-    identity_key,
     initial_state,
-    item_states,
     next_version,
     published_changes,
     settings_revision,
@@ -61,16 +55,15 @@ class MemorySecurityStore:
             return states[document_id]
 
     def record_assessment(self, assessment: SecurityAssessment, expected_state_version: int,
-                          next_state: DocumentSecurityState, fencing_tokens: Sequence[int] | None = None
+                          next_state: DocumentSecurityState, fencing_token: int | None = None
                           ) -> DocumentSecurityState:
         document_id = assessment.document_id
         with self._db.transaction():
             state = self._db.table(STATES).get(document_id)
             if check_assessment_write(
                     assessment, self._db.table(ASSESSMENTS).get(assessment.assessment_id), state,
-                    self._deleted_at(document_id), expected_state_version, next_state, fencing_tokens,
-                    lambda key, token: self.assessment_leases.verify((document_id, key), token),
-                    lambda key: self.assessment_leases.current((document_id, key)) is not None):
+                    self._deleted_at(document_id), expected_state_version, next_state, fencing_token,
+                    lambda key, token: self.assessment_leases.verify((document_id, key), token)):
                 return state
             self._db.table(ASSESSMENTS)[assessment.assessment_id] = assessment
             new_state = next_version(next_state.model_copy(update={"state_version": state.state_version}),
@@ -121,16 +114,6 @@ class MemorySecurityStore:
     def list_decisions(self, document_id: DocumentId) -> list[SecurityDecision]:
         with self._db.transaction():
             return [item for item in self._db.table(DECISIONS).values() if item.document_id == document_id]
-
-    def item_states(self, document_id: DocumentId, keys: Sequence[ItemKey]) -> list[ItemState]:
-        with self._db.transaction():
-            results = [TargetResult(*identity_key(item), item.content_hash, assessment.assessment_id,
-                                    assessment.execution_status, assessment.classification)
-                       for assessment in self._db.table(ASSESSMENTS).values() if assessment.document_id == document_id
-                       for item in assessment.target.items]
-            approved = {assessment_id for decision in self._db.table(DECISIONS).values()
-                        if decision.decision == "approved" for assessment_id in decision.assessment_ids}
-            return item_states(keys, results, approved)
 
     def skipped_documents(self) -> list[DocumentId]:
         with self._db.transaction():

@@ -89,7 +89,7 @@ const SOURCE_LAYERS: Record<string, { label: string; detail: string; warn?: bool
 const EVIDENCE_KINDS: Record<string, string> = {
   body_text: "본문 글자", table_value: "표 값", table_structure: "표 구조", chart_value: "차트 값", diagram_connection: "도식 연결",
   image_text: "이미지 속 글자", image_content: "이미지 내용", form_value: "서식 값", formula: "수식", dataset_row: "데이터 행",
-  entity_mention: "개체 언급", attachment_content: "첨부 내용",
+  attachment_content: "첨부 내용",
 };
 
 interface SourceUnit {

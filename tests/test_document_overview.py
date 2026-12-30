@@ -15,7 +15,7 @@ from pptx import Presentation
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, USER, context
-from tests.support.models import model, provider
+from tests.support.models import model, provider, put_task_default
 from tests.support.search import ranked, search_world
 
 LONG = "교육과정 개편의 목표와 운영 방식을 설명한다. " * 100  # two of them exceed one summary of the whole
@@ -50,7 +50,7 @@ def _with_summarizer(request, backend):
     world.models.http.handlers["/chat/completions"] = world.summarizer
     world.models.service.put_provider(provider("sum", data_location="local"), credential=None)
     world.models.service.put_model(model("sum-1", "sum", "llm", capabilities=["text_generation"]))
-    world.models.service.put_task_default(TaskType.DOCUMENT_SUMMARIZATION, "sum-1", [], ADMIN, None)
+    put_task_default(world.models.service, TaskType.DOCUMENT_SUMMARIZATION, "sum-1", [], ADMIN, None)
     return world
 
 
@@ -407,14 +407,14 @@ def test_a_publication_that_does_not_commit_leaves_the_language_and_the_type_as_
                                                                                          tmp_path):
     """The analysis is written in the publication's transaction: a commit that is refused takes it back."""
     from indexer.ingestion.routes import local
-    from indexer.ingestion.workers import assess
+    from indexer.ingestion.workers import local_reading
     from indexer.store.errors import StoreError
     world.summarizer.analysis = {"language": "ko", "type": "계획서"}
     document_id = _publish(world, _docx(SECTIONS))
     other = tmp_path / "other.docx"
     other.write_bytes(_docx([("다른 배경", LONG * 2), ("다른 과제", LONG)]))
     world.summarizer.analysis = {"language": "en", "type": "보고서"}
-    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(other, fmt))
+    monkeypatch.setattr(local_reading, "read_local", lambda path, fmt, reading=None: local.read_local(other, fmt))
 
     def refused(*args, **kwargs):
         raise StoreError("DOCUMENT_PAUSED", "paused")

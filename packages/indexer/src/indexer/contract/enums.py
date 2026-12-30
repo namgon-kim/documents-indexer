@@ -9,6 +9,9 @@ only and a stored relation with an unknown `RelationType` is read as `semantic` 
 unknown values and every other enumeration here reject values outside the contract.
 """
 from enum import StrEnum
+from typing import Annotated
+
+from pydantic import Field
 
 
 class ElementType(StrEnum):
@@ -21,6 +24,11 @@ class ElementType(StrEnum):
     FORM = "form"
     FORMULA = "formula"
     DATASET = "dataset"
+
+
+# The `element_type` of a stored record or a received response (contract 0.4): an unknown value stays a string, and
+# only the common skeleton of what it names is interpreted. Request inputs refuse it (`values.RequestInput`).
+ReadElementType = Annotated[ElementType | str, Field(union_mode="left_to_right")]
 
 
 class TextRole(StrEnum):
@@ -183,13 +191,11 @@ class RelationType(StrEnum):
     REVISES = "revises"
     DESCRIBES = "describes"
     DIAGRAM_EDGE = "diagram_edge"
-    SAME_ENTITY = "same_entity"
     SEMANTIC = "semantic"
 
 
 class RelationLayer(StrEnum):
     STRUCTURAL = "structural"
-    ENTITY = "entity"
     SEMANTIC = "semantic"
 
 
@@ -199,7 +205,6 @@ class CheckType(StrEnum):
     TARGET_IDENTIFICATION = "target_identification"
     RANKED_SEARCH = "ranked_search"
     EXACT_MATCH_SCAN = "exact_match_scan"
-    ENTITY_OCCURRENCE_SCAN = "entity_occurrence_scan"
     STRUCTURED_QUERY = "structured_query"
     RANGE_SCAN = "range_scan"
     CONTENT_READ = "content_read"
@@ -213,5 +218,5 @@ class CheckType(StrEnum):
 
 
 # 7.4: methods whose completion needs the whole target set checked (exhaustive, nothing unprocessed).
-EXHAUSTIVE_CHECK_TYPES = frozenset({CheckType.EXACT_MATCH_SCAN, CheckType.ENTITY_OCCURRENCE_SCAN,
-                                    CheckType.STRUCTURED_QUERY, CheckType.RANGE_SCAN})
+EXHAUSTIVE_CHECK_TYPES = frozenset({CheckType.EXACT_MATCH_SCAN, CheckType.STRUCTURED_QUERY,
+                                    CheckType.RANGE_SCAN})

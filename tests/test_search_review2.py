@@ -4,16 +4,18 @@
 R14 (access re-check before reranking), R15 (several models of one space in a snapshot)."""
 import threading
 
+import pytest
 from indexer.contract.capabilities import SearchChannel
 from indexer.contract.model import Element
 from indexer.contract.publication import PublicationStatus
 from indexer.contract.search import ExactMatchCondition
 from indexer.search.service import dataset_occurrences
 from indexer.search.vector_index import QdrantVectorIndex, VectorPoint
-from qdrant_client import QdrantClient
+from indexer.store.errors import StoreError
 
 from tests.support.contract_suite import implementations
-from tests.support.ingestion import USER, context, docx_bytes, use_mode
+from tests.support.ingestion import USER, context, docx_bytes
+from tests.support.qdrant import qdrant_space
 from tests.support.search import exact, ranked, search_world
 
 world = implementations(memory=lambda request: search_world(request, "memory"),
@@ -55,7 +57,7 @@ def _dataset_table():
             "table_kind": "data", "traits": [], "table_complexity": 0, "row_count": 5, "column_count": 2,
             "fragments": [{"source_unit_id": "u1", "row_range": {"start_row": 0, "end_row": 4}}],
             "cells": [_header(1, 0, "계약정보", 2), _header(2, 0, "계약번호"), _header(2, 1, "계약금액")],
-            "axes": [], "sum_checks": [], "representation": "dataset", "dataset_id": "ds1", "check_items": []}}})
+            "axes": [], "sum_checks": [], "representation": "dataset", "dataset_id": "ds1"}}})
     # the cells layer's cells of the data rows (table coordinates), as `DatasetAccess.candidates` gives them
     cells = {(3, 0): "CN-001", (3, 1): "100", (4, 0): "CN-002", (4, 1): "200"}
     return element, cells
@@ -98,9 +100,10 @@ def _point(key: str) -> VectorPoint:
                        kind="block_chunk", element_type="text", page_numbers=None, excluded_from_fact_search=False)
 
 
-def test_document_removal_waits_for_a_membership_change_in_progress():
-    client, space = QdrantClient(":memory:"), "sha256:space"
-    writer, deleter = QdrantVectorIndex(client), QdrantVectorIndex(client)
+def test_document_removal_waits_for_a_membership_change_in_progress(request):
+    client, prefix = qdrant_space(request)
+    space = "sha256:space"
+    writer, deleter = QdrantVectorIndex(client, prefix=prefix), QdrantVectorIndex(client, prefix=prefix)
     writer.ensure_space(space, 2)
     others = []
 
@@ -117,10 +120,19 @@ def test_document_removal_waits_for_a_membership_change_in_progress():
 
 
 def test_late_vector_write_of_a_deleted_document_writes_nothing(world):
-    document_id = _publish(world, "교육혁신 전략 문서")
-    manifest = _manifest(world, document_id)
-    world.ingestion.control.cancel(context(USER), document_id)
-    assert world.stores.publication.writable(manifest.publication_id) is False
+    vectors = world.stores.indexes.vectors
+    upsert, late = vectors.upsert, []
+
+    def deleted_first(space, publication_id, points, reused, **options):  # the deletion lands after the embedding
+        world.ingestion.control.cancel(context(USER), world.stores.publication.get(publication_id).document_id)
+        upsert(space, publication_id, points, reused, **options)
+        keys = [item.representation_id for item in world.stores.publication.list_memberships(publication_id)]
+        late.append(vectors.stored(space, keys))
+
+    vectors.upsert = deleted_first
+    world.upload(docx_bytes("교육혁신 전략 문서"), name="a.docx")
+    world.run()
+    assert late and not any(late)
 
 
 # --- R08-1 ----------------------------------------------------------------------------------------------------
@@ -180,9 +192,10 @@ def test_split_query_is_embedded_in_batches(world):
 # --- R13 ------------------------------------------------------------------------------------------------------
 
 
-def test_space_created_meanwhile_by_another_worker_is_reused():
-    client, space = QdrantClient(":memory:"), "sha256:space"
-    first, second = QdrantVectorIndex(client), QdrantVectorIndex(client)
+def test_space_created_meanwhile_by_another_worker_is_reused(request):
+    client, prefix = qdrant_space(request)
+    space = "sha256:space"
+    first, second = QdrantVectorIndex(client, prefix=prefix), QdrantVectorIndex(client, prefix=prefix)
     exists = client.collection_exists
     calls = []
 
@@ -203,23 +216,21 @@ def test_space_created_meanwhile_by_another_worker_is_reused():
 # --- R14 ------------------------------------------------------------------------------------------------------
 
 
-def test_reranking_drops_a_document_that_became_inaccessible_during_the_checks(reranking):
+def test_reranking_drops_a_document_that_became_inaccessible_before_the_model_call(reranking):
     kept = _publish(reranking, "교육혁신 전략 첫 문서")
     lost = _publish(reranking, "교육혁신 전략 둘째 문서", name="b.docx")
     search = reranking.ingestion.search
     snapshot = search.capture_snapshot(context())
-    ensure = search.security.ensure_assessed
+    rerank = search._rerank
     order = []
 
-    def assess_then_delete(document_id, *args, **kwargs):
-        result = ensure(document_id, *args, **kwargs)
-        order.append(document_id)
-        if len(order) == 1:  # while the next document is checked, the first one is deleted
-            reranking.ingestion.control.cancel(context(USER), document_id)
-        return result
+    def delete_then_rerank(request, ordered, *args):  # deleted after the candidates were found
+        order.append(ordered[0][0])
+        reranking.ingestion.control.cancel(context(USER), ordered[0][0])
+        return rerank(request, ordered, *args)
 
-    search.security.ensure_assessed = assess_then_delete
-    search.search(ranked(snapshot, "교육혁신 전략", rerank=True), run_id="run-1")
+    search._rerank = delete_then_rerank
+    search.search(ranked(snapshot, "교육혁신 전략", rerank=True))
     deleted = order[0]
     body = next(element.text for element in reranking.stores.models.list_elements(deleted, 1, limit=50).items
                 if "문서" in element.text)
@@ -251,9 +262,10 @@ def _part(key, index, count, digest, start, end):
                        part_index=index, part_count=count, char_start=start, char_end=end)
 
 
-def test_parts_of_another_split_plan_are_replaced_not_mixed():
-    client, space = QdrantClient(":memory:"), "sha256:space"
-    index = QdrantVectorIndex(client)
+def test_parts_of_another_split_plan_are_replaced_not_mixed(request):
+    client, prefix = qdrant_space(request)
+    space = "sha256:space"
+    index = QdrantVectorIndex(client, prefix=prefix)
     index.ensure_space(space, 2)
     index.upsert(space, "P1", [_part("r1", 0, 2, "old-0", 0, 50)], [])  # interrupted: part 1 never stored
     plan = [("new-0", 0, 25), ("new-1", 26, 50), ("new-2", 51, 75), ("new-3", 76, 100)]
@@ -287,7 +299,6 @@ def test_recorded_split_plan_is_kept_after_the_space_limit_is_lowered(world, mon
     space = snapshot_space.embedding_contract
     world.stores.publication.lower_space_input_limit(space, 120)  # another job learned a lower limit
     world.clock.advance(minutes=30)  # the lease expired: the publish job is reclaimed and retried
-    world.stores.jobs.reclaim_expired()
     world.run()
     manifest = _manifest(world, document_id)
     keys = [item.representation_id for item in world.stores.publication.list_memberships(manifest.publication_id)]
@@ -350,9 +361,10 @@ def test_limit_learned_after_the_snapshot_does_not_change_its_query_split(world)
 # --- R11-2: a rewritten point keeps its unreleased publications ------------------------------------------------
 
 
-def test_rewritten_part_keeps_the_publications_it_belongs_to():
-    client, space = QdrantClient(":memory:"), "sha256:space"
-    index = QdrantVectorIndex(client)
+def test_rewritten_part_keeps_the_publications_it_belongs_to(request):
+    client, prefix = qdrant_space(request)
+    space = "sha256:space"
+    index = QdrantVectorIndex(client, prefix=prefix)
     index.ensure_space(space, 2)
     index.upsert(space, "P1", [_part("r1", 0, 1, "old", 0, 10)], [])
     index.upsert(space, "P3", [_part("r1", 0, 1, "new", 0, 10)], [],
@@ -363,9 +375,10 @@ def test_rewritten_part_keeps_the_publications_it_belongs_to():
 # --- R18: cleanup checks the representation is still unused at the deletion ------------------------------------
 
 
-def test_cleanup_keeps_a_representation_a_newer_publication_uses():
-    client, space = QdrantClient(":memory:"), "sha256:space"
-    index = QdrantVectorIndex(client)
+def test_cleanup_keeps_a_representation_a_newer_publication_uses(request):
+    client, prefix = qdrant_space(request)
+    space = "sha256:space"
+    index = QdrantVectorIndex(client, prefix=prefix)
     index.ensure_space(space, 2)
     index.upsert(space, "P2", [_point("r1")], [])  # the newer publication brought r1 back
     index.remove(["r1"], unused=lambda keys: set())  # judged unused earlier, used again now
@@ -424,9 +437,10 @@ def test_document_that_lost_access_before_the_capture_is_not_in_the_snapshot(wor
 # --- R21: waiters of one process do not hold database connections ---------------------------------------------
 
 
-def test_in_process_lock_is_taken_before_the_database_lock():
-    client, order = QdrantClient(":memory:"), []
-    index = QdrantVectorIndex(client)
+def test_in_process_lock_is_taken_before_the_database_lock(request):
+    client, prefix = qdrant_space(request)
+    order = []
+    index = QdrantVectorIndex(client, prefix=prefix)
     local = index._local
 
     def database_lock(name):
@@ -484,20 +498,11 @@ def test_candidates_are_reselected_when_documents_leave_during_a_search(world):
 # --- reranker input of a dataset table depends on its whole content ---------------------------------------------
 
 
-def test_dataset_table_rerank_check_covers_its_whole_content(world):
-    """#61: a dataset table's check items are its recorded row parts and caption, assessed when it was built."""
-    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
-    from indexer.contract.model import TableExtension
-    from indexer.security.elements import element_check_items
-
-    from tests.support.dataset_files import budget_xlsx
-    document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
-    world.run()
-    tables = world.stores.models.list_elements(document_id, 1, element_type="table").items
-    [table] = [item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"
-               and not any(not cell["is_header"] for cell in item.extension.data["cells"])][:1] or [
-        item for item in tables if item.extension and item.extension.data.get("representation") == "dataset"][:1]
-    items = element_check_items(table)
-    recorded = TableExtension.model_validate(table.extension.data).check_items
-    assert items and [item.content_hash for item in items] == [item.content_hash for item in recorded]
-    assert world.ingestion.security.assessed(document_id, items) == [True] * len(items)
+def test_a_collection_of_another_dimension_is_an_internal_error_not_an_outage(request):
+    """Contract 1.8: retrying cannot change the stored collection, so it is not `DEPENDENCY_UNAVAILABLE`."""
+    client, prefix = qdrant_space(request)
+    index = QdrantVectorIndex(client, prefix=prefix)
+    index.ensure_space("sha256:space", 2)
+    with pytest.raises(StoreError) as refused:
+        index.ensure_space("sha256:space", 3)
+    assert (refused.value.code, refused.value.error.retryable) == ("INTERNAL_ERROR", False)

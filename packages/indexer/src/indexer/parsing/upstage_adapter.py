@@ -4,7 +4,7 @@ from ipaddress import ip_address
 
 import httpx
 
-from indexer.contracts import IndexerError
+from indexer.contracts import IndexerError, status_cause
 from indexer.parsing.contracts import (
     SYNC_PAGE_LIMIT,
     ParserConfig,
@@ -109,13 +109,10 @@ class UpstageParser:
                 response.raise_for_status()
                 request_id = response.json().get("request_id")
             except httpx.HTTPStatusError as error:
-                if error.response.status_code in {400, 401, 403, 413, 415, 422, 429}:
-                    code = error.response.status_code
-                    message = ("모델 API 인증 정보를 확인해 주세요." if code in {401, 403} else
-                               "모델 API 또는 프록시의 요청 크기 제한을 확인해 주세요." if code == 413 else
-                               "모델 API 요청 한도에 도달했습니다. 잠시 후 다시 요청해 주세요." if code == 429 else
-                               "모델 API가 문서 또는 설정을 거절했습니다. 파일과 설정을 확인해 주세요.")
-                    raise IndexerError("PARSER_REQUEST_REJECTED", message, 503) from error
+                status = error.response.status_code
+                # 429 and every status that is not transient say the submission was not accepted
+                if status == 429 or status_cause(status) != "transient":
+                    raise sync_status_error(error) from error
                 raise IndexerError("REMOTE_SUBMISSION_UNKNOWN", "문서 접수 여부를 확인할 수 없습니다. 작업 내역을 확인해 주세요.", 503) from error
             except (httpx.ConnectError, httpx.ConnectTimeout) as error:
                 raise IndexerError("PARSER_CONNECTION_FAILED", "모델 API에 연결하지 못했습니다. 연결 설정을 확인한 후 다시 요청해 주세요.", 503) from error
@@ -153,13 +150,15 @@ class UpstageParser:
                 code = error.response.status_code if isinstance(error, httpx.HTTPStatusError) else None
                 if code == 410:
                     raise IndexerError("PARSE_REQUEST_TERMINATED", "원격 처리 결과가 더 이상 제공되지 않습니다. 저장된 결과를 사용하거나 문서를 다시 읽어 주세요.", 410) from error
-                transient = code is None or code == 429 or 500 <= code < 600
+                transient = code is None or status_cause(code) == "transient"
                 poll_errors += 1
                 if transient and poll_errors <= 3 and time.monotonic() < deadline:
                     time.sleep(min(2 ** (poll_errors - 1), max(0, deadline - time.monotonic())))
                     continue
-                message = "모델 API 인증 정보를 확인해 주세요." if code in {401, 403} else "문서 처리 결과를 확인하지 못했습니다. 이어서 확인할 수 있습니다."
-                raise IndexerError("PARSE_RESULTS_UNAVAILABLE", message, 503) from error
+                if not transient:
+                    raise sync_status_error(error) from error
+                raise IndexerError("PARSE_RESULTS_UNAVAILABLE",
+                                   "문서 처리 결과를 확인하지 못했습니다. 이어서 확인할 수 있습니다.", 503) from error
             except ValueError as error:
                 raise IndexerError("PARSE_RESPONSE_INVALID", "문서 처리 상태 응답을 확인할 수 없습니다.", 503) from error
             poll_errors = 0

@@ -1,7 +1,11 @@
 """Design §7.3: model-written SQL is validated against allowlists of the pinned DuckDB AST."""
+import time
+
+import duckdb
 import pytest
 from indexer.datasets.errors import SQL_INVALID, SQL_NOT_ALLOWED, DatasetQueryError
-from indexer.datasets.sql_check import check_sql, iter_function_names, require_order
+from indexer.datasets.masking import mask_message
+from indexer.datasets.sql_check import check_sql, require_order
 from indexer.datasets.sql_functions import ALLOWED_FUNCTIONS, ALLOWED_WINDOW_FUNCTIONS, TABLE_FUNCTIONS
 
 RELATIONS = {"t1", "t1__all", "t1__cells", "t2"}
@@ -125,6 +129,90 @@ def test_rows_need_an_order(sql, ordered):
 
 
 def test_allowlisted_functions_exist_in_the_pinned_duckdb():
-    known = set(iter_function_names())
+    rows = duckdb.connect().execute("SELECT DISTINCT function_name FROM duckdb_functions()").fetchall()
+    known = {row[0] for row in rows}
     missing = (ALLOWED_FUNCTIONS | ALLOWED_WINDOW_FUNCTIONS | TABLE_FUNCTIONS) - known
     assert not missing, sorted(missing)
+
+
+@pytest.mark.parametrize("sql", ["SELECT * FROM t WHERE a = 1 '김철수'", "SELECT * FROM t WHERE '김철수' '김철수'",
+                                 "SELECT '김철수 FROM t"])
+def test_8_1_a_parse_error_keeps_no_literal(sql):
+    """DuckDB echoes the token it stopped at, which may be a literal of the question or the data."""
+    with pytest.raises(DatasetQueryError) as caught:
+        check_sql(sql, ["t"])
+    assert caught.value.code == SQL_INVALID and "김철수" not in caught.value.message
+
+
+@pytest.mark.parametrize("tail", ["'김철수\n900101'", "'10\" 김철수'", "$$김철수$$", "$$김철수", "/* 김철수", '"김철수"',
+                                  "김철수 홍길동", "12345000", "'김철수'"])
+def test_8_1_a_parse_error_echoes_only_keywords_and_known_names(tail):
+    with pytest.raises(DatasetQueryError) as caught:
+        check_sql(f"SELECT * FROM t1 WHERE a = 1 {tail}", RELATIONS)
+    message = caught.value.message
+    assert caught.value.code == SQL_INVALID
+    assert not any(part in message for part in ("김철수", "홍길동", "900101", "12345000")), message
+
+
+@pytest.mark.parametrize(("sql", "kept"), [("SELECT * FROM t1 WHERE a = 1 AND AND 1", '"AND"'),
+                                           ("SELECT * FROM t1 WHERE a = 1 t2", '"t2"'),
+                                           ("SELECT * FROM t1 WHERE a = )", '")"')])
+def test_8_1_a_parse_error_keeps_what_says_where_it_stopped(sql, kept):
+    with pytest.raises(DatasetQueryError) as caught:
+        check_sql(sql, RELATIONS)
+    assert kept in caught.value.message
+
+
+@pytest.mark.parametrize("sql", ["SELECT * EXCLUDE ('홍길동', '홍길동') FROM t1",
+                                 'SELECT * REPLACE (1 AS "홍""길동", 2 AS "홍""길동") FROM t1',
+                                 "SELECT * FROM '홍길동'", 'WITH "_홍길동" AS (SELECT 1) SELECT * FROM t1',
+                                 'SELECT "홍길동"(a) FROM t1'])
+def test_8_1_no_refusal_echoes_the_sql(sql):
+    with pytest.raises(DatasetQueryError) as caught:
+        check_sql(sql, RELATIONS)
+    assert not any(part in caught.value.message for part in ("홍", "길동")), caught.value.message
+
+
+def test_8_1_a_parse_error_keeps_a_known_column():
+    with pytest.raises(DatasetQueryError) as caught:
+        check_sql("SELECT * FROM t1 WHERE a = 1 amount", RELATIONS, ("amount",))
+    assert '"amount"' in caught.value.message
+
+
+@pytest.mark.parametrize(("sql", "said"), [
+    ("select zz from t1", 'Referenced column "«값»" not found'),
+    ("select a, count(*) from t1", 'column "a" must appear in the GROUP BY clause'),
+    ("select sum(b) from t1", "'sum(VARCHAR)'"),
+    ("select a + b from t1", "'+(INTEGER, VARCHAR)'"),
+    ("select a from t1 where sum(a) > 1", "WHERE clause cannot contain aggregates!"),
+    ("select a from t1, t2", 'Ambiguous reference to column name "a"'),
+    ("select date '2020-01-01' - 'x' || 1", "best candidate function"),
+    ("select a from t1 where a = (select a, b from t1)", "Subquery returns 2 columns - expected 1"),
+    ("select a from t1 where row_number() over () = 1", "WHERE clause cannot contain window functions!"),
+    ("select sum(row_number() over ()) from t1", "cannot contain window function calls"),
+    ("select count(*) filter (where sum(a) > 0) from t1", "not allowed in FILTER"),
+    ("select a from t1 group by 3", "GROUP BY term out of range"),
+    ("select a from t1 union select a from t1 order by b", 'Could not ORDER BY column "b"'),
+    ("select unnest(a) from t1", "not INTEGER"),
+    ("select a from t1 qualify a = 1", "at least one window function"),
+    ("select date '2020-01-01' between 1 and 2", "in BETWEEN clause"),
+    ("select current_timestamp + 1", "TIMESTAMP WITH TIME ZONE, INTEGER_LITERAL"),
+    ("select cast(1 as 홍길동)", "SQL을 해석하지 못했습니다")])
+def test_8_1_a_bind_error_says_what_to_correct(sql, said):
+    """On DuckDB's own messages: a new release that words one differently fails here, never echoes."""
+    con = duckdb.connect()
+    con.execute("CREATE TABLE u(a INT, b VARCHAR)")
+    con.execute("CREATE VIEW t1 AS SELECT * FROM u")
+    con.execute("CREATE VIEW t2 AS SELECT * FROM u")
+    with pytest.raises(duckdb.Error) as raised:
+        con.sql(sql).fetchall()
+    message = mask_message(str(raised.value), names=("t1", "t2", "a", "b"))
+    assert said in message and "홍길동" not in message, message
+
+
+def test_8_1_a_long_argument_list_is_judged_at_once():
+    """An argument list the type pattern refuses must fail without trying every way to split the names before it."""
+    error = ("Binder Error: No function matches the given name and argument types "
+             "'substr(" + "INTEGER, " * 40 + "x)'. You might need to add explicit type casts.")
+    started = time.monotonic()
+    assert "«값»" in mask_message(error) and time.monotonic() - started < 1

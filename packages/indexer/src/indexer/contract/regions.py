@@ -12,8 +12,8 @@ from indexer.contract.common import AttemptId, DocumentId, Generation, RegionId,
 from indexer.contract.enums import (
     ContentType,
     DocumentCategory,
-    ElementType,
     FigureClass,
+    ReadElementType,
     RegionStatus,
     SourceLayer,
     TableKind,
@@ -144,7 +144,7 @@ class Candidate(ContractModel):
     candidate_id: str
     region_id: RegionId
     attempt_id: AttemptId
-    element_type: ElementType
+    element_type: ReadElementType
     schema_: CandidateSchema = Field(alias="schema")
     data: dict[str, Any]
     source_text: str | None = None

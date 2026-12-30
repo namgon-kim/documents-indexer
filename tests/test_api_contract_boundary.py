@@ -4,13 +4,15 @@ import ast
 import json
 from pathlib import Path
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
 from indexer.config import Config
 from indexer.contract.base import CONTRACT_VERSION
 from indexer.contract.errors import ErrorCategory
+from indexer.contracts import LEAF_CODES
 
-from apps.api.errors import ERROR_REGISTRY, status_of
+from apps.api.errors import ERROR_REGISTRY, category_of, status_of
 from apps.api.main import create_app
 from tests.support.api import ACCESS_KEY, Api, error_of, signed_in
 from tests.support.ingestion import ADMIN, USER, context, docx_bytes, memory_world
@@ -120,3 +122,32 @@ def test_development_context_is_refused_outside_development(tmp_path, world):
     with pytest.raises(ValueError, match="INDEXER_DEV_ACTOR"):
         create_app(Config(tmp_path / "data", web_dir=tmp_path / "no-web", dev_actor=json.dumps({"actor": {}})),
                    ingestion=world.ingestion)
+
+
+def test_a_code_raised_below_the_api_keeps_its_one_category():
+    """Contract 1.8: one category per code, wherever its `Error` is built."""
+    from indexer.agent.llm import AgentModelError, ModelCaller
+    from indexer.ingestion.errors import refused_error
+
+    # every code a leaf reader or parser raises as `IndexerError`
+    for code in [*LEAF_CODES, "ARCHIVE_LIMIT", "ENCRYPTED_FILE", "INVALID_DOCUMENT", "INVALID_REQUEST",
+                 "CAPABILITY_UNAVAILABLE"]:
+        assert refused_error(code, "m", retryable=False).category == category_of(code), code
+    for body in ({}, {"choices": [{"message": {"content": 1}}]}):
+        with pytest.raises(AgentModelError) as error:
+            ModelCaller._content(body)
+        assert error.value.error.category == category_of("LLM_INVALID_RESPONSE")
+
+
+@pytest.mark.parametrize(("failure", "status", "code"), [
+    (psycopg.OperationalError("lost"), 503, "DEPENDENCY_UNAVAILABLE"), (KeyError("a bug"), 500, "INTERNAL_ERROR")])
+def test_1_8_an_unhandled_api_failure_says_what_failed(tmp_path, world, failure, status, code):
+    app = create_app(Config(tmp_path / "data", access_key=ACCESS_KEY, web_dir=tmp_path / "no-web"),
+                     ingestion=world.ingestion)
+
+    @app.get("/probe-failure")
+    def probe():
+        raise failure
+
+    with TestClient(app) as client:
+        error_of(client.get("/probe-failure"), status, code)

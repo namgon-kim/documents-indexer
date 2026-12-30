@@ -3,10 +3,11 @@ from datetime import date
 from decimal import Decimal
 
 import pytest
-from indexer.tables.grid import grid_from_html, grid_from_rows
 from indexer.tables.layers import CELL_COLUMNS, build_layers
 from indexer.tables.structure import analyze, is_total_label
 from indexer.tables.values import excel_decimal, from_source, parse_text
+
+from tests.support.grid import grid_from_html, grid_from_rows
 
 
 @pytest.mark.parametrize(("text", "kind", "value"), [
@@ -63,7 +64,7 @@ def test_header_inferred_from_type_change_and_title_row():
                                         ["토목", "10", "13"], ["건축", "5", "-"], ["합계", "15", "13"]]))
     assert structure.row_kinds == ("title", "header", "data", "data", "total")
     assert structure.caption == "학생 현황 (단위: 천명)"
-    assert structure.state == "inferred" and structure.row_header_cols == [0]
+    assert structure.state == "inferred" and [column.col for column in structure.columns if column.row_header] == [0]
 
 
 def test_first_data_row_with_a_missing_number_is_not_a_header():

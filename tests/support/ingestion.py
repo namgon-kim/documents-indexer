@@ -7,6 +7,8 @@ from types import SimpleNamespace
 
 from docx import Document as DocxDocument
 from indexer.contract.common import Actor, RequestContext
+from indexer.contract.errors import ErrorCategory, make_error
+from indexer.contract.jobs import JobKind
 from indexer.contract.model_registry import PageOcrSupport
 from indexer.ingestion.assembly import Ingestion, assemble, memory_stores, postgres_stores
 from indexer.ingestion.quality import QualityPolicy
@@ -15,8 +17,9 @@ from indexer.ingestion.upload import UploadRequest
 from indexer.model_gateway.gateway import ModelGateway
 from indexer.model_gateway.policy import store_document_policies
 from indexer.parsing.contracts import ParseResult
+from indexer.search.vector_index import QdrantVectorIndex
 from indexer.security import AssessorReply, BaseInstructions
-from indexer.security.gateway_assessor import require_content
+from indexer.security.gateway_assessor import items_have_content
 from indexer.store.lease import RetryPolicy
 from PIL import Image
 from pypdf import PdfReader, PdfWriter
@@ -24,8 +27,10 @@ from pypdf.generic import DecodedStreamObject, DictionaryObject, NameObject, Num
 
 from tests.support.faults import FakeClock
 from tests.support.models import ModelWorld, make_world
+from tests.support.qdrant import qdrant_space
 from tests.support.stores import postgres_database
 
+MAX_JOBS = 100  # far above what any test world queues
 USER = Actor(actor_type="user", user_id="u1", role="user")
 OTHER = Actor(actor_type="user", user_id="u2", role="user")
 ADMIN = Actor(actor_type="user", user_id="admin", role="admin")
@@ -60,6 +65,10 @@ class KeywordAssessor:
         self.marker, self.calls = marker, []
 
     def __call__(self, request):
+        if not items_have_content(request.items):  # nothing readable: as the gateway assessor says, with no call
+            return AssessorReply(status="failed",
+                                 error=make_error("SECURITY_CONTENT_UNAVAILABLE", "판별할 내용이 없습니다.",
+                                                  category=ErrorCategory.UNSUPPORTED))
         self.calls.append(request)
         return AssessorReply(status="output", output=marked_output(
             request, lambda item: self.marker in " ".join(str(value) for value in (item.content or {}).values())))
@@ -155,8 +164,13 @@ class World:
         return self.ingestion.upload.register(UploadRequest(context=context(actor), file_name=name,
                                                             stream=io.BytesIO(data), collection_id="c1", **options))
 
-    def run(self) -> int:
-        return self.ingestion.worker(owner="worker-1").run_until_idle()
+    def run(self, *, without: tuple[JobKind, ...] = ()) -> int:
+        """Run jobs until none is eligible; jobs of the `without` kinds stay queued. A worker that never gets
+        idle (a job that is claimed again and again) fails here instead of repeating up to the worker's cap."""
+        kinds = set(JobKind) - set(without) if without else None
+        count = self.ingestion.worker(owner="worker-1", kinds=kinds).run_until_idle(max_jobs=MAX_JOBS)
+        assert count < MAX_JOBS, f"the worker did not get idle within {MAX_JOBS} jobs"
+        return count
 
     def jobs(self, document_id):
         return [(job.job.job_kind.value, job.status.value) for job in self.stores.jobs.list_for_document(document_id)]
@@ -169,14 +183,20 @@ def _world(stores, clock, settings=SETTINGS, models: ModelWorld | None = None) -
     assessor, parser = KeywordAssessor(), FakeParserGateway()
     gateway = parser if models is None else ModelGateway(models.service, models.adapters,
                                                          store_document_policies(stores.documents))
-    ingestion = assemble(stores, settings, BASE, assessor=require_content(assessor), gateway=gateway,
-                         clock=clock.now, wait=lambda seconds: None)
+    ingestion = assemble(stores, settings, BASE, assessor=assessor, gateway=gateway,
+                         clock=clock.now)
     return World(ingestion, clock, assessor, parser, models)
+
+
+def _memory_stores(request, objects_root, clock: FakeClock):
+    """Memory stores whose dense index is the tests' Qdrant (`tests.support.qdrant`)."""
+    client, prefix = qdrant_space(request)
+    return memory_stores(objects_root, clock=clock.now, vectors=QdrantVectorIndex(client, prefix=prefix))
 
 
 def memory_world(request) -> World:
     clock = FakeClock()
-    return _world(memory_stores(request.getfixturevalue("tmp_path") / "objects", clock=clock.now), clock)
+    return _world(_memory_stores(request, request.getfixturevalue("tmp_path") / "objects", clock), clock)
 
 
 def postgres_world(request) -> World:
@@ -195,7 +215,7 @@ def registry_worlds(setup: Callable[[ModelWorld], None]):
         return _world(stores_of(request, tmp_path / "objects", clock), clock, models=models)
 
     def memory(request) -> World:
-        return build(request, lambda _request, root, clock: memory_stores(root, clock=clock.now))
+        return build(request, _memory_stores)
 
     def postgres(request) -> World:
         return build(request, lambda request, root, clock: postgres_stores(postgres_database(request), root,
@@ -207,8 +227,7 @@ def registry_worlds(setup: Callable[[ModelWorld], None]):
 
 
 def use_mode(stores, mode: str) -> None:
-    """The security assessment mode in force (contract 3.13 #51). `content` (element-level, #61) is reserved: the
-    settings API refuses it, so the tests of its code put it in the store directly, before any upload."""
+    """The security assessment mode in force (contract 3.13 #51), put in the store directly, before any upload."""
     from datetime import UTC, datetime
 
     from indexer.contract.ingestion import SecurityAssessmentSettings
@@ -219,15 +238,6 @@ def use_mode(stores, mode: str) -> None:
             base_instructions_version=BASE.version, additional_instructions=None,
             additional_instructions_version=None, updated_by=ADMIN.to_contract(),
             updated_at=datetime(2026, 1, 1, tzinfo=UTC), mode=mode))
-
-
-def content_world(factory):
-    """A world factory whose worlds run the element-level (`content`, #61) assessment mode."""
-    def build(request):
-        world = factory(request)
-        use_mode(world.stores, "content")
-        return world
-    return build
 
 
 def docx_bytes(*paragraphs: str, table: list[list[str]] | None = None) -> bytes:

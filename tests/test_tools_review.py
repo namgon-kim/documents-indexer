@@ -2,39 +2,23 @@
 A-08): the check covers exactly what a tool provides, query ranges, partial channels, exact scan ranges, the query
 unit rules in a scan, question constants, rehydrated results and the call deadline. Memory and PostgreSQL."""
 import json
-from dataclasses import replace
 from decimal import Decimal
 
+import pytest
 from indexer.contract.tools import ToolCall, ToolOutcome
 from indexer.contract.values import TypedValue
 from indexer.element_types.bundle import element_ref
 
-from tests.support.agent import agent_world
+from tests.support.agent import agent_world, move_out_of_scope
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
-from tests.support.ingestion import content_world, context, pdf_bytes
-from tests.support.security import checked_by_table, forget_assessments
+from tests.support.ingestion import context, pdf_bytes
+from tests.support.qdrant import qdrant_space
 from tests.test_tools import Runner, _evidence, publish
 
-# the checks of what a tool provides are the element-level (`content`) assessment mode's (3.13 #51)
-world = implementations(memory=content_world(lambda request: agent_world(request, "memory")),
-                        postgres=content_world(lambda request: agent_world(request, "postgres")))
+world = implementations(memory=lambda request: agent_world(request, "memory"),
+                        postgres=lambda request: agent_world(request, "postgres"))
 KX = {"target": "identifier", "values": ["KX-1"], "normalization": ["unicode_nfc"], "match": "exact"}
-
-
-def _assessed(item) -> str:
-    """Every value the item's pre-provision check covers, as one text."""
-    parts = []
-    for assess in item.assess:
-        content = assess.content or {}
-        parts.append(content.get("text") or "")
-        parts += [str(cell[4]) for cell in content.get("cells") or ()]  # `security.elements.TableCell` rows
-    return "\n".join(parts)
-
-
-def _covered(text: str, item) -> bool:
-    assessed = _assessed(item)
-    return all(token in assessed for token in text.split())
 
 
 def _dataset_table(world, document_id):
@@ -46,32 +30,6 @@ def _budget(world) -> str:
     document_id = world.upload(budget_xlsx(), name="budget.xlsx").document_id
     world.run()
     return document_id
-
-
-# --- R01: search provides only checked content ---------------------------------------------------------------
-
-
-def test_ranked_search_excerpt_is_the_checked_content(world):
-    publish(world, "교육혁신 사업 예산은 1,200원이다.")  # the docx carries the heading 제목 above the paragraph
-    runner = Runner(world)
-    executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
-    assert executed.items
-    for item in executed.items:
-        assert _covered(item.content["excerpt"], item) and _covered(item.evidence.excerpt, item)
-    for hit in executed.result.output["hits"]["items"]:  # the saved output holds the same checked excerpt
-        assert hit["excerpt"] in [item.content["excerpt"] for item in executed.items]
-
-
-def test_dataset_exact_match_is_checked_by_the_table_items(world):
-    document_id = _budget(world)
-    runner = Runner(world)
-    executed = runner.call("search", {"mode": "exact_match", "limit": 5, "result_unit": "occurrence",
-                                      "exact_conditions": [{"target": "name", "values": ["소모품"],
-                                                            "normalization": ["unicode_nfc"], "match": "exact"}]})
-    [item] = executed.items
-    assert item.content["occurrence_count"] == 1
-    # #61: the occurrence is derived from the table's content, which its check items cover
-    assert checked_by_table(world, document_id, item, _dataset_table(world, document_id))
 
 
 # --- R08: a partial channel keeps its results --------------------------------------------------------------
@@ -103,7 +61,7 @@ def test_partial_exact_channel_keeps_confirmed_hits(world):
     assert result.performed.unprocessed_ranges and not result.performed.exhaustive
 
 
-# --- R02: query checks its input ranges and records them ---------------------------------------------------
+# --- R02: query records its input ranges ---------------------------------------------------
 
 
 def _sql(table, sql: str) -> dict:
@@ -111,7 +69,7 @@ def _sql(table, sql: str) -> dict:
             "interpretation": "test"}
 
 
-def test_query_checks_what_it_provides_and_records_the_cells_it_read(world):
+def test_query_records_the_cells_it_read(world):
     document_id = _budget(world)
     table = _dataset_table(world, document_id)
     runner = Runner(world)
@@ -121,11 +79,6 @@ def test_query_checks_what_it_provides_and_records_the_cells_it_read(world):
     output = result.output
     assert [ref.to_contract() for ref in result.performed.completed_ranges] == output["checked_ranges"]
     [item] = executed.items
-    # #61: the result is checked by what it depends on, the table's check items (the same items as its search
-    # hit), never by an item of the result view
-    from indexer.security.elements import element_check_items
-    assert item.assess == element_check_items(_dataset_table(world, document_id))
-    assert all(entry.content is None for entry in item.assess)  # recorded hashes: no query-time content to judge
     inputs = [ref.element_ref.to_contract() for ref in item.evidence.inputs]
     assert inputs == output["source_ranges"]  # the evidence names the rows the result depends on
     assert output["lineage"]["level"] == "group" and output["source_ranges"][0]["range"]["kind"] == "row_range"
@@ -186,8 +139,7 @@ def test_value_scan_rejects_a_value_of_another_unit(world):
     matched = runner.call("read", {"mode": "scan", "scan_scope": [element_ref(table).to_contract()],
                                    "scan_conditions": [{"field": "금액(원)", "operator": "gt", "value": won}]})
     assert matched.result.outcome == ToolOutcome.OK
-    [item] = matched.items
-    assert checked_by_table(world, document_id, item, table)  # the matched cells are the table's content
+    assert matched.items
 
 
 # --- R11: question constants are whole tokens with their unit ------------------------------------------------
@@ -216,19 +168,115 @@ def test_question_literals_match_whole_numbers_with_their_unit(world):
 # --- R13: a rehydrated result is the usable result now ----------------------------------------------------------
 
 
-def test_rehydrated_result_reflects_items_dropped_now(world):
+def _delete(world, document_id):
+    world.ingestion.control.cancel(context(), document_id)
+
+
+def _revoke_access(world, document_id):
+    """The requester may not read the document any more; it stays published and provided (4.9 judgment 2)."""
+    move_out_of_scope(world, document_id)
+    assert world.agent.deps.executor.security.provisionable(document_id)
+
+
+@pytest.mark.parametrize("drop", [_delete, _revoke_access], ids=["deleted", "access revoked"])
+def test_rehydrated_result_reflects_items_dropped_now(world, drop):
     document_id = publish(world, "식별자 KX-1 언급.")
     runner = Runner(world)
     data = {"mode": "ranked", "query": "식별자 KX-1", "limit": 5}
     executed = runner.call("search", data)
     assert executed.result.outcome == ToolOutcome.OK and executed.items
     stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
-    world.ingestion.control.cancel(context(), document_id)
+    drop(world, document_id)
     again = world.agent.deps.executor.rehydrate("search", data, stored, runner.scope())
     assert again.items == []
     assert again.result.outcome == ToolOutcome.PARTIAL and again.result.output["hits"]["items"] == []
     assert document_id not in again.result.model_dump_json()
     assert world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id) == stored
+
+
+def test_access_lost_while_a_call_runs_leaves_the_document_out_and_runs_it_again(world, monkeypatch):
+    """6.9 steps 9-10: what a call found is checked with current values before it is provided; when something fell
+    out, the call runs once more over what is valid now."""
+    documents = {publish(world, "식별자 KX-1 언급.", name="a.docx"), publish(world, "식별자 KX-1 기록.", name="b.docx")}
+    runner = Runner(world)
+    executor = world.agent.deps.executor
+    original, revoked = executor._dispatch, []
+
+    def dispatch(call, scope, data):
+        run = original(call, scope, data)
+        if not revoked:
+            [item] = run.items
+            revoked.extend(item.document_ids())
+            _revoke_access(world, revoked[0])
+        return run
+
+    monkeypatch.setattr(executor, "_dispatch", dispatch)
+    executed = runner.call("search", {"mode": "ranked", "query": "식별자 KX-1", "limit": 1})
+    assert executed.result.outcome == ToolOutcome.OK
+    assert [set(item.document_ids()) for item in executed.items] == [documents - set(revoked)]
+    assert revoked[0] not in executed.result.model_dump_json()
+
+
+def test_direct_references_are_checked_with_the_access_of_the_call(world):
+    """4.9: the run's snapshot still holds a document whose access was lost since; naming it directly gives the same
+    not-found as naming one that does not exist."""
+    document_id = publish(world, "식별자 KX-1 언급.")
+    element = world.stores.models.list_elements(document_id, 1, element_type="text").items[0]
+    runner = Runner(world)
+    _revoke_access(world, document_id)
+    view = runner.call("read", {"mode": "view", "element_ref": element_ref(element).to_contract()}).result
+    assert view.outcome == ToolOutcome.ERROR and view.error.code == "EVIDENCE_NOT_FOUND"
+    relations = runner.call("get_relations", {"from": {"document_id": document_id}, "direction": "both"}).result
+    assert relations.outcome == ToolOutcome.ERROR and relations.error.code == "DOCUMENT_NOT_FOUND"
+
+
+def test_a_relation_to_a_document_the_requester_may_not_read_is_left_out_without_a_trace(world, monkeypatch):
+    document_id = publish(world, "첫째 문단의 설명이다.", "교육혁신 둘째 문단이다.")
+    other = publish(world, "다른 문서의 첫째 문단.", "다른 문서의 둘째 문단.", name="b.docx")
+    source = _paragraphs(world, document_id)[0]
+    _relating(world, monkeypatch, document_id, source, _paragraphs(world, other)[0])
+    runner = Runner(world)
+    _revoke_access(world, other)
+    executed = runner.call("get_relations", {"from": {"element_ref": element_ref(source).to_contract()},
+                                             "direction": "outgoing"})
+    assert executed.items == [] and executed.result.outcome == ToolOutcome.EMPTY  # not `partial`: nothing to tell of
+    assert other not in executed.result.model_dump_json()
+
+
+@pytest.mark.parametrize("drop", [_revoke_access, "unprovided"], ids=["access revoked", "not provided"])
+def test_a_table_card_is_made_only_for_a_document_the_requester_is_given(world, monkeypatch, drop):
+    table = _dataset_table(world, _budget(world))
+    runner = Runner(world)
+    cards = world.agent.deps.executor.table_cards
+    assert cards(runner.scope(), [element_ref(table)], "금액")
+    if drop == "unprovided":
+        _unprovisionable(world, monkeypatch)
+    else:
+        drop(world, table.document_id)
+    assert cards(runner.scope(), [element_ref(table)], "금액") == []
+
+
+def test_a_saved_empty_result_holds_only_while_its_calls_return_nothing(world):
+    """7.4: the calls that performed a verified empty check, rebuilt with current values, still cover its ranges
+    and return nothing."""
+    document_id = publish(world, "식별자 KX-1 언급.")
+    runner = Runner(world)
+    executor = world.agent.deps.executor
+
+    def saved(values):
+        data = {"mode": "exact_match", "exact_conditions": [ZZ | {"values": values}], "limit": 5}
+        executed = runner.call("search", data)
+        stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
+        return ("search", data, stored), executed
+
+    empty, executed = saved(["ZZ-404"])
+    ranges = list(executed.result.performed.completed_ranges)
+    assert executed.result.outcome == ToolOutcome.EMPTY and {item.document_id for item in ranges} == {document_id}
+    assert executor.still_empty([empty], ranges, runner.scope())
+    found, executed = saved(["KX-1"])
+    assert executed.items and not executor.still_empty([empty, found], ranges, runner.scope())
+    _revoke_access(world, document_id)
+    assert not executor.still_empty([empty], ranges, runner.scope())
 
 
 # --- R14: the call deadline is enforced ------------------------------------------------------------------------
@@ -275,41 +323,25 @@ BUDGET = "2024년 교육혁신 사업 예산은 1,200원이다."
 ZZ = {"target": "identifier", "values": ["ZZ-404"], "normalization": ["unicode_nfc"], "match": "exact"}
 
 
-def test_an_empty_scan_checks_the_content_it_concluded_about(world):  # R20
-    document_id = publish(world, BUDGET)
-    forget_assessments(world, document_id)  # so the scanned content is checked by a query-time assessment
-    runner = Runner(world)
-    world.assessor.marker = "교육혁신"  # which finds it sensitive
-    result = runner.call("read", {"mode": "scan", "scan_scope": [{"document_id": document_id}],
-                                  "scan_conditions": [ZZ]}).result
-    assert not (result.outcome == ToolOutcome.EMPTY or result.performed.exhaustive)
+def _unprovisionable(world, monkeypatch):
+    """No document is provided any more when the call's result is checked (4.9, 6.9)."""
+    monkeypatch.setattr(world.agent.deps.executor.security, "provisionable", lambda document_id: False)
 
 
-def _request_only_restriction(world, monkeypatch):
-    """Every check is `incomplete` (as under a request-only policy restriction, 6.9)."""
-    security = world.agent.deps.executor.security
-    original = security.ensure_assessed
-
-    def incomplete(*args, **kwargs):
-        check = original(*args, **kwargs)
-        return replace(check, statuses=tuple("incomplete" for _ in check.statuses))
-    monkeypatch.setattr(security, "ensure_assessed", incomplete)
-
-
-def test_an_empty_exact_search_checks_the_content_it_concluded_about(world, monkeypatch):  # R20 in search
+def test_an_empty_exact_search_over_an_unprovided_input_is_not_complete(world, monkeypatch):  # R20 in search
     document_id = publish(world, BUDGET)
     runner = Runner(world)
-    _request_only_restriction(world, monkeypatch)
+    _unprovisionable(world, monkeypatch)
     result = runner.call("search", {"mode": "exact_match", "exact_conditions": [ZZ], "limit": 5}).result
     assert result.outcome == ToolOutcome.PARTIAL and not result.performed.exhaustive
     assert document_id in {item.document_id for item in result.performed.unprocessed_ranges}
     assert document_id not in {item.document_id for item in result.performed.completed_ranges}
 
 
-def test_an_empty_scan_under_an_unchecked_input_is_not_a_verified_empty_set(world, monkeypatch):  # R20
+def test_an_empty_scan_under_an_unprovided_input_is_not_a_verified_empty_set(world, monkeypatch):  # R20
     document_id = publish(world, BUDGET)
     runner = Runner(world)
-    _request_only_restriction(world, monkeypatch)
+    _unprovisionable(world, monkeypatch)
     scope = [{"document_id": document_id}]
     result = runner.call("read", {"mode": "scan", "scan_scope": scope, "scan_conditions": [ZZ]}).result
     assert result.outcome == ToolOutcome.PARTIAL and not result.performed.exhaustive
@@ -369,20 +401,6 @@ def test_the_deadline_stops_the_tool_while_it_runs(world, monkeypatch):  # R14-1
     assert len(calls) == 1  # the scan stopped at the deadline instead of finishing late
 
 
-def test_stored_query_check_items_are_the_first_runs(world):  # R12-1
-    from indexer.contract.query import TableQuery
-    from indexer.datasets.access import shared_access
-    from indexer.tools.query import query_check_items
-
-    table = _dataset_table(world, _budget(world))
-    runner = Runner(world)
-    data = _sql(table, 'select "부서", sum("금액(원)") as total from t1 group by 1 order by 1')
-    executed = runner.call("query", data)
-    rebuilt = query_check_items(world.stores.models, shared_access(world.stores), TableQuery.model_validate(data),
-                                executed.result.output)
-    assert [item.content_hash for item in rebuilt] == [item.content_hash for item in executed.items[0].assess]
-
-
 # --- Round 3: the call deadline reaches the bounded operations (R14-1) ----------------------------------------
 
 
@@ -440,17 +458,16 @@ def test_a_slow_statement_inside_a_tool_call_ends_as_deadline_exceeded(world, mo
     assert time.monotonic() - started < 2.5
 
 
-def test_qdrant_and_model_requests_get_at_most_the_remaining_time():
+def test_qdrant_and_model_requests_get_at_most_the_remaining_time(request):
     import math
 
     import httpx
     from indexer.deadline import call_deadline, remaining
     from indexer.model_gateway.adapters.clients import CohereReranker, EmbeddingClient, EmbeddingProfile
     from indexer.search.vector_index import QdrantVectorIndex
-    from qdrant_client import QdrantClient
 
-    client = QdrantClient(":memory:")
-    index = QdrantVectorIndex(client)
+    client, prefix = qdrant_space(request)
+    index = QdrantVectorIndex(client, prefix=prefix)
     index.ensure_space("space", 2)
     seen = []
     scroll = client.scroll
@@ -487,27 +504,6 @@ def test_qdrant_and_model_requests_get_at_most_the_remaining_time():
 
 
 # --- Round 4: a dataset table is checked by the cells a result depends on --------------------------------------
-
-
-def test_a_ranked_hit_on_a_dataset_table_is_checked_by_the_table_items(world):
-    document_id = _budget(world)
-    runner = Runner(world)
-    executed = runner.call("search", {"mode": "ranked", "query": "부서 품목 금액 수량 일자", "limit": 10})
-    [item] = [item for item in executed.items if item.evidence.document_ids == [document_id]
-              and item.evidence.element_ref.element_type == "table"]
-    assert checked_by_table(world, document_id, item, _dataset_table(world, document_id))
-
-
-def test_a_read_view_of_a_dataset_table_is_checked_by_the_table_items(world):
-    document_id = _budget(world)
-    table = _dataset_table(world, document_id)
-    runner = Runner(world)
-    data = {"mode": "view", "element_ref": element_ref(table).to_contract()}
-    executed = runner.call("read", data)
-    assert checked_by_table(world, document_id, executed.items[0], table)
-    stored = world.agent.runs.get_tool_result(runner.run.run_id, executed.result.tool_call_id)
-    again = world.agent.deps.executor.rehydrate("read", data, stored, runner.scope())
-    assert [item.assess for item in again.items] == [item.assess for item in executed.items]
 
 
 # --- Round 4: derived summaries state amounts; relations rest on both endpoints ---------------------------------
@@ -569,29 +565,15 @@ def test_a_relation_rests_on_both_endpoints(world, monkeypatch):  # R16
     executed = runner.call("get_relations", {"from": {"element_ref": element_ref(source).to_contract()},
                                              "direction": "outgoing"})
     [item] = executed.items
-    assert _covered(source.text, item) and _covered(target.text, item)  # both endpoints are checked
     assert item.evidence.document_ids == [document_id]
     assert [inner.element_ref.element_id for inner in item.evidence.inputs] == [source.element_id]
-
-
-def _withholding(world, monkeypatch, marker):
-    """The pre-provision check withholds exactly the items holding `marker` (a per-item outcome, as a shared
-    assessment can give; the fake assessor would withhold the whole document)."""
-    security = world.agent.deps.executor.security
-    original = security.ensure_assessed
-
-    def check(document_id, items, *args, **kwargs):
-        found = original(document_id, items, *args, **kwargs)
-        return replace(found, statuses=tuple("withheld" if marker in str(item.content) else status
-                                             for item, status in zip(items, found.statuses, strict=True)))
-    monkeypatch.setattr(security, "ensure_assessed", check)
 
 
 def test_a_withheld_relation_leaves_no_trace_in_the_saved_output(world, monkeypatch):  # R15, R16
     document_id = publish(world, "첫째 문단의 설명이다.", "교육혁신 둘째 문단이다.")
     source, target = _paragraphs(world, document_id)
     _relating(world, monkeypatch, document_id, target, source)
-    _withholding(world, monkeypatch, "교육혁신")  # the starting endpoint does not pass
+    _unprovisionable(world, monkeypatch)
     runner = Runner(world)
     executed = runner.call("get_relations", {"from": {"element_ref": element_ref(source).to_contract()},
                                              "direction": "incoming"})
@@ -599,20 +581,15 @@ def test_a_withheld_relation_leaves_no_trace_in_the_saved_output(world, monkeypa
     assert "rel-1" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T1"))
 
 
-def test_a_read_view_keeps_no_content_that_did_not_pass(world, monkeypatch):  # R15
+def test_a_read_view_keeps_no_content_of_a_document_no_longer_provided(world, monkeypatch):  # R15
     document_id = publish(world, "첫째 문단의 설명이다.", "교육혁신 둘째 문단이다.")
-    first, second = _paragraphs(world, document_id)
-    _withholding(world, monkeypatch, "교육혁신")
+    _first, second = _paragraphs(world, document_id)
+    _unprovisionable(world, monkeypatch)
     runner = Runner(world)
-    kept = runner.call("read", {"mode": "view", "element_ref": element_ref(first).to_contract(),
-                                "context": {"before": 1, "after": 1}}).result
-    assert kept.outcome == ToolOutcome.PARTIAL and kept.output["element"]["element_id"] == first.element_id
-    assert "교육혁신" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T1"), ensure_ascii=False)
     gone = runner.call("read", {"mode": "view", "element_ref": element_ref(second).to_contract(),
                                 "context": {"before": 1, "after": 1}}).result
     assert gone.outcome != ToolOutcome.OK
-    assert "교육혁신" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T2"), ensure_ascii=False)
-
+    assert "교육혁신" not in json.dumps(world.agent.runs.get_tool_result(runner.run.run_id, "T1"), ensure_ascii=False)
 
 
 def test_a_calculation_over_an_unconfirmed_query_result_is_unconfirmed(world):  # R23

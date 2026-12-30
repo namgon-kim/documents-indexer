@@ -1,8 +1,9 @@
 """Wiring of the ingestion services over one store set (memory for tests and development, PostgreSQL for runs).
 
 `Ingestion` is what an entrypoint holds: `upload` (registration), `control` (3.14 and the approval hook),
-`security` (approval decisions go through `security.decide`, whose `on_approved` resumes held documents),
-`search` (read snapshots and searches over the published indexes) and `worker()` (the job loop). Every entrypoint uses these same objects (AGENTS.md: one core path).
+`security` (approval decisions go through `security.decide`, whose `on_approved` resumes documents its `on_assessed`
+held), `search` (read snapshots and searches over the published indexes) and `worker()` (the job loop). Every
+entrypoint uses these same objects (AGENTS.md: one core path); a process that only answers questions takes `query_services`.
 """
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -33,9 +34,7 @@ class Ingestion:
     @property
     def search(self) -> SearchService:
         """The internal search service (contract 5; used by the `search` tool, no endpoint of its own, 10.2)."""
-        runtime, stores = self.runtime, self.runtime.stores
-        return SearchService(stores.documents, stores.publication, stores.models, stores.indexes, runtime.gateway,
-                             runtime.security, runtime.clock, datasets=dataset_access(stores))
+        return search_service(self.runtime.stores, self.runtime.gateway, self.runtime.clock)
 
     def worker(self, *, owner: str | None = None, kinds: Collection[JobKind] | None = None) -> IngestWorker:
         if self.runtime.settings.quality is None:
@@ -43,11 +42,12 @@ class Ingestion:
         return IngestWorker(self.runtime, owner=owner, kinds=kinds)
 
 
-def assemble(stores: IngestionStores, settings: IngestionSettings, base_instructions: BaseInstructions, *,
+def assemble(stores: IngestionStores, settings: IngestionSettings, base_instructions: BaseInstructions | None, *,
              assessor: Assessor | None = None, gateway: ModelInvoker | None = None, clock: Clock = utc_now,
              **security_options) -> Ingestion:
     control: list[IngestionControl] = []
     security = SecurityService(stores.security, stores.documents, base_instructions, assessor, clock=clock,
+                               on_assessed=lambda document_id, state: control[0].on_assessed(document_id, state),
                                on_approved=lambda document_id, state: control[0].on_approved(document_id, state),
                                on_rejected=lambda document_id, state: control[0].on_rejected(document_id, state),
                                transaction=stores.db.transaction,
@@ -55,6 +55,17 @@ def assemble(stores: IngestionStores, settings: IngestionSettings, base_instruct
     runtime = IngestionRuntime(stores, security, settings, gateway, clock)
     control.append(IngestionControl(runtime))
     return Ingestion(runtime, control[0], UploadService(runtime))
+
+
+def search_service(stores: IngestionStores, gateway: ModelInvoker | None, clock: Clock = utc_now) -> SearchService:
+    return SearchService(stores.documents, stores.publication, stores.models, stores.indexes, gateway, clock,
+                         datasets=dataset_access(stores))
+
+
+def query_services(stores: IngestionStores, gateway: ModelInvoker) -> tuple[SearchService, SecurityService]:
+    """Search and the approval check of a process that only answers questions. Its security service takes no
+    base instructions and no assessor: documents are assessed by `ingest-worker` alone (contract 3.13)."""
+    return search_service(stores, gateway), SecurityService(stores.security, stores.documents)
 
 
 def vector_index(qdrant_url: str | None = None, *, prefix: str = "rep_"):

@@ -15,7 +15,7 @@ from typing import Annotated, Literal
 from pydantic import Field, model_validator
 
 from indexer.contract.base import ContractModel
-from indexer.contract.values import ElementRef, RowRange, TypedValue, ValueType
+from indexer.contract.values import ElementRef, RequestInput, RowRange, TypedValue, ValueType
 
 ALIAS_PATTERN = r"^[a-z][a-z0-9_]{0,30}$"
 MAX_TABLES = 4
@@ -45,7 +45,7 @@ class QueryTable(ContractModel):
     target: ElementRef
 
 
-class TableQuery(ContractModel):
+class TableQuery(RequestInput):
     tables: Annotated[list[QueryTable], Field(min_length=1, max_length=MAX_TABLES)]
     sql: Annotated[str, Field(min_length=1, max_length=MAX_SQL_CHARS)]
     interpretation: Annotated[str, Field(min_length=1, max_length=2000)]

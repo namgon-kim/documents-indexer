@@ -15,9 +15,6 @@ from pydantic import BaseModel, ConfigDict
 
 from apps.api.auth import Auth
 
-# `SecurityAssessmentSettings.base_instructions_version` of an API started without the base instructions file.
-BASE_NOT_LOADED = "not-loaded"
-
 
 @dataclass
 class Services:

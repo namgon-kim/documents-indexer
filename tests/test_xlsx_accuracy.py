@@ -1,4 +1,4 @@
-"""XLSX region separation, layered headers, display values, filters, joins and reprocessing."""
+"""XLSX region separation, layered headers, display values and size limits."""
 
 from datetime import datetime, timedelta
 from zipfile import ZipFile
@@ -6,19 +6,15 @@ from zipfile import ZipFile
 import pytest
 from indexer.contracts import IndexerError
 from indexer.office_inspection import SheetLimits, inspect_office
-from indexer.parsing.native_documents import NativeExtractor, reset_xlsx_review
+from indexer.parsing.native_documents import NativeExtractor
 from indexer.parsing.xlsx_format import render
 from indexer.xlsx_structure import SheetProposal, validate
 from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill
-from openpyxl.worksheet.table import Table
-
-DOCUMENT = 'bb58ab7a-806e-4130-818b-f78eda55d3ac'
-VERSION = '7db28131-ad86-4c34-8a8c-6dcd2f16d23e'
 
 
-def native(path, review=None):
-    result = NativeExtractor(xlsx_review=review).extract(path, 'xlsx')
+def native(path):
+    result = NativeExtractor().extract(path, 'xlsx')
     return {'parser_result': result.raw, 'elements': result.elements}
 
 
@@ -109,8 +105,6 @@ def test_a_new_header_after_a_blank_row_starts_a_new_table(tmp_path):
 # X2 — inferred context in chunks
 
 
-
-
 # X4 — layered and merged headers, merged group labels
 
 
@@ -126,8 +120,6 @@ def layered_workbook(path):
     book.save(path)
 
 
-
-
 def test_layered_headers_are_inferred_from_merges_and_rejected_when_columns_share_a_leaf(tmp_path):
     path = tmp_path / 'layered.xlsx'
     layered_workbook(path)
@@ -135,11 +127,9 @@ def test_layered_headers_are_inferred_from_merges_and_rejected_when_columns_shar
     inferred = data['regions'][0]
     assert inferred['headers'] == ['A1', 'B1', 'B2', 'C2'] and inferred['status'] == 'unverified'
     with pytest.raises(ValueError, match='각 열에 하나씩'):
-        validate(data, SheetProposal.model_validate({'regions': [region('A1', 'C5', headers=('A1', 'B1'))],
-                                                     'excluded': {}}), 'user')
+        validate(data, SheetProposal.model_validate({'regions': [region('A1', 'C5', headers=('A1', 'B1'))]}))
     with pytest.raises(ValueError, match='헤더 행'):
-        validate(data, SheetProposal.model_validate({'regions': [region('A1', 'C5', headers=('A1', 'B1', 'B2'))],
-                                                     'excluded': {}}), 'user')
+        validate(data, SheetProposal.model_validate({'regions': [region('A1', 'C5', headers=('A1', 'B1', 'B2'))]}))
 
 
 # X5 — display values
@@ -168,53 +158,7 @@ def test_display_values_follow_common_excel_formats_without_changing_values(tmp_
     assert render(0.5, 'number', '#.##')[0] == '.5'
 
 
-
-
 # X6 — filters
-
-
-def status_table(path):
-    book = Workbook()
-    sheet = book.active
-    sheet.append(['상태', '금액', '지역'])
-    for row in [('완료', 0.1 + 0.2, '서울'), (None, 0.3, '서울 '), ('진행', 1, 'Seoul'), ('완료', 2, '부산')]:
-        sheet.append(row)
-    sheet.add_table(Table(displayName='Status', ref='A1:C5'))
-    book.save(path)
-    return native(path)['parser_result']
-
-
-
-
-# X7 — join aggregates
-
-
-def join_tables(path):
-    book = Workbook()
-    departments = book.active
-    departments.title = 'Departments'
-    departments.append(['부서', '예산'])
-    departments.append(['D1', 100])
-    departments.append(['D2', 50])
-    departments.add_table(Table(displayName='Departments', ref='A1:B3'))
-    employees = book.create_sheet('Employees')
-    employees.append(['부서', '이름'])
-    for row in [('D1', '가'), ('D1', '나'), ('D2', '다')]:
-        employees.append(row)
-    employees.add_table(Table(displayName='Employees', ref='A1:B4'))
-    book.save(path)
-    return native(path)['parser_result']
-
-
-
-
-
-
-# X9-3 — totals rows
-
-
-
-
 
 
 # X3 and X9-2 — size limits and formatting-only cells
@@ -275,36 +219,6 @@ def test_cells_without_references_follow_their_row_position(tmp_path):
     patch_sheet(path, contradiction, lambda data: data.replace(b'<c r="C1"', b'<c r="C2"'))
     with pytest.raises(IndexerError, match='문서 내부 구조'):
         inspect_office(contradiction)
-
-
-# X8 — reviews across reprocessing
-
-
-def test_stale_reviews_do_not_fail_reparsing_and_can_be_reset(tmp_path):
-    path = tmp_path / 'review.xlsx'
-    book = Workbook()
-    sheet = book.active
-    sheet.append(['ID', '값'])
-    sheet.append([1, 2])
-    book.save(path)
-    stale = {'Sheet': {'regions': [region('A1', 'A2')], 'excluded': {}},
-             'Gone': {'regions': [region('A1', 'A1', 'text')], 'excluded': {}}}
-    state = native(path, stale)
-    raw = state['parser_result']
-    data = raw['xlsx_sheets'][0]
-    assert raw['xlsx_review_state']['Sheet']['status'] == 'stale' and raw['xlsx_review_state']['Gone']['status'] == 'stale'
-    assert data['stale_review']['regions'][0]['end'] == 'A2' and data.get('analysis_status') != 'reviewed'
-    assert any('이전 구조 검토' in warning for warning in raw['warnings'])
-
-    valid = {'Sheet': {'regions': [region('A1', 'B2', headers=('A1', 'B1'))], 'excluded': {}}}
-    reviewed = native(path, valid)
-    raw, elements = reviewed['parser_result'], reviewed['elements']
-    assert raw['xlsx_review_state']['Sheet']['status'] == 'applied'
-    reset_raw, reset_elements = reset_xlsx_review(raw, elements, ['Sheet'])
-    sheet_data = reset_raw['xlsx_sheets'][0]
-    assert sheet_data['analysis_status'] == 'review_reset' and 'Sheet' not in reset_raw['xlsx_review_state']
-    assert all(item['verification'] != 'user_verified' for item in sheet_data['regions'])
-    assert any(item.get('_xlsx_region') for item in reset_elements)
 
 
 @pytest.mark.parametrize("limits, message", [

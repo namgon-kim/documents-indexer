@@ -19,10 +19,9 @@ from tests.support.ingestion import (
     pdf_bytes,
     postgres_world,
     registry_worlds,
-    use_mode,
     with_image,
 )
-from tests.support.models import model, provider
+from tests.support.models import model, provider, put_task_default
 from tests.test_ingestion_publication import _Unavailable
 
 
@@ -34,7 +33,7 @@ def _external_parser_only(models):
     models.service.put_provider(provider("up", provider_kind="upstage", base_url="https://parser.example/v1"),
                                 credential="sk-test")
     models.service.put_model(model("parser-1", "up", model_type="document_parser"))
-    models.service.put_task_default(TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
+    put_task_default(models.service, TaskType.LAYOUT_ANALYSIS, "parser-1", [], ADMIN, None)
 
 
 no_parser = implementations(**dict(zip(("memory", "postgres"), registry_worlds(_nothing_registered),
@@ -194,20 +193,3 @@ def test_without_a_gateway_only_a_reader_that_left_something_unread_is_warned_of
     state = world.stores.documents.get_processing_state
     assert not {LAYOUT_WARNING, OCR_WARNING} & set(state(text).quality_warnings)
     assert [code for code in state(pictured).quality_warnings if code.endswith("_unavailable")] == [OCR_WARNING]
-
-
-@pytest.mark.parametrize("data, name, page_ocr, expected", [
-    (pdf_bytes(""), "scan.pdf", WHOLE, [LAYOUT_WARNING]),
-    (with_image(pdf_bytes(""), 1), "scan.pdf", None, [OCR_WARNING]),
-    (pdf_bytes(""), "blank.pdf", None, []),
-    (b"\n", "empty.csv", None, []),
-], ids=["whole-document", "scan-picture", "blank-page", "empty-csv"])
-def test_the_content_mode_warns_before_extraction_only_of_what_there_is_to_read(no_parser, data, name, page_ocr,
-                                                                                expected):
-    w = no_parser
-    use_mode(w.stores, "content")
-    w.whole_by_default = False
-    document_id = w.upload(data, name=name, page_ocr=page_ocr).document_id
-    w.run()
-    assert w.phase(document_id) == "assessing_security"  # nothing was extracted: these are the assessment's warnings
-    assert w.stores.documents.get_processing_state(document_id).quality_warnings == expected

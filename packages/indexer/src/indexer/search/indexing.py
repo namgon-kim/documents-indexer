@@ -24,7 +24,7 @@ from typing import Any
 from indexer.contract.capabilities import SearchChannel
 from indexer.contract.common import DocumentId, Generation
 from indexer.contract.documents import Document
-from indexer.contract.errors import Error, make_error
+from indexer.contract.errors import make_error
 from indexer.contract.model import Element
 from indexer.contract.model_refs import TaskType
 from indexer.contract.publication import (
@@ -36,6 +36,7 @@ from indexer.contract.search import EmbeddingRecord, Representation, Representat
 from indexer.element_types import BundleRegistry, default_registry
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
+from indexer.failures import error_of
 from indexer.search.embedding import embedding_parts, length_error, record_hash, smaller_limit, space_limit
 from indexer.search.lexical_index import LexicalEntry, LexicalIndex
 from indexer.search.overview import GENERATED_KINDS, OverviewAnalysis, OverviewWriter
@@ -86,13 +87,6 @@ def generation_elements(models: ModelStore, document_id: DocumentId, generation:
         if not page.continuation.has_more:
             return elements
         cursor = page.continuation.next_cursor
-
-
-def _error_of(error: Exception) -> Error:
-    found = getattr(error, "error", None)
-    if isinstance(found, Error):
-        return found
-    return make_error("DEPENDENCY_UNAVAILABLE", "the embedding space could not be indexed")
 
 
 @dataclass
@@ -233,7 +227,7 @@ class IndexWriter:
                     raise
                 manifest = self.publication.record_channel(manifest.publication_id, ChannelPublication(
                     channel=SearchChannel.DENSE, embedding_contract=space, required=False, state="failed",
-                    item_count=0, error=_error_of(error)), fence)
+                    item_count=0, error=error_of(error, "the embedding space could not be indexed")), fence)
                 continue
             ready = count == len(representations)
             self.publication.record_embedding_space(manifest.publication_id, PublicationEmbeddingSpace(

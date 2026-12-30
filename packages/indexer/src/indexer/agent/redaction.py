@@ -3,8 +3,8 @@ and conversation history, event replay, cancel responses and the conversation co
 `redact`. The stored answer and run record are never changed.
 
 1. Each citation's evidence and each claim's dependencies are judged with the new request's context (document
-   access with current values; deleted or expired evidence and content that fails the common pre-provision
-   check fail too — `evidence_alive`, which follows the inputs of derived `query`/`calculate` results).
+   access with current values; deleted or expired evidence and content that is no longer provided (4.9)
+   fail too — `evidence_alive`, which follows the inputs of derived `query`/`calculate` results).
 2. Claims that cite a failing citation, whose `dependency_document_ids` include an inaccessible document, or
    whose `dependency_evidence_ids` name evidence that is unknown, inaccessible or fails `evidence_alive` (an
    uncited prerequisite result or checked range included) are dependent claims. A claim stored without
@@ -107,10 +107,8 @@ def redact(answer: Answer, allowed: Allowed, evidence_alive: Callable[[EvidenceR
     # as the writer writes it; a body it would write differently cannot be separated safely (9.5.5).
     document = markdown.parse(answer.body)
     written, spans = document.write()
-    if written != answer.body:  # an answer stored before: where its units are in the body as it was stored
-        spans = document.locate(answer.body)
-        if spans is None:
-            return None
+    if written != answer.body:
+        return None
     units = units_of(document, answer.body, spans)
     silent = {unit.index for unit in units if unit.formatting}  # says nothing, so is never written
 

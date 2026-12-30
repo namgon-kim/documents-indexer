@@ -316,7 +316,7 @@
 ### 남은 일
 - 조인 질의(`ApprovedJoin`·`MappedJoin`)와 격자 표 대상 질의(`CAPABILITY_UNAVAILABLE`), 질의 입력의 제공 전 판별(실행기, 그룹 3), 열 머리글 외 단위 출처(캡션·주석), `is_identifier` 판정.
 - 문서 개요의 능력 정보(`search_channels`)는 추출 때 봉인되어 `index_pending`으로 남는다 — 채널 상태의 원천은 게시 목록이며, 능력 정보를 게시 시점 값으로 읽는 경로는 도구 단계에서 정한다.
-- 개체(`entity`) 채널·L1 개체 색인(P-16), 일반 태그의 색인 측 갱신은 색인에 속성을 두지 않으므로 해당 없음(스냅샷 값 사용).
+- 일반 태그의 색인 측 갱신은 색인에 속성을 두지 않으므로 해당 없음(스냅샷 값 사용).
 - 판별 항목 일치: 질문 중 재순위 판별 항목(요소 단위)이 업로드 판별 항목(블록 단위, 위치 필드 차이)과 키가 달라 이미 판별된 내용도 질문 때 다시 판별된다(정확하지만 모델 호출 증가). 항목 키 규칙 통일은 보안 판별 쪽 후속.
 - 보존 작업의 주기 실행(재시도 작업 종류)과 스냅샷 보존 기간 값(C-5 확인 필요; `expires_at` 없는 스냅샷은 계속 참조로 남음), 컬렉션 접두어별 Qdrant 운영 배포(compose).
 - 넓은 문서 범위에서 PostgreSQL 어절 순위 질의 비용(측정 기록만), 공간별 컬렉션의 payload 색인 외 튜닝.
@@ -447,7 +447,7 @@
 ### 남은 일
 - 핵심 근거가 `degraded`·`unprocessed`일 때의 재처리 필요 기록(A-16, 단계 1-A~2는 기록만)과 실행·인용 참조에 따른 스냅샷 보존 연장·삭제 문서 이력 정리(A-17).
 - `run-worker`의 주기적 종료 복구(누락된 완료 이벤트·대화 턴을 찾는 저장소 조회와 복구 진입점 필요; 호출되지 않던 `AgentService.recover`는 미사용 코드 정리에서 삭제), `answer.delta` 조각 전송.
-- 조인 질의, 개체 색인(L1)과 `lookup_entity`, 의미 관계(L3), 개정 계보 확인(`revision_lineage`; 시점·버전 비교 목표는 지금 일반 탐색으로 등록), `LatestResolution`, 영역 이미지.
+- 조인 질의, 의미 관계(L3), 개정 계보 확인(`revision_lineage`; 시점·버전 비교 목표는 지금 일반 탐색으로 등록), `LatestResolution`, 영역 이미지.
 - 고위험 주장의 함의 검증 기준과 `ExecutionLimits`·`no_progress` 묶음 수·`ModelView`/답변 입력 예산 수치(측정 후 결정), 묶음 안 병렬 실행.
 - 계획 조정은 기존 목표에 연결된 하위 목표·요구 추가만 반영한다(`plan_changes.checks`는 쓰지 않음).
 - 이전 단계에서 남은 호출자 없는 말단 모듈(`structure_relations`·`element_scope`·`table_continuity`·`figure_text`·`heading_hierarchy`·`visual_relations`)은 이번 범위 밖이라 그대로 두었다.
@@ -827,7 +827,7 @@ PDF를 통째로 한 번에 외부 파서에 보내던 경로를 실행 단위�
 
 ### #61 리뷰 R01–R10 반영 (2026-12-09)
 
-작업서 §8: `docs/implementation/rag-v2/security-assessment-reuse.md`.
+당시 작업서 §8(요소 단위 판별 방식과 함께 삭제). 현재 판별 구현: `docs/implementation/rag-v2/security-assessment-reuse.md`.
 
 - 판별 대상(범위 + 표 블록 행 범위)·내용 해시·모델 호출 묶음·판별 결과·승인·제공 판단을 나눴다. 최초 판별 완료는 항목 키 기준, 표는 고정 50행 블록, 저장소는 `item_states` 한 번 조회.
 - 질문 시점: `general`만 승인 유지로 기록·제공, 거부(`withheld`)·문서 불가(`unavailable`)·`incomplete`·`timeout`·`failed` 구분, 거부는 실행 안에서 재사용하고 재실행하지 않는다. 질문 실행 절대 기한이 모델 호출·슬롯 대기·재시도·임대 대기를 묶는다.

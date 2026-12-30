@@ -76,15 +76,15 @@ function ReviewDetail({ item, session, onDecided, onError }: {
     <div className="actions">
       <button className="secondary" onClick={() => void download(`/v1/ingest/${item.document_id}/source`, session, item.file_name).catch(onError)}>원본 열기</button>
     </div>
-    {detail.state.approval_state === "pending" && <>
+    {(["pending", "approved", "rejected"] as ApprovalState[]).includes(detail.state.approval_state) && <>
       {!complete && <div className="settings-notice" role="status"><p>{detail.state.approval_basis_assessment_ids.length
         ? `승인 근거 판별 결과 ${missing.length}건을 불러오지 못했습니다. 모두 확인한 뒤에 결정할 수 있습니다.`
         : "승인 근거가 되는 판별 결과가 없습니다."}</p>
         <button type="button" className="secondary" disabled={busy} onClick={() => void load().catch(onError)}>다시 불러오기</button></div>}
       <label>결정 사유<textarea value={reason} maxLength={2000} onChange={event => setReason(event.target.value)} placeholder="승인 또는 거부 사유"/></label>
       <div className="actions">
-        <button className="primary" disabled={busy || !complete || !reason.trim()} onClick={() => void decide("approved")}>승인</button>
-        <button className="secondary" disabled={busy || !complete || !reason.trim()} onClick={() => void decide("rejected")}>거부</button>
+        {detail.state.approval_state !== "approved" && <button className="primary" disabled={busy || !complete || !reason.trim()} onClick={() => void decide("approved")}>승인</button>}
+        {detail.state.approval_state !== "rejected" && <button className="secondary" disabled={busy || !complete || !reason.trim()} onClick={() => void decide("rejected")}>거부</button>}
       </div></>}
   </div>;
 }
@@ -119,7 +119,7 @@ export function SecurityReviews({ session, onError }: { session: Session; onErro
     {items.map(item => <article className="hit" key={item.document_id}>
       <div className="document-card-head">
         <div className="document-name"><strong>{(item.title || item.file_name).normalize("NFC")}</strong>
-          <small>소유자 {item.owner?.user_id ?? "미확정"} · 최근 판별 {item.latest_assessment ? (item.latest_assessment.execution_status === "failed" ? "실패" : CLASSIFICATION[item.latest_assessment.classification ?? "undetermined"]) : "없음"}</small></div>
+          <small>소유자 {item.owner.user_id} · 최근 판별 {item.latest_assessment ? (item.latest_assessment.execution_status === "failed" ? "실패" : CLASSIFICATION[item.latest_assessment.classification ?? "undetermined"]) : "없음"}</small></div>
         <span className={item.security.approval_state === "pending" ? "badge partial" : item.security.approval_state === "rejected" ? "badge failed" : "badge completed"}>
           {APPROVAL_LABELS[item.security.approval_state]}</span>
       </div>

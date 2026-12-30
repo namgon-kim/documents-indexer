@@ -3,7 +3,7 @@
 import json
 
 import pytest
-from indexer.contract.capabilities import DocumentCapabilities, OperationState, read_capability_state
+from indexer.contract.capabilities import DocumentCapabilities, OperationState, SearchChannelState
 from indexer.contract.enums import (
     ElementType,
     RegionStatus,
@@ -17,10 +17,8 @@ from indexer.contract.model import (
     DiagramExtension,
     DocumentOverview,
     Element,
-    Entity,
     FigureExtension,
     FormExtension,
-    Mention,
     ModelVersion,
     Relation,
     SemanticRelation,
@@ -33,9 +31,12 @@ from indexer.contract.publication import (
     LatestResolution,
     LineageMapping,
 )
+from indexer.contract.query import TableQuery
 from indexer.contract.regions import REGION_QUALITY, Candidate, EvidenceCoverage, Region, SourceUnit
-from indexer.contract.values import Provenance
-from pydantic import ValidationError
+from indexer.contract.search import Representation, SearchFilter
+from indexer.contract.tools import ReadInput
+from indexer.contract.values import CheckedRange, Completeness, ElementRef, Provenance
+from pydantic import TypeAdapter, ValidationError
 
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": None}
 LOCATION = {"document_id": "d1", "source_unit_id": "su1", "unit_kind": "page", "page_number": 2,
@@ -78,7 +79,6 @@ def capabilities(generation=1):
             "representation_kinds": [], "exact_match_supported": False,
             "element_counts": {"table": {"degraded": 1}}, "table_trait_counts": {"merged_cells": 1},
             "operations": {"enumerate": {"state": "limited", "limitations": ["grid_unverified"]}},
-            "entity_index": {"state": "unavailable", "coverage": {"state": "unknown", "reasons": ["unprocessed"]}},
             "relation_layers": ["structural"], "revision": {"validity": "unknown", "effective_date": None},
             "source_units": [{"unit_kind": "page", "count": 1}], "child_documents": []}
 
@@ -150,15 +150,6 @@ def test_2_5_8_table_dataset_round_trip():
     assert dataset["dataset_id"].startswith("ds_") and len(dataset["dataset_id"]) == 35
 
 
-def test_2_8_entity_and_mention():
-    with pytest.raises(ValidationError):
-        Entity(entity_id="e1", entity_kind="organization", canonical_name="A", identifiers=[], aliases=[],
-               merged_into="e2")
-    mention = roundtrip(Mention, {"entity_id": None, "element_ref": REF, "surface_text": "A",
-                                  "resolution": "unresolved", "provenance": PROVENANCE})
-    assert mention["entity_id"] is None
-
-
 def relation(**changes):
     return {"relation_id": "r1", "document_id": "d1", "generation": 1, "relation_type": "caption_of",
             "layer": "structural", "source": {"element_ref": REF}, "target": {"element_ref": REF},
@@ -189,7 +180,12 @@ def test_2_10_overview_and_3_10_capabilities():
         DocumentOverview.model_validate({**overview, "capabilities": capabilities(generation=2)})
     with pytest.raises(ValidationError):  # limited states its limitations
         OperationState(state="limited", limitations=[])
-    assert read_capability_state("later_value") == "unsupported"
+    # 0.4 read fallback: a record of a later writer reads as `unsupported`, through every type that holds a state.
+    assert OperationState.model_validate({"state": "later_value", "limitations": []}).state == "unsupported"
+    assert SearchChannelState.model_validate({"channel": "dense", "state": "later_value"}).state == "unsupported"
+    assert Completeness.model_validate({"state": "partial", "reasons": ["later_value"]}).reasons == ["unknown"]
+    with pytest.raises(ValidationError):  # the fallback is for these types only
+        SearchChannelState.model_validate({"channel": "later_value", "state": "available"})
     assert DocumentCapabilities.model_validate(capabilities()).operations["enumerate"].state == "limited"
 
 
@@ -267,3 +263,37 @@ def test_4_1_generation_state_and_4_3_lineage():
         ElementLineage.model_validate({**lineage, "to_generation": 1})
     assert LatestResolution(state="removed", element_refs=[]).to_contract() == {"state": "removed",
                                                                                 "element_refs": []}
+
+
+UNKNOWN_REF = {"document_id": "d1", "generation": 1, "element_id": "el1", "element_type": "timeline"}
+
+
+@pytest.mark.parametrize("model,data", [
+    (ElementRef, UNKNOWN_REF),
+    (LatestResolution, {"state": "same", "element_refs": [UNKNOWN_REF]}),
+    (Representation, {"representation_id": "r1", "kind": "block_chunk", "document_id": "d1", "element_ids": ["el1"],
+                      "text": "본문", "representation_version": "1", "element_type": "timeline",
+                      "section_element_id": None, "excluded_from_fact_search": False, "content_hash": "sha256:a"}),
+    (ModelVersion, {"core": "1.0.0", "extensions": {"timeline": "9"}}),
+    (DocumentCapabilities, capabilities() | {"element_counts": {"timeline": {"degraded": 1}}})])
+def test_0_4_a_stored_record_naming_an_unknown_element_type_is_read(model, data):
+    assert "timeline" in json.dumps(roundtrip(model, data))
+
+
+def test_0_4_an_unknown_reference_among_ranges_stays_an_element_reference():
+    """`ElementRef | SourceRange`: failing to read the reference must not turn it into its document's range."""
+    assert isinstance(TypeAdapter(CheckedRange).validate_python(UNKNOWN_REF), ElementRef)
+
+
+@pytest.mark.parametrize("model,data", [
+    (ReadInput, {"mode": "view", "element_ref": UNKNOWN_REF}),
+    (ReadInput, {"mode": "elements", "element_refs": [UNKNOWN_REF]}),
+    (ReadInput, {"mode": "scan", "scan_scope": [UNKNOWN_REF],
+                 "scan_conditions": [{"target": "text", "values": ["예산"], "normalization": [],
+                                      "match": "token"}]}),
+    (SearchFilter, {"section_refs": [UNKNOWN_REF]}),
+    (SearchFilter, {"element_types": ["timeline"]}),
+    (TableQuery, {"tables": [{"alias": "t1", "target": UNKNOWN_REF}], "sql": "select 1", "interpretation": "x"})])
+def test_0_4_a_request_naming_an_unknown_element_type_is_refused(model, data):
+    with pytest.raises(ValidationError, match="element_type"):
+        model.model_validate(data)

@@ -18,8 +18,8 @@ Every search, before any channel runs (4.9 사전 필터):
 
 Ranked (`mode = ranked`, 5.5): lexical once + dense once per distinct `embedding_contract` with the snapshot's
 query encoder (version-pinned), fused by rank (RRF k=60) and grouped by element; candidates holding the query's
-identifiers come first; optional reranking runs only on candidates whose content passed the pre-provision check
-(`security.ensure_assessed`), and is skipped (`reranked_count = null`) when no reranking model fits the policy.
+identifiers come first; optional reranking reads only candidates of documents still allowed (deletion, access and
+approval on current values), and is skipped (`reranked_count = null`) when no reranking model fits the policy.
 A failing space or channel is reported in `channels_used` and makes the outcome partial, never empty.
 
 Exact match (`mode = exact_match`, 5.4): every representation in scope whose letters-and-digits skeleton holds the
@@ -89,6 +89,8 @@ from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES
 from indexer.embedding_input import split_text_ranges
+from indexer.failures import error_of
+from indexer.observability import log_event
 from indexer.search.embedding import length_error, smaller_limit, space_limit
 from indexer.search.fusion import (
     DEFAULT_RERANK_TOP_N,
@@ -105,8 +107,6 @@ from indexer.search.lexical_rules import (
 )
 from indexer.search.overview import GENERATED_KINDS
 from indexer.search.scope import Scope
-from indexer.security import NOT_COMPLETED, check_incomplete_error
-from indexer.security.elements import element_check_items
 from indexer.store.base import decode_cursor, encode_cursor, utc_now
 from indexer.store.documents.interface import DocumentStore
 from indexer.store.errors import StoreError
@@ -121,8 +121,8 @@ MATCHED_KEYS = 3  # representations of one element that locate its match (rows o
 DEFAULT_VALIDITY = (Validity.EFFECTIVE, Validity.UNKNOWN)
 EXCERPT_CHARS = 600
 EXACT_MATCH = "search.exact_match"
-# Evidence kinds that can carry a value an exact match looks for (structure, connections, visual content and
-# derived mentions cannot).
+# Evidence kinds that can carry a value an exact match looks for (structure, connections and visual content
+# cannot).
 TEXT_EVIDENCE = frozenset({EvidenceKind.BODY_TEXT, EvidenceKind.TABLE_VALUE, EvidenceKind.CHART_VALUE,
                            EvidenceKind.IMAGE_TEXT, EvidenceKind.FORM_VALUE, EvidenceKind.FORMULA,
                            EvidenceKind.DATASET_ROW, EvidenceKind.ATTACHMENT_CONTENT})
@@ -157,7 +157,6 @@ class SearchService:
     models: ModelStore
     indexes: SearchIndexes
     gateway: Any = None  # model_gateway.ModelGateway
-    security: Any = None  # security.SecurityService (pre-provision checks before reranking)
     clock: Callable[[], datetime] = utc_now
     datasets: Any = None  # datasets.access.DatasetAccess: cells of dataset tables (exact match reads them)
 
@@ -311,14 +310,12 @@ class SearchService:
             pending += children.get(current, [])
         return found
 
-    def search(self, request: SearchRequest, *, run_id: str | None = None) -> SearchResponse:
-        """`run_id`: the run the search belongs to; query-time assessments before reranking are recorded under it
-        (3.13). Without it reranking is skipped, so no unassessed content reaches a model."""
+    def search(self, request: SearchRequest) -> SearchResponse:
         snapshot = self._snapshot(request)
         targets = self._targets(snapshot, request)
         scope = self._scope(request, targets)
         if request.mode == "ranked":
-            return self._ranked(request, snapshot, targets, scope, run_id)
+            return self._ranked(request, snapshot, targets, scope)
         return self._exact(request, snapshot, targets, scope)
 
     # --- ranked ------------------------------------------------------------------------------------------------
@@ -357,7 +354,7 @@ class SearchService:
                 self.publication.lower_space_input_limit(contract, lower)
 
     def _ranked(self, request: SearchRequest, snapshot: ReadSnapshot, targets: list[Target],
-                scope: Scope, run_id: str | None) -> SearchResponse:
+                scope: Scope) -> SearchResponse:
         retrieval_top_n, rerank_top_n = self._limits(request, targets)
         channels = set(request.channels or (SearchChannel.LEXICAL, SearchChannel.DENSE))
         manifests = {target.publication_id: self.publication.get(target.publication_id) for target in targets}
@@ -405,7 +402,7 @@ class SearchService:
             try:
                 keys = search(replace(scope, publication_ids=tuple(target.publication_id for target in ready)))
             except Exception as error:  # noqa: BLE001 - a channel's failure is its error, never an empty result
-                done("error", _error_of(error, f"the {name} channel could not be searched"))
+                done("error", error_of(error, f"the {name} channel could not be searched"))
                 return
             rankings[name] = keys
             if failed:
@@ -480,14 +477,14 @@ class SearchService:
         for handle in ordered:  # what of the element matched: its best representations, in rank order
             candidates[handle]["matched"] = "\n".join(texts[key] for key in candidates[handle]["keys"][:MATCHED_KEYS])
         retrieved = len(ordered)
-        reranked_count, rerank_error, unchecked = None, None, {}
+        reranked_count, rerank_error = None, None
         if request.rerank and ordered:
             protected = [handle for handle in ordered
                          if _holds(wanted, [texts[key] for key in candidates[handle]["keys"]])]
-            ordered, reranked_count, rerank_error, allowed, unchecked = self._rerank(
-                request, ordered, elements, candidates, rerank_top_n, run_id)
-            # Identifier protection survives reranking: candidates holding the query's identifiers that passed
-            # the checks stay first, whatever the reranker ranked or cut.
+            ordered, reranked_count, rerank_error, allowed = self._rerank(
+                request, ordered, elements, candidates, rerank_top_n)
+            # Identifier protection survives reranking: candidates holding the query's identifiers that are still
+            # allowed stay first, whatever the reranker ranked or cut.
             first = [handle for handle in protected if handle in allowed]
             ordered = first + [handle for handle in ordered if handle not in first]
         # The result boundary (4.9): documents judged again with current values; when any is no longer allowed the
@@ -496,7 +493,7 @@ class SearchService:
         if len(current) < len(targets):
             # Documents left during the search: the candidates are chosen again from those still allowed (the
             # channels' cut was taken over the old scope, so filtering it would lose candidates of the rest).
-            return self._ranked(request, snapshot, current, self._scope(request, current), run_id)
+            return self._ranked(request, snapshot, current, self._scope(request, current))
         # The reranking size limits the result only when reranking actually ran (5.5).
         result_limit = min(request.limit, rerank_top_n if reranked_count is not None else retrieval_top_n)
         hits = []
@@ -516,51 +513,20 @@ class SearchService:
                                      total_count=None),
             channels_used=executions,
             counts=SearchCounts(retrieved_count=retrieved, reranked_count=reranked_count, returned_count=len(hits)),
-            **({"rerank_error": rerank_error} if rerank_error else {}),
-            **({"unchecked_ranges": [SourceRange(document_id=document_id) for document_id in sorted(unchecked)],
-                "check_error": check_incomplete_error(all(unchecked.values()))} if unchecked else {}))
+            **({"rerank_error": rerank_error} if rerank_error else {}))
 
     def _rerank(self, request: SearchRequest, ordered: list[tuple], elements: dict, candidates: dict,
-                rerank_top_n: int, run_id: str | None
-                ) -> tuple[list[tuple], int | None, Error | None, set, dict[str, bool]]:
-        """Pre-provision check (3.13, F-10) of every candidate, then the reranking model (1.10).
-
-        The model receives exactly the content that was checked: the element's own content (`rerank_text`, the
-        values of the check item), not its search representation, which may carry headings or captions of other
-        elements. Skipped (no run to assess under, no fitting model) or failed reranking keeps the checked
-        candidates in their search order with `reranked_count = null`; a failure is returned as its error.
-
-        A candidate whose check did not complete (`security.NOT_COMPLETED`) is left out like one the check refused,
-        but it is not a refusal: its document comes back with whether trying again may complete it (the last value,
-        `ProvisionCheck.retryable`; #61 review R06-1), so the result is not taken for a verified absence."""
-        if self.security is None or run_id is None:
-            return ordered, None, None, set(ordered), {}
+                rerank_top_n: int) -> tuple[list[tuple], int | None, Error | None, set]:
+        """The reranking model (1.10) over the candidates' own content (`rerank_text`), not their search
+        representation, which may carry headings or captions of other elements. Skipped (no fitting model) or
+        failed reranking keeps the candidates in their search order with `reranked_count = null`; a failure is
+        returned as its error."""
         context = request.request_context
-        withheld, unchecked = set(), {}
-        by_document: dict[str, list[tuple]] = {}
-        for handle in ordered:
-            by_document.setdefault(handle[0], []).append(handle)
-        for document_id, handles in by_document.items():
-            items = [item for handle in handles for item in element_check_items(elements[handle])]
-            check = self.security.ensure_assessed(document_id, items, "query", context,
-                                                  generation=handles[0][1], run_id=run_id)
-            position = 0
-            for handle in handles:  # an element passes only when all of its items do
-                count = len(element_check_items(elements[handle]))
-                mine = range(position, position + count)
-                position += count
-                if any(check.statuses[index] != "provisionable" for index in mine):
-                    withheld.add(handle)
-                left = [index for index in mine if check.statuses[index] in NOT_COMPLETED]
-                if left:
-                    unchecked[document_id] = unchecked.get(document_id, True) and all(
-                        check.retryable_at(index) for index in left)
-        # The checks ran document by document: access may have changed meanwhile. Right before the model call,
-        # every input document is judged again with current values (4.9; the gateway's transfer policy does not
-        # replace it); a document no longer allowed gives nothing to the model or the result.
-        allowed = [handle for handle in ordered if handle not in withheld and self._still_allowed(request, handle[0])]
+        # Right before the model call, every input document is judged again with current values (4.9; the gateway's
+        # transfer policy does not replace it); a document no longer allowed gives nothing to the model or the result.
+        allowed = [handle for handle in ordered if self._still_allowed(request, handle[0])]
         if not allowed:
-            return [], None, None, set(), unchecked
+            return [], None, None, set()
         from indexer.model_gateway import ModelCall, ModelError
 
         call = ModelCall(TaskType.RERANKING, context.data_policy,
@@ -570,25 +536,22 @@ class SearchService:
         except ModelError:
             decision = None
         if decision is None:  # no reranking model fits the combined policy: skipped (5.5)
-            return allowed, None, None, set(allowed), unchecked
+            return allowed, None, None, set(allowed)
         take = min(rerank_top_n, len(allowed))
         # the part of each candidate the search matched (a long element's start would hide a match deep inside)
         documents = [focused_excerpt(rerank_text(elements[handle]), representation=candidates[handle].get("matched"),
                                      limit=RERANK_CHARS) for handle in allowed]
         try:
-            result = self.gateway.run(decision, call,
-                                      lambda adapter: adapter.rerank(request.query, documents, take)).value
+            result = self.gateway.rerank(decision, call, request.query, documents, take).value
             chosen = []
-            for index, score in result[:take]:
-                if not 0 <= index < len(allowed) or allowed[index] in chosen:
-                    raise ValueError("the reranker returned an invalid candidate")
+            for index, score in result:
                 chosen.append(allowed[index])
                 candidates[allowed[index]]["rerank_score"] = score
         except Exception as error:  # noqa: BLE001 - the search results stay; the failure is reported (5.5)
-            return allowed, None, _error_of(error, "the reranking model failed"), set(allowed), unchecked
+            return allowed, None, error_of(error, "the reranking model failed"), set(allowed)
         for handle in chosen:
             candidates[handle]["score"] = candidates[handle].pop("rerank_score")
-        return chosen, len(chosen), None, set(allowed), unchecked
+        return chosen, len(chosen), None, set(allowed)
 
     def _current(self, request: SearchRequest, targets: list[Target]) -> list[Target]:
         return [target for target in targets if self._still_allowed(request, target.document_id)]
@@ -702,7 +665,8 @@ class SearchService:
                 try:
                     cells = self.datasets.candidates(element_ref(element), element, dataset, values)
                 except Exception:  # noqa: BLE001 - too many candidates or a failed query: not concluded
-                    LOG.warning("exact match on dataset %s not concluded", dataset.dataset_id)
+                    log_event(LOG, "exact match on a dataset not concluded", logging.WARNING,
+                              dataset_id=dataset.dataset_id)
                     gaps.append(SourceRange(document_id=element.document_id,
                                             source_unit_ids=[element.source_locations[0].source_unit_id]))
                     continue
@@ -737,11 +701,6 @@ def _holds(wanted: Sequence[str], texts: Sequence[str]) -> bool:
 
 def _ranges(targets: Sequence[Target]) -> list[SourceRange]:
     return [SourceRange(document_id=target.document_id) for target in targets]
-
-
-def _error_of(error: BaseException, message: str) -> Error:
-    found = getattr(error, "error", None)
-    return found if isinstance(found, Error) else make_error("DEPENDENCY_UNAVAILABLE", message)
 
 
 def _first_page(element: Element) -> int:
@@ -937,9 +896,8 @@ def _grid(element: Element):
 
 
 def rerank_text(element: Element) -> str:
-    """The content the reranker may see: the element's own content, which its check items cover
-    (`security.elements.element_check_items`) — the cell values of a grid table, otherwise the element text (a
-    dataset table's summary is derived from the content its items cover)."""
+    """The content the reranker may see: the element's own content — the cell values of a grid table, otherwise the
+    element text."""
     extension = _grid(element)
     if extension is not None:
         rows: dict[int, list[str]] = {}
@@ -965,8 +923,7 @@ def focused_excerpt(text: str, *, representation: str | None = None, values: Seq
     half of their cells (` | ` parts of a table row) in the matched representations (a ranked hit's row groups or
     chunks; a long row's pieces each hold part of it), or lines holding a searched value (an exact match). A table
     keeps its first line (the header) ahead of them; parts left out are marked `…`. Without a located match the
-    excerpt is the text's beginning. The excerpt is never other text than the element's: what is checked is still
-    all of it."""
+    excerpt is the text's beginning. The excerpt is never other text than the element's."""
     if len(text) <= limit:
         return text
     lines = text.split("\n")

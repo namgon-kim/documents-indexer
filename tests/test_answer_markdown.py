@@ -485,35 +485,6 @@ def _stored(body, claims):
         "completed_at": "2026-01-01T00:00:00Z"})
 
 
-@pytest.mark.parametrize("body", [
-    "첫째이다.[1] 둘째이다.[2]\n- 어느 것인가요?",  # the questions of an answer were appended without a blank line
-    "10~20명이다.[1]\n둘째이다.[2]",
-    "항목 a_b이다.[1]\n둘째 *이다.[2]",
-    "표는 <b> 이다.[1]\n\n둘째 & 이다.[2]",
-])
-def test_an_answer_stored_before_is_given_again_without_a_restricted_claim(body):
-    first, second = body.index("[1]") + 3, body.index("[2]") + 3
-    start = body.rindex("\n", 0, body.index("[2]")) + 1 if "\n" in body[:body.index("[2]")] else body.index("[1]") + 4
-    claims = [
-        {"claim_id": "K1", "text": body[:first], "goal_id": "G1", "citation_numbers": [1], "support": "supported",
-         "dependency_document_ids": ["d1"], "dependency_evidence_ids": ["E1"], "body_spans": [{"start": 0, "end": first}]},
-        {"claim_id": "K2", "text": body[start:second], "goal_id": "G1", "citation_numbers": [2], "support": "supported",
-         "dependency_document_ids": ["d2"], "dependency_evidence_ids": ["E2"],
-         "body_spans": [{"start": start, "end": second}]}]
-    stored = Answer.model_validate({
-        "run_id": "r1", "answer_status": "answered", "body": body, "claims": claims,
-        "citations": [{"citation_id": f"r1:{n}", "number": n, "evidence_ref": evidence_ref(f"d{n}").to_contract(),
-                       "display": {"document_title": None, "location_label": "1쪽"}, "region_image_available": False}
-                      for n in (1, 2)],
-        "goals": [], "coverage": [], "clarifications": [], "stop_reason": "goals_resolved", "snapshot_id": "s1",
-        "completed_at": "2026-01-01T00:00:00Z"})
-    view = redact(stored, lambda documents: "d1" not in documents)
-    assert view is not None and [claim.claim_id for claim in view.claims] == ["K2"]
-    assert "[2]" not in view.body and view.body.count("[1]") == 1 and "첫째" not in view.body and "10~20명" not in view.body
-    [span] = view.claims[0].body_spans
-    assert view.body[span.start:span.end] == view.claims[0].text
-
-
 def test_table_rows_with_other_column_labels_are_other_questions_for_the_model():
     from indexer.agent.answer import claim_key
 

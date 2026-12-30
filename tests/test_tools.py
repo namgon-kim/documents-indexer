@@ -1,22 +1,22 @@
-"""The six tools and the common executor (contract 6.1–6.9; plan A-01–A-03, A-14) over the real stores, search
+"""The five tools and the common executor (contract 6.1–6.9; plan A-01–A-03, A-14) over the real stores, search
 and security services on memory and PostgreSQL. Each call is made inside a leased run so results are saved."""
 import json
 from decimal import Decimal
 
+import psycopg
 import pytest
 from indexer.contract.agent import EvidenceItem
 from indexer.contract.tools import ToolCall, ToolName, ToolOutcome, ToolResult
 from indexer.contract.values import TypedValue
 from indexer.element_types.bundle import element_ref
-from indexer.tools import RunScope, build_model_view, parse_input
+from indexer.tools import RunScope, parse_input
 from indexer.tools.common import ToolFailure, make_evidence
 from pydantic import ValidationError
 
 from tests.support.agent import agent_world
 from tests.support.contract_suite import implementations
 from tests.support.dataset_files import budget_xlsx
-from tests.support.ingestion import OTHER, context, docx_bytes, use_mode
-from tests.support.security import forget_assessments
+from tests.support.ingestion import OTHER, context, docx_bytes
 
 world = implementations(memory=lambda request: agent_world(request, "memory"),
                         postgres=lambda request: agent_world(request, "postgres"))
@@ -61,9 +61,8 @@ def publish(world, *paragraphs, name="a.docx", actor=None, **options) -> str:
     return document_id
 
 
-def test_only_the_six_tools_exist_and_inputs_follow_their_contracts():
-    assert {tool.value for tool in ToolName} == {"search", "read", "query", "lookup_entity", "get_relations",
-                                                  "calculate"}  # case 40
+def test_only_the_five_tools_exist_and_inputs_follow_their_contracts():
+    assert {tool.value for tool in ToolName} == {"search", "read", "query", "get_relations", "calculate"}  # case 40
     for tool, data in (("summarize", {}), ("search", {"mode": "ranked"}), ("read", {"mode": "view"}),
                        ("query", {"operation": "sum"}), ("calculate", {"operation": "sum", "operands": []})):
         with pytest.raises(ToolFailure) as caught:
@@ -87,7 +86,7 @@ def test_tool_result_rules_never_turn_failures_into_empty_results():
             "performed": {**performed, "completed_ranges": [{"document_id": "d"}]}})
 
 
-def test_ranked_search_returns_candidates_with_a_model_view_free_of_internal_details(world):
+def test_ranked_search_returns_candidates_and_is_never_a_whole_range_check(world):
     document_id = publish(world, BUDGET)
     runner = Runner(world)
     executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
@@ -95,13 +94,6 @@ def test_ranked_search_returns_candidates_with_a_model_view_free_of_internal_det
     assert result.outcome == ToolOutcome.OK and result.performed.method.value == "ranked_search"
     assert result.performed.exhaustive is False  # ranked search is never a whole-range check (6.3)
     assert result.performed.target_ranges[0].document_id == document_id
-    view = build_model_view(result, [(f"E{index + 1}", item) for index, item in enumerate(executed.items)], 24_000)
-    text = json.dumps(view.to_contract(), ensure_ascii=False)
-    assert view.items[0].item_ref == "E1" and "교육혁신" in view.items[0].content["excerpt"]
-    for internal in ("native_extraction", "route", "provider", "docx", "attempt_id"):
-        assert internal not in text  # 6.2: no route, provider or source format
-    small = build_model_view(result, [("E1", executed.items[0])] * 5, 700)
-    assert small.truncated and len(small.items) < 5
 
 
 def test_exact_match_is_whole_range_only_on_the_last_page(world):
@@ -162,15 +154,12 @@ def test_read_view_and_code_scan_of_a_confirmed_range(world):
     assert value.result.outcome == ToolOutcome.UNSUPPORTED  # value conditions need structured values
 
 
-def test_entities_are_unsupported_and_relations_answer_from_the_structural_layer(world):
+def test_relations_answer_from_the_structural_layer_and_the_unbuilt_layer_is_unsupported(world):
     document_id = publish(world, BUDGET)
     runner = Runner(world)
-    lookup = runner.call("lookup_entity", {"mode": "resolve", "name": "교육혁신"}).result
-    assert lookup.outcome == ToolOutcome.UNSUPPORTED and lookup.error.code == "CAPABILITY_UNAVAILABLE"
-    assert not lookup.performed.completed_ranges and not lookup.performed.exhaustive
-    entity_only = runner.call("get_relations", {"from": {"document_id": document_id}, "layers": ["entity"],
-                                                "direction": "both"}).result
-    assert entity_only.outcome == ToolOutcome.UNSUPPORTED
+    semantic_only = runner.call("get_relations", {"from": {"document_id": document_id}, "layers": ["semantic"],
+                                                  "direction": "both"}).result
+    assert semantic_only.outcome == ToolOutcome.UNSUPPORTED
     structural = runner.call("get_relations", {"from": {"document_id": document_id}, "direction": "both"}).result
     assert structural.outcome in (ToolOutcome.OK, ToolOutcome.EMPTY)
     assert structural.performed.method.value == "relation_lookup"
@@ -195,7 +184,6 @@ def test_query_runs_sql_on_a_dataset_and_reports_whole_range_execution(world):
     assert item.evidence.query_plan_hash == total.result.output["query_hash"]
     assert total.result.output["columns"][0]["unit"] == "원"
     assert "table_context" not in item.content  # a confirmed unit needs no context
-    assert {assess.evidence_kind.value for assess in item.assess} >= {"table_value"}  # the result view is checked
     rows = query('select "부서", "품목", _hidden from t1 order by _row')
     assert rows.result.output["row_count"] == 5 and rows.result.output["lineage"]["level"] == "row"
     assert [row[2]["value"] for row in rows.result.output["rows"]] == [False, False, False, False, True]
@@ -254,22 +242,6 @@ def test_calculate_takes_values_only_from_their_sources_and_keeps_every_source_d
     assert b not in json.dumps(hidden.result.to_contract())
 
 
-def test_content_that_fails_the_pre_provision_check_leaves_no_trace(world):
-    document_id = publish(world, BUDGET)
-    use_mode(world.stores, "content")  # checks before provision are the content mode's (3.13 #51)
-    forget_assessments(world, document_id)  # so the candidate content is checked by a query-time assessment
-    runner = Runner(world)
-    world.assessor.marker = "교육혁신"  # which finds it sensitive
-    executed = runner.call("search", {"mode": "ranked", "query": "교육혁신 사업 예산", "limit": 5})
-    # #61: the query-time result keeps the document's approval: only that content is not provided — judged item by
-    # item, so the document's other content still is (review N02) — and the call is not a normal completion (6.9
-    # step 10)
-    assert executed.result.outcome == ToolOutcome.PARTIAL
-    assert all("교육혁신" not in str(item.content) for item in executed.items)
-    assert "교육혁신" not in str(executed.result.output["hits"]["items"])
-    assert world.stores.security.get_state(document_id).approval_state == "not_required"
-
-
 def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world):
     """A unit outside the cell and the column's own header is not confirmed; the card carries what the agent judges
     it from: the caption, upper headers and the text just around the table (reference context)."""
@@ -285,7 +257,7 @@ def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world
     amounts = {column["name"]: column.get("unit_state") for column in card["columns"]}
     assert amounts["금액"] == "unconfirmed" and amounts["비중"] == "unconfirmed"
 
-    # the result of numbers of no unit keeps that text as its source for the answer, checked with the result view
+    # the result of numbers of no unit keeps that text as its source for the answer
     target = element_ref(element).to_contract()
     total = runner.call("query", {"tables": [{"alias": "t1", "target": target}],
                                   "sql": 'select sum("금액") as total from t1', "interpretation": "금액 합계"})
@@ -296,17 +268,12 @@ def test_a_table_card_brings_the_unit_evidence_around_the_table_before_sql(world
         "nearby": [{"text": "사업별 매출 현황", "position": "before"},
                    {"text": "(단위: 억원)", "position": "before"}],
         "cell_notes": [], "cell_notes_scope": "values_read", "cell_notes_complete": True}]
-    # #61: the context the result shows is checked by the items of the elements it comes from
-    shown = [assess.content for assess in item.assess if assess.evidence_kind.value == "body_text"]
-    assert any("(단위: 억원)" in str(value) for value in shown)
 
 
 def test_footnote_marks_of_the_values_read_come_with_cards_and_results(world):
     """A mark on a value (`10*`) is a fact of the cell; what it means is in the footnote, which comes along. A
     result gives the marks of the values of the rows and columns it read, or, when its lineage names no rows, the
     table's marks as such."""
-    from indexer.contract.query import TableQuery
-    from indexer.tools.query import query_check_items
     table = [["구분", "금액", "인원"], ["A", "10*", "3"], ["B", "15", "4†"], ["C", "20", "5"]]
     document_id = world.upload(docx_bytes("사업별 현황", table=table)).document_id
     world.run()
@@ -322,9 +289,7 @@ def test_footnote_marks_of_the_values_read_come_with_cards_and_results(world):
         data = {"tables": [{"alias": "t1", "target": target}], "sql": sql, "interpretation": "test"}
         called = runner.call("query", data)
         assert called.result.outcome == ToolOutcome.OK
-        [item] = called.items  # the stored result rebuilds the same check items, its context included
-        assert query_check_items(executor.models, executor.datasets, TableQuery.model_validate(data),
-                                 called.result.output) == item.assess
+        [item] = called.items
         [context] = item.content["table_context"]
         return context
 
@@ -373,3 +338,17 @@ def test_a_result_gives_the_upper_headers_of_the_columns_it_names(world):
     [context] = called.items[0].content["table_context"]
     assert context["headers"] == [{"column": amount, "header_path": ["매출액(억원)", "국내"]}]
     assert called.result.output["columns"][0]["unit_state"] == "unconfirmed"  # the upper header's unit
+
+
+@pytest.mark.parametrize(("failure", "code"), [(psycopg.OperationalError("lost"), "DEPENDENCY_UNAVAILABLE"),
+                                              (KeyError("a bug"), "INTERNAL_ERROR")])
+def test_1_8_a_tool_that_fails_unexpectedly_says_what_failed(world, monkeypatch, failure, code):
+    publish(world, BUDGET)
+    runner = Runner(world)
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(world.agent.deps.executor, "_dispatch", fail)
+    result = runner.call("search", {"mode": "ranked", "query": "예산", "limit": 3}).result
+    assert result.outcome == ToolOutcome.ERROR and result.error.code == code

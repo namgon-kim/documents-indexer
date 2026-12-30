@@ -1,16 +1,19 @@
 """Publication to search, end to end (contract 4.2, 4.4, 4.9, 5.1–5.5; plans P-06–P-15, P-18) on memory and
 PostgreSQL stores with Qdrant (local mode, or INDEXER_TEST_QDRANT_URL) and fake embedding/rerank providers."""
+import httpx
+import psycopg
 import pytest
 from indexer.contract.capabilities import SearchChannel
+from indexer.contract.common import ROLE_PERMISSIONS
 from indexer.contract.jobs import JobKind
-from indexer.contract.model_refs import TaskType
 from indexer.contract.publication import PublicationStatus
 from indexer.contract.search import SearchRequest
 from indexer.contract.source_units import EvidenceKind
-from indexer.contract.values import SourceRange
+from indexer.contract.values import Completeness, SourceRange
 from indexer.ingestion.scheduler.pipeline import _job
 from indexer.search.service import SearchError
 from indexer.security import assessment_value, make_item
+from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
 from tests.support.contract_suite import implementations
 from tests.support.ingestion import ADMIN, OTHER, USER, context, docx_bytes
@@ -98,6 +101,21 @@ def test_access_prefilter_hides_pending_and_other_users_documents_and_their_coun
     assert caught.value.code == "RESOURCE_NOT_FOUND"
 
 
+def test_case_8_a_requested_scope_naming_hidden_documents_gives_no_trace_of_them(world):
+    mine = _publish(world, *BODY)
+    pending = _publish(world, "기밀 교육혁신 전략 문서", name="p.docx")
+    others = _publish(world, "교육혁신 전략 다른 사용자", actor=OTHER, name="o.docx")
+    snapshot = world.ingestion.search.capture_snapshot(context())
+    named = {"document_ids": [mine, pending, others, "missing"]}
+    response = world.ingestion.search.search(ranked(snapshot, "교육혁신 전략", filter=named))
+    assert _documents(response) == {mine} and response.counts.retrieved_count == len(response.hits.items)
+    for execution in response.channels_used:  # the checked ranges name the accessible document only
+        assert {item.document_id for item in execution.target_ranges} == {mine}
+    found = world.ingestion.search.search(exact(snapshot, ["교육혁신"], target="text", match="substring",
+                                                filter=named))
+    assert _documents(found) == {mine} and found.exact_coverage.scanned_document_count == 1
+
+
 def test_deletion_and_approval_change_block_immediately_without_index_changes(world):
     deleted = _publish(world, *BODY)
     restricted = _publish(world, "교육혁신 전략 두 번째 문서", name="b.docx")
@@ -109,14 +127,15 @@ def test_deletion_and_approval_change_block_immediately_without_index_changes(wo
 
     world.ingestion.control.cancel(context(), deleted)  # deleted_at only; the worker has not run
     assert lexical.count(keys) == len(keys)
-    # Approval becomes pending after a new ingestion assessment (a sensitive finding for a User-owned document;
-    # a query-time result never changes the approval, #61).
+    # Approval becomes pending after a new ingestion assessment (a sensitive finding for a User-owned document).
     record = world.stores.documents.get_document(restricted)
     unit = world.stores.documents.list_source_units(restricted)[0]
     item = make_item(SourceRange(document_id=restricted, source_unit_ids=[unit.source_unit_id]),
                      EvidenceKind.BODY_TEXT, assessment_value(EvidenceKind.BODY_TEXT, text="기밀 추가 내용"))
-    world.ingestion.security.assess(restricted, [item], trigger="reprocess", requested_by=record.document.owner,
-                                    request_policy=context().data_policy, generation=1)
+    world.ingestion.security.assess_document(
+        restricted, [item], trigger="reprocess", requested_by=record.document.owner, generation=1,
+        request_policy=context().data_policy, reassessment_id="again",
+        coverage=lambda judged: Completeness(state="complete", reasons=[]))
     assert world.stores.documents.get_document(restricted).document.security.approval_state.value == "pending"
 
     response = world.ingestion.search.search(ranked(snapshot, "교육혁신 전략"))
@@ -220,6 +239,51 @@ def test_spaces_are_isolated_and_a_failing_space_is_partial(world):
         world.ingestion.search.search(ranked(snapshot, "교육혁신", embedding_model_ids=["emb-x"]))
 
 
+REFUSED_EMBEDDINGS = [
+    (400, {"error": "bad request"}, "INVALID_REQUEST"),  # the provider rejects the request
+    (200, {"model": "q-a", "data": [{"index": 0, "embedding": [1, 0]}]}, "MODEL_UNAVAILABLE"),  # wrong dimension
+    (200, {"error": "bad"}, "MODEL_UNAVAILABLE")]  # not a vector set
+
+
+@pytest.mark.parametrize("status,body,code", REFUSED_EMBEDDINGS)
+def test_a_space_that_cannot_embed_the_query_is_that_spaces_error_only(world, status, body, code):
+    document_id = _publish(world, *BODY, model_selection={"embedding": ["emb-a", "emb-b"]})
+    snapshot = world.ingestion.search.capture_snapshot(context(), ["emb-a", "emb-b"])
+    spaces = {space.embedding_model_id: space.embedding_contract for space in snapshot.embedding_spaces}
+    world.models.http.handlers["/embeddings"] = lambda request: (
+        (status, body) if request.url.host == "loc-a.example" else world.embeddings(request))
+    response = world.ingestion.search.search(ranked(snapshot, "교육혁신 전략"))
+    used = {item.embedding_contract: item for item in response.channels_used if item.channel == SearchChannel.DENSE}
+    failed = used[spaces["emb-a"]]
+    # Refusing the input or answering with no usable vectors is not an outage: a retry gives the same.
+    assert failed.outcome == "error" and failed.error.code == code and not failed.error.retryable
+    assert used[spaces["emb-b"]].outcome == "ok" and _documents(response) == {document_id}
+
+
+@pytest.mark.parametrize("status,body,code", [
+    (400, {"error": "bad request"}, "INVALID_REQUEST"),
+    (200, {"model": "doc-b", "data": []}, "MODEL_UNAVAILABLE")])  # no vector for the inputs
+def test_a_space_whose_provider_refuses_the_publication_is_not_recorded_as_an_outage(world, status, body, code):
+    world.models.http.handlers["/embeddings"] = lambda request: (
+        (status, body) if request.url.host == "loc-b.example" else world.embeddings(request))
+    document_id = _publish(world, *BODY, model_selection={"embedding": ["emb-a", "emb-b"]})
+    failed = next(item for item in _manifest(world, document_id).channels if item.state == "failed")
+    assert failed.error.code == code and not failed.error.retryable
+
+
+@pytest.mark.parametrize("status,body,code", [
+    (400, {"message": "bad request"}, "INVALID_REQUEST"),
+    (200, {"results": [{"index": 99, "relevance_score": 1.0}]}, "MODEL_UNAVAILABLE"),
+    (200, {"results": ["x"]}, "MODEL_UNAVAILABLE")])
+def test_a_reranker_that_refuses_or_answers_nonsense_is_not_an_outage(reranking, status, body, code):
+    _publish(reranking, *BODY)
+    snapshot = reranking.ingestion.search.capture_snapshot(context())
+    reranking.models.http.handlers["/rerank"] = lambda request: (status, body)
+    response = reranking.ingestion.search.search(ranked(snapshot, "교육혁신 산학협력", rerank=True))
+    assert response.hits.items and response.counts.reranked_count is None
+    assert response.rerank_error.code == code and not response.rerank_error.retryable
+
+
 def test_a_failing_space_at_publication_is_recorded_and_the_document_is_still_published(world):
     world.embeddings.failing.add("loc-b.example")
     document_id = _publish(world, *BODY, model_selection={"embedding": ["emb-a", "emb-b"]})
@@ -235,19 +299,16 @@ def test_reranking_checks_candidates_first_and_skips_without_a_model(reranking):
     search = reranking.ingestion.search
     snapshot = search.capture_snapshot(context())
     calls = len(reranking.assessor.calls)
-    response = search.search(ranked(snapshot, "교육혁신 산학협력", rerank=True, limit=5), run_id="run-1")
+    response = search.search(ranked(snapshot, "교육혁신 산학협력", rerank=True, limit=5))
     assert reranking.rerank.calls and response.counts.reranked_count == len(response.hits.items)
-    # the candidates were assessed during ingestion (#61): their check reads the records, no model call
-    assert not any(request.trigger == "query" for request in reranking.assessor.calls[calls:])
-    unchecked = search.search(ranked(snapshot, "교육혁신", rerank=True))
-    assert unchecked.counts.reranked_count is None  # no run to assess under: nothing goes to the model
+    assert len(reranking.assessor.calls) == calls  # a question never assesses
     reranking.models.service.put_model(model("rerank-1", "rr", "reranker", enabled=False))
-    plain = search.search(ranked(snapshot, "교육혁신", rerank=True), run_id="run-2")
+    plain = search.search(ranked(snapshot, "교육혁신", rerank=True))
     assert plain.hits.items and plain.counts.reranked_count is None  # no usable reranking model: skipped (5.5)
     assert len(reranking.rerank.calls) == 1
 
 
-def test_search_needs_the_document_search_permission_and_valid_requests(world):
+def test_search_needs_the_document_search_permission_and_valid_requests(world, monkeypatch):
     snapshot = world.ingestion.search.capture_snapshot(context())
     with pytest.raises(ValueError):
         SearchRequest.model_validate({"snapshot_id": snapshot.snapshot_id, "request_context": context().to_contract(),
@@ -255,4 +316,45 @@ def test_search_needs_the_document_search_permission_and_valid_requests(world):
     with pytest.raises(ValueError):
         SearchRequest.model_validate({"snapshot_id": snapshot.snapshot_id, "request_context": context().to_contract(),
                                       "mode": "exact_match", "limit": 5})
-    assert TaskType.EMBEDDING  # registry fixture sanity
+    # every role of a user holds the permission today, so it is taken from the role to see that search asks for it
+    monkeypatch.setitem(ROLE_PERMISSIONS, context().actor.role, frozenset())
+    with pytest.raises(SearchError) as denied:
+        world.ingestion.search.capture_snapshot(context())
+    assert denied.value.error.code == "PERMISSION_DENIED"
+    with pytest.raises(SearchError) as denied:
+        world.ingestion.search.search(ranked(snapshot, "x"))
+    assert denied.value.error.code == "PERMISSION_DENIED"
+
+
+@pytest.mark.parametrize(("failure", "code"), [
+    (psycopg.OperationalError("connection lost"), "DEPENDENCY_UNAVAILABLE"),
+    (UnexpectedResponse(503, "unavailable", b"", httpx.Headers()), "DEPENDENCY_UNAVAILABLE"),
+    (ResponseHandlingException(httpx.ConnectError("refused")), "DEPENDENCY_UNAVAILABLE"),
+    (UnexpectedResponse(400, "bad request", b"", httpx.Headers()), "INTERNAL_ERROR"),
+    (KeyError("a bug"), "INTERNAL_ERROR")])
+def test_only_a_failure_of_a_dependency_is_reported_as_one(world, monkeypatch, failure, code):
+    """Contract 1.8: the index's database or vector store failing is an outage; anything else is our own error."""
+    _publish(world, *BODY)
+    search = world.ingestion.search
+    snapshot = search.capture_snapshot(context())
+
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(search.indexes.lexical, "scoped", fail)
+    response = search.search(ranked(snapshot, "교육혁신"))
+    [lexical] = [item for item in response.channels_used if item.channel == SearchChannel.LEXICAL]
+    assert (lexical.outcome, lexical.error.code) == ("error", code)
+
+
+@pytest.mark.parametrize(("failure", "code"), [
+    (psycopg.OperationalError("connection lost"), "DEPENDENCY_UNAVAILABLE"),
+    (KeyError("a bug"), "INTERNAL_ERROR")])
+def test_a_space_that_fails_at_publication_records_what_failed(world, monkeypatch, failure, code):
+    def fail(*args, **kwargs):
+        raise failure
+
+    monkeypatch.setattr(world.ingestion.search.indexes.vectors, "ensure_space", fail)
+    document_id = _publish(world, *BODY)
+    [dense] = [item for item in _manifest(world, document_id).channels if item.channel == SearchChannel.DENSE]
+    assert (dense.state, dense.error.code) == ("failed", code)

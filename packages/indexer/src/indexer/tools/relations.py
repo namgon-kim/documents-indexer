@@ -1,21 +1,18 @@
-"""`lookup_entity` (6.6) and `get_relations` (6.7).
+"""`get_relations` (6.7).
 
-The model build stores L0 structural relations per generation (`caption_of`, `continues`, ...). No entity index
-(L1) is built yet (plan P-16), so `lookup_entity` is `unsupported` (`CAPABILITY_UNAVAILABLE`) for every input
-and the `entity` layer of `get_relations` holds nothing: asking only for it is unsupported, and the structural
-layer answers on its own. Nothing pretends to a complete entity scan.
+The model build stores L0 structural relations per generation (`caption_of`, `continues`, ...). Semantic (L3)
+relations are not built yet, so asking only for that layer is unsupported.
 
-Relations are returned only when every endpoint document passes `can_access` (4.9 관계·개체); a relation that
+Relations are returned only when every endpoint document passes `can_access` (4.9 관계); a relation that
 fails is left out with no trace of its endpoint. Semantic relations come with `usable_as_evidence = false` and
-never become evidence (6.7). A relation rests on both endpoints: its documents and its pre-provision check
-cover both (`relation_items`), and a relation that does not pass is left out of the stored output too.
+never become evidence (6.7). A relation rests on both endpoints: its item carries the
+documents of both (`relation_items`), and a relation that does not pass is left out of the stored output too.
 """
 from indexer.contract.base import canonical_hash
 from indexer.contract.enums import CheckType, RelationLayer, RelationType
 from indexer.contract.model import Relation, RelationEndpoint
-from indexer.contract.tools import GetRelationsInput, LookupEntityInput, ToolOutcome
+from indexer.contract.tools import GetRelationsInput, ToolOutcome
 from indexer.contract.values import Continuation, derived_quality
-from indexer.security.elements import element_check_items
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import ModelStore
@@ -35,20 +32,14 @@ from indexer.tools.common import (
 
 RELATIONS = "tool.get_relations"
 PAGE = 50
-# Layers with stored data in this build (contract 2.9 L0); entity (L1) and semantic (L3) data are not built yet.
+# Layers with stored data in this build (contract 2.9 L0); semantic (L3) data is not built yet.
 STORED_LAYERS = frozenset({RelationLayer.STRUCTURAL})
 
 
-def run_lookup_entity(request: LookupEntityInput) -> ToolRun:
-    raise unsupported("no entity index is built for the snapshot's documents")
-
-
-def _endpoint_documents(endpoint: RelationEndpoint, relation: Relation) -> set[str]:
+def _endpoint_documents(endpoint: RelationEndpoint) -> set[str]:
     if endpoint.element_ref is not None:
         return {endpoint.element_ref.document_id}
-    if endpoint.document_id is not None:
-        return {endpoint.document_id}
-    return {relation.document_id}
+    return {endpoint.document_id}
 
 
 def _matches(endpoint: RelationEndpoint, start: RelationEndpoint) -> bool:
@@ -61,8 +52,8 @@ def _matches(endpoint: RelationEndpoint, start: RelationEndpoint) -> bool:
 def run_get_relations(models: ModelStore, publication: PublicationStore, facts: Facts,
                       scope: RunScope, request: GetRelationsInput) -> ToolRun:
     start = request.from_
-    layers = set(request.layers or (RelationLayer.STRUCTURAL, RelationLayer.ENTITY))
-    if start.entity_id is not None or not layers & STORED_LAYERS:
+    layers = set(request.layers or (RelationLayer.STRUCTURAL,))
+    if not layers & STORED_LAYERS:
         raise unsupported("only structural relations of elements and documents are stored")
     document_id = start.element_ref.document_id if start.element_ref else start.document_id
     generation = publication.visible_generation(scope.snapshot_id, document_id)
@@ -80,7 +71,7 @@ def run_get_relations(models: ModelStore, publication: PublicationStore, facts: 
         if not ((outgoing and request.direction in ("outgoing", "both"))
                 or (incoming and request.direction in ("incoming", "both"))):
             continue
-        documents = _endpoint_documents(relation.source, relation) | _endpoint_documents(relation.target, relation)
+        documents = _endpoint_documents(relation.source) | _endpoint_documents(relation.target)
         if not accessible(scope.request_context, facts, documents | {relation.document_id}):
             continue
         found.append((relation, "outgoing" if outgoing else "incoming"))
@@ -111,7 +102,7 @@ def run_get_relations(models: ModelStore, publication: PublicationStore, facts: 
 def relation_items(models: ModelStore, scope: RunScope,
                    page: list[tuple[Relation, str]]) -> list[Item]:
     """One item per relation. A relation rests on both of its endpoints: the item depends on the documents of
-    both and of the relation, and its pre-provision check covers both endpoint elements (`element_check_items`) — the same in the first run, on resume and when it is re-exposed. Its evidence
+    both and of the relation — the same in the first run, on resume and when it is re-exposed. Its evidence
     is the other endpoint with the starting endpoint as its input (`inputs`), so a later check of the evidence
     (9.5 re-exposure) covers both. A relation whose endpoint element is gone is not provided."""
     items = []
@@ -125,9 +116,8 @@ def relation_items(models: ModelStore, scope: RunScope,
                 elements[id(endpoint)] = models.get_element(ref.document_id, ref.generation, ref.element_id)
         if any(element is None for element in elements.values()):
             continue
-        assess = [item for element in elements.values() for item in element_check_items(element)]
-        documents = sorted(_endpoint_documents(relation.source, relation)
-                           | _endpoint_documents(relation.target, relation) | {relation.document_id})
+        documents = sorted(_endpoint_documents(relation.source)
+                           | _endpoint_documents(relation.target) | {relation.document_id})
         content = {"relation_id": relation.relation_id, "relation_type": relation.relation_type.value,
                    "direction": direction, "endpoint": other.to_contract()}
         evidence = None
@@ -140,6 +130,6 @@ def relation_items(models: ModelStore, scope: RunScope,
                 excerpt=f"{relation.relation_type.value}: {other.element_ref.element_id}",
                 provenance=relation.provenance,
                 quality_status=derived_quality(element.quality_status for element in elements.values()), **({"inputs": inputs} if inputs else {}))
-        items.append(Item(evidence=evidence, content=content, assess=assess, documents=documents,
+        items.append(Item(evidence=evidence, content=content, documents=documents,
                           confidence=relation.provenance.confidence))
     return items

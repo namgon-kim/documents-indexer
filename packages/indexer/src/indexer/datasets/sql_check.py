@@ -15,6 +15,7 @@ from typing import Any
 import duckdb
 
 from indexer.datasets.errors import SQL_INVALID, SQL_NOT_ALLOWED, DatasetQueryError
+from indexer.datasets.masking import MASK, mask_message
 from indexer.datasets.sql_functions import (
     AGGREGATES,
     ALLOWED_FUNCTIONS,
@@ -58,8 +59,9 @@ def _parser() -> duckdb.DuckDBPyConnection:
     return con
 
 
-def check_sql(sql: str, relations: Collection[str]) -> CheckedSql:
-    """Validate `sql` against the allowlists; `relations` are the names the query process provides.
+def check_sql(sql: str, relations: Collection[str], names: Collection[str] = ()) -> CheckedSql:
+    """Validate `sql` against the allowlists; `relations` are the names the query process provides, `names` their
+    column names (an error message may keep them).
 
     Raises `DatasetQueryError` with `SQL_INVALID` (does not parse) or `SQL_NOT_ALLOWED` (outside the
     allowlist). Messages name the construct, never a value."""
@@ -68,10 +70,11 @@ def check_sql(sql: str, relations: Collection[str]) -> CheckedSql:
     if len(sql) > MAX_SQL_CHARS:
         raise DatasetQueryError(SQL_NOT_ALLOWED, f"SQL은 {MAX_SQL_CHARS}자 이하여야 합니다.")
     con = _parser()
+    known = (*relations, *names)
     try:
         statements = con.extract_statements(sql)
     except duckdb.Error as error:
-        raise DatasetQueryError(SQL_INVALID, _parse_message(error)) from None
+        raise DatasetQueryError(SQL_INVALID, _parse_message(str(error), known)) from None
     if len(statements) != 1:
         raise DatasetQueryError(SQL_NOT_ALLOWED, "SELECT 문 하나만 실행할 수 있습니다.")
     if statements[0].type != duckdb.StatementType.SELECT:
@@ -79,7 +82,7 @@ def check_sql(sql: str, relations: Collection[str]) -> CheckedSql:
     tree = json.loads(con.execute("SELECT json_serialize_sql(?::VARCHAR)", [sql]).fetchone()[0])
     if tree.get("error"):
         if tree.get("error_type") == "parser":
-            raise DatasetQueryError(SQL_INVALID, f"SQL 구문 오류: {tree.get('error_message', '')}")
+            raise DatasetQueryError(SQL_INVALID, _parse_message(tree.get("error_message", ""), known))
         raise DatasetQueryError(SQL_NOT_ALLOWED, "이 형태의 SELECT는 허용되지 않습니다(동적 PIVOT 등).")
     if len(tree.get("statements") or ()) != 1:
         raise DatasetQueryError(SQL_NOT_ALLOWED, "SELECT 문 하나만 실행할 수 있습니다.")
@@ -95,8 +98,14 @@ def check_sql(sql: str, relations: Collection[str]) -> CheckedSql:
                       single_row=_single_row(root))
 
 
-def _parse_message(error: duckdb.Error) -> str:
-    return "SQL 구문 오류: " + str(error).splitlines()[0][:300]
+def _parse_message(message: str, names: Collection[str]) -> str:
+    keywords = [row[0] for row in _parser().execute("SELECT keyword_name FROM duckdb_keywords()").fetchall()]
+    return "SQL 구문 오류: " + mask_message(message, names=(*names, *keywords))
+
+
+def _duckdb_function(name: str) -> bool:
+    return _parser().execute("SELECT count(*) FROM duckdb_functions() WHERE function_name = ?",
+                             [name]).fetchone()[0] > 0
 
 
 class _Walker:
@@ -129,7 +138,7 @@ class _Walker:
             for entry in entries:  # a CTE sees the CTEs defined before it, never itself
                 name = str(entry["key"]).lower()
                 if name.startswith("_") or name in self.allowed:
-                    raise DatasetQueryError(SQL_NOT_ALLOWED, f"CTE 이름으로 쓸 수 없습니다: {name}")
+                    raise DatasetQueryError(SQL_NOT_ALLOWED, "CTE 이름은 밑줄로 시작하거나 표 이름과 같을 수 없습니다.")
                 self.visit(entry["value"])
                 scope.add(name)
                 self.ctes.add(name)
@@ -152,7 +161,8 @@ class _Walker:
             name = str(node.get("function_name", "")).lower()
             allowed = ALLOWED_FUNCTIONS if kind == "FUNCTION" else ALLOWED_WINDOW_FUNCTIONS
             if name not in allowed:
-                raise DatasetQueryError(SQL_NOT_ALLOWED, f"허용되지 않는 함수입니다: {name}")
+                shown = name if _duckdb_function(name) else MASK
+                raise DatasetQueryError(SQL_NOT_ALLOWED, f"허용되지 않는 함수입니다: {shown}")
             self.functions.add(name)
 
     def _typed(self, node: dict) -> None:
@@ -167,7 +177,9 @@ class _Walker:
                 raise DatasetQueryError(SQL_NOT_ALLOWED, "스키마로 한정한 표는 허용되지 않습니다.")
             name = str(node.get("table_name", "")).lower()
             if not self._visible(name):
-                raise DatasetQueryError(SQL_NOT_ALLOWED, f"알 수 없는 표입니다: {name}")
+                # the name is the model's text (it may be a quoted value): say what can be read instead
+                raise DatasetQueryError(SQL_NOT_ALLOWED,
+                                        f"알 수 없는 표입니다. 쓸 수 있는 표: {', '.join(sorted(self.allowed))}")
             self.base_tables.add(name)
         elif kind == "TABLE_FUNCTION":
             function = node.get("function") or {}
@@ -243,12 +255,6 @@ def require_order(checked: CheckedSql) -> None:
     if not checked.ordered and not checked.single_row:
         raise DatasetQueryError(SQL_NOT_ALLOWED,
                                 "여러 행을 돌려줄 수 있는 질의는 ORDER BY로 순서를 정해야 합니다.")
-
-
-def iter_function_names() -> Iterator[str]:
-    """Names DuckDB knows, for the version check in tests."""
-    rows = _parser().execute("SELECT DISTINCT function_name FROM duckdb_functions()").fetchall()
-    yield from (row[0] for row in rows)
 
 
 def condition_literals(sql: str) -> list[str]:

@@ -1,4 +1,4 @@
-"""Plan F-05: contract 4.9 access judgments, structure 1.3 role table and appendix A cases 1·3·6·8·9."""
+"""Plan F-05: contract 4.9 access judgments, structure 1.3 role table and appendix A cases 1·3·6·9."""
 from datetime import UTC, datetime
 from itertools import product
 
@@ -13,12 +13,8 @@ from indexer.access import (
     can_review_approval,
     can_view_status,
     check_change_request,
-    check_direct_access,
-    compute_excluded_document_ids,
     is_processing,
-    narrow_requested_scope,
     not_found_error,
-    permission_denied_error,
     visible_duplicate_candidates,
 )
 from indexer.contract.access import AccessFilterRequested
@@ -282,16 +278,6 @@ def test_access_filter_contract_shape():
     assert build_access_filter(ctx("manager", "m1"), None, []).requested == AccessFilterRequested()
 
 
-def test_excluded_document_ids_use_current_state():
-    accessible = facts("d1", owner="a1", owner_role="admin", classification="sensitive")
-    unsynced = [accessible, facts("d2", deleted=True), facts("d3", approval="pending"),
-                facts("d4", access_tags=("revoked",)), facts("c1", parent="p1")]
-    excluded = compute_excluded_document_ids(ctx("admin", "a1"), unsynced, run_excluded=["d9"],
-                                             parents={"p1": facts("p1", approval="rejected")})
-    # A security change alone does not hide a document that is still accessible.
-    assert excluded == ["c1", "d2", "d3", "d4", "d9"]
-
-
 # Appendix A cases at judgment level
 
 
@@ -299,7 +285,6 @@ def test_case_1_user_sensitive_document_not_searched_before_approval():
     doc = facts(classification="sensitive", approval="pending", generation=1)
     for context in (ctx("user", "u1"), ctx("user", "u2"), ctx("admin", "a1"), ctx("manager", "m1")):
         assert not can_access(context, None, doc)
-        assert doc.document_id not in narrow_requested_scope(context, AccessFilterRequested(), [doc])
     assert can_review_approval(ctx("manager", "m1"), doc)
 
 
@@ -321,13 +306,6 @@ def test_case_6_no_access_change_during_processing():
         == "CONTROL_NOT_ALLOWED"
 
 
-def test_case_8_inaccessible_documents_are_dropped_silently():
-    requested = AccessFilterRequested(document_ids=["d1", "d2", "d3", "missing"])
-    candidates = [facts("d1"), facts("d2", owner="u2"), facts("d3", approval="pending")]
-    assert narrow_requested_scope(ctx("user", "u1"), requested, candidates) == ["d1"]
-    assert narrow_requested_scope(ctx("user", "u1"), requested, candidates[1:]) == []
-
-
 def test_case_9_relations_and_derived_results_need_every_source():
     docs = {"d1": facts("d1"), "d2": facts("d2", owner="u2"), "c1": facts("c1", parent="p1"),
             "p1": facts("p1", approval="pending")}
@@ -337,21 +315,6 @@ def test_case_9_relations_and_derived_results_need_every_source():
     assert not can_access_all(user, ["d1", "unknown"], docs)
     assert not can_access_all(user, ["c1"], docs)
     assert not can_access_all(user, [], docs)
-
-
-# Non-disclosure (contract 1.8, 4.9, 10.5)
-
-
-def test_missing_and_inaccessible_give_identical_errors():
-    user = ctx("user", "u1")
-    for kind in ("document", "evidence"):
-        missing = check_direct_access(user, None, kind=kind)
-        hidden = check_direct_access(user, facts(owner="u2"), kind=kind)
-        pending = check_direct_access(user, facts(approval="pending"), kind=kind)
-        assert missing == hidden == pending == not_found_error(kind)
-        assert missing.category == ErrorCategory.NOT_FOUND and missing.details is None
-    assert check_direct_access(user, facts()) is None
-    assert permission_denied_error().category == ErrorCategory.POLICY_DENIED
 
 
 def test_duplicate_candidates_use_status_judgment():

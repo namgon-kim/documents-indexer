@@ -3,8 +3,8 @@ documents, processing, security and model rows).
 
 `commit` locks the document row (`FOR SHARE`), the security state (`FOR SHARE`: assessments and decisions wait),
 then the active pointer row (`FOR UPDATE`; for a first publication the pointer insert is the compare-and-set) and
-the manifests, then the job row of the fence; the publish worker changes the processing phase in the same
-transaction first.
+the manifests, then the job row of the fence; the publish worker runs it in the transaction that ends its job,
+which has the document, processing and security rows locked already (`JobContext.ending`).
 """
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager

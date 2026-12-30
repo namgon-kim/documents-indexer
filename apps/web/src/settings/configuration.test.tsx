@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
-  activeUses, apiNameOf, categories, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
+  supportedPurposeNames, apiNameOf, categories, statusLabel, categoriesOf, categoryOf, compatible, endpoint, fieldsFor, filterModels, idValid, modelEditEndpoint,
   moveFallback, pageOcrProblem, parseSettings, serviceEditEndpoint, servicesFor, usage, withModel, withProvider, statusTone,
 } from "./configuration";
 import type { Configuration, TaskSpec, TypeSpec } from "./configuration";
@@ -112,7 +112,7 @@ test("categories follow the adapter declarations, one per document parser adapte
   assert.equal(categoryOf(fixture, { model_type: "document_parser", provider_id: "Paddle-doc" }), "document_parser:paddle_vl");
   assert.deepEqual(fieldsFor(parser, "paddle_vl").map(item => item.key), []);
   assert.deepEqual(fieldsFor(parser, "upstage").map(item => item.key), ["mode"]);
-  assert.deepEqual(activeUses(fixture, modelB), ["Agent 추론 모델", "답변 생성 모델"]);
+  assert.deepEqual(supportedPurposeNames(fixture, modelB), ["Agent 추론 모델", "답변 생성 모델"]);
 });
 
 test("only an API that can be reached without data counts as verified; checks live on models", () => {

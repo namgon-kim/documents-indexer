@@ -10,10 +10,3 @@ def table_origin(a1_range: str | None) -> Origin:
     if not a1_range:
         return 1, 1
     return coordinate_to_tuple(a1_range.split(":")[0].replace("$", ""))
-
-
-def sheet_row_to_table(sheet_row: int, origin: Origin) -> int:
-    """The table row of a 1-based sheet row."""
-    return sheet_row - origin[0]
-
-

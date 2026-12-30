@@ -1,5 +1,6 @@
 """Contract 4.5 / 4.7 ObjectStore (file system implementation, plan F-03 1-A)."""
 import io
+import os
 import threading
 
 import pytest
@@ -33,12 +34,18 @@ def test_4_7_keys_are_immutable(tmp_path):
         assert stream.read() == b"same"
 
 
-def test_4_7_concurrent_writers_of_one_key_keep_one_content(tmp_path):
+def test_4_7_concurrent_writers_of_one_key_keep_one_content(tmp_path, monkeypatch):
     store = FileSystemObjectStore(tmp_path)
-    barrier, results = threading.Barrier(4), []
+    barrier, results = threading.Barrier(4, timeout=30), []
+    link = os.link
+
+    def link_together(source, target):
+        barrier.wait()  # every writer has written its content and none has published yet
+        link(source, target)
+
+    monkeypatch.setattr(os, "link", link_together)
 
     def write(content):
-        barrier.wait()
         try:
             store.put("k", io.BytesIO(content))
             results.append(content)

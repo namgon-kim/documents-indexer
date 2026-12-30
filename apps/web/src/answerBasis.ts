@@ -20,7 +20,6 @@ const PHRASES: Record<string, (terms: string) => [string, string]> = {
     : ["관련 부분을 찾는 중", "관련 부분을 찾았어요"],
   target_identification: () => ["질문에 맞는 표를 찾는 중", "질문에 맞는 표를 찾았어요"],
   exact_match_scan: terms => [`${withIga(terms || "이름")} 나오는 곳을 빠짐없이 훑는 중`, `${withIga(terms || "이름")} 나오는 곳을 빠짐없이 훑었어요`],
-  entity_occurrence_scan: () => ["언급된 곳을 빠짐없이 훑는 중", "언급된 곳을 빠짐없이 훑었어요"],
   structured_query: () => ["표 데이터를 조회하는 중", "표 데이터를 조회했어요"],
   range_scan: () => ["정한 범위를 처음부터 끝까지 읽는 중", "정한 범위를 처음부터 끝까지 읽었어요"],
   content_read: () => ["원문을 직접 읽는 중", "원문을 직접 읽었어요"],
@@ -36,7 +35,7 @@ const OTHER: Record<string, [string, string]> = {
   model_judgment: ["찾은 내용이 질문에 맞는지 판단하는 중", "찾은 내용이 질문에 맞는지 판단했어요"],
   search: ["관련 부분을 찾는 중", "관련 부분을 찾았어요"], read: ["찾은 부분을 자세히 읽는 중", "찾은 부분을 자세히 읽었어요"],
   query: ["표 데이터를 조회하는 중", "표 데이터를 조회했어요"], calculate: ["근거 값으로 계산하는 중", "근거 값으로 계산했어요"],
-  lookup_entity: ["관련 항목을 찾는 중", "관련 항목을 찾았어요"], get_relations: ["관련 항목을 이어서 확인하는 중", "관련 항목을 이어서 확인했어요"],
+  get_relations: ["관련 항목을 이어서 확인하는 중", "관련 항목을 이어서 확인했어요"],
 };
 
 function phrase(checkType: string, terms?: string[]): [string, string] | undefined {
@@ -57,7 +56,7 @@ export function actionLine(event: ActionEvent): string {
 }
 
 // Checks that look at every part of their range; a ranked search only looks at the parts it ranks highest.
-const WHOLE_RANGE = new Set(["exact_match_scan", "entity_occurrence_scan", "structured_query", "range_scan"]);
+const WHOLE_RANGE = new Set(["exact_match_scan", "structured_query", "range_scan"]);
 
 const GAP_WORDS: Partial<Record<CoverageGapReason, string>> = {
   unprocessed: "처리되지 않은 부분", deferred: "처리가 미뤄진 부분", failed: "처리에 실패한 부분", degraded_property: "품질이 낮은 부분",

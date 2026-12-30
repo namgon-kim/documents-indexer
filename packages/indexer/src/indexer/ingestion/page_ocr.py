@@ -97,7 +97,7 @@ class Applied:
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "Applied":
-        whole = data.get("whole_document") or {"value": False, "basis": "product_default"}
+        whole = data["whole_document"]
         return cls(data["ocr"]["value"], data["ocr"]["basis"], data["dpi"]["value"], data["dpi"]["basis"],
                    bool(whole["value"]), whole["basis"])
 

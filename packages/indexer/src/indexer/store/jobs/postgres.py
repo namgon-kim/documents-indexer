@@ -1,7 +1,9 @@
 """PostgreSQL JobStore (schema `jobs`; reads `documents.documents`, `documents.processing`, `security.states`).
 
 `claim` picks a candidate with `FOR UPDATE OF j SKIP LOCKED` and locks nothing else, so it never waits on the
-document rows the control service locks before it updates jobs. A pause or cancel that commits after the pick
+document rows the control service locks before it updates jobs. Expired leases and due retries are requeued in a
+transaction of their own: PostgreSQL checks a row's foreign keys again when one transaction updates it twice, which
+would take the document row after the job row. A pause or cancel that commits after the pick
 reaches the leased job through its next checkpoint (pause) or a revoked token (cancel).
 """
 from collections.abc import Collection, Mapping
@@ -122,24 +124,24 @@ class PostgresJobStore:
 
     # --- leasing ---
 
-    def _housekeeping(self, conn, now: datetime) -> int:
+    def _housekeeping(self, conn, now: datetime) -> None:
         # Rows another transaction holds (a cancel or pause of the document's job tree) are skipped, not waited
         # for: housekeeping never takes part in a lock cycle, and the next claim picks them up.
-        reclaimed = self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'queued', lease_owner = NULL,
+        self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'queued', lease_owner = NULL,
             lease_expires_at = NULL, fencing_token = fencing_token + 1, updated_at = %s
             WHERE job_id IN (SELECT job_id FROM {jobs}.jobs WHERE status = 'leased' AND lease_expires_at <= %s
                              ORDER BY job_id FOR UPDATE SKIP LOCKED)""", (now, now))
         self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'queued', updated_at = %s
             WHERE job_id IN (SELECT job_id FROM {jobs}.jobs WHERE status = 'retry_wait' AND available_at <= %s
                              ORDER BY job_id FOR UPDATE SKIP LOCKED)""", (now, now))
-        return reclaimed
 
     def claim(self, owner: str, ttl: timedelta, kinds: Collection[JobKind] | None = None
               ) -> tuple[JobRecord, JobFence] | None:
         now = self._clock()
         kinds_filter = "AND j.job_kind = ANY(%(kinds)s)" if kinds is not None else ""
-        with self._db.transaction() as conn:
+        with self._db.transaction() as conn:  # committed before the claim updates a requeued row (module doc)
             self._housekeeping(conn, now)
+        with self._db.transaction() as conn:
             row = self._db.one(conn, f"""SELECT j.* FROM {{jobs}}.jobs j
                 JOIN {{documents}}.documents d ON d.document_id = j.document_id
                 LEFT JOIN {{documents}}.processing p ON p.document_id = j.document_id
@@ -242,7 +244,3 @@ class PostgresJobStore:
                 WHERE job_id = ANY(%s) AND status = ANY(%s)""",
                                 (self._clock(), jsonb(dict(result)) if result is not None else None, list(job_ids),
                                  [status.value for status in UNFINISHED]))
-
-    def reclaim_expired(self) -> int:
-        with self._db.transaction() as conn:
-            return self._housekeeping(conn, self._clock())

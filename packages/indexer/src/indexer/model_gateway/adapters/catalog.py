@@ -23,10 +23,16 @@ import httpx
 from indexer.contract.model_registry import ModelCapability as Cap
 from indexer.contract.model_registry import ModelProvider, ModelType, PageOcrSupport, RegisteredModel
 from indexer.contracts import IndexerError
-from indexer.model_gateway.adapters.clients import CohereReranker, EmbeddingClient, EmbeddingProfile
+from indexer.model_gateway.adapters.clients import (
+    CohereReranker,
+    EmbeddingClient,
+    EmbeddingProfile,
+    read_answer,
+)
 from indexer.model_registry.catalog import AdapterSpec, Setting, ValidationOutcome
 from indexer.model_registry.errors import model_error
 from indexer.model_registry.secrets import Secret
+from indexer.observability import log_event
 from indexer.parsing.contracts import Parser, ParserConfig
 from indexer.parsing.registry import build_registry
 from indexer.parsing.settings import parse_options
@@ -121,7 +127,7 @@ class OpenAICompatibleLLM:
         response = self._client.post(self._url + "/chat/completions", headers=_bearer(self._secret), json=body,
                                      timeout=timeout)
         response.raise_for_status()
-        return response.json()
+        return read_answer(response)
 
     def complete(self, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
         body = self._body(payload)
@@ -132,8 +138,9 @@ class OpenAICompatibleLLM:
             if cap is None or not isinstance(body.get("max_tokens"), int) or body["max_tokens"] <= cap:
                 raise
             _OUTPUT_CAPS[(self._url, self.model_name)] = cap
-            LOG.warning("model %s accepts at most %s output tokens; sending the call again with that cap "
-                        "(set max_output_tokens on the model to skip this)", self.model_name, cap)
+            log_event(LOG,
+                      "the model accepts fewer output tokens; sending the call again with that cap (set max_output_tokens on the model to skip this)",
+                      logging.WARNING, model=self.model_name, cap=cap)
             return self._post({**body, "max_tokens": cap}, timeout)
 
 

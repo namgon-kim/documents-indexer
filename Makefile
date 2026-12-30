@@ -37,17 +37,17 @@ dev-converter:
 		--security-opt no-new-privileges -v $(CONVERTER_DEV):/run/converter $(CONVERTER_DEV) \
 		python -I /app/server.py --listen http://0.0.0.0:8787 --forward /run/converter/converter.sock
 
-# Workers on the same database, object store, credential files and security base instructions as the API: the
+# Workers on the same database, object store and credential files as the API: the
 # same INDEXER_* values of ENV_FILE (a blank object or secrets directory is DATA_DIR/objects or DATA_DIR/secrets,
 # as for the API).
 WORKER_ARGS = --objects-root "$${INDEXER_OBJECTS_DIR:-$${DATA_DIR:-data}/objects}" \
-	--secrets-dir "$${INDEXER_SECRETS_DIR:-$${DATA_DIR:-data}/secrets}" \
-	--base-instructions "$$INDEXER_BASE_INSTRUCTIONS_FILE"
+	--secrets-dir "$${INDEXER_SECRETS_DIR:-$${DATA_DIR:-data}/secrets}"
 
 ingest-worker:
 	$(UV) run --locked --env-file "$(ENV_FILE)" sh -c 'ingest-worker $(WORKER_ARGS) \
 		--quality-failure "$$INGEST_QUALITY_FAILURE" --max-missing-unit-ratio "$$INGEST_MAX_MISSING_UNIT_RATIO" \
-		--max-failed-region-ratio "$$INGEST_MAX_FAILED_REGION_RATIO"'
+		--max-failed-region-ratio "$$INGEST_MAX_FAILED_REGION_RATIO" \
+		--base-instructions "$$INDEXER_BASE_INSTRUCTIONS_FILE"'
 
 run-worker:
 	$(UV) run --locked --env-file "$(ENV_FILE)" sh -c 'run-worker $(WORKER_ARGS)'

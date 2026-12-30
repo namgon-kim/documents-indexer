@@ -229,8 +229,9 @@ def test_a_column_of_a_csv_is_kept_with_or_without_a_declared_header(world, head
 def test_a_declared_header_is_the_first_row_whether_it_has_values_or_data_follows(rows, records):
     from dataclasses import replace
 
-    from indexer.tables.grid import grid_from_rows
     from indexer.tables.structure import analyze
+
+    from tests.support.grid import grid_from_rows
     grid = grid_from_rows(rows, header_rows=1)
     grid = replace(grid, signals=replace(grid.signals, source_columns=True))
     structure = analyze(grid)

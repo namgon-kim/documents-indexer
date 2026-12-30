@@ -1,8 +1,8 @@
 """Shared pieces of the tool implementations: run scope, result items, evidence references, document facts.
 
 A tool implementation returns a `ToolRun`: the outcome and performed scope it determined, its output and one
-`Item` per piece of content it would provide (the `EvidenceRef` the ledger keeps, the per-tool `ModelView`
-content and the `AssessmentItem`s the executor checks before provision, 6.9).
+`Item` per piece of content it would provide (the `EvidenceRef` the ledger keeps, the per-tool
+content and the documents it rests on, judged again by the executor before provision, 6.9).
 """
 import re
 from collections.abc import Callable, Iterable, Sequence
@@ -29,7 +29,6 @@ from indexer.contract.values import (
     ValueType,
 )
 from indexer.element_types.bundle import element_ref
-from indexer.security import AssessmentItem
 from indexer.store.documents.interface import DocumentStore
 
 EXCERPT_CHARS = 1200
@@ -57,34 +56,23 @@ class RunScope:
 
 @dataclass
 class Item:
-    """One provided piece of a result: what the ledger keeps (`evidence`), what the model sees (`content`) and
-    the stored content checked before provision (`assess`, per document)."""
+    """One provided piece of a result: what the ledger keeps (`evidence`), what the model sees (`content`) and the
+    documents it rests on, judged again before provision."""
     evidence: EvidenceRef | None  # None: shown to the model but not evidence (a relation without usable evidence)
     content: dict[str, Any]
-    assess: list[AssessmentItem] = field(default_factory=list)
     generated: bool = False
     confidence: float | None = None
     context_only: bool = False  # surrounding context of a read: shown to the model, not evidence of its own
-    documents: list[str] = field(default_factory=list)  # further documents it rests on (a relation's endpoints)
+    documents: list[str] = field(default_factory=list)  # the documents it rests on besides its evidence's
     key: str | None = None  # identity of the item in its tool's output, where an element ref alone is not unique
 
     def document_ids(self) -> list[str]:
-        """Every document the item rests on: its evidence's, its own and those of its check items."""
+        """Every document the item rests on: its evidence's and its own."""
         found = list(self.evidence.document_ids) if self.evidence is not None else []
-        for document in [*self.documents, *(assess.document_id for assess in self.assess)]:
+        for document in self.documents:
             if document not in found:
                 found.append(document)
         return found
-
-
-@dataclass
-class Input:
-    """Content a result concludes about without providing it (4.9, 6.9): an exact scan that found nothing in an
-    element still concluded from its content. It is checked before provision like an item; when it cannot pass,
-    `ranges` (the performed ranges it belongs to) are not a completed check."""
-    ranges: list[CheckedRange]
-    assess: list[AssessmentItem]
-    generation: int | None = None
 
 
 @dataclass
@@ -94,7 +82,9 @@ class ToolRun:
     output: dict[str, Any] | None = None
     items: list[Item] = field(default_factory=list)
     error: Error | None = None
-    inputs: list[Input] = field(default_factory=list)
+    # ranges a result concludes about without providing content of them (4.9, 6.9: an exact scan that found nothing
+    # there): their documents are judged like an item's, and a range of one that cannot pass is not a completed check
+    inputs: list[CheckedRange] = field(default_factory=list)
 
 
 class ToolFailure(Exception):
@@ -236,7 +226,7 @@ class Facts:
 
 
 def accessible(context: RequestContext, facts: Facts, document_ids: Iterable[DocumentId]) -> bool:
-    """Every document passes `can_access` with current values (4.9 관계·개체, 파생 결과)."""
+    """Every document passes `can_access` with current values (4.9 관계, 파생 결과)."""
     from indexer.access import can_access_all
 
     ids = sorted(set(document_ids))

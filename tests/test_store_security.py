@@ -1,11 +1,12 @@
 """Contract 3.13 / 4.5 SecurityStore and the F-04 assessment lease, on memory and PostgreSQL."""
+import threading
 from datetime import timedelta
 
 import pytest
 from indexer.contract.ingestion import SecurityAssessmentSettings
 from indexer.store.errors import StoreError
 from indexer.store.registration import register_document
-from indexer.store.security.interface import item_lease_key
+from indexer.store.security.interface import document_lease_key
 
 from tests.support.contract_suite import implementations
 from tests.support.store_data import ADMIN, USER, assessment, decision, derived, meta
@@ -22,17 +23,24 @@ def registered(stores):
 
 
 def lease_for(stores, recorded, owner="w1"):
-    """The lease of the record's one item (#61 review N06: a lease per item)."""
-    key = ("d1", item_lease_key(recorded.target.items[0]))
+    """The lease of the record's document version (3.13)."""
+    key = ("d1", document_lease_key(recorded.target.source_sha256))
     return key, stores.security.assessment_leases.acquire(key, owner, TTL)
 
 
 def record(stores, recorded, approval="not_required", *, token=None, expected=None):
+    """Write `recorded` under `token`, or under a lease taken and released for this one write."""
     state = stores.security.get_state(recorded.document_id)
-    if token is None and recorded.trigger in {"upload", "reprocess"}:
-        token = lease_for(stores, recorded)[1].fencing_token
-    return stores.security.record_assessment(recorded, state.state_version if expected is None else expected,
-                                             derived(state, recorded, approval), None if token is None else [token])
+    key = None
+    if token is None:
+        key, lease = lease_for(stores, recorded)
+        token = lease.fencing_token
+    try:
+        return stores.security.record_assessment(recorded, state.state_version if expected is None else expected,
+                                                 derived(state, recorded, approval), token)
+    finally:
+        if key is not None:
+            stores.security.assessment_leases.release(key, token)
 
 
 def make_pending(stores):
@@ -52,7 +60,7 @@ def test_3_13_duplicate_assessment_is_idempotent(registered):
     recorded = assessment("a1")
     _, lease = lease_for(registered, recorded)
     first = record(registered, recorded, token=lease.fencing_token)
-    again = registered.security.record_assessment(recorded, 1, first, [lease.fencing_token])
+    again = registered.security.record_assessment(recorded, 1, first, lease.fencing_token)
     assert again == first and len(registered.security.list_assessments("d1")) == 1
     with pytest.raises(StoreError):  # same id, different content
         record(registered, assessment("a1", classification="sensitive"), token=lease.fencing_token)
@@ -80,41 +88,18 @@ def test_f04_expired_assessment_lease_rejects_late_write(registered):
     record(registered, recorded, token=late.fencing_token)
 
 
-def test_4_5_worker_assessment_needs_token_and_unleased_query_assessment_does_not(registered):
+def test_4_5_an_assessment_is_written_only_with_the_token_of_its_lease(registered):
+    recorded = assessment("a1")
+    state = registered.security.get_state("d1")
     with pytest.raises(StoreError) as caught:
-        state = registered.security.get_state("d1")
-        registered.security.record_assessment(assessment("a1"), 1, derived(state, assessment("a1"), "pending"))
+        registered.security.record_assessment(recorded, 1, derived(state, recorded, "pending"))
     assert caught.value.code == "INVALID_REQUEST"
-    state = record(registered, assessment("q1", trigger="query"))  # no lease was taken for this target
-    assert state.latest_assessment_id == "q1"
-
-
-@pytest.mark.parametrize("trigger", ["query", "direct_read"])
-def test_4_5_leased_query_time_assessment_cannot_skip_the_token(registered, trigger):
-    recorded = assessment("q1", trigger=trigger)
     _, lease = lease_for(registered, recorded)
-    with pytest.raises(StoreError) as caught:
-        record(registered, recorded)  # token omitted although the target is leased
-    assert caught.value.code == "STALE_WORKER"
     with pytest.raises(StoreError) as caught:
         record(registered, recorded, token=lease.fencing_token + 1)
     assert caught.value.code == "STALE_WORKER"
     assert registered.security.get_state("d1").state_version == 1
-    assert record(registered, recorded, token=lease.fencing_token).latest_assessment_id == "q1"
-
-
-def test_f04_expired_query_time_assessor_late_write_is_rejected(registered):
-    recorded = assessment("q1", trigger="query")
-    key, lease = lease_for(registered, recorded)
-    registered.clock.advance(minutes=6)
-    late = registered.security.assessment_leases.acquire(key, "w2", TTL)
-    for token in (lease.fencing_token, None):
-        with pytest.raises(StoreError) as caught:
-            record(registered, recorded, token=token)
-        assert caught.value.code == "STALE_WORKER"
-    assert registered.security.get_assessment("q1") is None
-    assert registered.security.get_state("d1").state_version == 1
-    record(registered, recorded, token=late.fencing_token)
+    assert record(registered, recorded, token=lease.fencing_token).latest_assessment_id == "a1"
 
 
 def test_4_5_deleted_document_rejects_assessment(registered):
@@ -133,7 +118,7 @@ def test_3_13_decision_on_pending_state(registered):
     assert registered.security.record_decision(decision(expected=pending.state_version)) == state  # idempotent
 
 
-@pytest.mark.parametrize("change", ["version", "assessments", "not_pending", "deleted"])
+@pytest.mark.parametrize("change", ["version", "assessments", "same_decision", "deleted", "deleted_after_decision"])
 def test_3_13_stale_decision_is_rejected(registered, change):
     pending = make_pending(registered)
     kwargs = {"expected": pending.state_version}
@@ -141,9 +126,13 @@ def test_3_13_stale_decision_is_rejected(registered, change):
         kwargs["expected"] = pending.state_version - 1
     elif change == "assessments":
         kwargs["assessment_ids"] = ("a1", "other")
-    elif change == "not_pending":
-        registered.security.record_decision(decision("x0", expected=pending.state_version, verdict="rejected"))
+    elif change == "same_decision":
+        registered.security.record_decision(decision("x0", expected=pending.state_version))
         kwargs["expected"] = pending.state_version + 1
+    elif change == "deleted_after_decision":
+        registered.security.record_decision(decision("x0", expected=pending.state_version))
+        kwargs |= {"expected": pending.state_version + 1, "verdict": "rejected"}
+        registered.documents.mark_deleted("d1", USER)
     else:
         registered.documents.mark_deleted("d1", USER)
     with pytest.raises(StoreError) as caught:
@@ -159,29 +148,6 @@ def test_3_13_decision_with_outdated_state_after_new_assessment_is_rejected(regi
     assert caught.value.code == "SECURITY_DECISION_STALE"
 
 
-def test_3_13_item_states_need_same_range_kind_and_hash(registered):
-    from indexer.store.security.interface import item_key
-
-    record(registered, assessment("a1"))
-    key = item_key(assessment("a1").target.items[0])
-    assert registered.security.item_states("d1", [
-        key, (key[0], key[1], "sha256:" + "2" * 64), (key[0], "ocr", key[2])]) == ["assessed", "none", "none"]
-    assert registered.security.item_states("d1", []) == []
-
-
-def test_3_13_parts_of_one_element_are_separate_targets(registered):
-    """#61 review R02: the same range with another part (a table's row block) is another target."""
-    from indexer.contract.values import AssessmentSubject, ElementRange, RowRange
-    from indexer.store.security.interface import identity_key, item_key
-
-    record(registered, assessment("a1"))
-    item = assessment("a1").target.items[0]
-    part = item.model_copy(update={"subject": AssessmentSubject(kind="element", element_id="e1", element_range=(
-        ElementRange(kind="row_range", row_range=RowRange(start_row=0, end_row=9))))})
-    assert identity_key(part) != identity_key(item)
-    assert registered.security.item_states("d1", [item_key(part)]) == ["none"]
-
-
 def test_3_13_range_key_ignores_fields_without_a_value(registered):
     """#61 C1: a location built with explicit `None` values and one that omits them are the same range."""
     from indexer.contract.source_units import SourceUnitKind
@@ -193,16 +159,6 @@ def test_3_13_range_key_ignores_fields_without_a_value(registered):
     omitted = SourceLocation(document_id="d1", source_unit_id="u1", unit_kind=SourceUnitKind.PAGE, page_number=1)
     assert source_range_key(SourceRange(document_id="d1", source_unit_ids=["u1"], source_locations=[explicit])) \
         == source_range_key(SourceRange(document_id="d1", source_unit_ids=["u1"], source_locations=[omitted]))
-
-
-def test_3_13_failed_or_undetermined_counts_as_assessed_only_after_approval(registered):
-    from indexer.store.security.interface import item_key
-
-    pending = make_pending(registered)
-    key = [item_key(assessment("a1").target.items[0])]
-    assert registered.security.item_states("d1", key) == ["recorded"]
-    registered.security.record_decision(decision(expected=pending.state_version))
-    assert registered.security.item_states("d1", key) == ["assessed"]
 
 
 def test_3_13_list_pending_applies_access_predicate(registered):
@@ -224,3 +180,85 @@ def test_3_13_settings_version_changes_on_every_save(registered):
     assert registered.security.get_settings() == second
     cleared = registered.security.put_settings(settings.model_copy(update={"additional_instructions": None}))
     assert cleared.additional_instructions_version is None
+
+
+def test_3_13_a_decision_can_be_changed_either_way_and_each_is_kept(registered):
+    state = make_pending(registered)
+    for number, verdict in enumerate(["rejected", "approved", "rejected"]):
+        state = registered.security.record_decision(
+            decision(f"x{number}", expected=state.state_version, verdict=verdict))
+        assert state.approval_state == verdict
+    assert [item.decision for item in registered.security.list_decisions("d1")] == ["rejected", "approved", "rejected"]
+
+
+@pytest.mark.parametrize("verdict", ["approved", "rejected"])
+def test_3_13_nothing_is_assessed_after_a_decision(registered, verdict):
+    pending = make_pending(registered)
+    decided = registered.security.record_decision(decision(expected=pending.state_version, verdict=verdict))
+    with pytest.raises(StoreError) as caught:
+        record(registered, assessment("a2", classification="general", trigger="reprocess"))
+    assert caught.value.code == "SECURITY_ALREADY_DECIDED"
+    assert registered.security.get_state("d1") == decided and registered.security.get_assessment("a2") is None
+
+
+def _while_holding(stores, first, second):
+    """`second` in another thread while `first` holds its write open: it waits, then sees what `first` wrote."""
+    failed = []
+
+    def run():
+        try:
+            second()
+        except StoreError as error:
+            failed.append(error.code)
+
+    thread = threading.Thread(target=run)
+    with stores.db.transaction():
+        first()
+        thread.start()
+        thread.join(0.3)
+        assert thread.is_alive()
+    thread.join(10)
+    assert not thread.is_alive()
+    return failed
+
+
+def test_3_13_a_late_assessment_waits_for_the_decision_and_is_refused(registered):
+    pending = make_pending(registered)
+    late = assessment("a2", classification="general", trigger="reprocess")
+    _, lease = lease_for(registered, late)
+    failed = _while_holding(
+        registered,
+        lambda: registered.security.record_decision(decision(expected=pending.state_version)),
+        lambda: registered.security.record_assessment(late, pending.state_version,
+                                                      derived(pending, late, "not_required"), lease.fencing_token))
+    assert failed == ["SECURITY_ALREADY_DECIDED"]
+    assert registered.security.get_state("d1").approval_state == "approved"
+
+
+def test_3_13_a_decision_waits_for_an_assessment_and_is_stale(registered):
+    pending = make_pending(registered)
+    failed = _while_holding(
+        registered,
+        lambda: record(registered, assessment("a2", classification="undetermined", unit="u2"), "pending"),
+        lambda: registered.security.record_decision(decision(expected=pending.state_version)))
+    assert failed == ["SECURITY_DECISION_STALE"] and registered.security.list_decisions("d1") == []
+
+
+def test_3_13_of_two_competing_changes_of_a_decision_one_is_recorded(registered):
+    pending = make_pending(registered)
+    approved = registered.security.record_decision(decision(expected=pending.state_version))
+    change = lambda name: registered.security.record_decision(
+        decision(name, expected=approved.state_version, verdict="rejected"))
+    assert _while_holding(registered, lambda: change("x2"), lambda: change("x3")) == ["SECURITY_DECISION_STALE"]
+    assert [item.decision_id for item in registered.security.list_decisions("d1")] == ["x1", "x2"]
+
+
+def test_3_13_a_change_of_a_decision_waits_for_the_deletion_and_is_stale(registered):
+    pending = make_pending(registered)
+    approved = registered.security.record_decision(decision(expected=pending.state_version))
+    failed = _while_holding(
+        registered,
+        lambda: registered.documents.mark_deleted("d1", USER),
+        lambda: registered.security.record_decision(
+            decision("x2", expected=approved.state_version, verdict="rejected")))
+    assert failed == ["SECURITY_DECISION_STALE"] and len(registered.security.list_decisions("d1")) == 1

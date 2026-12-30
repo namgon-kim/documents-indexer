@@ -15,6 +15,7 @@ from multiprocessing.connection import Connection
 
 from indexer.datasets.errors import QUERY_LIMIT, QUERY_TIMEOUT, DatasetQueryError
 from indexer.datasets.sandbox import QueryJob, QueryOutput, worker_main
+from indexer.observability import log_event
 
 log = logging.getLogger(__name__)
 
@@ -109,17 +110,19 @@ class QueryPool:
             while not worker.conn.poll(_WATCH_S):
                 # the parent watches the process too: one function call can allocate past the child's own watch
                 if (resident_bytes(worker.process.pid) or 0) > job.limits.rss_limit_bytes:
-                    log.warning("dataset query process %s went past its memory budget; killing it", worker.process.pid)
+                    log_event(log, "dataset query process went past its memory budget; killing it", logging.WARNING,
+                              pid=worker.process.pid)
                     worker.stop(kill=True)
                     return ("error", (QUERY_LIMIT, "질의가 메모리 제한을 넘었습니다. 질의를 줄여 주세요.")), False
                 if time.monotonic() >= deadline:
-                    log.warning("dataset query process missed its deadline; killing pid %s", worker.process.pid)
+                    log_event(log, "dataset query process missed its deadline; killing it", logging.WARNING,
+                              pid=worker.process.pid)
                     worker.stop(kill=True)
                     return ("error", (QUERY_TIMEOUT, "질의 시간이 제한을 넘었습니다.")), False
             status, payload, retire = worker.conn.recv()
         except (EOFError, OSError):
-            log.warning("dataset query process %s ended during a query (exit code %s)",
-                        worker.process.pid, worker.process.exitcode)
+            log_event(log, "dataset query process ended during a query", logging.WARNING, pid=worker.process.pid,
+                      exit_code=worker.process.exitcode)
             worker.stop(kill=True)
             return ("error", (QUERY_LIMIT, "질의 처리 중 처리기가 종료되었습니다. 질의를 줄여 주세요.")), False
         return (status, payload), not retire and worker.alive() and worker.jobs < self._max_jobs

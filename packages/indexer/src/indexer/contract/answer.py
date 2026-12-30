@@ -9,7 +9,6 @@ from indexer.contract.common import (
     CitationId,
     ClaimId,
     DocumentId,
-    EntityId,
     EvidenceId,
     GoalId,
     RequirementId,
@@ -134,7 +133,6 @@ class Answer(ContractModel):
 
 
 class TurnFocus(ContractModel):
-    entity_ids: list[EntityId]
     element_refs: list[ElementRef]
     conditions: list[Condition]
 

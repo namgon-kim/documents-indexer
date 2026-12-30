@@ -177,9 +177,11 @@ class DocumentStore(Protocol):
         in `phase` already is no success unless it is one of `expected` (`PHASE_MISMATCH`)."""
 
     def lock_for_change(self, document_id: DocumentId) -> None:
-        """Inside the caller's transaction: lock the document row (`FOR UPDATE`) and its processing row, so a
-        user request decides on the state it read and runs alone against other requests and worker writes of
-        the document (lock order: document row, processing row, job rows). A missing document is no error."""
+        """Inside the caller's transaction, before any other lock on the document: lock the document row
+        (`FOR UPDATE`), its processing row and its security state, in the stores' lock order (document row,
+        processing row, security state, job rows). A user request then decides on the state it read, and it and
+        the end of a job (which writes these rows after job rows are locked) run alone against every other
+        writer of the document. A missing document is no error."""
 
     def set_pause(self, document_id: DocumentId, pause: ProcessingPause | None) -> DocumentProcessingState: ...
 
@@ -191,8 +193,6 @@ class DocumentStore(Protocol):
         """In (unit kind, ordinal) order."""
 
     def record_change(self, event: DocumentChangeEvent) -> None: ...
-
-    def list_changes(self, document_id: DocumentId) -> list[DocumentChangeEvent]: ...
 
     def append_event(self, document_id: DocumentId, event: str, data: dict[str, Any]) -> None:
         """Append a progress event that no document row change carries (`document.reprocess`: the job progress

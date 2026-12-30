@@ -16,6 +16,8 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Protocol
 
+from indexer.observability import log_event
+
 LOG = logging.getLogger("indexer.model_registry.secrets")
 NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 
@@ -146,7 +148,8 @@ class MountedFileSecretProvider:
         except SecretUnavailable:
             pass
         except OSError as error:
-            LOG.warning("credential %s was not removed: %s", credential_ref, type(error).__name__)
+            log_event(LOG, "a credential was not removed", logging.WARNING, credential_ref=credential_ref,
+                      error_type=type(error).__name__)
 
 
 class SchemeSecretProvider:

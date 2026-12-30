@@ -5,7 +5,6 @@
   questions never call the model; the same source reuses its judgment and approval.
 - `disabled`: a document without any assessment gets a skipped record and is processed without approval; an
   assessed document keeps its state; turning the assessment on again judges the skipped documents.
-- `content` is reserved: the settings refuse it.
 """
 import io
 
@@ -131,8 +130,8 @@ def test_a_sensitive_user_upload_waits_before_its_publication_and_the_approval_c
     assert world.stores.publication.generation_state(document_id).active_generation == 2
 
 
-def test_the_judgment_of_one_reading_of_a_text_source_is_not_reused_for_another_reading(world):
-    """The same bytes read another way are other content: a changed reading is judged again, an unchanged one is not."""
+def test_a_reading_that_changes_what_is_sent_is_judged_again(world):
+    """The same file read another way: judged again when the content sent differs, not when nothing changes."""
     data = "부서;금액\r\n영업;10\r\n".encode()
     document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
     world.run()
@@ -145,8 +144,8 @@ def test_the_judgment_of_one_reading_of_a_text_source_is_not_reused_for_another_
     world.run()
     assert len(world.assessor.calls) == calls + 1
     first, second = _records(world, document_id)
-    assert first.target.source_sha256 != second.target.source_sha256
-    assert second.target.source_sha256.startswith(first.target.source_sha256.split("+")[0] + "+")
+    assert first.target.source_sha256 == second.target.source_sha256  # the same file
+    assert first.target.input_hash != second.target.input_hash
 
 
 def test_returning_to_an_earlier_reading_is_judged_again_so_the_state_follows_the_reading_in_force(world):
@@ -160,7 +159,7 @@ def test_returning_to_an_earlier_reading_is_judged_again_so_the_state_follows_th
         world.run()
     records = _records(world, document_id)
     assert len(records) == 3 and len(world.assessor.calls) == 3
-    assert records[0].target.source_sha256 == records[2].target.source_sha256 != records[1].target.source_sha256
+    assert records[0].target.input_hash == records[2].target.input_hash != records[1].target.input_hash
     assert world.stores.security.get_state(document_id).latest_assessment_id == records[2].assessment_id
 
 
@@ -185,9 +184,7 @@ def test_a_reprocess_the_quality_gate_does_not_publish_is_not_assessed(world, mo
 
 def test_a_reprocess_that_is_not_published_leaves_the_coverage_of_the_served_generation(world, monkeypatch):
     """The coverage is the generation's: a reprocess's becomes the state's when its generation is published."""
-    from indexer.contract.jobs import JobKind, JobStatus
-    from indexer.ingestion.failures import JobStopped
-    from indexer.ingestion.scheduler import runner
+    from indexer.contract.jobs import JobKind
     from indexer.office_inspection import SheetLimits
     data = "\r\n".join(f"{index};{index * 2}" for index in range(120)).encode() + b"\r\n"
     document_id = world.upload(data, name="d.csv", source_reading={"delimiter": ";"}).document_id
@@ -195,13 +192,10 @@ def test_a_reprocess_that_is_not_published_leaves_the_coverage_of_the_served_gen
     served = world.stores.security.get_state(document_id).assessment_coverage
     monkeypatch.setattr("indexer.office_inspection.NATIVE_SHEET_LIMITS",
                         SheetLimits(rows=50, columns=100, cells=2000, cell_elements=100_000))
-
-    def stopped(ctx):
-        raise JobStopped(JobStatus.PAUSED)  # the publication does not happen
-    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, stopped)
     world.ingestion.control.reprocess(context(USER), document_id, reason="user_request",
                                       source_reading={"header": "first_row"})
-    world.run()
+    world.run(without=(JobKind.PUBLISH,))  # the publication does not happen
+    assert world.jobs(document_id)[-1] == ("publish", "queued")
     assert len(_records(world, document_id)) == 2  # the reprocess was judged ...
     assert world.stores.security.get_state(document_id).assessment_coverage == served  # ... the served one stands
 
@@ -210,34 +204,23 @@ def test_a_reprocess_judgment_relaxes_the_classification_only_when_its_generatio
                                                                                                 tmp_path):
     from indexer.contract.jobs import JobKind
     from indexer.ingestion.routes import local
-    from indexer.ingestion.scheduler import runner
-    from indexer.ingestion.workers import assess
-    document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
+    from indexer.ingestion.workers import local_reading
+    # an approver's own documents: sensitive without a decision, so they can be judged again (3.13 결합 3)
+    document_id = world.upload(docx_bytes("기밀 계약 조건"), actor=ADMIN).document_id
     world.run()
-    approve(world, document_id)
-    world.run()
-    other = world.upload(docx_bytes("기밀 별도 조건")).document_id  # for the same judgment with its generation published
-    world.run()
-    approve(world, other)
+    other = world.upload(docx_bytes("기밀 별도 조건"), actor=ADMIN).document_id  # its generation is published
     world.run()
     assert world.stores.security.get_state(document_id).classification == "sensitive"
     general = tmp_path / "general.docx"
     general.write_bytes(docx_bytes("일반 본문"))
-    monkeypatch.setattr(assess, "read_local", lambda path, fmt, reading=None: local.read_local(general, fmt))
-    real = runner.HANDLERS[JobKind.PUBLISH]
-
-    def stopped(ctx):
-        from indexer.contract.jobs import JobStatus
-        from indexer.ingestion.failures import JobStopped
-        raise JobStopped(JobStatus.PAUSED)
-    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, stopped)
-    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", from_step="assess_security")
-    world.run()
+    monkeypatch.setattr(local_reading, "read_local", lambda path, fmt, reading=None: local.read_local(general, fmt))
+    world.ingestion.control.reprocess(context(ADMIN), document_id, reason="user_request", from_step="assess_security")
+    world.run(without=(JobKind.PUBLISH,))  # the publication does not happen
+    assert world.jobs(document_id)[-1] == ("publish", "queued")
     # judged general, not served: the served generation stays under what it was
     assert [r.classification for r in _records(world, document_id)] == ["sensitive", "general"]
     assert world.stores.security.get_state(document_id).classification == "sensitive"
-    monkeypatch.setitem(runner.HANDLERS, JobKind.PUBLISH, real)
-    world.ingestion.control.reprocess(context(USER), other, reason="user_request", from_step="assess_security")
+    world.ingestion.control.reprocess(context(ADMIN), other, reason="user_request", from_step="assess_security")
     world.run()
     assert world.stores.security.get_state(other).classification == "general"
 
@@ -247,15 +230,13 @@ def test_a_final_failure_of_a_reprocess_judgment_is_undetermined_when_its_genera
     `undetermined`, not `sensitive` as the served generation was and not left out."""
     from indexer.contract.errors import make_error
     from indexer.security import AssessorReply
-    document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
-    world.run()
-    approve(world, document_id)
+    document_id = world.upload(docx_bytes("기밀 계약 조건"), actor=ADMIN).document_id
     world.run()
     assert world.stores.security.get_state(document_id).classification == "sensitive"
     monkeypatch.setattr(type(world.assessor), "__call__",
                         lambda self, request: AssessorReply(status="failed",
                                                             error=make_error("INVALID_REQUEST", "no")))
-    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", from_step="assess_security")
+    world.ingestion.control.reprocess(context(ADMIN), document_id, reason="user_request", from_step="assess_security")
     world.run()
     state = world.stores.security.get_state(document_id)
     assert state.approval_state == ApprovalState.PENDING and _records(world, document_id)[-1].execution_status == "failed"
@@ -279,10 +260,8 @@ def test_questions_never_assess_in_the_document_mode(world):
     document_id = world.upload(docx_bytes("일반 본문")).document_id
     world.run()
     calls = len(world.assessor.calls)
-    never_assessed = item("u9", "판별된 적 없는 내용", document_id=document_id)
-    check = world.ingestion.security.ensure_assessed(document_id, [never_assessed], "direct_read", context(USER),
-                                                     generation=1)
-    assert check.statuses == ("provisionable",) and len(world.assessor.calls) == calls
+    assert world.ingestion.security.provisionable(document_id) and len(world.assessor.calls) == calls
+    assert world.ingestion.security.mode() == "document"
 
 
 # --- the document's result from its units --------------------------------------------------------------------------
@@ -300,7 +279,7 @@ def _units(*texts):
 def _judge(stores, reply_of_units, *texts):
     from indexer.security import AssessorReply
 
-    register(stores, mode="document")
+    register(stores)
     gateway = FakeGateway(AssessorReply(status="output", **reply_of_units))
     outcome = service(stores, gateway).assess_document(
         "d1", _units(*texts), trigger="upload", requested_by=STORE_USER, generation=1,
@@ -346,7 +325,7 @@ def test_one_caller_judges_a_document_version_at_a_time(stores):
 
     from indexer.store.security.interface import document_lease_key
 
-    register(stores, mode="document")
+    register(stores)
     sha = stores.documents.get_document("d1").document.file.sha256
     stores.security.assessment_leases.acquire(("d1", document_lease_key(sha)), "other", timedelta(minutes=5))
     gateway = FakeGateway()
@@ -404,7 +383,7 @@ def test_turning_the_assessment_on_again_judges_the_skipped_documents(api, world
     assert [record.mode for record in _records(world, document_id)] == ["disabled", "document"]
 
 
-def test_the_content_mode_is_reserved(api):
+def test_a_mode_that_does_not_exist_is_refused(api):
     assert api.client.get("/v1/security-assessment-settings", headers=api.headers()).json()["mode"] == "document"
     refused = api.send("PUT", "/v1/security-assessment-settings", ADMIN, additional_instructions=None,
                        mode="content")
@@ -417,7 +396,7 @@ def test_a_lost_lease_records_nothing_and_leaves_the_retry_to_the_job(stores):
 
     from indexer.store.security.interface import document_lease_key
 
-    register(stores, mode="document")
+    register(stores)
     sha = stores.documents.get_document("d1").document.file.sha256
 
     def outlive(request):
@@ -428,3 +407,152 @@ def test_a_lost_lease_records_nothing_and_leaves_the_retry_to_the_job(stores):
         "d1", _units("가"), trigger="upload", requested_by=STORE_USER, generation=1,
         coverage=_complete)
     assert outcome.status == "unavailable" and stores.security.list_assessments("d1") == []
+
+
+def test_an_item_carries_the_paragraphs_and_table_rows_it_is_judged_by_when_it_does_not_fit(world):
+    """3.13 호출: the judgment units of a content unit are its paragraphs and table rows, and nothing else of it."""
+    world.upload(docx_bytes("첫 문단의 내용입니다. " * 20, "둘째 문단의 내용입니다. " * 20,
+                            table=[["항목", "값"], ["a", "1"], ["b", "2"]]))
+    world.run()
+    [request] = world.assessor.calls
+    for judged in request.items:
+        assert "\n".join(judged.parts) == judged.content["text"]
+    parts = [part for judged in request.items for part in judged.parts]
+    assert any("첫 문단" in part for part in parts) and not any("첫 문단" in part and "둘째 문단" in part
+                                                              for part in parts)
+    assert len([part for part in parts if ": a" in part]) == 1  # one row of the table, with its column headers
+    assert not any(": a" in part and ": b" in part for part in parts)
+
+
+# --- after a person's decision ------------------------------------------------------------------------------------
+
+def _sensitive(world) -> str:
+    document_id = world.upload(docx_bytes("기밀 계약 조건")).document_id
+    world.run()
+    return document_id
+
+
+def _active(world, document_id):
+    return world.stores.publication.generation_state(document_id).active_generation
+
+
+def test_a_rejected_first_pass_is_published_when_the_admin_approves_it_after_all(world):
+    document_id = _sensitive(world)
+    approve(world, document_id, "rejected")
+    world.run()
+    assert _active(world, document_id) is None
+    approve(world, document_id)
+    world.run()
+    assert world.phase(document_id) == "basic_published" and _active(world, document_id) == 1
+    assert len(_records(world, document_id)) == 1
+
+
+def test_an_approval_changed_before_the_publication_holds_it(world):
+    from indexer.contract.jobs import JobKind
+
+    document_id = _sensitive(world)
+    approve(world, document_id)
+    approve(world, document_id, "rejected")  # the publication is still queued
+    world.run()
+    assert _active(world, document_id) is None and world.jobs(document_id)[-1] == (JobKind.PUBLISH, "queued")
+    approve(world, document_id)
+    world.run()
+    assert _active(world, document_id) == 1
+
+
+def test_a_rejection_made_while_the_publication_runs_is_seen_at_its_commit(world, monkeypatch):
+    """Made after the publication's last checkpoint: only the commit can still see it."""
+    from indexer.ingestion.workers.context import JobContext
+
+    document_id = _sensitive(world)
+    approve(world, document_id)
+    ending = JobContext.ending
+
+    def rejected_before(ctx):
+        monkeypatch.undo()
+        approve(world, document_id, "rejected")
+        return ending(ctx)
+
+    monkeypatch.setattr(JobContext, "ending", rejected_before)
+    world.run()
+    assert _active(world, document_id) is None
+    assert world.stores.security.get_state(document_id).approval_state == ApprovalState.REJECTED
+
+
+def test_reprocessing_a_decided_document_reuses_its_judgment(world):
+    document_id = _sensitive(world)
+    approve(world, document_id)
+    world.run()
+    calls = len(world.assessor.calls)
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request", from_step="assess_security")
+    world.run()
+    assert len(world.assessor.calls) == calls and len(_records(world, document_id)) == 1
+    assert _active(world, document_id) == 2
+    assert world.stores.security.get_state(document_id).approval_state == ApprovalState.APPROVED
+
+
+def test_changing_an_approval_to_a_rejection_ends_the_unfinished_reprocess(world):
+    from indexer.contract.jobs import JobKind
+
+    document_id = _sensitive(world)
+    approve(world, document_id)
+    world.run()
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.run(without=(JobKind.PUBLISH,))
+    approve(world, document_id, "rejected")
+    assert world.jobs(document_id)[-1] == (JobKind.PUBLISH, "cancelled")
+    approve(world, document_id)
+    world.run()
+    assert _active(world, document_id) == 1 and world.jobs(document_id)[-1] == (JobKind.PUBLISH, "cancelled")
+
+
+def test_a_decision_changed_while_the_publication_commits_waits_for_it(world, monkeypatch):
+    """The commit and the decision never cross: the commit sees the decision, or the decision follows it."""
+    import threading
+
+    from indexer.store.errors import StoreError
+
+    document_id = _sensitive(world)
+    approve(world, document_id)
+    commit, waited, refused = world.stores.publication.commit, [], []
+
+    def reject():
+        try:
+            approve(world, document_id, "rejected")
+        except StoreError as error:  # the publication changed the state the admin had read
+            refused.append(error.code)
+
+    thread = threading.Thread(target=reject)
+
+    def committing(*args):
+        manifest = commit(*args)
+        thread.start()
+        thread.join(0.3)
+        waited.append(thread.is_alive())
+        return manifest
+
+    monkeypatch.setattr(world.stores.publication, "commit", committing)
+    world.run()
+    thread.join(10)
+    assert waited == [True] and not thread.is_alive()
+    assert refused in ([], ["SECURITY_DECISION_STALE"])
+    if refused:
+        approve(world, document_id, "rejected")
+    assert _active(world, document_id) == 1 and not world.ingestion.security.provisionable(document_id)
+
+
+def test_a_reprocess_that_reads_other_content_judges_an_undecided_document_again(world, monkeypatch, tmp_path):
+    from indexer.ingestion.routes import local
+    from indexer.ingestion.workers import local_reading
+
+    document_id = world.upload(docx_bytes("일반 본문")).document_id
+    world.run()
+    calls = len(world.assessor.calls)
+    changed = tmp_path / "changed.docx"
+    changed.write_bytes(docx_bytes("기밀 계약 조건"))
+    monkeypatch.setattr(local_reading, "read_local", lambda path, fmt, reading=None: local.read_local(changed, fmt))
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.run()
+    assert len(world.assessor.calls) == calls + 1 and len(_records(world, document_id)) == 2
+    assert world.stores.security.get_state(document_id).approval_state == ApprovalState.PENDING
+    assert _active(world, document_id) == 1  # the new content waits for the decision

@@ -32,18 +32,7 @@ from indexer.contract.values import (
 from pydantic import ValidationError
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACT_REF = "docs/rag-implementation-plan:reports/02-실무-문서RAG-계약-정의.md"
-# Decided ahead of the contract text: every document has its uploader as owner (the text still says `Y?`), and
-# the status view carries the processing state's quality warnings (contract 0.5.0, not yet in the text) and the
-# state of the latest reprocess apart from the searchable active generation (3.12). The security assessment modes
-# (#51), `source_reading` (#56, 2.4 and 3.12), `scope` (#57, 3.12) and `page_ocr` (#59, 2.4 and 3.12) are in the contract text of the working tree (reports/02), not yet
-# in that branch. So is `Element.purpose` (#78, 2.3).
-ACCEPTED_DIFFERENCES = ["Document: extra page_ocr, source_reading", "ReprocessRequest: extra page_ocr, scope, source_reading",
-                        "RepresentationMembership: extra language",
-                        "Document: required owner(Y?≠Y)", "DocumentStatusView: extra extraction, pause_state, reading, reprocess, warnings",
-                        "EvidenceLedger: extra excluded_document_ids", "SearchResponse: extra check_error, rerank_error, unchecked_ranges",
-                        "SecurityAssessment: extra mode", "SecurityAssessmentSettings: extra mode",
-                        "TableExtension: extra check_items", "Element: extra purpose"]
+CONTRACT = ROOT / "reports" / "02-실무-문서RAG-계약-정의.md"
 TS = "2026-11-30T01:02:03Z"
 USER = {"actor_type": "user", "user_id": "u1", "role": "user"}
 PROVENANCE = {"origin": "parser", "route": "layout_analysis", "confidence": 0.9}
@@ -90,7 +79,7 @@ def assessment(**changes):
             "criteria": {"base_version": "b1", "additional_instructions_version": None},
             "model": {"model": {"model_id": "llm.a", "model_version": 2}, "provider_id": "p", "connection_version": 1,
                       "provider_model_name": "m", "settings_hash": "sha256:ef", "selected_by": "task_default"},
-            "requested_by": USER, "assessed_at": TS} | changes
+            "requested_by": USER, "assessed_at": TS, "mode": "document"} | changes
 
 
 # values.py — 1.2, 1.3, 1.4, 1.5, 1.6, 1.9
@@ -187,8 +176,6 @@ def test_ingestion_explicit_validators():
     failed = roundtrip(SecurityAssessment, assessment(execution_status="failed", classification=None, error=ERROR,
                                                       findings=[], model=None))
     assert failed["classification"] is None and failed["model"] is None
-    with pytest.raises(ValidationError):  # upload assessment has no generation
-        SecurityAssessment.model_validate(assessment(target={"generation": 2, "items": []}))
     with pytest.raises(ValidationError):  # finding origin is model_generated
         SecurityFinding.model_validate({"category": "c", "reason": "r", "source_locations": [], "confidence": None,
                                         "provenance": {"origin": "parser", "confidence": None}})
@@ -286,14 +273,6 @@ def test_check_script_reports_differences(tmp_path):
     assert "SourceFile: required size_bytes(Y?≠Y)" in result.stdout
 
 
-def test_check_script_matches_contract(tmp_path):
-    shown = subprocess.run(["git", "show", CONTRACT_REF], check=False, capture_output=True, cwd=ROOT)
-    if shown.returncode != 0:
-        pytest.skip("contract document is not available from git")
-    contract = tmp_path / "contract.md"
-    contract.write_bytes(shown.stdout)
-    result = run_check(contract)
-    reported = [line for line in result.stdout.splitlines()
-                if ": " in line and not line.startswith(("checked ", "code types ", "differences: "))]
-    assert sorted(reported) == sorted(ACCEPTED_DIFFERENCES), result.stdout + result.stderr
-    assert f"differences: {len(ACCEPTED_DIFFERENCES)}" in result.stdout
+def test_check_script_matches_contract():
+    result = run_check(CONTRACT)
+    assert result.returncode == 0 and "differences: 0" in result.stdout, result.stdout + result.stderr

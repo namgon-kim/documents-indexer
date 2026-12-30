@@ -188,26 +188,6 @@ class Document:
                     gone.add(block.units[0].index)
         return found
 
-    def locate(self, body: str) -> dict[int, tuple[int, int]] | None:
-        """Where each unit is in `body`, a body that is not written as the writer writes it (an answer stored before):
-        found by the characters the unit reads, in order. None when that cannot be done without a guess."""
-        found, cursor = {}, 0
-        for unit in self.units:
-            atoms = unit.every_atom()
-            if any(atom.synthetic for atom in atoms):
-                return None
-            needles = [unit.code] if unit.kind == "code" else [atom.text.strip() for atom in atoms if atom.text.strip()]
-            start = None
-            for needle in needles:
-                at = body.find(needle, cursor)
-                if at < 0:
-                    return None
-                start = at if start is None else start
-                cursor = at + len(needle)
-            if start is not None:
-                found[unit.index] = (start, cursor)
-        return found
-
     def write(self, removed: frozenset[int] | set[int] = frozenset(),
               mapping: dict[int, int] | None = None) -> tuple[str, dict[int, tuple[int, int]]]:
         """The body without the `removed` units and what depends on them (`dependents`), its citation numbers

@@ -1,4 +1,4 @@
-"""Contract 6 tools: 6.1 common call and result, 6.2 the model view, 6.3–6.8 tool inputs and outputs.
+"""Contract 6 tools: 6.1 common call and result, 6.3–6.8 tool inputs and outputs.
 
 `search` takes `SearchRequest` (5.3) without `snapshot_id`·`request_context` and returns `SearchResponse` (5.4);
 `query` takes `TableQuery` and returns `TableQueryResult` (6.5, `contract.query`). The other inputs and outputs are here.
@@ -14,7 +14,6 @@ from indexer.contract.capabilities import ElementCapabilities, RepresentationKin
 from indexer.contract.common import (
     ActionId,
     DocumentId,
-    EntityId,
     EvidenceId,
     RequestContext,
     RunId,
@@ -23,16 +22,14 @@ from indexer.contract.common import (
 )
 from indexer.contract.enums import CheckType, RelationLayer, RelationType
 from indexer.contract.errors import Error
-from indexer.contract.model import Element, Mention, RelationEndpoint
+from indexer.contract.model import Element, RelationEndpoint
 from indexer.contract.search import ExactMatchCondition, SearchFilter
 from indexer.contract.values import (
     CheckedRange,
-    Completeness,
     Continuation,
     ElementRef,
     EvidenceRef,
-    Origin,
-    QualityStatus,
+    RequestInput,
     SourceRange,
     TypedValue,
 )
@@ -61,7 +58,6 @@ class ToolName(StrEnum):
     SEARCH = "search"
     READ = "read"
     QUERY = "query"
-    LOOKUP_ENTITY = "lookup_entity"
     GET_RELATIONS = "get_relations"
     CALCULATE = "calculate"
 
@@ -124,40 +120,10 @@ class ToolResult(ContractModel):
         return self
 
 
-# 6.2
-
-
-class ModelViewPerformed(ContractModel):
-    method: CheckType
-    exhaustive: bool
-    has_more: bool
-    unprocessed: bool
-
-
-class ModelViewItem(ContractModel):
-    item_ref: str
-    element_refs: list[ElementRef]
-    origin: Origin
-    confidence: float | None
-    quality_status: QualityStatus
-    generated: bool
-    content: dict[str, Any]
-
-
-class ModelView(ContractModel):
-    tool_call_id: ToolCallId
-    tool: ToolName
-    outcome: ToolOutcome
-    performed: ModelViewPerformed
-    summary: str
-    items: list[ModelViewItem]
-    truncated: bool
-
-
 # 6.3 search input: SearchRequest (5.3) without snapshot_id and request_context.
 
 
-class SearchInput(ContractModel):
+class SearchInput(RequestInput):
     mode: Literal["ranked", "exact_match"]
     query: Annotated[str, Field(min_length=1, max_length=2000)] | None = None
     exact_conditions: Annotated[list[ExactMatchCondition], Field(min_length=1)] | None = None
@@ -189,7 +155,7 @@ OVERVIEW_DOCUMENTS = 5  # documents one overview read covers
 ELEMENT_READ_MAX = 40   # elements one `elements` read returns
 
 
-class ReadInput(ContractModel):
+class ReadInput(RequestInput):
     # `overview` (beyond 6.4): the generated document overview and section summaries of `document_ids` in the
     # snapshot, or their top-level outline when none was generated. Generated text is context, never evidence.
     # `elements` (beyond 6.4): several stored elements read whole, each as evidence (the sources an overview entry
@@ -232,45 +198,10 @@ class ScanMatch(ContractModel):
     excerpt: str
 
 
-# 6.6 lookup_entity
-
-
-class LookupEntityInput(ContractModel):
-    mode: Literal["resolve", "occurrences"]
-    name: str | None = None
-    identifier: str | None = None
-    entity_id: EntityId | None = None
-    entity_kind: str | None = None
-    filter: SearchFilter | None = None
-    cursor: str | None = None
-
-    @model_validator(mode="after")
-    def _mode_fields(self):
-        if self.mode == "resolve" and (self.name is None) == (self.identifier is None):
-            raise ValueError("resolve takes one of name and identifier (6.6)")
-        if self.mode == "occurrences" and self.entity_id is None:
-            raise ValueError("occurrences needs entity_id (6.6)")
-        return self
-
-
-class EntityCandidate(ContractModel):
-    entity_id: EntityId
-    canonical_name: str
-    entity_kind: str
-    match_basis: Literal["identifier", "canonical_name", "alias"]
-    confidence: float | None
-
-
-class EntityOccurrences(ContractModel):
-    mentions: list[Mention]
-    continuation: Continuation
-    coverage: Completeness
-
-
 # 6.7 get_relations
 
 
-class GetRelationsInput(ContractModel):
+class GetRelationsInput(RequestInput):
     from_: RelationEndpoint = Field(alias="from")
     relation_types: list[RelationType] | None = None
     layers: list[RelationLayer] | None = None
@@ -326,7 +257,7 @@ CalculateOperation = Literal["add", "subtract", "multiply", "divide", "sum", "av
                              "ratio", "percent_change", "round", "convert_unit"]
 
 
-class CalculateInput(ContractModel):
+class CalculateInput(RequestInput):
     operation: CalculateOperation
     operands: Annotated[list[Operand], Field(min_length=1, max_length=100)]
     rounding: Rounding | None = None
