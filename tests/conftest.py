@@ -7,6 +7,21 @@ import pytest
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "postgres: needs INDEXER_TEST_DATABASE_URL and psycopg")
+    config.addinivalue_line("markers", "layout_model: reads a PDF with the real layout model")
+
+
+@pytest.fixture(autouse=True)
+def fixed_layout_blocks(request, monkeypatch):
+    """A PDF's blocks are an input of the code under test: every page is one body text block, whatever it holds. Only
+    a test marked `layout_model` runs the model (seconds a page, tens of seconds where it finds a table)."""
+    if request.node.get_closest_marker("layout_model"):
+        return
+    from indexer.ingestion.routes import pdf_pages
+    from indexer.ingestion.routes.pdf_blocks import Block
+    from pypdf import PdfReader
+
+    monkeypatch.setattr(pdf_pages, "layout_blocks", lambda path: {
+        number: [Block("text", (0, 0, 100_000, 100_000))] for number in range(1, len(PdfReader(path).pages) + 1)})
 
 
 @pytest.fixture(scope="session")

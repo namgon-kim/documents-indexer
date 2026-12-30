@@ -1,6 +1,7 @@
 """A real PDF read through the layout model (contract 3.6, PDF 텍스트층의 읽기). These run the model."""
 import io
 
+import pytest
 from indexer.contract.enums import ElementType
 from indexer.contract.values import Origin
 from indexer.ingestion.model_build import BuildOptions, build_model
@@ -11,6 +12,8 @@ from pypdf import PdfReader, PdfWriter
 from pypdf.generic import ArrayObject, NameObject, NumberObject
 
 from tests.support.ingestion import pdf_bytes
+
+pytestmark = pytest.mark.layout_model
 
 
 def test_every_character_of_the_file_is_kept_with_its_line_breaks(tmp_path):
