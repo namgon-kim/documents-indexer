@@ -291,6 +291,8 @@ export interface UploadOptions {
   allowDuplicate?: boolean;
   /** Chosen for this document only: a field left out is decided by the operator's default. */
   pageOcr?: PageOcr;
+  /** Contract 3.16: the review stages asked for. */
+  refinement?: { a: boolean; b: boolean };
 }
 
 export function upload(file: File, options: UploadOptions, session: Session,
@@ -311,6 +313,7 @@ export function upload(file: File, options: UploadOptions, session: Session,
     if (Object.keys(options.modelSelection).length) form.set("model_selection", JSON.stringify(options.modelSelection));
     if (options.denyExternalTransfer) form.set("document_policy", JSON.stringify({ external_transfer: "denied" }));
     if (options.pageOcr && Object.keys(options.pageOcr).length) form.set("page_ocr", JSON.stringify(options.pageOcr));
+    if (options.refinement) form.set("refinement", JSON.stringify(options.refinement));
     if (options.allowDuplicate) form.set("allow_duplicate", "true");
     xhr.send(form);
   });

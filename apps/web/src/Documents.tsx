@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from "react";
+import { Refinement } from "./Refinement";
+import { STAGE_HINTS, STAGE_LABELS } from "./refinementView";
 import { createCounter, createLatest } from "./ordering";
 import type { FormEvent } from "react";
 import { Pending } from "./Pending";
@@ -328,6 +330,7 @@ function UploadCard({ session, requester, onUploaded, onError }: {
   const [selection, setSelection] = useState<Record<string, string[]>>({});
   const [progress, setProgress] = useState<number | null>();
   const [duplicate, setDuplicate] = useState(false);
+  const [review, setReview] = useState({ a: false, b: false });
   const [ocrChoice, setOcrChoice] = useState<ReadChoice>("");
   const [dpi, setDpi] = useState("");
   const format = file ? formatOf(file.name) : undefined;
@@ -350,8 +353,8 @@ function UploadCard({ session, requester, onUploaded, onError }: {
     try {
       setProgress(0);
       await upload(file, { collectionId: collection, tags: parseTags(tags), modelSelection, denyExternalTransfer: deny, allowDuplicate,
-        pageOcr: pageOcr.value }, session, setProgress);
-      setFile(undefined); setTags(""); setDeny(false); setOcrChoice(""); setDpi("");
+        pageOcr: pageOcr.value, refinement: review.a || review.b ? review : undefined }, session, setProgress);
+      setFile(undefined); setTags(""); setDeny(false); setOcrChoice(""); setDpi(""); setReview({ a: false, b: false });
       onUploaded();
     } catch (reason) {
       if (reason instanceof ApiError && reason.code === "DUPLICATE_DOCUMENT") setDuplicate(true);
@@ -422,6 +425,13 @@ function UploadCard({ session, requester, onUploaded, onError }: {
         {!!file && !hasPageReading(format) && <p className="hint">이 파일 형식에는 적용되지 않습니다.</p>}
       </details>
       <fieldset className="form-section">
+        <legend>보조 판정</legend>
+        {(["a", "b"] as const).map(stage => <label key={stage} className="switch-row">
+          <input type="checkbox" role="switch" className="switch" checked={review[stage]}
+            onChange={event => setReview(current => ({ ...current, [stage]: event.target.checked }))}/>
+          <span><strong>{STAGE_LABELS[stage]}</strong><small>{STAGE_HINTS[stage]} 모델 호출 비용이 듭니다.</small></span></label>)}
+      </fieldset>
+      <fieldset className="form-section">
         <legend>보안</legend>
         <label className="switch-row"><input type="checkbox" role="switch" className="switch" checked={deny} onChange={event => setDeny(event.target.checked)}/>
           <span><strong>외부 모델 전송 금지</strong><small>켜면 내부 처리 연결의 모델만 사용합니다.</small></span></label>
@@ -458,6 +468,7 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
   const [accessTags, setAccessTags] = useState((item.document?.access_tags ?? []).join(", "));
   const [busy, setBusy] = useState(false);
   const [structure, setStructure] = useState(false);
+  const [reviewing, setReviewing] = useState(false);
   const [ocrChoice, setOcrChoice] = useState<ReadChoice>("");
   const [dpi, setDpi] = useState("");
   const lastEvent = useRef<StreamCursor>({ last: 0 });
@@ -592,6 +603,11 @@ function DocumentRow({ item, seq, reload, session, approver, onChanged, onError 
           <input id={`access-tags-${id}`} value={accessTags} onChange={event => setAccessTags(event.target.value)} placeholder="쉼표로 구분"/>
           <button className="secondary" disabled={busy || live}>저장</button></form>
         {live && <p className="hint">처리 중에는 접근 태그를 바꿀 수 없습니다.</p>}
+      </details>}
+      {attributes && <details className="row-more" onToggle={event => setReviewing((event.target as HTMLDetailsElement).open)}>
+        <summary>보조 판정 · 오탈자 추천</summary>
+        {reviewing && <Refinement key={`${contentAccessKey(view)}|${reload}`} id={id} session={session}
+          canChange={!blocked} onError={onError}/>}
       </details>}
       {attributes && <details className="row-more" onToggle={event => setStructure((event.target as HTMLDetailsElement).open)}>
         <summary>문서 정보 · 원본 구조</summary>

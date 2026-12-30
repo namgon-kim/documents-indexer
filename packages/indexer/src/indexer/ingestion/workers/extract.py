@@ -56,7 +56,7 @@ from indexer.ingestion.formats import LOCAL_FORMATS, NATIVE_FORMATS
 from indexer.ingestion.model_build import BuildOptions, replace_elements
 from indexer.ingestion.parser_output import ParserOutput
 from indexer.ingestion.quality import evaluate
-from indexer.ingestion.review_record import ReviewRecord, record_key
+from indexer.ingestion.review_record import ReviewRecord, load, next_key
 from indexer.ingestion.routes.native_images import local_images
 from indexer.ingestion.scheduler.pipeline import publish_after, refine_after
 from indexer.ingestion.source_reading import effective
@@ -358,7 +358,15 @@ def build_generation(ctx: JobContext, record: DocumentRecord, output: ParserOutp
     build = build_or_fail(output, options) if apply is None else apply(build_or_fail, options)
     if review is None:
         review = ReviewRecord(output, refinement.collect(output, build), missing=missing, provenance=reading)
-    ctx.put_object(record_key(ctx.document_id, generation), review.stream())
+        state = ctx.runtime.stores.publication.generation_state(ctx.document_id)
+        previous = load(ctx.runtime.stores.objects, ctx.document_id, state.active_generation) \
+            if state and state.active_generation else None
+        if previous is not None:  # 3.16: choices made before a reprocess are kept, or asked to be confirmed again
+            review.suggestions = refinement.stale(build, previous.suggestions)
+            review.asked_texts = previous.asked_texts
+            elements, review.overrides = refinement.apply_overrides(build.elements, previous.overrides)
+            build = replace_elements(build, output, options, elements)
+    ctx.put_object(next_key(ctx.runtime.stores.objects, ctx.document_id, generation), review.stream())
     datasets = _build_datasets(ctx, record, output, generation, build, lease.fencing_token)
     ready = {element_id for element_id, item in datasets.items() if item.dataset.status == "ready"}
     if ready:
@@ -415,7 +423,9 @@ def build_generation(ctx: JobContext, record: DocumentRecord, output: ParserOutp
     selection = ctx.payload.get("refine") or (record.document.refinement
                                          or RefinementSelection(a=False, b=False)).to_contract()
     wanted = [stage for stage, on in selection.items() if on]
-    if apply is None and any(item.stage.value in wanted for item in review.items):
+    reviewable = any(item.stage.value in wanted for item in review.items) \
+        or "a" in wanted and bool(refinement.typo_elements(output, build))
+    if apply is None and reviewable:
         # 3.16: the review runs on this sealed generation and its result is what gets published
         publish = refine_after(ctx.document_id, ctx.record.job_id, {
             "refine": selection, "base_generation": generation, "publish": publishing, **reprocess},

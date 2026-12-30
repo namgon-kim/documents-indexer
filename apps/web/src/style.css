@@ -763,3 +763,11 @@ label.field { max-width: 560px; }
 .answer-note { color: var(--text-secondary); font-size: .77rem; line-height: 1.55; }
 .answer-note::before { content: "· "; color: var(--subtle); }
 @media (max-width: 560px) { .answer-basis-body { padding-left: 14px; } }
+
+.refinement-stages { list-style: none; padding: 0; display: grid; gap: 8px; }
+.refinement-stages li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.refinement-stages small { flex: 1 1 100%; }
+.suggestion-unit { display: grid; gap: 6px; }
+.suggestion { display: flex; align-items: baseline; gap: 8px; }
+.suggestion del { opacity: .6; }
+.suggestion ins { font-weight: 600; text-decoration: none; }

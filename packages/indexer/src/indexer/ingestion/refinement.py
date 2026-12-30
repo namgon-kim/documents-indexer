@@ -19,12 +19,15 @@ from indexer.contract.model import Element, Relation, RelationEndpoint
 from indexer.contract.review import (
     Correction,
     ItemState,
+    Override,
     ReviewStage,
     TextSource,
+    TypoState,
+    TypoSuggestion,
     UnresolvedItem,
     UnresolvedKind,
 )
-from indexer.contract.values import Origin, Provenance
+from indexer.contract.values import CharSpan, Origin, Provenance
 from indexer.element_types.boundaries import is_body, neighbour
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.html_content import first_table, parse_html
@@ -297,3 +300,73 @@ def _relation(kind: RelationType, source: Element, target: Element, joint: str |
         target=RelationEndpoint(element_ref=element_ref(target)),
         provenance=Provenance(origin=Origin.MODEL_GENERATED, confidence=None),
         evidence_locations=[*source.source_locations, *target.source_locations], usable_as_evidence=True)
+
+
+# --- typo suggestions and the person's choices (3.16, 3.11) ------------------------------------------------------
+
+def text_hash(element: Element) -> str:
+    return canonical_hash(element.text)
+
+
+def typo_elements(output: ParserOutput, build: ModelBuild) -> list[Element]:
+    """The elements suggestions are made about: body and heading text the file itself holds."""
+    return [element for element in build.elements
+            if element.element_type in (ElementType.TEXT, ElementType.SECTION) and element.text.strip()
+            and element.purpose.value != "notice" and element.element_id in build.raw_of
+            and text_source(element, output.elements[build.raw_of[element.element_id]]) == TextSource.FILE]
+
+
+def suggestion(element: Element, given: Mapping[str, Any]) -> TypoSuggestion | None:
+    """A model's suggestion, only when `before` is what the element holds at that range."""
+    start, end, before, after = (given.get(name) for name in ("start", "end", "before", "after"))
+    if not (type(start) is int and type(end) is int and 0 <= start < end <= len(element.text)):
+        return None
+    if not isinstance(before, str) or not isinstance(after, str) or element.text[start:end] != before \
+            or after == before:
+        return None
+    identity = {"element": element.element_id, "text": text_hash(element), "start": start, "end": end, "after": after}
+    return TypoSuggestion(
+        suggestion_id=f"typ_{_digest(identity)}", document_id=element.document_id,
+        source_unit_id=element.source_locations[0].source_unit_id, element_id=element.element_id,
+        range=CharSpan(start=start, end=end), before=before, after=after, input_hash=text_hash(element),
+        state=TypoState.OPEN)
+
+
+def stale(build: ModelBuild, suggestions: Sequence[TypoSuggestion]) -> list[TypoSuggestion]:
+    """`suggestions` carried to `build` (before overrides): an open one whose text changed is stale."""
+    hashes = {element.element_id: text_hash(element) for element in build.elements}
+    return [item.model_copy(update={"state": TypoState.STALE})
+            if item.state == TypoState.OPEN and hashes.get(item.element_id) != item.input_hash else item
+            for item in suggestions]
+
+
+def apply_overrides(elements: Sequence[Element], overrides: Sequence[Override]
+                    ) -> tuple[list[Element], list[Override]]:
+    """The elements with the person's changes. One whose text is not the text it was made on, or that overlaps
+    another, is not applied: `needs_reconfirmation`."""
+    by_id = {element.element_id: element for element in elements}
+    state: dict[str, str] = {}
+    changed: dict[str, Element] = {}
+    for element_id in {item.target.element_id for item in overrides}:
+        element = by_id.get(element_id)
+        mine = sorted((item for item in overrides if item.target.element_id == element_id
+                       and item.application_state != "withdrawn"),
+                      key=lambda item: item.target.range.start, reverse=True)
+        text, limit, corrections = element.text if element else "", None, []
+        for item in mine:
+            span = item.target.range
+            if element is None or item.input_hash != text_hash(element) or (limit is not None and span.end > limit):
+                state[item.override_id] = "needs_reconfirmation"
+                continue
+            corrections.append(Correction(item_id=item.override_id, kind="typo",
+                                          before=element.text[span.start:span.end], after=item.value,
+                                          origin="user"))
+            text = text[:span.start] + item.value + text[span.end:]
+            limit, state[item.override_id] = span.start, "applied"
+        if corrections:
+            changed[element_id] = element.model_copy(update={
+                "text": text, "corrections": [*element.corrections, *reversed(corrections)],
+                "provenance": element.provenance.model_copy(update={"override_id": corrections[-1].item_id})})
+    return ([changed.get(element.element_id, element) for element in elements],
+            [item.model_copy(update={"application_state": state.get(item.override_id, item.application_state)})
+             for item in overrides])

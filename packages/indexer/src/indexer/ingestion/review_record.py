@@ -6,13 +6,27 @@ from dataclasses import dataclass, field
 from io import BytesIO
 from typing import Any
 
-from indexer.contract.review import ItemState, RefinementStageState, ReviewStage, StageState, UnresolvedItem
+from indexer.contract.review import (
+    ItemState,
+    Override,
+    RefinementStageState,
+    ReviewStage,
+    StageState,
+    TypoSuggestion,
+    UnresolvedItem,
+)
 from indexer.ingestion.parser_output import ParserOutput, output_from_json, output_to_json
 from indexer.ingestion.refinement import Answer
 
 
-def record_key(document_id: str, generation: int) -> str:
-    return f"documents/{document_id}/review/{generation}.json"
+def _versions(objects, document_id: str, generation: int) -> list[str]:
+    return objects.list_keys(f"documents/{document_id}/review/{generation}")
+
+
+def next_key(objects, document_id: str, generation: int) -> str:
+    """Objects are never rewritten: every change of a generation's record is a new version, the last one in force.
+    One writer at a time: the job that holds the document, or a request under the document's lock."""
+    return f"documents/{document_id}/review/{generation}/{len(_versions(objects, document_id, generation)):06d}.json"
 
 
 @dataclass
@@ -24,25 +38,31 @@ class ReviewRecord:
     # how the reading was made (`extract`): what the parser could not use, and who read what (2.4)
     missing: dict[str, str] = field(default_factory=dict)
     provenance: dict[str, Any] | None = None
+    suggestions: list[TypoSuggestion] = field(default_factory=list)
+    overrides: list[Override] = field(default_factory=list)
+    asked_texts: list[str] = field(default_factory=list)  # text hashes suggestions were already asked about
 
     def stream(self) -> BytesIO:
         return BytesIO(json.dumps({
             "reading": output_to_json(self.output), "items": [item.to_contract() for item in self.items],
             "answers": [answer.to_json() for answer in self.answers],
             "stages": [stage.value for stage in self.stages], "missing": self.missing,
-            "provenance": self.provenance}, ensure_ascii=False).encode())
+            "provenance": self.provenance, "suggestions": [item.to_contract() for item in self.suggestions],
+            "overrides": [item.to_contract() for item in self.overrides], "asked_texts": self.asked_texts}, ensure_ascii=False).encode())
 
 
 def load(objects, document_id: str, generation: int) -> ReviewRecord | None:
-    key = record_key(document_id, generation)
-    if key not in objects.list_keys(f"documents/{document_id}/review"):
+    versions = _versions(objects, document_id, generation)
+    if not versions:
         return None
-    with objects.get(key) as stream:
+    with objects.get(versions[-1]) as stream:
         data: dict[str, Any] = json.loads(stream.read())
     return ReviewRecord(output_from_json(data["reading"]),
                         [UnresolvedItem.model_validate(item) for item in data["items"]],
                         [Answer.from_json(answer) for answer in data["answers"]],
-                        [ReviewStage(stage) for stage in data["stages"]], data["missing"], data["provenance"])
+                        [ReviewStage(stage) for stage in data["stages"]], data["missing"], data["provenance"],
+                        [TypoSuggestion.model_validate(item) for item in data["suggestions"]],
+                        [Override.model_validate(item) for item in data["overrides"]], data["asked_texts"])
 
 
 def stage_states(record: ReviewRecord) -> list[RefinementStageState]:

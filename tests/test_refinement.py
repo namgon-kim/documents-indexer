@@ -152,3 +152,102 @@ def test_table_answers_must_be_a_grid_of_the_same_characters():
     assert refinement._table_html(good, item)
     assert refinement._table_html([[{"text": "a"}], [{"text": "c"}]], item) is None  # a character lost
     assert refinement._table_html([[{"text": "a"}, {"text": "b"}], [{"text": "c"}]], item) is None  # a hole
+
+
+def _suggester(world, *, offset=0):
+    """A model that reads "recieve" as a misspelling."""
+    gateway, asked = world.ingestion.runtime.gateway, []
+
+    class Suggester(Reviewer):
+        def run(self, decision, call, operation):
+            if decision != TaskType.TEXT_REVIEW:
+                return super().run(decision, call, operation)
+
+            class Adapter:
+                def complete(self, payload, *, timeout):
+                    texts = json.loads(payload["messages"][-1]["content"])["texts"]
+                    asked.append(texts)
+                    found = [{"element_id": item["element_id"], "start": item["text"].index("recieve") + offset,
+                              "end": item["text"].index("recieve") + offset + 7, "before": "recieve",
+                              "after": "receive"} for item in texts if "recieve" in item["text"]]
+                    return {"choices": [{"message": {"content": json.dumps({"suggestions": found})}}]}
+
+            class Result:
+                value = operation(Adapter())
+
+            return Result()
+
+    suggester = Suggester(world, lambda item: {"verdict": "undetermined"})
+    assert suggester.gateway is gateway
+    return asked
+
+
+def _suggestions(w, document_id):
+    return w.ingestion.control.suggestions(context(USER), document_id)[1].suggestions
+
+
+def _correct(w, document_id):
+    w.ingestion.control.refine(context(USER), document_id, stages=["a"])
+    w.run()
+
+
+def test_a_suggestion_is_applied_only_when_the_person_accepts_it(world):
+    asked = _suggester(world)
+    document_id = _published(world, "please recieve this")
+    _correct(world, document_id)
+    [suggestion] = _suggestions(world, document_id)
+    assert suggestion.state == "open" and _elements(world, document_id)[0].text == "please recieve this"
+    world.ingestion.control.decide_suggestions(context(USER), document_id, accept=[suggestion.suggestion_id],
+                                               reject=[])
+    world.run()
+    [element] = _elements(world, document_id)
+    assert element.text == "please receive this" and element.corrections[0].before == "recieve"
+    assert element.corrections[0].origin == "user" and len(asked) == 1
+    with pytest.raises(IngestionError) as again:
+        world.ingestion.control.decide_suggestions(context(USER), document_id, accept=[suggestion.suggestion_id],
+                                                   reject=[])
+    assert again.value.error.code == "INVALID_REQUEST"
+    world.ingestion.control.reprocess(context(USER), document_id, reason="user_request")
+    world.run()
+    assert _elements(world, document_id)[0].text == "please receive this"  # the choice survives the re-read
+
+
+def test_a_suggestion_whose_range_does_not_hold_its_words_is_dropped(world):
+    _suggester(world, offset=1)
+    document_id = _published(world, "please recieve this")
+    _correct(world, document_id)
+    assert _suggestions(world, document_id) == []
+
+
+def test_the_review_endpoints(world, tmp_path):
+    from indexer.config import Config
+
+    from apps.api.main import create_app
+    from tests.support.api import Api, error_of, signed_in
+    from tests.support.ingestion import OTHER
+
+    _suggester(world)
+    app = create_app(Config(tmp_path / "data", access_key="k" * 32, web_dir=tmp_path / "no-web"),
+                     ingestion=world.ingestion)
+    client, csrf = signed_in(app)
+    api = Api(client, csrf)
+    try:
+        uploaded = api.upload(pdf_bytes("please recieve this"), name="p.pdf", page_ocr='{"whole_document": false}',
+                              refinement='{"a": true, "b": false}')
+        document_id = uploaded.json()["document_id"]
+        world.run()
+        path = f"/v1/documents/{document_id}"
+        assert api.get(f"{path}/refinement").json()["selection"] == {"a": True, "b": False}
+        answered = api.get(f"{path}/typo-suggestions")
+        assert answered.status_code == 200, answered.text
+        [unit] = answered.json()["units"]
+        [found] = unit["suggestions"]
+        assert unit["ordinal"] == 1 and found["before"] == "recieve" and "recieve" in found["text"]
+        error_of(api.get(f"{path}/typo-suggestions", OTHER), 404, "DOCUMENT_NOT_FOUND")
+        chosen = api.send("POST", f"{path}/typo-suggestions/decisions", reject=[found["suggestion_id"]])
+        assert chosen.status_code == 202, chosen.text
+        assert api.get(f"{path}/typo-suggestions").json()["units"] == []
+        started = api.send("POST", f"{path}/refinement", stages=["b"])
+        assert started.status_code == 202, started.text
+    finally:
+        client.__exit__(None, None, None)

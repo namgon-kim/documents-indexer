@@ -1,9 +1,11 @@
 """Unresolved items and model review of a reading (contract 3.16)."""
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
+
+from pydantic import AwareDatetime
 
 from indexer.contract.base import ContractModel
-from indexer.contract.common import DocumentId, ElementId, Generation, SourceUnitId
+from indexer.contract.common import Actor, DocumentId, ElementId, Generation, OverrideId, SourceUnitId
 from indexer.contract.values import CharSpan, SourceLocation
 
 
@@ -74,11 +76,11 @@ class UnresolvedItem(ContractModel):
 
 class Correction(ContractModel):
     """One change a review made to an element (3.16 원래 글의 보존)."""
-    item_id: str
-    kind: UnresolvedKind
+    item_id: str  # the unresolved item, or the accepted suggestion
+    kind: UnresolvedKind | Literal["typo"]
     before: str
     after: str
-    origin: str = "model_generated"
+    origin: str = "model_generated"  # `user`: the person chose it (3.11)
 
 
 class StageState(StrEnum):
@@ -113,3 +115,23 @@ class TypoSuggestion(ContractModel):
     after: str
     input_hash: str
     state: TypoState
+
+
+class OverrideTarget(ContractModel):
+    element_id: ElementId
+    range: CharSpan
+    property: Literal["text"] = "text"
+
+
+class Override(ContractModel):
+    """A person's change to the text (3.11). `input_hash`: of the element's text before any override."""
+    override_id: OverrideId
+    document_id: DocumentId
+    region_key: str
+    input_hash: str
+    target: OverrideTarget
+    operation: Literal["set", "delete", "add"]
+    value: str | None = None
+    created_by: Actor
+    created_at: AwareDatetime
+    application_state: Literal["applied", "needs_reconfirmation", "withdrawn"]

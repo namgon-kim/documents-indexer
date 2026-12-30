@@ -49,7 +49,13 @@ from indexer.contract.jobs import (
     ReprocessRequest,
     ReprocessRequester,
 )
-from indexer.contract.review import RefinementSelection, ReviewStage
+from indexer.contract.review import (
+    Override,
+    OverrideTarget,
+    RefinementSelection,
+    ReviewStage,
+    TypoState,
+)
 from indexer.ingestion import page_ocr as page_ocr_setting
 from indexer.ingestion import review_record
 from indexer.ingestion.conversion import content_identity
@@ -392,7 +398,6 @@ class IngestionControl:
                confirm_rerun_b: bool = False) -> dict[str, Any]:
         """Run the chosen stages on the document (3.16): merged into an extraction that waits, otherwise a review of
         the latest generation in the place of the waiting review and publication."""
-        stores = self.runtime.stores
         chosen = {ReviewStage(stage) for stage in stages}
 
         def rule(facts: DocumentFacts) -> Error | None:
@@ -412,37 +417,106 @@ class IngestionControl:
         def apply(facts: DocumentFacts, event_id: str) -> dict[str, Any]:
             done = self.review_record(document_id)[1].stages
             wanted = chosen | ({ReviewStage.B} if ReviewStage.A in chosen and ReviewStage.B in done else set())
-            jobs = stores.jobs.list_for_document(document_id)
-            waiting = [job for job in jobs if job.status in _WAITING and job.job.job_kind != JobKind.DELETE_DOCUMENT]
-            for job in waiting:
-                earlier = job.payload.get("refine") or {}
-                wanted |= {ReviewStage(stage) for stage, on in earlier.items() if on}
-            selection = {stage.value: stage in wanted for stage in ReviewStage}
+            return self._queue_review(context, document_id, event_id, wanted)
+
+        return self._control(context, document_id, "reprocess", apply, rule)
+
+    def _queue_review(self, context: RequestContext, document_id: DocumentId, event_id: str,
+                      wanted: set[ReviewStage], choose: Callable[[ReviewRecord], None] | None = None
+                      ) -> dict[str, Any]:
+        """A review in the place of the document's waiting review and publication (3.16); merged into an extraction
+        that waits. `choose` changes what is kept beside the generation the review reads."""
+        stores = self.runtime.stores
+        jobs = stores.jobs.list_for_document(document_id)
+        waiting = [job for job in jobs if job.status in _WAITING and job.job.job_kind != JobKind.DELETE_DOCUMENT]
+        for job in waiting:
+            earlier = job.payload.get("refine") or {}
+            wanted = wanted | {ReviewStage(stage) for stage, on in earlier.items() if on}
+        selection = {stage.value: stage in wanted for stage in ReviewStage}
+        extracting = next((job for job in waiting if job.job.job_kind == JobKind.EXTRACT), None)
+        replaced = [] if extracting else [job for job in waiting
+                                          if job.job.job_kind in (JobKind.PUBLISH, JobKind.REFINE_REGION)]
+        state = stores.publication.generation_state(document_id)
+        base, pending, overrides = state.active_generation, None, choose is not None
+        for job in replaced:  # the latest wins: what waits to be published is what the review reads
+            if job.job.job_kind == JobKind.PUBLISH:
+                base = job.job.expected_generation
+                pending = {key: value for key, value in job.payload.items() if key != "refine"}
+            else:
+                base, pending = job.payload["base_generation"], job.payload.get("publish")
+                overrides = overrides or bool(job.payload.get("overrides"))
+        if stores.jobs.discard_waiting([job.job_id for job in replaced],
+                                       {"cancel_reason": SUPERSEDED}) != len(replaced):
+            raise store_error("PHASE_MISMATCH", "a waiting job started meanwhile")
+        generations = {job.job.expected_generation for job in replaced if job.job.job_kind == JobKind.PUBLISH}
+        for manifest in stores.publication.list_for_document(document_id):
+            if manifest.generation in generations and manifest.status in ABORTABLE:
+                stores.publication.discard(manifest.publication_id)
+        if choose is None and wanted:
             stores.documents.set_refinement(document_id, RefinementSelection.model_validate(selection))
-            extracting = next((job for job in waiting if job.job.job_kind == JobKind.EXTRACT), None)
-            if extracting is not None:  # its generation is reviewed when it is built
-                stores.jobs.update_waiting_payload(extracting.job_id, {**extracting.payload, "refine": selection})
-                return {"accepted": True, "merged_into": extracting.job_id}
-            replaced = [job for job in waiting if job.job.job_kind in (JobKind.PUBLISH, JobKind.REFINE_REGION)]
-            state = stores.publication.generation_state(document_id)
-            base, pending = state.active_generation, None
-            for job in replaced:  # the latest wins: what waits to be published is what the review reads
-                if job.job.job_kind == JobKind.PUBLISH:
-                    base = job.job.expected_generation
-                    pending = {key: value for key, value in job.payload.items() if key != "refine"}
-                else:
-                    base, pending = job.payload["base_generation"], job.payload.get("publish")
-            discarded = stores.jobs.discard_waiting([job.job_id for job in replaced], {"cancel_reason": SUPERSEDED})
-            if discarded != len(replaced):
-                raise store_error("PHASE_MISMATCH", "a waiting job started meanwhile")
-            generations = {job.job.expected_generation for job in replaced if job.job.job_kind == JobKind.PUBLISH}
-            for manifest in stores.publication.list_for_document(document_id):
-                if manifest.generation in generations and manifest.status in ABORTABLE:
-                    stores.publication.discard(manifest.publication_id)
-            payload = {"refine": selection, "base_generation": base, "data_policy": context.data_policy.to_contract(),
-                       "reprocess": {"reason": "user_request"}, **({"publish": pending} if pending else {})}
+        if extracting is not None:  # its generation is reviewed when it is built
+            stores.jobs.update_waiting_payload(extracting.job_id, {**extracting.payload, "refine": selection})
+            result = {"accepted": True, "merged_into": extracting.job_id}
+        else:
+            result = None
+        payload = {"refine": selection, "base_generation": base, "data_policy": context.data_policy.to_contract(),
+                   "reprocess": {"reason": "user_request"}, **({"overrides": True} if overrides else {}),
+                   **({"publish": pending} if pending else {})}
+        if result is None:
             job = stores.jobs.enqueue(requested_review(document_id, event_id, payload))
-            return {"accepted": True, "job_ids": [job.job_id]}
+            result = {"accepted": True, "job_ids": [job.job_id]}
+        if choose is not None:  # last: the record is written only when the request stands
+            self._keep_choices(document_id, base, choose)
+        return result
+
+    def _keep_choices(self, document_id: DocumentId, generation: int,
+                      choose: Callable[[ReviewRecord], None]) -> None:
+        objects = self.runtime.stores.objects
+        record = review_record.load(objects, document_id, generation)
+        choose(record)
+        objects.put(review_record.next_key(objects, document_id, generation), record.stream())
+
+    def suggestions(self, context: RequestContext, document_id: DocumentId) -> tuple[int, ReviewRecord] | None:
+        """The active generation's suggestions, for a caller that has checked content access."""
+        self.status(context, document_id)
+        return self.review_record(document_id)
+
+    def decide_suggestions(self, context: RequestContext, document_id: DocumentId, *, accept: Sequence[str],
+                           reject: Sequence[str]) -> dict[str, Any]:
+        """The person's choice (3.16): accepted suggestions become overrides (3.11) and a new generation."""
+        accepted, rejected = set(accept), set(reject)
+
+        def rule(facts: DocumentFacts) -> Error | None:
+            if facts.document.security.approval_state in GATED_APPROVALS:
+                return ingestion_error("SECURITY_APPROVAL_REQUIRED", "승인을 기다리거나 거부된 문서입니다.")
+            found = self.review_record(document_id)
+            if found is None or facts.processing.phase not in REPROCESSABLE:
+                return _not_allowed()
+            open_ids = {item.suggestion_id for item in found[1].suggestions if item.state == TypoState.OPEN}
+            if not accepted | rejected or accepted & rejected or not accepted | rejected <= open_ids:
+                return ingestion_error("INVALID_REQUEST", "고를 수 있는 추천이 아닙니다. 목록을 다시 불러와 주세요.")
+            return None
+
+        def decide(record: ReviewRecord) -> None:
+            regions = {item.element_id: item.region_key for item in record.items}
+            now = self.runtime.clock()
+            for index, item in enumerate(record.suggestions):
+                if item.suggestion_id in rejected:
+                    record.suggestions[index] = item.model_copy(update={"state": TypoState.REJECTED})
+                elif item.suggestion_id in accepted:
+                    record.suggestions[index] = item.model_copy(update={"state": TypoState.ACCEPTED})
+                    record.overrides.append(Override(
+                        override_id=new_uuid7(), document_id=document_id,
+                        region_key=regions.get(item.element_id, item.element_id), input_hash=item.input_hash,
+                        target=OverrideTarget(element_id=item.element_id, range=item.range), operation="set",
+                        value=item.after,
+                        created_by=context.actor, created_at=now, application_state="applied"))
+
+        def apply(facts: DocumentFacts, event_id: str) -> dict[str, Any]:
+            if accepted:
+                return self._queue_review(context, document_id, event_id, set(), decide)
+            self._keep_choices(document_id, self.review_record(document_id)[0], decide)
+            return {"accepted": True}
 
         return self._control(context, document_id, "reprocess", apply, rule)
 

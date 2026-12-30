@@ -361,6 +361,42 @@ def refine(context: RequestContextDep, s: ServicesDep, doc: UUID, body: Refineme
                                       confirm_rerun_b=body.confirm_rerun_b)
 
 
+class SuggestionDecisions(Body):
+    accept: list[str] = Field(default_factory=list)
+    reject: list[str] = Field(default_factory=list)
+
+
+@router.get("/v1/documents/{doc}/typo-suggestions")
+def typo_suggestions(context: RequestContextDep, s: ServicesDep, doc: UUID,
+                     source_unit_id: Annotated[str | None, Query()] = None):
+    """3.16: the open suggestions of the active generation by source unit, each with the text it is in. They quote
+    the content, so content access is needed (4.9)."""
+    content_access(s, context, document_id(doc))
+    found = s.ingestion.control.suggestions(context, document_id(doc))
+    if found is None:
+        return {"generation": None, "units": []}
+    generation, record = found
+    models = s.ingestion.runtime.stores.models
+    ordinals = {unit.source_unit_id: (unit.unit_kind.value, unit.ordinal)
+                for unit in models.list_source_units(document_id(doc), generation)}
+    units: dict[str, list] = {}
+    for item in record.suggestions:
+        if item.state != "open" or source_unit_id not in (None, item.source_unit_id):
+            continue
+        element = models.get_element(document_id(doc), generation, item.element_id)
+        if element is not None:
+            units.setdefault(item.source_unit_id, []).append({**item.to_contract(), "text": element.text})
+    return {"generation": generation, "units": [
+        {"source_unit_id": unit, "unit_kind": ordinals[unit][0], "ordinal": ordinals[unit][1], "suggestions": items}
+        for unit, items in sorted(units.items(), key=lambda pair: ordinals[pair[0]])]}
+
+
+@router.post("/v1/documents/{doc}/typo-suggestions/decisions", status_code=202)
+def decide_typo_suggestions(context: RequestContextDep, s: ServicesDep, doc: UUID, body: SuggestionDecisions):
+    content_access(s, context, document_id(doc))
+    return s.ingestion.control.decide_suggestions(context, document_id(doc), accept=body.accept, reject=body.reject)
+
+
 @router.post("/v1/documents/{doc}/reprocess", status_code=202)
 def reprocess(context: RequestContextDep, s: ServicesDep, doc: UUID, body: ReprocessBody):
     return s.ingestion.control.reprocess(context, document_id(doc), reason=body.reason, region_ids=body.region_ids,
