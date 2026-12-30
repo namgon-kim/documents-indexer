@@ -773,29 +773,34 @@ class NativeExtractor:
         if infer_numbered:
             for parent in root.iter():
                 children = list(parent)
-                texts = [(''.join(''.join(item.itertext()) for item in child.iter() if _local(item.tag) == 't')
+                texts = [(_hwpx_text(child)
                           if _local(child.tag) == 'p' and not any(_local(item.tag) in {'tbl', 'pic'} for item in child.iter()) else '')
                          for child in children]
                 list_nodes.update(id(children[index]) for index in self._consecutive_numbered_items(texts))
         paragraph_index = 0
-        def walk(node, container=None):
+        written = set()  # the text runs whose paragraph is already an element
+        def walk(node, container=None, paragraph=None):
             nonlocal paragraph_index
             tag = _local(node.tag)
             if tag == 'p':
+                # a paragraph inside another (a footnote, a header, a text box) is never guessed to be a heading
+                infer = infer_numbered and paragraph is None
                 paragraph_index += 1
                 container = f"{location['section']}#paragraph-{paragraph_index}"
+                paragraph = node
                 level = outline_levels.get(node.get('paraPrIDRef')) or outline_levels.get('style:' + node.get('styleIDRef', ''))
                 if not any(_local(child.tag) in {'tbl', 'pic'} for child in node.iter()):
-                    text = ''.join(''.join(child.itertext()) for child in node.iter() if _local(child.tag) == 't').strip()
+                    text = _hwpx_text(node)
                     is_list = (id(node) in list_nodes or node.get('paraPrIDRef') in list_properties
                                or 'style:' + node.get('styleIDRef', '') in list_properties)
-                    inferred = not level and infer_numbered and not is_list and bool(self._numbered_heading_level(text))
-                    level = level or (self._numbered_heading_level(text) if infer_numbered and not is_list else None)
+                    inferred = not level and infer and not is_list and bool(self._numbered_heading_level(text))
+                    level = level or (self._numbered_heading_level(text) if infer and not is_list else None)
                     if text and level:
                         self.add('heading', text, f'<h{level}>{escape(text)}</h{level}>', location, container=container)
                         if inferred:
                             self.elements[-1]['_heading_origin'] = 'inferred'
-                        return
+                        # the heading's text is written; what the paragraph holds besides it is still read
+                        written.update(id(run) for run in _hwpx_runs(node))
             if tag == 'tbl':
                 rows = []
                 occupied = set()
@@ -832,14 +837,13 @@ class NativeExtractor:
                             or occupied.intersection(positions) or len(occupied) + len(positions) > 25000):
                             raise ValueError('invalid table span')
                         occupied.update(positions)
-                        value = ' '.join(''.join(n.itertext()) for n in cell.iter() if _local(n.tag) == 't')
+                        value = _hwpx_block_text(cell)
                         tag = 'th' if cell.get('header') in {'1', 'true', 'TRUE'} else 'td'
                         cells.append(f'<{tag} rowspan="{rs}" colspan="{cs}">{escape(value)}</{tag}>')
                         column += int(cs)
                     rows.append('<tr>' + ''.join(cells) + '</tr>')
                 # the table's caption (`hp:caption`, above or below it) is part of the table, as in HWP
-                captions = [' '.join(''.join(n.itertext()) for n in caption.iter() if _local(n.tag) == 't').strip()
-                            for caption in node if _local(caption.tag) == 'caption']
+                captions = [_hwpx_block_text(caption) for caption in node if _local(caption.tag) == 'caption']
                 caption_html = ('<caption>' + escape('\n'.join(text for text in captions if text)) + '</caption>'
                                 if any(captions) else '')
                 self.add('table', html='<table>' + caption_html + ''.join(rows) + '</table>', location=location,
@@ -848,7 +852,7 @@ class NativeExtractor:
                 if any(_local(n.tag) == 'tbl' for n in nested):
                     self.warning('중첩 표의 구조는 직접 추출하지 않았습니다.')
                 for picture in (n for n in nested if _local(n.tag) == 'pic'):
-                    walk(picture, container)
+                    walk(picture, container, paragraph)
                 return
             if tag == 'pic':
                 refs = [v for n in node.iter() for k, v in n.attrib.items() if _local(k) == 'binaryItemIDRef']
@@ -876,11 +880,53 @@ class NativeExtractor:
                                       unread=('attachment_content',)))
                 return
             if tag == 't':
-                self.add('paragraph', ''.join(node.itertext()), location=location, container=container)
+                if id(node) not in written and _hwpx_run_text(node).strip():
+                    # the paragraph's text stands where it begins, whole: its runs and what is anchored between them
+                    # do not divide it (a run outside any paragraph says only itself)
+                    runs = _hwpx_runs(paragraph) if paragraph is not None else [node]
+                    written.update(id(run) for run in runs)
+                    text = ''.join(_hwpx_run_text(run) for run in runs).strip()
+                    self.add('paragraph', text, location=location, container=container)
                 return
             for child in node:
-                walk(child, container)
+                walk(child, container, paragraph)
         walk(root)
+
+
+# The characters HWPX writes as elements inside a text run.
+_HWPX_CHARS = {'tab': '\t', 'lineBreak': '\n', 'hyphen': '-', 'nbSpace': ' ', 'fwSpace': ' '}
+
+
+def _hwpx_run_text(run):
+    """What one `hp:t` says, its character elements included."""
+    parts = [run.text or '']
+    for child in run:
+        parts.append(_HWPX_CHARS.get(_local(child.tag), ''.join(child.itertext())))
+        parts.append(child.tail or '')
+    return ''.join(parts)
+
+
+def _hwpx_runs(paragraph):
+    """The text runs that are this paragraph's own, in order: a paragraph inside it (a footnote, a cell, a text box)
+    holds its own."""
+    runs = []
+    for child in paragraph:
+        name = _local(child.tag)
+        if name == 't':
+            runs.append(child)
+        elif name not in {'p', 'tbl', 'pic', 'chart', 'ole'}:
+            runs += _hwpx_runs(child)
+    return runs
+
+
+def _hwpx_text(paragraph):
+    return ''.join(_hwpx_run_text(run) for run in _hwpx_runs(paragraph)).strip()
+
+
+def _hwpx_block_text(block):
+    """The text of a table cell or caption: one line for each paragraph it holds."""
+    lines = [_hwpx_text(node) for node in block.iter() if _local(node.tag) == 'p']
+    return '\n'.join(line for line in lines if line)
 
 
 def _w_val(node, name):

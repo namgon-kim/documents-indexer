@@ -556,6 +556,10 @@ def _filtered_output(tool: ToolName, output: dict[str, Any], items: list[Item]) 
         hits = dict(output["hits"])
         hits["items"] = [hit for hit in hits.get("items", [])
                          if (hit["element_ref"]["document_id"], hit["element_ref"]["element_id"]) in refs]
+        hits["items"] = [{**hit, "boundary_context": [
+            context for context in hit["boundary_context"]
+            if (context["element_ref"]["document_id"], context["element_ref"]["element_id"]) in refs]}
+            if hit.get("boundary_context") else hit for hit in hits["items"]]
         if hits.get("total_count") is not None:
             hits["total_count"] = None
         return {**output, "hits": hits}

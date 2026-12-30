@@ -9,12 +9,14 @@ requires-python = ">=3.12"
 dependencies = [
   "beautifulsoup4>=4.12,<5",
   "charset-normalizer>=3.4,<4",
+  "docling-slim[convert-core,format-pdf,models-local]>=2.159,<3",
   "duckdb==2.0.1",
   "fastapi>=0.115,<1",
   "httpx>=0.28,<1",
   "langgraph>=1,<2",
   "markdown-it-py>=3,<5",
   "olefile>=0.47,<1",
+  "opencv-python-headless>=4.10,<6",
   "openpyxl>=3.1,<4",
   "pillow>=10,<13",
   "psycopg-pool>=3.2,<4",
@@ -28,7 +30,11 @@ dependencies = [
   "python-multipart>=0.0.20,<1",
   "python-pptx>=1.0,<2",
   "qdrant-client>=1.13,<2",
+  "refinedoc==1.0.1",
   "six>=1.16,<2",
+  "torch>=2.6,<3",
+  "torchvision>=0.21,<1",
+  "transformers>=4.46,<6",
   "uvicorn>=0.34,<1",
 ]
 
@@ -55,3 +61,13 @@ pythonpath = ["."]
 
 [tool.ruff]
 line-length = 110
+
+# torch for Linux from the CPU index: the PyPI wheel brings the CUDA libraries, which nothing here uses
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+torchvision = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]

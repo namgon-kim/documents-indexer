@@ -19,7 +19,11 @@ from typing import Any
 from indexer.contract.base import canonical_hash
 from indexer.contract.common import DocumentId
 from indexer.contract.documents import DocumentFormat
-from indexer.contract.enums import RouteId, SourceLayer
+from indexer.contract.enums import (
+    ParagraphBounds,
+    RouteId,
+    SourceLayer,
+)
 from indexer.contract.source_units import SourceUnitKind
 from indexer.contract.values import BoundingBox, Origin
 from indexer.element_types.html_content import block_text, figure_text, first_table, parse_html, readable
@@ -116,6 +120,7 @@ class Block:
     heading_level_origin: str | None = None
     heading_explicit: bool = False
     parser_label: str | None = None
+    paragraph_bounds: ParagraphBounds | None = ParagraphBounds.UNSTATED  # None: its place in the flow is unknown
     asset_id: str | None = None
     excluded: bool = False
     deferred: str | None = None  # `page` | `image`: content left for a parser that could not be used (3.5)
@@ -167,6 +172,8 @@ def normalized_box(raw: Mapping[str, Any]) -> BoundingBox | None:
 
 def _origin(raw: Mapping[str, Any]) -> tuple[Origin, RouteId]:
     origin = raw.get("_origin")
+    if raw.get("_inferred_structure"):  # the file's characters in a grid a model worked out (a PDF table)
+        return Origin.INFERRED, RouteId.TABLE_GEOMETRY
     if origin in NATIVE_ORIGINS:
         return Origin.SOURCE, RouteId.NATIVE_EXTRACTION
     if origin in VISUAL_ORIGINS:
@@ -339,6 +346,9 @@ def read_blocks(output: ParserOutput) -> tuple[list[UnitSpec], list[Block]]:
             position=position, bbox=bbox, page_number=place.get("page_number"), sheet_name=place.get("sheet_name"),
             a1_range=place.get("a1_range"), slide_number=place.get("slide_number"),
             paragraph_path=place.get("paragraph_path"), heading_level=level, heading_level_origin=level_origin,
+            # only a reading of the source's own structure says where a paragraph starts and ends
+            paragraph_bounds=None if raw.get("_no_flow")
+            else ParagraphBounds.STATED if raw.get("_origin") == "native_extraction" else ParagraphBounds.UNSTATED,
             heading_explicit=explicit, parser_label=raw.get("_source_label") if isinstance(
                 raw.get("_source_label"), str) else None,
             asset_id=asset_id, excluded=bool(raw.get("_image_suppressed")),

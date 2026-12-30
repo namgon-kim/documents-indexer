@@ -12,6 +12,8 @@ WORKDIR /app
 COPY pyproject.toml uv.lock ./
 COPY packages/indexer/ packages/indexer/
 RUN uv sync --locked --no-dev --no-editable
+# The layout model the PDF text layer is read with (contract 3.6): in the image, so a worker fetches nothing.
+RUN /app/.venv/bin/python -c "from indexer.ingestion.routes.pdf_blocks import fetch_models; fetch_models('/app/models')"
 
 # The office converter (contract 3.6): LibreOffice and one standard-library script, nothing else. Compose runs it
 # with no network and no data volume; workers reach it over a shared Unix socket.
@@ -31,6 +33,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends fonts-noto-cjk 
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /run/converter && chmod 1777 /run/converter  # the converter's socket volume
 COPY --from=pipeline-build /app/.venv /app/.venv
+COPY --from=pipeline-build /app/models /app/models
+ENV DOCLING_ARTIFACTS_PATH=/app/models HF_HUB_OFFLINE=1
 COPY apps/api/ apps/api/
 COPY --from=web-build /build/web/dist/ apps/web/dist/
 # Default entrypoint: the API. docker-compose.prod.yml runs the same image as `ingest-worker` and `run-worker`

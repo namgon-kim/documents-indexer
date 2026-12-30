@@ -8,6 +8,7 @@ import httpx
 import pytest
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.contracts import IndexerError
+from indexer.ingestion.routes.layout import _source_lines
 from indexer.ingestion.workers.layout_run import PROGRESS_KEY
 from indexer.model_gateway.limits import ProviderLimiter
 from indexer.parsing.contracts import ParserConfig, ParseRequest, ParseResult, call_timeout
@@ -1184,3 +1185,10 @@ def test_a_parser_refusing_the_connection_settings_is_an_unusable_parser_not_a_f
     world.run()
     assert len(sent) == 1 and world.phase(document_id) == "basic_published"
     assert _extract(world, document_id).result["no_model"] == {"parser": "MODEL_UNAVAILABLE"}
+
+
+def test_a_word_broken_across_two_blocks_is_found_in_the_answer():
+    blocks = [{"content": {"text": "the informa-"}}, {"content": {"text": "tion is here"}}]
+    kept, found, total = _source_lines(blocks, [{"category": "paragraph",
+                                                 "content": {"text": "the information is here", "html": ""}}])
+    assert kept == [] and found == total

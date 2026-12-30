@@ -86,11 +86,13 @@ from indexer.contract.values import (
     SourceRange,
 )
 from indexer.element_types import default_registry
+from indexer.element_types.boundaries import unread_pages
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES
 from indexer.embedding_input import split_text_ranges
 from indexer.failures import error_of
 from indexer.observability import log_event
+from indexer.search.boundary import with_boundary_context
 from indexer.search.embedding import length_error, smaller_limit, space_limit
 from indexer.search.fusion import (
     DEFAULT_RERANK_TOP_N,
@@ -314,9 +316,24 @@ class SearchService:
         snapshot = self._snapshot(request)
         targets = self._targets(snapshot, request)
         scope = self._scope(request, targets)
-        if request.mode == "ranked":
-            return self._ranked(request, snapshot, targets, scope)
-        return self._exact(request, snapshot, targets, scope)
+        response = (self._ranked(request, snapshot, targets, scope) if request.mode == "ranked"
+                    else self._exact(request, snapshot, targets, scope))
+        hits = with_boundary_context(response.hits.items, self.models.get_element, self._elements,
+                                     lambda element, by_id: _in_scope(element, scope, by_id),
+            lambda document_id, generation: unread_pages(self.models.list_source_units(document_id, generation),
+                                                         self.models.get_evidence_coverage(document_id, generation)))
+        return response.model_copy(update={"hits": response.hits.model_copy(update={"items": hits})})
+
+    def _elements(self, document_id: str, generation: int) -> list[Element]:
+        """Every element of one document generation."""
+        elements: list[Element] = []
+        cursor = None
+        while True:
+            listed = self.models.list_elements(document_id, generation, cursor=cursor, limit=1000)
+            elements += listed.items
+            if not listed.continuation.has_more:
+                return elements
+            cursor = listed.continuation.next_cursor
 
     # --- ranked ------------------------------------------------------------------------------------------------
 
@@ -639,14 +656,7 @@ class SearchService:
     def _scan(self, target: Target, scope: Scope, conditions: Sequence[ExactMatchCondition]
               ) -> tuple[list[tuple[Element, list[Occurrence]]], list[SourceRange]]:
         """Matched elements of one document generation and the source units it could not confirm."""
-        elements: list[Element] = []
-        cursor = None
-        while True:
-            listed = self.models.list_elements(target.document_id, target.generation, cursor=cursor, limit=1000)
-            elements += listed.items
-            if not listed.continuation.has_more:
-                break
-            cursor = listed.continuation.next_cursor
+        elements = self._elements(target.document_id, target.generation)
         by_id = {element.element_id: element for element in elements}
         found: list[tuple[Element, list[Occurrence]]] = []
         gaps: list[SourceRange] = []

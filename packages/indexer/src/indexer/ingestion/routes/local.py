@@ -56,7 +56,7 @@ from indexer.parsing.text_encoding import UndetectableEncoding, read_text
 from indexer.parsing.xlsx_pictures import sheet_charts, sheet_pictures, sheet_unread
 
 LOG = logging.getLogger("indexer.ingestion.local")
-LOCAL_CONTENT_VERSION = "11"  # part of the stored key: content of another version is read again
+LOCAL_CONTENT_VERSION = "15"  # part of the stored key: content of another version is read again
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 
 
@@ -196,7 +196,7 @@ def _plain(path: Path, document_format: DocumentFormat, reading=None) -> LocalCo
 
 
 def _pdf(path: Path) -> LocalContent:
-    """The text layer and the drawn images of each page, in drawing order (`routes.pdf_pages`)."""
+    """The text layer and the drawn images of each page (`routes.pdf_pages`)."""
     elements, notes = read_pdf(path)
     return LocalContent("pdf_text_layer", elements, False, notes)
 

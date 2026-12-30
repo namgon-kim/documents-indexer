@@ -21,6 +21,7 @@ from indexer.contract.values import (
     CheckedRange,
     Continuation,
     ElementPurpose,
+    ElementRef,
     EvidenceRef,
     Provenance,
     QualityStatus,
@@ -173,12 +174,13 @@ def purpose_of(element: Element) -> dict[str, str]:
 
 
 def element_evidence(element: Element, snapshot_id: SnapshotId, excerpt: str | None = None,
-                     values: list[TypedValue] | None = None) -> EvidenceRef | None:
-    """None for a notice (`Element.purpose`): it is shown, never evidence."""
+                     values: list[TypedValue] | None = None, ref: ElementRef | None = None) -> EvidenceRef | None:
+    """None for a notice (`Element.purpose`): it is shown, never evidence. `ref`: the range of the element the
+    evidence is, when not the whole element."""
     if element.purpose == ElementPurpose.NOTICE:
         return None
     text = element.text if excerpt is None else excerpt
-    return make_evidence(kind="element", document_ids=[element.document_id], element_ref=element_ref(element),
+    return make_evidence(kind="element", document_ids=[element.document_id], element_ref=ref or element_ref(element),
                          snapshot_id=snapshot_id, source_locations=list(element.source_locations),
                          excerpt=text[:EXCERPT_CHARS], values=values if values is not None else text_numbers(text),
                          provenance=element.provenance, quality_status=element.quality_status)

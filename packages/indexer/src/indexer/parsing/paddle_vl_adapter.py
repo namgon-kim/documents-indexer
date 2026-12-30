@@ -141,7 +141,9 @@ class PaddleVLParser:
                 label, content = block["block_label"], block["block_content"]
                 category = {"doc_title": "heading", "paragraph_title": "heading", "text": "paragraph",
                             "table": "table", "image": "figure", "chart": "chart",
-                            "header": "page_header", "footer": "page_footer", "number": "page_number"}.get(label, label)
+                            "header": "page_header", "footer": "page_footer", "number": "page_number",
+                            "figure_title": "caption", "header_image": "page_header",
+                            "footer_image": "page_footer"}.get(label, label)
                 if category == 'figure' and (re.fullmatch(r'!\[[^]]*\]\([^)]+\)', content.strip())
                         or re.fullmatch(r'(?:[\w./-]+)\.(?:png|jpe?g|webp)', content.strip(), re.IGNORECASE)):
                     content = ''

@@ -157,6 +157,9 @@ def _evidence_view(ledger: Ledger, evidence_id: EvidenceId, content: Content = l
             cut["values"] = {"shown": VALUES, "total": len(ref.values)}
     if cut:
         view["truncated"] = cut
+    boundary = content(evidence_id) if ref.kind == "element" else None
+    if boundary:
+        view["boundary"] = boundary
     result = content(evidence_id) if ref.kind in ("query_result", "calculation") else None
     if result:
         fitted = fit({**view, "result": result}, size(view) + RESULT_BYTES)

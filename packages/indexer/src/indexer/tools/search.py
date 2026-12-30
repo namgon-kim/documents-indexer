@@ -11,6 +11,8 @@ that is no longer provided is not a completed range.
 Channels (6.1): a `partial` channel keeps its results and completed ranges; the rest of its targets are
 unprocessed. Only when no channel worked at all is the call an `error`.
 """
+from collections.abc import Sequence
+
 from pydantic import ValidationError
 
 from indexer.contract.enums import CheckType
@@ -105,7 +107,8 @@ def provided_output(response: SearchResponse, items: list[Item]) -> dict:
     """The saved output: the hits that have an item, each with the item's excerpt of the element (never the
     representation text)."""
     excerpts = {(item.evidence.element_ref.document_id, item.evidence.element_ref.element_id):
-                item.content["excerpt"] for item in items}
+                item.content["excerpt"] for item in items
+                if "context_of" not in item.content}  # boundary context is not what a hit shows
     output = response.to_contract()
     hits = []
     for hit in output["hits"]["items"]:
@@ -143,4 +146,36 @@ def search_items(models: ModelStore, scope: RunScope, search: SearchInput,
         items.append(Item(evidence=element_evidence(element, scope.snapshot_id, excerpt), content=content,
                           documents=[element.document_id], generated=hit.generated, confidence=hit.provenance.confidence,
                           context_only=hit.generated))
-    return items
+    return items + boundary_items(models, scope, response, items)
+
+
+def boundary_items(models: ModelStore, scope: RunScope, response: SearchResponse,
+                   items: Sequence[Item]) -> list[Item]:
+    """The boundary context of the hits (5.4) as items of their own: evidence the model judges like any other,
+    marked as no match and of unconfirmed connection. A part a hit of the same element already shows is not repeated;
+    a hit's excerpt is chosen where the search matched, so it need not hold the end that meets the boundary."""
+    shown: dict[tuple, list[str]] = {}  # {element: what its hits show of it}
+    for item in items:
+        ref = item.evidence.element_ref if item.evidence is not None else None
+        if ref is not None:
+            shown.setdefault((ref.document_id, ref.element_id), []).append(item.content["excerpt"])
+    given: set[tuple] = set()  # one neighbour may be the end for one hit and the start for another
+    found = []
+    for hit in response.hits.items:
+        for context in hit.boundary_context or ():
+            ref = context.element_ref
+            key = (ref.document_id, ref.element_id)
+            part = (*key, ref.range.char_span.start, ref.range.char_span.end)
+            element = (None if part in given or any(context.excerpt in text for text in shown.get(key, ()))
+                       else models.get_element(ref.document_id, ref.generation, ref.element_id))
+            if element is None:
+                continue
+            given.add(part)
+            evidence = element_evidence(element, scope.snapshot_id, context.excerpt, ref=ref)
+            if evidence is None:
+                continue
+            content = {"excerpt": context.excerpt, "context_of": hit.element_ref.element_id, "side": context.side,
+                       "relation": "검색 일치 아님, 연결 미확인"}
+            found.append(Item(evidence=evidence, content=content, documents=[element.document_id],
+                              confidence=context.provenance.confidence))
+    return found
