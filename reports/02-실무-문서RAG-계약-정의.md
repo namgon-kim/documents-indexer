@@ -456,6 +456,8 @@
 | `form_recognition` | `form_extraction` 경로(VLM) | `vlm` | `image_input`, `structured_output` |
 | `semantic_relation_extraction` | `semantic_relation_extraction` 경로 | `llm` | `text_generation`, `structured_output` |
 | `table_structure_inference` | 표 구조 추론(기존 XLSX 구조 분석) | `llm` | `structured_output` |
+| `image_review` | 보조 판정 `a`: 구조 판정·글자 교정(3.16) | `vlm` | `image_input`, `structured_output` |
+| `text_review` | 보조 판정 `b`와 오탈자 추천(3.16) | `llm` | `text_generation`, `structured_output` |
 | `embedding` | 표현 임베딩 | `embedding` | `document_embedding`, `query_embedding` |
 | `reranking` | 검색 재순위 | `reranker` | `reranking` |
 
@@ -472,7 +474,7 @@
 | 업로드·재처리 | `layout_analysis`, `ocr`, `table_recognition`, `chart_recognition`, `diagram_recognition`, `formula_recognition`, `form_recognition`, `image_description`, `embedding` |
 | 질문(7.1) | `agent_reasoning`, `answer_generation`, `query_rewrite`, `reranking`, `embedding` |
 
-- `security_assessment`, `semantic_relation_extraction`, `table_structure_inference`는 사용자가 고르지 않는다. 이들의 모델과 보안 판별의 추가 지침(3.13)은 설정 관리에서 `TaskModelDefault`로 지정한다. 표에 없는 작업 유형을 요청에 넣으면 `INVALID_REQUEST`다.
+- `security_assessment`, `semantic_relation_extraction`, `table_structure_inference`, `image_review`, `text_review`는 사용자가 고르지 않는다. 이들의 모델과 보안 판별의 추가 지침(3.13)은 설정 관리에서 `TaskModelDefault`로 지정한다. 표에 없는 작업 유형을 요청에 넣으면 `INVALID_REQUEST`다.
 
 **모델 결정 규칙** — `model_gateway`가 호출마다 적용한다. 아래 1–4는 하나의 모델을 고르는 규칙이다. 복수 임베딩의 각 공간은 5에 따라 별도로 결정·실행한다.
 
@@ -895,7 +897,7 @@ Document ─ Relation(revises) ─> Document       (개정 관계)
 
 - `ElementId`는 **영역 + 영역 안 역할 + 영역 안 위치**로 만든다(구조 방안 2.3). 생성 함수는 유형 묶음의 `identify`(2.7)이며 같은 입력이면 같은 값을 돌려준다.
 - 입력은 `Region.region_key`(3.5), 영역 안 역할, 영역 안 위치 키이며, 역할과 위치 키는 유형 묶음이 정한다(예: 표는 캡션·머리글 서명·쪽 범위). 문자열 형식(해시 함수·길이)은 구현에서 정하되 문서 안에서 충돌이 없어야 한다.
-- 재처리로 같은 요소가 다시 만들어지면 같은 `ElementId`를 유지한다. 나뉨·합쳐짐·소실은 새 `ElementId`를 만들고 세대 간 대응(4.3)으로 연결한다.
+- 재처리로 같은 요소가 다시 만들어지면 같은 `ElementId`를 유지한다. 보조 판정(3.16)이 글을 고쳐도 식별 입력은 원래 읽기의 글이다. 나뉨·합쳐짐·소실은 새 `ElementId`를 만들고 세대 간 대응(4.3)으로 연결한다.
 - 섹션의 `ElementId`는 상위 섹션 경로와 번호·제목에서 만든다.
 
 ### 2.7 요소 유형 묶음 인터페이스
@@ -1192,6 +1194,8 @@ accepted | degraded | failed | user_verified | excluded ──(정책 변경·�
 | `metadata_only` | 메타데이터로만 기록 | — |
 | `image_description` | 이미지 설명 생성 | `model_generated` |
 | `dataset_load` | 균일 데이터형 레코드 적재. 현재 쓰지 않는다. 표 데이터셋은 별도 경로가 아니라 추출 단계에서 모든 표 요소로부터 만든다(2.5.8) | `source` |
+| `image_review` | 원본 이미지를 보고 미판별 항목 판정(3.16) | `model_generated` |
+| `text_review` | 글만으로 미판별 항목 판정(3.16) | `model_generated` |
 | `exclusion` | 검색 제외 | — |
 | `manual_review` | 사용자 확인·수정 | `user_verified` |
 
@@ -1621,6 +1625,81 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 - 변환기가 결과를 만들지 못한 파일은 기존 `INVALID_DOCUMENT`(`corrupted`)이다. 변환기는 암호와 손상을 구분하지 못한다. 암호는 업로드 검사에서 `ENCRYPTED_FILE`로 거부한다.
 - 기존 공급자 오류 코드(`PARSER_*`, `VISUAL_*`, `EMBED_*`)는 유지하고, 구현의 오류 등록표에서 코드마다 범주를 하나씩 부여한다.
 
+### 3.16 미판별 항목과 보조 판정 (#23)
+
+파싱·분석이 끝난 뒤 판별하지 못했거나 판별할 수 없는 지점을 **미판별 항목**으로 남기고, LLM에 질의해 답을 반영한다. 2차 정밀 처리(3.12 `refine_region`, `ProcessingPhase.refining`)의 한 종류이며 별도 처리 체계를 두지 않는다.
+
+**두 단계.** 각각 켜고 끈다. 순서는 A → B다.
+
+| 단계 | 질의에 주는 것 | 하는 일 |
+|---|---|---|
+| `a` 자동 교정 | 항목의 영역 이미지와 글 | 구조 판정, 글자 교정, 오탈자 추천 |
+| `b` 품질 개선 | 항목의 글 흐름(이미지 없음) | 줄 바꿈·띄어쓰기, 쪽 경계의 이어짐 |
+
+**글의 출처** — 읽기가 선언하는 값이며 글 내용으로 추정하지 않는다. `TextSource`: `file`(파일의 글자를 직접 읽음. 원본 직접 읽기, PDF 텍스트층과 그 글자로 만든 표), `image_reading`(이미지를 보고 읽음. OCR·VLM·문서 분석). 한 문서에 둘이 섞일 수 있다. 파일에 이미 들어 있는 보이지 않는 OCR 층은 `file`도 `image_reading`도 아닌 `embedded_ocr`이며, 원본 위치를 알 수 없으므로 항목을 만들지 않는다.
+
+**`UnresolvedKind`**
+
+| 값 | 단계 | 만드는 조건(읽기의 선언) | 답 |
+|---|---|---|---|
+| `table_structure` | a | 모델이 추정한 격자의 표, 격자를 만들지 못해 글로 남은 표 | 확인(`confirmed`) 또는 고친 셀 목록 |
+| `heading_role` | a | 원본이 제목 여부·수준을 말하지 않은 제목 | `heading`(수준) \| `body` |
+| `unplaced_text` | a | 읽기 흐름에서의 자리를 모르는 글(2.5 `paragraph_bounds` 없음) | 앞 요소 지정 \| 흐름 밖 |
+| `unlinked_note` | a | 규칙(2.9)으로 연결하지 못한 캡션·각주 | 대상 요소 \| 대상 없음 |
+| `reading_disagreement` | a | 정밀 분석 답이 텍스트층의 글을 다 담지 않은 쪽 | 어느 읽기가 원본과 같은지 |
+| `transcription` | a | `image_reading` 글의 영역마다 하나. 이미지 분석은 확신도를 주지 않으므로 오독 지점을 미리 가를 수 없다 | 고친 글 \| 그대로 |
+| `line_break` | b | `unstated` 본문 글 안의 줄 바꿈 | 고친 글(아래 검사) |
+| `page_boundary` | b | 5.4의 경계 문맥이 있는 본문 쌍 | `continues` \| `separate` |
+
+모든 종류의 답에 `undetermined`가 있다. 답하지 못한 항목은 미판별로 남고 원래 결과가 유지된다.
+
+**`UnresolvedItem`** — 세대를 만들 때 함께 저장한다. 단계가 꺼져 있어도 만든다.
+
+| 필드 | 타입 | 필수 | 설명 |
+|---|---|---|---|
+| `item_id` | `string` | Y | `region_key`·`kind`·영역 안 위치에서 만든 안정 키 |
+| `document_id` | `DocumentId` | Y | |
+| `generation` | `Generation` | Y | |
+| `stage` | `a` \| `b` | Y | |
+| `kind` | `UnresolvedKind` | Y | |
+| `source_unit_id` | `SourceUnitId` | Y | |
+| `region_key` | `string` | Y | 3.5 |
+| `input_hash` | `string` | Y | 질의에 쓰는 영역 입력의 해시 |
+| `element_ids` | `ElementId[]` | Y | 대상 요소 |
+| `source_location` | `SourceLocation` | Y | 1.3 |
+| `text_source` | `TextSource` | Y | |
+| `text` | `string` | Y | 질의 대상 문자열 |
+| `detail` | 종류별 구조 | Y | 예: 표의 셀 목록, 경계 앞뒤의 글 |
+| `state` | `open` \| `resolved` \| `undetermined` \| `failed` | Y | |
+
+**질의와 답** — 항목 하나(같은 영역의 항목은 묶을 수 있다)마다 등록 모델을 `model_gateway`로 호출한다. 문서 전체를 한 번에 보내지 않는다. 요청은 `{ kind, text, detail, context: { before, after }, image? }`, 응답은 종류별 JSON `{ item_id, verdict, value? }`다. 형식이 틀리거나 목록에 없는 `verdict`, 요청하지 않은 `item_id`는 답이 아니며 항목은 `failed`다. 값을 추측해 채우지 않는다. 사용한 모델과 입력 해시는 처리 이력(3.8)에 남기고, 같은 `input_hash`·모델·지시문의 답은 다시 호출하지 않고 쓴다.
+
+**답의 검사**
+- `line_break`: 공백·줄 바꿈·줄 끝 하이픈을 뺀 글자가 입력과 같아야 한다. 다르면 반영하지 않고 `undetermined`다.
+- `table_structure`: 셀이 겹치지 않는 격자여야 하고, `file` 글의 표는 글자 모음이 입력과 같아야 한다.
+- `transcription`: `image_reading` 글에만 만든다. `file` 글의 글자는 자동으로 바꾸지 않는다.
+- `page_boundary`: 글을 합치지 않는다. `continues`면 2.9 관계(`origin = model_generated`)를 만든다(5.4).
+
+**반영.** 답은 원래 읽기 결과에 적용해 새 세대를 만든다. 저장해 둔 읽기 결과를 재사용하며 문서를 다시 파싱하지 않는다. 검색·답변·인용·화면은 그 활성 세대를 따른다. 게시 조건(품질 게이트, 3.13 보안 판별·승인)은 재처리와 같다.
+
+**원래 글의 보존.** 바뀐 요소는 `Element.corrections: { item_id, kind, before, after, origin }[]`를 가진다. `ElementId`(2.6)는 원래 읽기의 글과 위치로 만들며 교정으로 바뀌지 않는다. 구조 판정으로 요소가 나뉘거나 합쳐지면 2.6·4.3을 따른다.
+
+**오탈자 추천** — `file` 글만 대상이며 미판별 항목이 아니다. 원본 단위(3.2)마다 글(텍스트)만 LLM에 보내고 `{ element_id, before, after, start, end }` 목록을 받는다. `before`가 요소의 그 범위와 일치하지 않는 추천은 버린다. 원문의 표기에는 작성자의 의도가 있을 수 있으므로 자동으로 반영하지 않는다.
+
+**`TypoSuggestion`**: `{ suggestion_id, document_id, source_unit_id, element_id, range, before, after, input_hash, state: open | accepted | rejected | stale }`. 사용자가 고른 것만 `Override`(3.11, `property = text`)로 저장해 새 세대에 반영한다. 원본 단위별로 묶어 원래 글과 함께 보여 준다. 선택을 기다리는 상태는 처리 중이 아니다. 재처리로 입력이 바뀌면 열린 추천은 `stale`, 적용한 수정은 `needs_reconfirmation`이다.
+
+**`RefinementSelection`**: `{ a: boolean, b: boolean }`. 값의 순서는 요청 → 문서에 저장한 값 → 운영자 설정 `refinement_default`(제품 기본값은 둘 다 `false`). 켜지 않았던 문서도 나중에 실행할 수 있고, 단계마다 따로 다시 시도한다.
+
+**적용 조건**
+- 정밀 분석(`PageOcr.whole_document`)을 쓴 문서는 `b`를 실행하지 않는다(이중 처리). 파서가 빠뜨려 텍스트층에서 채운 글과 실패한 쪽도 같다. `b`의 상태는 `not_applicable`이다.
+- `b`만 반영한 문서에 `a`를 실행하면 화면이 경고를 보이고, 실행 요청은 `confirm_rerun_b = true`를 담아야 한다. `a` 뒤에 `b`를 다시 판정한다.
+- `external_transfer = denied`인 문서는 `data_location = local`인 모델만 쓴다. 승인 상태가 `pending`·`rejected`이면 실행하지 않는다.
+- 문서당 질의 항목 상한은 운영자 설정 `refinement_item_limit`(제품 기본값 200)이다. 실행 전에 항목 수를 보이며, 상한으로 남은 항목은 `open`이다.
+
+**`RefinementStageState`**: `{ stage, state: none | not_applicable | not_run | completed | partial | failed, item_counts: map<state, integer> }`. `none`은 대상 항목이 없음, `not_run`은 실행하지 않음(상한으로 남은 항목만 있는 경우 포함)이다.
+
+**처리 중 요청.** 문서에 끝나지 않은 처리 작업이 있으면 그 문서의 변경 요청은 삭제(`cancel` 포함)만 받고 나머지는 `CONTROL_NOT_ALLOWED`다. 이 규칙은 보조 판정뿐 아니라 모든 처리에 적용한다(3.14의 `pause`·`resume`은 처리를 제어하는 요청이므로 유지한다). 검색은 이전 활성 세대로 계속한다. 시스템이 거는 작업은 거절하지 않고 차례를 기다린다. 보조 판정 작업은 시간 상한(운영 설정)을 넘으면 남은 항목을 `failed`로 끝낸다.
+
 ---
 
 ## 4. 게시·저장 계약
@@ -1995,7 +2074,7 @@ preparing → ready → committing → active → superseded → retired
 - 정확 일치의 발생 위치·횟수는 문서 모델에서 실제 원본 발생을 기준으로 센다. 같은 표·도식의 구조값이 `Element.text`에 직렬화되어 있어도 구조값과 직렬화 텍스트를 중복 집계하지 않는다. 모델 생성 표현(요약 등, `generated = true`)과 같은 요소의 여러 파생 표현에서 반복된 내용은 원본의 발생으로 세지 않는다. `ExactMatchCoverage`는 `result_unit`에 맞춰 일치 문서 수·일치 요소 수·발생 수를 함께 준다.
 - **데이터셋 표의 정확 일치:** 요약 텍스트·검색 표현이 아니라 원본 셀만 대조한다. 요소가 가진 셀(작은 표는 모든 셀, 큰 표는 머리글 셀)과, 표 데이터셋 `cells` 층의 `norm`(2.5.8)으로 질의 프로세스에서 고른 후보 셀을 기존 일치 규칙으로 확정한다. 후보가 상한(5,000셀)을 넘거나 조회가 실패한 표, 데이터셋을 읽을 수 없는 표는 그 원본 단위를 확인하지 못한 범위(`scope_completeness.unconfirmed_ranges`)로 남긴다.
 
-**`BoundaryContext`**: `{ side: "before" | "after", element_ref: ElementRef, excerpt: string, truncated: boolean, source_locations: SourceLocation[], provenance: Provenance, quality_status: QualityStatus }`. 결과 요소의 글이 이 본문과 이어지는지는 **확인되지 않았다.** 연결 관계(2.9 `continues`)를 만들거나 저장하지 않고, 두 글을 합치지 않는다.
+**`BoundaryContext`**: `{ side: "before" | "after", element_ref: ElementRef, excerpt: string, truncated: boolean, source_locations: SourceLocation[], provenance: Provenance, quality_status: QualityStatus }`. 결과 요소의 글이 이 본문과 이어지는지는 **확인되지 않았다.** 연결 관계(2.9 `continues`)를 만들거나 저장하지 않고, 두 글을 합치지 않는다. 예외는 보조 판정 `b`가 `continues`로 판정한 쌍이다(3.16). 그때도 글은 합치지 않고, 관계의 출처를 `model_generated`로 밝힌다.
 
 **판단 기준**은 파일 형식이 아니라 요소를 만든 읽기 결과가 문단 경계를 주는가다(2.5 `Element.paragraph_bounds`).
 
@@ -2881,6 +2960,10 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 | `GET /v1/documents/{document_id}/elements/{element_id}` | `generation?`, `range?` | `ReadView`(6.4) | 내용 | 표·도식 확인·보안 승인 |
 | `POST /v1/documents/{document_id}/cancel` · `/pause` · `/resume` · `/retry` | `{ context, reason? }` (`/retry`는 `source_reading?`, `page_ocr?` 추가) | `DocumentStatusView` (`cancel`은 `202`) | 변경 | 업로드·문서 상태 (3.14) |
 | `POST /v1/documents/{document_id}/reprocess` | `{ context, region_ids?, requested_route?, from_step?, model_selection?, source_reading?, page_ocr?, scope?, reason }` | `202` 3.12 응답 | 변경 | 문서 상태·영역 목록 |
+| `GET /v1/documents/{document_id}/refinement` | — | `{ stages: RefinementStageState[], items: Page<UnresolvedItem> }` | 내용 | 문서 상태(접힌 요소) |
+| `POST /v1/documents/{document_id}/refinement` | `{ context, stages: ("a" \| "b")[], confirm_rerun_b?: boolean }` | `202` 3.12 응답 | 변경 | 문서 상태 |
+| `GET /v1/documents/{document_id}/typo-suggestions` | `source_unit_id?`, `cursor` | `Page<TypoSuggestion>` | 내용 | 오탈자 선택 |
+| `POST /v1/documents/{document_id}/typo-suggestions/decisions` | `{ context, accept: string[], reject: string[] }` | `202` 3.12 응답 | 변경 | 오탈자 선택 |
 | `PUT /v1/documents/{document_id}/tags` | `{ context, tags: string[] }` | `{ document_id, tags }` | 변경 | 문서 상태(일반 문서 태그). 재임베딩하지 않으며 보안·접근 상태를 바꾸지 않는다 |
 | `PUT /v1/documents/{document_id}/access-tags` | `{ context, access_tags: string[] }` | `{ document_id, access_tags }` | 변경. 처리 중인 문서는 `CONTROL_NOT_ALLOWED`(4.9 처리 중 접근 권한 변경) | 접근 태그 변경(구조 방안 4.4). 받을 수 있는 조건은 4.9 "처리 중 접근 권한 변경"을 따른다. 받으면 재임베딩 없이 반영하고 하위 문서에 전파하며, 접근을 줄이는 변경은 색인 반영 전에도 막는다(4.9) |
 | `POST /v1/documents/{document_id}/overrides` | `{ context, region_id, input_hash, target, operation, value? }` | `Override` | 변경. 대상 요소는 내용 접근이 필요 | 표·도식 확인·검토 |
@@ -2900,7 +2983,7 @@ running | answering ──(복구할 수 없는 내부 오류)──→ failed
 
 - **실행의 끝 상태와 답변:** `POST /v1/runs`(`wait = true`), `GET /v1/runs/{run_id}`, `POST .../cancel`이 돌려주는 값은 다음과 같다. `queued`·`running`·`answering`이면 `answer = null`이다. `completed`면 실행 결과로 `answer`가 만들어진다(모든 `AnswerStatus`). 끝난 실행을 다시 조회할 때는 9.5에 따라 `answer = null`일 수 있다. `cancelled`면 8.5의 조건을 만족할 때만 `answer`가 있다. `failed`면 `answer = null`이고 `run.stop_reason = internal_error`다. `wait = false`는 `202 { run_id }`만 돌려주고 결과는 조회·이벤트로 받는다. 모든 외부 실행 조회 및 응답에 9.5의 접근 판정을 적용한다.
 - 업로드가 받는 형식에는 구형 Office(`doc`·`xls`·`ppt`, 3.6 `format_conversion`)를 포함한다.
-- 업로드(`POST /v1/ingest`)는 기존 경로를 유지하고 `context` 파트, `collection_id`, `tags`, `model_selection`, `document_policy: { external_transfer?: denied }`(문서별 정책을 금지로만 강화, 1.7), `source_reading`(JSON `SourceReading`, 2.4), `page_ocr`(JSON `PageOcr`, 2.4), 임시 문서용 `conversation_id` 필드를 추가한다. 권한에 `document_upload`가 있어야 한다. 파일마다 별도 `Document`와 승인 상태를 만든다(3.13). 본문은 객체 저장소로 스트리밍하며 상한은 200MB다(구조 방안 1.1).
+- 업로드(`POST /v1/ingest`)는 기존 경로를 유지하고 `refinement`(JSON `RefinementSelection`, 3.16), `context` 파트, `collection_id`, `tags`, `model_selection`, `document_policy: { external_transfer?: denied }`(문서별 정책을 금지로만 강화, 1.7), `source_reading`(JSON `SourceReading`, 2.4), `page_ocr`(JSON `PageOcr`, 2.4), 임시 문서용 `conversation_id` 필드를 추가한다. 권한에 `document_upload`가 있어야 한다. 파일마다 별도 `Document`와 승인 상태를 만든다(3.13). 본문은 객체 저장소로 스트리밍하며 상한은 200MB다(구조 방안 1.1).
 - 문서 삭제는 기존 `DELETE /v1/ingest/{document_id}`를 유지하며 `POST .../cancel`과 같은 처리(3.14, 4.6)다. 접근은 변경이다.
 - 개별 원본 제공(기존 `GET /v1/ingest/{document_id}/source`)은 4.9의 원본 열람·다운로드 규칙을 따른다. 업로더 및 Admin·팀장은 승인 대기 중에도 동일 경로에서 원본 자체를 열거나 다운로드할 수 있다. 승인 검토 화면에서도 같은 경로를 사용하며 판별 상세는 검토 API로 조회한다. 하위 원본 포함 여부는 같은 원본 제공 조건으로 확인하고, 접근할 수 없는 내용을 분리할 수 없으면 원본 제공만 미발견으로 처리한다. 원본 파일의 자동 재작성 기능은 추가하지 않는다. 객체 저장소의 직접 접근 URL 등으로 권한 판정을 우회할 수 없어야 한다.
 - 모델 설정 API는 인증 정보를 응답·로그·오류 메시지에 넣지 않는다. `credential`을 생략한 `PUT`은 기존 인증 정보를 유지한다.
