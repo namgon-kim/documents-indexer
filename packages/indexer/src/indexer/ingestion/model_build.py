@@ -555,13 +555,18 @@ def build_model(output: ParserOutput, options: BuildOptions, registry: BundleReg
                                                                                  context)
         if block.notice:
             produced = [element.model_copy(update={"purpose": ElementPurpose.NOTICE}) for element in produced]
+        produced = [element.model_copy(update={
+            "paragraph_bounds": block.paragraph_bounds})
+                    if element.element_type == ElementType.TEXT else element for element in produced]
         elements.extend(produced)
         by_block[block.index] = produced[0]
 
     relations = _relations(output, options, by_block, captions, continues, footnotes)
     source_route = RouteId.FORMAT_CONVERSION if output.converted else RouteId.NATIVE_EXTRACTION
-    route = (source_route if all_blocks and all(block.origin == Origin.SOURCE for block in all_blocks
-                                                             if not block.deferred)
+    # a table whose grid a model worked out from the text layer (`TABLE_GEOMETRY`) is still the local reading
+    route = (source_route if all_blocks and all(
+        block.origin == Origin.SOURCE or block.route == RouteId.TABLE_GEOMETRY
+        for block in all_blocks if not block.deferred)
              else RouteId.LAYOUT_ANALYSIS)
     kinds_seen = set(registry.evidence_kinds()) | {kind for region in regions.values() for kind in region.evidence_kinds}
     kinds = [kind for kind in EvidenceKind if kind in kinds_seen]

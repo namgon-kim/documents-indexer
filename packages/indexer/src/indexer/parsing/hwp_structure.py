@@ -16,23 +16,39 @@ def _tag(node):
     return node.tag.rsplit('}', 1)[-1]
 
 
+# The characters HWP writes as controls. Every other control holds no character of the text.
+_CONTROL_CHARS = {'TAB': '\t', 'LINE_BREAK': '\n', 'HYPHEN': '-', 'NONBREAK_SPACE': ' ', 'FIXWIDTH_SPACE': ' '}
+
+
+def _pieces(node, held):
+    """The characters belonging to this node, in order, excluding nested tables and shapes. Line segments and
+    character shapes divide what one paragraph says without adding to it, so the pieces are joined as they are.
+    A paragraph inside the node (a footnote, a header) is another paragraph: it is put in `held`, not read here."""
+    name = _tag(node)
+    if name in {'TableControl', 'GShapeObjectControl', 'SectionDef'}:
+        return
+    if name == 'Paragraph':
+        held.append(node)
+    elif name == 'Text':
+        yield node.text or ''
+    elif name == 'ControlChar':
+        yield _CONTROL_CHARS.get(node.get('name', '').upper(), '')
+    else:
+        for child in node:
+            yield from _pieces(child, held)
+
+
 def _text(node):
-    """Read text belonging to this node, excluding nested tables and shapes."""
-    result = []
-    def visit(item):
-        name = _tag(item)
-        if name in {'TableControl', 'GShapeObjectControl', 'SectionDef'}:
-            return
-        if name == 'Text':
-            result.append(item.text or '')
-            return
-        if name == 'ControlChar' and item.get('name', '').upper() in {'TAB', 'LINE_BREAK'}:
-            result.append('\t' if item.get('name', '').upper() == 'TAB' else '\n')
-            return
-        for child in item:
-            visit(child)
-    visit(node)
-    return ''.join(result).strip()
+    """The text of a table cell or caption: one line for each paragraph it holds, those inside another after it."""
+    lines, waiting = [], [node]
+    while waiting:
+        current = waiting.pop(0)
+        held = []
+        own = ''.join(piece for child in current for piece in _pieces(child, held)).strip()
+        if own:
+            lines.append(own)
+        waiting[:0] = held
+    return '\n'.join(lines)
 
 
 class HwpStructure:
@@ -196,36 +212,26 @@ class HwpStructure:
         container = f'hwp-section-{section}-paragraph-{index}'
         kind, level, shape_id = self.paragraph_style(paragraph)
         style_id = paragraph.get('style-id')
-        segments = []
-        has_heading = False
-        def flush():
-            nonlocal has_heading
-            text = ''.join(segments).strip()
-            segments.clear()
-            if text:
-                self.add_paragraph(text, location, container, 'none' if has_heading else kind, level, shape_id, style_id)
-                if kind == 'outline':
-                    has_heading = True
+        # One paragraph is one element, whatever it holds: a table or shape anchored in it does not divide its text.
+        # The text stands where it begins; what is anchored before it comes first.
+        parts, leading, following, held = [], [], [], []
         for line in paragraph.findall('LineSeg'):
             for child in line:
-                tag = _tag(child)
-                if tag == 'Text':
-                    segments.append(child.text or '')
-                elif tag == 'ControlChar' and child.get('name', '').upper() in {'TAB', 'LINE_BREAK'}:
-                    segments.append('\t' if child.get('name', '').upper() == 'TAB' else '\n')
-                elif tag == 'TableControl':
-                    flush()
-                    self.table(child, location, container)
-                elif tag == 'GShapeObjectControl':
-                    flush()
-                    self.shape(child, location, container)
-                elif tag not in {'ColumnsDef', 'AutoNumbering'}:
-                    nested = _text(child)
-                    if nested:
-                        segments.append(nested)
-            if segments and not segments[-1].endswith((' ', '\n', '\t')):
-                segments.append(' ')
-        flush()
+                if _tag(child) in {'TableControl', 'GShapeObjectControl'}:
+                    (following if ''.join(parts).strip() else leading).append(child)
+                else:
+                    parts.extend(_pieces(child, held))
+
+        def place(control):
+            (self.table if _tag(control) == 'TableControl' else self.shape)(control, location, container)
+
+        for control in leading:
+            place(control)
+        self.add_paragraph(''.join(parts).strip(), location, container, kind, level, shape_id, style_id)
+        for control in following:
+            place(control)
+        for other in held:
+            self.paragraph(other, location['section'])
 
     def extract(self):
         body = self.root.find('BodyText')

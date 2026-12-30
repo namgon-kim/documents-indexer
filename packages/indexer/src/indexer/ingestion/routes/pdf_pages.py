@@ -1,24 +1,23 @@
 """PDF pages read locally (contract 3.6 `native_extraction` of the text layer) and the inputs the layout route
 sends out for the parts a parser has to read (`routes.layout`).
 
-`read_pdf` makes one pass over each page's content stream (pypdf's text extraction with operator visitors). In the
-order the page draws them it gives
-- the text layer: one `paragraph` element per stretch of text between two images drawn on the page
-  (`pdf_text_layer`, as before one per page when the page draws no image). Text drawn invisible (render mode 3) is
-  kept apart and marked `_ocr_layer`: it is an OCR layer laid over a picture, not text the page shows, so the layout
-  route never takes it for the page's digital text (it still goes to the security assessment, and it is the page's
-  text when no parser reads it);
-- each image XObject the page draws itself: an `image` element at its box (normalized, top-left origin) with its
-  identity (`_asset_id`, `image_identity`) and its XObject name (`_pdf_image`). An image under `MIN_IMAGE_PIXELS` on a
-  side cannot hold readable content and is marked `_image_suppressed`.
+`read_pdf` gives, page by page,
+- the text layer (`pdf_text_layer`): the file's own words in the blocks of the layout model, in its reading order
+  (`pdf_blocks`, `pdf_text`), with the running lines the model missed (`pdf_furniture`). Text drawn invisible (render mode 3) is kept apart and marked `_ocr_layer`: it is an OCR layer
+  laid over a picture, not text the page shows, so the layout route never takes it for the page's digital text (it
+  still goes to the security assessment, and it is the page's text when no parser reads it);
+- each image XObject the page draws itself (one pass over its content stream with pypdf): an `image` element at its
+  box (normalized, top-left origin) with its identity (`_asset_id`, `image_identity`) and its XObject name
+  (`_pdf_image`). An image under `MIN_IMAGE_PIXELS` on a side cannot hold readable content and is marked
+  `_image_suppressed`.
 Per readable page `notes.pdf_pages` says whether the page draws a picture that cannot be placed (`unplaced`: drawn
 through a form XObject, a tiling pattern or an annotation appearance, an inline image, or a box that cannot be read;
 what the resources only list is not drawn) and whether the page is rotated. Placed images are taken only from the page's
 own stream: pypdf restarts the matrix inside form XObjects, so their positions would be wrong. `notes.image_pages`
 lists the pages whose resources hold image objects (their content is not assessed at upload, 3.13).
 
-Nothing here estimates what the page does not state: text elements carry no box (the text layer gives positions,
-not extents), and image boxes are the drawn image's own matrix.
+Text elements carry no box in the model: a block's extent is the model's estimate. Image boxes are the drawn image's
+own matrix.
 """
 import hashlib
 import io
@@ -27,6 +26,7 @@ import logging
 from pathlib import Path
 from typing import Any
 
+import pypdfium2
 from pypdf import PdfReader, PdfWriter
 from pypdf.errors import DependencyError, PdfReadError, PyPdfError
 from pypdf.generic import ArrayObject, ContentStream, DictionaryObject, NameObject, StreamObject
@@ -34,7 +34,11 @@ from pypdf.generic import ArrayObject, ContentStream, DictionaryObject, NameObje
 from indexer.contract.errors import ErrorCategory, make_error
 from indexer.contract.ingestion import FailureReason, UserAction
 from indexer.ingestion.failures import DocumentFailed
+from indexer.ingestion.routes.pdf_blocks import layout_blocks
+from indexer.ingestion.routes.pdf_furniture import mark_furniture
+from indexer.ingestion.routes.pdf_text import page_chars, place, text_elements
 from indexer.observability import log_event
+from indexer.parsing.pdfium import PDFIUM_LOCK
 
 LOG = logging.getLogger("indexer.ingestion.pdf_pages")
 MIN_IMAGE_PIXELS = 16
@@ -236,10 +240,6 @@ class _PageReader:
         self.unplaced = False  # a picture the page draws that cannot be given out alone
         self.depth = 0  # of the `Do` pypdf is inside: it walks forms too, whose names are their own
         self.elements: list[dict[str, Any]] = []
-        self.text: list[str] = []  # visible text: what the page shows
-        self.hidden: list[str] = []  # text drawn invisible (render mode 3): an OCR layer laid over a picture
-        self.modes = [0]  # text render mode, saved and restored with the graphics state
-        self.shown: set[int] = set()  # render modes of the text shown since pypdf last handed text over
 
     def _digest(self, image: DictionaryObject) -> str:
         reference = getattr(image.indirect_reference, "idnum", None)
@@ -250,30 +250,8 @@ class _PageReader:
             self.digests[reference] = digest
         return digest
 
-    def _flush(self) -> None:
-        for parts, extra in ((self.text, {}), (self.hidden, {"_ocr_layer": True})):
-            text = "".join(parts).strip()
-            parts.clear()
-            if text:
-                self.elements.append({"page": self.number, "category": "paragraph",
-                                      "content": {"text": text, "html": ""}, "_origin": "pdf_text_layer", **extra})
-
-    def _text(self, fragment: str, *_) -> None:
-        """Text pypdf hands over, filed by how it was drawn: invisible only when every show since the last hand-over
-        was invisible (a mixed stretch counts as visible, so no shown text is ever filed away)."""
-        (self.hidden if self.shown == {3} else self.text).append(fragment)
-        self.shown.clear()
-
     def _operator(self, operator: bytes, operands: list, matrix: list[float], _text_matrix) -> None:
-        if operator == b"q":
-            self.modes.append(self.modes[-1])
-        elif operator == b"Q" and len(self.modes) > 1:
-            self.modes.pop()
-        elif operator == b"Tr" and operands:
-            self.modes[-1] = int(operands[0])
-        elif operator in (b"Tj", b"TJ", b"'", b'"'):
-            self.shown.add(self.modes[-1])
-        elif operator == b"INLINE IMAGE":
+        if operator == b"INLINE IMAGE":
             self.unplaced = True
         elif operator == b"Do" and operands:
             self.depth += 1
@@ -285,7 +263,6 @@ class _PageReader:
             if box is None:
                 self.unplaced = True
                 return
-            self._flush()
             element = {"page": self.number, "category": "image", "content": {"text": "", "html": ""},
                        "coordinates": box, "_origin": "native_image", "_asset_id": self._digest(image),
                        # drawn flipped, turned or sheared: a place inside the image is not that place on the page
@@ -300,9 +277,8 @@ class _PageReader:
             self.depth -= 1
 
     def read(self) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        self.page.extract_text(visitor_operand_before=self._operator, visitor_operand_after=self._done,
-                               visitor_text=self._text)
-        self._flush()
+        # for the matrix in force at each image it draws; the text is read by `pdf_text`
+        self.page.extract_text(visitor_operand_before=self._operator, visitor_operand_after=self._done)
         resources = self.page.get("/Resources")
         resources = resources.get_object() if resources is not None else None
         contents = self.page.get_contents()
@@ -314,31 +290,63 @@ class _PageReader:
 
 
 def read_pdf(path: Path) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Elements and notes of the PDF (module doc). A page pypdf cannot read is left out of both: the layout
+    """Elements and notes of the PDF (module doc). A page that cannot be read is left out of both: the layout
     route reads it whole, and the security assessment leaves it unconfirmed."""
-    elements: list[dict[str, Any]] = []
     pages: list[dict[str, Any]] = []
     image_pages: list[int] = []
     digests: dict[int, str] = {}
+    images: dict[int, list[dict[str, Any]]] = {}
+    chars: dict[int, list] = {}
+    sizes: dict[int, tuple[float, float]] = {}
     try:
-        with path.open("rb") as stream:
+        with path.open("rb") as stream, PDFIUM_LOCK:
+            document = None
             for number, page in enumerate(PdfReader(stream).pages, 1):
                 try:
                     reader = _PageReader(number, page, digests)
-                    page_elements, notes = reader.read()
-                except PAGE_ERRORS:
+                    page_images, notes = reader.read()
+                    if document is None:
+                        document = pypdfium2.PdfDocument(str(path))
+                    drawn = document[number - 1]
+                    sizes[number], chars[number] = drawn.get_size(), page_chars(drawn)
+                except (*PAGE_ERRORS, pypdfium2.PdfiumError):
                     log_event(LOG, "pdf page could not be read locally", logging.WARNING, page=number)
                     continue
-                elements += page_elements
+                images[number] = page_images
                 pages.append(notes)
                 if reader.images or reader.holds or notes["unplaced"]:  # drawn or not: not assessed at upload
                     image_pages.append(number)
+            if document is not None:
+                document.close()
     except (PdfReadError, OSError, ValueError) as error:
         raise DocumentFailed(FailureReason.CORRUPTED,
                              make_error("INVALID_DOCUMENT", "PDF를 읽을 수 없습니다.",
                                         category=ErrorCategory.INVALID_REQUEST),
                              UserAction.CONVERT_FORMAT) from error
+    shown = any(char.box and not char.hidden for found in chars.values() for char in found)
+    blocks = layout_blocks(path) if shown else {}  # nothing to put into blocks: the model is not run
+    text = {number: text_elements(number, found, blocks.get(number, ())) for number, found in chars.items()}
+    for elements in text.values():
+        if len({bool(element.get("_ocr_layer")) for element in elements}) > 1:
+            # shown and invisible text are read apart: how they follow each other on the page is not known
+            for element in elements:
+                element["_no_flow"] = True
+    mark_furniture(text, {number: height for number, (_, height) in sizes.items()})
+    elements = []
+    for number in sorted(text):
+        page = text[number]
+        for image in images[number]:
+            place(page, image, _points(image, sizes[number]))
+        elements += [{key: value for key, value in element.items() if key not in ("_lines", "_box")}
+                     for element in page]
     return elements, {"image_pages": sorted(image_pages), "pdf_pages": pages}
+
+
+def _points(image: dict[str, Any], size: tuple[float, float]) -> tuple[float, float, float, float]:
+    """An image element's box in page points (`_box` gives it as a share of the page)."""
+    xs = [point["x"] * size[0] for point in image["coordinates"]]
+    ys = [point["y"] * size[1] for point in image["coordinates"]]
+    return min(xs), min(ys), max(xs), max(ys)
 
 
 def _drawn_only(page) -> None:

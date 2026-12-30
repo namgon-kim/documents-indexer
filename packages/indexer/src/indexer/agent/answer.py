@@ -237,6 +237,8 @@ def prompt_input(ledger: Ledger, question: str, evidence_ids: list[EvidenceId], 
         ref = ledger.evidence[evidence_id].evidence_ref
         result = content(evidence_id) if ref.kind in ("query_result", "calculation") else None
         item: dict[str, Any] = {"n": number, **read_evidence(ledger, evidence_id, result, letters)}
+        if ref.kind == "element" and (boundary := content(evidence_id)):
+            item["boundary"] = boundary
         fitted = fit(item, budget - used)
         if fitted is None:
             partial.add(evidence_id)
@@ -304,6 +306,8 @@ def entailment_input(ledger: Ledger, claims: list[Verified], content: Content) -
             ref = ledger.evidence[evidence_id].evidence_ref
             head = {"ref": numbers[evidence_id]}
             view = {**head, **read_evidence(ledger, evidence_id, None, letters)}
+            if ref.kind == "element" and (boundary := content(evidence_id)):
+                view["boundary"] = boundary
             result = content(evidence_id) if ref.kind in ("query_result", "calculation") else None
             if result:  # the result holds the values; the excerpt stands alone when not even its frame fits
                 with_result = {**head, **read_evidence(ledger, evidence_id, result, letters)}

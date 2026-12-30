@@ -31,6 +31,12 @@ class ElementType(StrEnum):
 ReadElementType = Annotated[ElementType | str, Field(union_mode="left_to_right")]
 
 
+class ParagraphBounds(StrEnum):
+    """Whether the reading that made a text element gave where the source paragraph starts and ends (2.5)."""
+    STATED = "stated"
+    UNSTATED = "unstated"
+
+
 class TextRole(StrEnum):
     BODY = "body"
     LIST_ITEM = "list_item"

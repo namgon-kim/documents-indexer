@@ -185,7 +185,7 @@ def unplaced_pages(specs: Sequence[UnitSpec], content: LocalContent) -> set[int]
     notes = {item["page"] for item in content.notes.get("pdf_pages", ()) if item.get("unplaced")}
     drawn = {element["page"] for element in content.elements if _is_image(element)
              and not element.get("_image_suppressed")}
-    text = {element.get("page") for element in content.elements if element.get("category") == "paragraph"
+    text = {element.get("page") for element in content.elements if element.get("_origin") == "pdf_text_layer"
             and not element.get("_ocr_layer")}
     return notes | (scanned_pages(specs, content) - drawn - text)
 
@@ -482,6 +482,7 @@ class _Drawn:
     visual_id: str
     outcome: str | None
     result: Mapping[str, Any] | None = None
+    is_page: bool = False  # the one picture of its page, covering it: what it says is the page's own text
 
     def elements(self, *, page_lost: bool, parsed: Sequence[Mapping[str, Any]] = ()) -> list[dict[str, Any]]:
         """The image as elements of its page: the image itself, then what its OCR read, each as the element it is
@@ -499,7 +500,8 @@ class _Drawn:
             failed = self.outcome == "failed" or (self.outcome is None and page_lost)
             return [{**_unread(self.element, failed=failed), **mark, **unsearched}]
         readings = figure_reading(self.result["elements"], visual_id=self.visual_id,
-                                  asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item))
+                                  asset_id=self.element["_asset_id"], place=lambda item: _placed(self.element, item),
+                                  page=self.is_page)
         reader = {"_reader": self.result["provider"]}  # what a reading says is the provider's, whoever read the rest
         return [{**self.element, "_visual_id": self.visual_id, **mark, **unsearched},
                 *[{**item, **mark, **reader} for item in readings if not any(_same_element(item, element)
@@ -517,26 +519,35 @@ def _source_lines(text: Sequence[Mapping[str, Any]], parsed: Sequence[Mapping[st
     the break hyphen is then not counted as text. A line not held is kept as the file says it."""
     answer = "".join(_compact(readable_text(element)) for element in parsed)
     words = " ".join(" ".join(unicodedata.normalize("NFKC", readable_text(element)).split()) for element in parsed)
-    kept, found, total = [], 0, 0
-    for paragraph in text:
-        lines = [line for line in (paragraph.get("content") or {}).get("text", "").split("\n") if _compact(line)]
-        missing, index = [], 0
-        while index < len(lines):
-            line, compact = lines[index], _compact(lines[index])
-            if compact in answer:
-                answer, found, total, index = answer.replace(compact, "", 1), found + len(compact), \
-                    total + len(compact), index + 1
-                continue
-            following = lines[index + 1] if index + 1 < len(lines) else ""
-            joined = compact[:-1] + _compact(following)
-            if compact.endswith("-") and following and joined in answer and _broken_word(line, following) in words:
-                answer, index = answer.replace(joined, "", 1), index + 2
-                found, total = found + len(joined), total + len(joined)
-                continue
-            missing.append(line)
-            total, index = total + len(compact), index + 1
-        if missing:
-            kept.append({**paragraph, "content": {**paragraph["content"], "text": "\n".join(missing)}})
+    # the lines of the whole page: a block ends where the model says, which may be in the middle of a broken word
+    lines = [(at, line) for at, paragraph in enumerate(text)
+             for line in (paragraph.get("content") or {}).get("text", "").split("\n") if _compact(line)]
+    missing: dict[int, list[str]] = {}
+    found, total, index = 0, 0, 0
+    while index < len(lines):
+        at, line = lines[index]
+        compact = _compact(line)
+        if compact in answer:
+            answer, found, total, index = answer.replace(compact, "", 1), found + len(compact), \
+                total + len(compact), index + 1
+            continue
+        following = lines[index + 1][1] if index + 1 < len(lines) else ""
+        joined = compact[:-1] + _compact(following)
+        if compact.endswith("-") and following and joined in answer and _broken_word(line, following) in words:
+            answer, index = answer.replace(joined, "", 1), index + 2
+            found, total = found + len(joined), total + len(joined)
+            continue
+        missing.setdefault(at, []).append(line)
+        total, index = total + len(compact), index + 1
+    kept = []
+    for at, rest in missing.items():
+        element, left = text[at], "\n".join(rest)
+        content = {**element["content"], "text": left}
+        if element.get("category") == "table" and left != element["content"]["text"]:
+            # part of a table is not that table: its markup would bring back what the answer already holds
+            element = {key: value for key, value in element.items() if key != "_inferred_structure"}
+            element, content = {**element, "category": "table_text"}, {**content, "html": ""}
+        kept.append({**element, "content": content})
     return kept, found, total
 
 
@@ -594,8 +605,10 @@ def _read_again_lines(layer: Sequence[Mapping[str, Any]], readings: Sequence[Map
                 held[form] -= 1
             elif form:
                 kept.append(line)
-        left[paragraph["_layer"]] = ({**paragraph, "content": {**paragraph["content"], "text": "\n".join(kept)}}
-                                     if kept else None)
+        rest = "\n".join(kept)
+        if rest != paragraph["content"]["text"]:  # what stays of a layer read again: its place is not known
+            paragraph = paragraph | {"_no_flow": True}
+        left[paragraph["_layer"]] = {**paragraph, "content": {**paragraph["content"], "text": rest}} if kept else None
     return left
 
 
@@ -613,6 +626,8 @@ def _local_page(here: Sequence[Mapping[str, Any]], drawn: Sequence[_Drawn], *, l
     readings = [item for image in drawn if one_picture and image.outcome == "read"
                 for item in image.elements(page_lost=lost)[1:]]
     left = _read_again_lines(layer, readings) if readings else {}
+    if readings:  # two readings of one page: only the new one stands in its flow
+        left = {index: kept and {**kept, "_no_flow": True} for index, kept in left.items()}
     elements = []
     for index, element in enumerate(here):
         if index in left:
@@ -721,6 +736,10 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
     def drawn_on(page: int, processed: bool) -> list[_Drawn]:
         own = page not in rotated and (page not in scanned or not processed)  # module doc: where an image's OCR goes
         found = []
+        pictures = [element for element in local.get(page, []) if _is_image(element)]
+        shown = any(element.get("_origin") == "pdf_text_layer" and not element.get("_ocr_layer")
+                    for element in local.get(page, []))  # then a picture behind it is not the page's text
+        is_page = not shown and len(pictures) == 1 and _area(pictures[0]) >= FULL_PAGE_SHARE
         for element in local.get(page, []):
             if not _is_image(element) or element.get("_image_suppressed"):
                 continue
@@ -728,7 +747,7 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
             outcome = (None if unit is None else "read" if unit.unit_id in done else
                        "failed" if unit.unit_id in failed else "deferred")
             found.append(_Drawn(element, f"p{page}-i{len(found) + 1}", outcome,
-                                done[unit.unit_id] if outcome == "read" else None))
+                                done[unit.unit_id] if outcome == "read" else None, is_page))
         return found
 
     unreachable = unplaced_pages(specs, content)
@@ -740,7 +759,7 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
     for page in pages:
         result = confirmed.get(page)
         here, drawn = local.get(page, []), drawn_on(page, processed=result is not None)
-        text = [element for element in here if element.get("category") == "paragraph"]
+        text = [element for element in here if element.get("_origin") == "pdf_text_layer"]
         if result is not None:
             if not result.get("text_only"):
                 layout_read.add(page)
@@ -748,6 +767,8 @@ def assemble(content: LocalContent, specs: Sequence[UnitSpec], units: Sequence[L
                       if item["page"] == page]
             shown = [element for element in text if not element.get("_ocr_layer")]  # the page's digital text
             kept, hit, total = _source_lines(shown, parsed)
+            if parsed:  # where among the parser's elements these lines stand is not known
+                kept = [{**line, "_no_flow": True} for line in kept]
             elements += _parsed_page(parsed, drawn, kept)
             found, words = found + hit, words + total
             if kept:

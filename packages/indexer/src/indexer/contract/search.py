@@ -178,6 +178,18 @@ class Occurrence(ContractModel):
     element_range: ElementRange | None = None
 
 
+class BoundaryContext(ContractModel):
+    """Body text across a page or figure boundary from a hit, where no reading says whether the two are one
+    paragraph: given along, never joined and never a match."""
+    side: Literal["before", "after"]
+    element_ref: ElementRef
+    excerpt: str
+    truncated: bool
+    source_locations: list[SourceLocation]
+    provenance: Provenance
+    quality_status: QualityStatus
+
+
 class SearchHit(ContractModel):
     element_ref: ElementRef
     representation_id: RepresentationId | None = None
@@ -192,6 +204,8 @@ class SearchHit(ContractModel):
     quality_status: QualityStatus
     occurrences: list[Occurrence] | None = None
     occurrence_count: Annotated[int, Field(ge=0)] | None = None
+    boundary_context: list[BoundaryContext] | None = None
+    boundary_context_omitted: bool | None = None
 
 
 class SearchCounts(ContractModel):

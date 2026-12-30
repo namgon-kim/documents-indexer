@@ -25,6 +25,7 @@ from indexer.contract.common import (
 from indexer.contract.enums import (
     ElementType,
     FigureClass,
+    ParagraphBounds,
     ReadElementType,
     RelationLayer,
     RelationType,
@@ -87,6 +88,7 @@ class Element(ContractModel):
     generation: Generation
     element_type: ReadElementType  # unknown: common skeleton only
     text_role: TextRole | None = None
+    paragraph_bounds: ParagraphBounds | None = None  # text elements: declared by the reading (5.4)
     parent_element_id: ElementId | None
     order: NonNegative
     text: str

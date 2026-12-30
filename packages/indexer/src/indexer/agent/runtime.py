@@ -643,19 +643,30 @@ class RunExecution:
         for item in executed.items:
             if item.evidence is not None and item.evidence.kind in ("query_result", "calculation"):
                 self.result_content[item.evidence.content_hash] = full_content(item.content, output)
+            elif item.evidence is not None and "relation" in item.content and "context_of" in item.content:
+                # boundary context (5.4): the model is told it is no match and that the connection is unconfirmed
+                self.result_content[item.evidence.content_hash] = {
+                    key: item.content[key] for key in ("relation", "side", "context_of")}
 
     def _content_of(self, evidence_id: EvidenceId) -> dict | None:
         """The content of a `query`/`calculate` result as the executor rebuilds it from the immutable saved tool
         result (`Item.content`): the binding of its values to group keys, bucket
         labels and rows, which `EvidenceRef.values` alone does not keep (9.4, plan A-08)."""
         item = self.ledger.evidence.get(evidence_id)
-        if item is None or item.evidence_ref.kind not in ("query_result", "calculation"):
+        if item is None:
             return None
         ref = item.evidence_ref
-        if ref.content_hash not in self.result_content and ref.tool_call_id:
-            self.call_evidence.pop(ref.tool_call_id, None)
-            self._evidence_of_call(ref.tool_call_id)
-        return self.result_content.get(ref.content_hash)
+        derived = ref.kind in ("query_result", "calculation")
+        span = ref.element_ref is not None and ref.element_ref.range is not None \
+            and ref.element_ref.range.kind == "char_span"  # what a boundary context item is
+        if not derived and not span:
+            return None
+        call_id = ref.tool_call_id if derived else item.tool_call_id
+        if ref.content_hash not in self.result_content and call_id:
+            self.call_evidence.pop(call_id, None)
+            self._evidence_of_call(call_id)
+        return self.result_content.get(ref.content_hash) if derived else self.result_content.setdefault(
+            ref.content_hash, None)
 
     def _requirement_evidence(self, requirement_id) -> list[EvidenceId]:
         """Evidence the requirement's own checks brought: search candidates and the structured results the code
