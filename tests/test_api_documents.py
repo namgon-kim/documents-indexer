@@ -1,6 +1,7 @@
 """Document endpoints of contract 10.2 (list, events 10.3, source units, regions, element view, reprocess 3.12,
 tags and access tags 4.9) on memory and PostgreSQL stores with the fake assessor and parser."""
 import json
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -119,8 +120,10 @@ def test_reprocess_accepts_merges_and_refuses(api, world):
     assert first.json()["accepted"] is True and len(first.json()["job_ids"]) == 1
     merged = api.send("POST", f"/v1/documents/{document_id}/reprocess", reason="user_request")
     assert merged.json()["merged_into"] == first.json()["job_ids"][0]
-    error_of(api.send("POST", f"/v1/documents/{document_id}/reprocess", reason="operator"),
-             409, "CONTROL_NOT_ALLOWED")  # another request waits for the document
+    replaced = api.send("POST", f"/v1/documents/{document_id}/reprocess", reason="operator")
+    assert replaced.status_code == 202, replaced.text  # 3.16: another request takes the place of the waiting one
+    assert replaced.json()["job_ids"] != first.json()["job_ids"]
+    assert world.stores.jobs.get(first.json()["job_ids"][0]).status == "cancelled"
     error_of(api.send("POST", f"/v1/documents/{document_id}/reprocess", reason="user_request", from_step="embed"),
              422, "CAPABILITY_UNAVAILABLE")
     error_of(api.send("POST", f"/v1/documents/{document_id}/reprocess", OTHER, reason="user_request"),
@@ -131,7 +134,7 @@ def test_reprocess_accepts_merges_and_refuses(api, world):
     assert after.active_generation > before
     assert api.get(f"/v1/documents/{document_id}/processing").json()["phase"] == "basic_published"
     changes = [(event.action, event.accepted) for event in change_events(world.stores.documents, document_id)]
-    assert changes == [("reprocess", True), ("reprocess", True), *[("reprocess", False)] * 3]
+    assert changes == [*[("reprocess", True)] * 3, *[("reprocess", False)] * 2]
 
 
 def test_reprocess_of_a_pending_or_processing_document_is_refused(api, world):
@@ -139,6 +142,7 @@ def test_reprocess_of_a_pending_or_processing_document_is_refused(api, world):
     error_of(api.send("POST", f"/v1/documents/{pending}/reprocess", reason="user_request"),
              409, "SECURITY_APPROVAL_REQUIRED")
     processing = api.upload(docx_bytes("처리 중")).json()["document_id"]
+    assert world.stores.jobs.claim("w", timedelta(minutes=1)) is not None  # a worker holds its job (3.16)
     error_of(api.send("POST", f"/v1/documents/{processing}/reprocess", reason="user_request"),
              409, "CONTROL_NOT_ALLOWED")
 

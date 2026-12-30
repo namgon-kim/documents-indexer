@@ -309,6 +309,13 @@ class MemoryPublicationStore:
                 return manifest
             return self._save(with_status(manifest, PublicationStatus.ABORTED, self._clock()))
 
+    def discard(self, publication_id: PublicationId) -> PublicationManifest:
+        with self._db.transaction():
+            manifest = self._manifest(publication_id)
+            if check_abort(manifest):
+                return manifest
+            return self._save(with_status(manifest, PublicationStatus.ABORTED, self._clock()))
+
     def get(self, publication_id: PublicationId) -> PublicationManifest | None:
         with self._db.transaction():
             return self._db.table(MANIFESTS).get(publication_id)

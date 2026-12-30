@@ -237,6 +237,19 @@ class MemoryJobStore:
                 self._save(row, status=JobStatus.CANCELLED, lease=lease)
             return len(rows)
 
+    def discard_waiting(self, job_ids: Collection[JobId], result: Mapping[str, Any]) -> int:
+        with self._db.transaction():
+            now = self._clock()
+            rows = [row for job_id in job_ids if (row := self._rows().get(job_id)) is not None
+                    and row.status in UNFINISHED
+                    and (row.status != JobStatus.LEASED or row.lease.expires_at <= now)]
+            for row in rows:
+                lease = row.lease
+                if row.status == JobStatus.LEASED:
+                    lease = replace(lease, owner=None, expires_at=None, fencing_token=lease.fencing_token + 1)
+                self._save(row, status=JobStatus.CANCELLED, lease=lease, result=dict(result))
+            return len(rows)
+
     def cancel_jobs(self, job_ids: Collection[JobId], result: Mapping[str, Any] | None = None) -> int:
         with self._db.transaction():
             rows = [row for job_id in job_ids if (row := self._rows().get(job_id)) is not None

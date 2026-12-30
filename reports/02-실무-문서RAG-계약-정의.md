@@ -1698,7 +1698,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 
 **`RefinementStageState`**: `{ stage, state: none | not_applicable | not_run | completed | partial | failed, item_counts: map<state, integer> }`. `none`은 대상 항목이 없음, `not_run`은 실행하지 않음(상한으로 남은 항목만 있는 경우 포함)이다.
 
-**처리 중과 대기.** "처리 중"은 작업이 임대되어(`leased`) DB 반영이나 모델 요청을 실제로 수행하는 상태다. 처리 중인 문서의 변경 요청은 삭제(`cancel` 포함)와 `pause`(다음 체크포인트에서 멈출 뿐 결과를 바꾸지 않는다)만 받고 나머지는 `CONTROL_NOT_ALLOWED`다. 대기(`queued`, `retry_wait`, `paused`, 임대가 만료되어 회수된 작업)와 오탈자 선택 대기에서는 새 요청을 받는다. 검색은 이전 활성 세대로 계속한다.
+**처리 중과 대기.** "처리 중"은 작업이 임대되어(`leased`) DB 반영이나 모델 요청을 실제로 수행하는 상태다. 처리 중인 문서의 변경 요청은 삭제(`cancel` 포함), `pause`(다음 체크포인트에서 멈출 뿐 결과를 바꾸지 않는다)와 그것을 되돌리는 `resume`만 받고 나머지는 `CONTROL_NOT_ALLOWED`다. 대기(`queued`, `retry_wait`, `paused`, 임대가 만료되어 회수된 작업)와 오탈자 선택 대기에서는 새 요청을 받는다. 검색은 이전 활성 세대로 계속한다.
 
 **대기 작업의 폐기.** 작업(`inspect`·`extract`·`refine_region`·`publish`) 하나는 여러 단계를 거치며, 대기는 어느 단계까지 진행한 뒤에도 생긴다(재시도 대기, 일시 중지, 임대 회수, 승인 대기). 새 요청은 **작업이 도달한 단계**를 보고, 자기가 다시 만드는 단계의 결과만 폐기한다. 요청은 재처리(R), 보조 판정(J, 오탈자 선택 적용 포함), 오탈자 추천(T)이다.
 

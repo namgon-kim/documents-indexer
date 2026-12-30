@@ -235,6 +235,17 @@ class PostgresJobStore:
                                 (document_id, self._clock(), [status.value for status in UNFINISHED],
                                  [str(kind) for kind in keep]))
 
+    def discard_waiting(self, job_ids: Collection[JobId], result: Mapping[str, Any]) -> int:
+        with self._db.transaction() as conn:
+            now = self._clock()
+            # conditional on the status as it is when the row lock is taken: a job a worker just claimed stays
+            return self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'cancelled',
+                fencing_token = fencing_token + CASE WHEN status = 'leased' THEN 1 ELSE 0 END,
+                lease_owner = NULL, lease_expires_at = NULL, updated_at = %s, result = %s
+                WHERE job_id = ANY(%s) AND (status IN ('queued', 'retry_wait', 'paused')
+                    OR (status = 'leased' AND lease_expires_at <= %s))""",
+                                (now, jsonb(dict(result)), list(job_ids), now))
+
     def cancel_jobs(self, job_ids: Collection[JobId], result: Mapping[str, Any] | None = None) -> int:
         with self._db.transaction() as conn:
             return self._db.run(conn, """UPDATE {jobs}.jobs SET status = 'cancelled',

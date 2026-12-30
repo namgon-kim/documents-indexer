@@ -292,6 +292,10 @@ class PublicationStore(Protocol):
 
     def abort(self, publication_id: PublicationId, fence: JobFence) -> PublicationManifest: ...
 
+    def discard(self, publication_id: PublicationId) -> PublicationManifest:
+        """Abort a `preparing` or `ready` publication whose `publish` job a new request discarded (3.16): no worker
+        holds it, so there is no fence. Committing or later cannot be discarded."""
+
     def get(self, publication_id: PublicationId) -> PublicationManifest | None: ...
 
     def list_for_document(self, document_id: DocumentId) -> list[PublicationManifest]:

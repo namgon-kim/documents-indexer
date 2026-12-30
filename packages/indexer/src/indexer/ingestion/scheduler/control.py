@@ -9,6 +9,9 @@ worker writes of the document wait and the request acts on the state it judged; 
 record their event in one transaction; a refused
 request's event is written on its own after the rolled-back attempt:
 
+While a worker holds a job of the document, only `cancel`, `pause` and `resume` are taken (3.16); work that is only waiting
+may be replaced by a new request (`replace_waiting`).
+
 - `cancel` = deletion (4.6): `deleted_at`, phase `deleting`, every unfinished job of the document and below it
   cancelled (running leases revoked: their late results are `STALE_WORKER`), then the `delete_document` job.
 - `pause`: `pause` set, waiting jobs `paused`; a running job stops at its next checkpoint.
@@ -58,6 +61,7 @@ from indexer.ingestion.scheduler.pipeline import (
     UNFINISHED,
     delete_document,
     follow_approval,
+    replaced_extract,
     reprocess_extract,
     reprocess_status,
     retry_inspect,
@@ -67,6 +71,7 @@ from indexer.ingestion.source_reading import apply_change
 from indexer.ingestion.workers.layout_run import (
     OCR,
     PARSER,
+    PROGRESS_KEY,
     Basis,
     extraction_progress,
     reading_summary,
@@ -77,11 +82,23 @@ from indexer.ingestion.workers.layout_run import (
 from indexer.model_gateway.policy import combined_policy
 from indexer.store.base import new_uuid7
 from indexer.store.errors import StoreError, store_error
+from indexer.store.jobs.interface import JobRecord
+from indexer.store.publication.interface import ABORTABLE
 
 PAUSABLE = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY,
                       ProcessingPhase.EXTRACTING, ProcessingPhase.REFINING})
 # Reprocessing starts after the first pass (3.12): from a published or held document.
+_FIRST_PASS = frozenset({ProcessingPhase.UPLOADED, ProcessingPhase.INSPECTING,
+                         ProcessingPhase.EXTRACTING})
+# `resume` only takes a pause back: a job still finishing its call under that pause goes on
+_WHILE_RUNNING = frozenset({DocumentControlAction.CANCEL, DocumentControlAction.PAUSE, DocumentControlAction.RESUME})
+SUPERSEDED = "superseded"  # `cancel_reason` of waiting work a new request replaced
 _WAITING = UNFINISHED
+
+
+def _held(job: JobRecord, now) -> bool:
+    lease = job.job.lease
+    return job.status == JobStatus.LEASED and lease is not None and lease.expires_at > now
 
 
 def _not_allowed() -> Error:
@@ -188,7 +205,10 @@ class IngestionControl:
                 facts = self.facts(document_id)
                 if facts is None:
                     raise IngestionError(not_found_error())
-                error = check_change_request(context, action, facts) or rule(facts)
+                error = check_change_request(context, action, facts)
+                if error is None and action not in _WHILE_RUNNING and self._working(document_id):
+                    error = _not_allowed()
+                error = error or rule(facts)
                 if error is None:
                     result = apply(facts, event_id)
                     self._record(document_id, action, context, event_id, None)  # with the change it records
@@ -216,6 +236,58 @@ class IngestionControl:
         if error is not None:
             values["error"] = error
         self.runtime.stores.documents.record_change(DocumentChangeEvent(**values))
+
+    def _replace_waiting(self, facts: DocumentFacts, event_id: str, request: dict[str, Any], data_policy: DataPolicy,
+                         actor: Any, *, source_reading: dict | None, page_ocr: dict | None,
+                         declared: tuple[list, list]) -> JobRecord:
+        """Put a re-read in the place of the document's waiting work (3.16). It discards the jobs that would make what
+        it makes again (`extract`, `publish`; an `inspect` stays), takes over their data policy (the stricter wins),
+        the declarations it does not itself give and the units they already read. All of them or none: a job a worker
+        claimed meanwhile rolls the request back."""
+        stores, document_id = self.runtime.stores, facts.document_id
+        jobs = stores.jobs.list_for_document(document_id)
+        replaced = [job for job in jobs if job.status in _WAITING
+                    and job.job.job_kind not in (JobKind.INSPECT, JobKind.DELETE_DOCUMENT)]
+        takeover = None
+        for job in replaced:  # in creation order: the latest wins
+            if found := job.payload.get("data_policy"):
+                data_policy = combined_policy(DataPolicy.model_validate(found), data_policy)
+            if source_reading is None and "source_reading" in job.payload:
+                source_reading = job.payload["source_reading"]
+            if page_ocr is None and "page_ocr" in job.payload:
+                page_ocr = {name: job.payload[name] for name in ("page_ocr", "page_ocr_requested")
+                            if name in job.payload}
+            if job.job.job_kind == JobKind.EXTRACT:
+                takeover = job.job_id if PROGRESS_KEY in (job.progress or {}) else job.payload.get("takeover", takeover)
+        discarded = stores.jobs.discard_waiting([job.job_id for job in replaced], {"cancel_reason": SUPERSEDED})
+        if discarded != len(replaced):
+            raise store_error("PHASE_MISMATCH", "a waiting job started meanwhile")
+        generations = {job.job.expected_generation for job in replaced if job.job.job_kind == JobKind.PUBLISH}
+        for manifest in stores.publication.list_for_document(document_id):
+            if manifest.generation in generations and manifest.status in ABORTABLE:
+                stores.publication.discard(manifest.publication_id)
+        if facts.processing.phase in REPROCESSABLE:
+            return stores.jobs.enqueue(reprocess_extract(
+                document_id, event_id, request, data_policy, actor.to_contract(), source_reading=source_reading,
+                page_ocr=page_ocr, takeover=takeover))
+        # first pass: nothing is published, so what the request declares is the document's from here (like `retry`)
+        settled, settled_ocr = declared
+        if settled:
+            stores.documents.set_source_reading(document_id, settled[0])
+        if settled_ocr:
+            stores.documents.set_page_ocr(document_id, settled_ocr[0][0])
+        payload = {"data_policy": data_policy.to_contract(), **(page_ocr or {}),
+                   **({"takeover": takeover} if takeover else {})}
+        inspecting = next((job for job in jobs if job.job.job_kind == JobKind.INSPECT and job.status in _WAITING), None)
+        if inspecting is not None:  # its extraction is not queued yet: the inspection hands the policy on
+            stores.jobs.update_waiting_payload(inspecting.job_id, {**inspecting.payload, **payload})
+            return stores.jobs.get(inspecting.job_id)
+        return stores.jobs.enqueue(replaced_extract(document_id, event_id, payload))
+
+    def _working(self, document_id: DocumentId) -> bool:
+        """Whether a worker holds a job of the document now (3.16 "처리 중"): leased, its lease not expired."""
+        return any(_held(job, self.runtime.clock())
+                   for job in self.runtime.stores.jobs.list_for_document(document_id))
 
     def cancel(self, context: RequestContext, document_id: DocumentId) -> None:
         stores = self.runtime.stores
@@ -305,7 +377,8 @@ class IngestionControl:
         another `from_step` and a reprocess-only model selection need the region store and step-wise reruns
         that do not exist yet: `CAPABILITY_UNAVAILABLE`, nothing enqueued. A document still in its first pass or
         with unfinished jobs is `CONTROL_NOT_ALLOWED`. A waiting request with the same target, reason, route,
-        model selection and step is merged into (3.12): `{accepted, job_ids, merged_into}`. The requester's
+        model selection and step is merged into (3.12): `{accepted, job_ids, merged_into}`; other waiting work is
+        replaced (3.16). The requester's
         `data_policy` travels with the job (`payload.data_policy`; merged requests combine theirs) and every
         model call of the reprocess (extract, assessment, embedding) uses it with the document's own policy."""
         scope = None if scope == "all" else scope  # the default: one request, one merge key
@@ -340,7 +413,11 @@ class IngestionControl:
             if unsupported is not None:
                 return unsupported
             if facts.processing.phase not in REPROCESSABLE:
-                return _not_allowed()
+                # the first pass may be changed while it only waits (3.16); there is no active generation to reuse
+                waiting_first = facts.processing.phase in _FIRST_PASS and scope is None and any(
+                    job.status in _WAITING for job in stores.jobs.list_for_document(document_id))
+                if not waiting_first:
+                    return _not_allowed()
             if scope == "unprocessed":
                 reason = self.unprocessed_unavailable(facts, stores.jobs.list_for_document(document_id),
                                                       request.data_policy)
@@ -361,19 +438,17 @@ class IngestionControl:
                     return error.error
                 if request.page_ocr is not None:
                     settled_ocr[:] = [(value, asked)]
-            jobs = stores.jobs.list_for_document(document_id)
-            waiting = [job for job in jobs if job.job.job_kind == JobKind.EXTRACT
-                       and job.status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT)
+            waiting = [job for job in stores.jobs.list_for_document(document_id)
+                       if job.job.job_kind == JobKind.EXTRACT and job.status in (JobStatus.QUEUED, JobStatus.RETRY_WAIT)
                        and job.payload.get("reprocess") == key]
             if waiting:
                 merged.append(waiting[0].job_id)
-                return None
-            if any(job.status in _WAITING for job in jobs):
-                return _not_allowed()
             return None
 
         def apply(facts: DocumentFacts, event_id: str) -> dict[str, Any]:
-            if merged:
+            others = [job for job in stores.jobs.list_for_document(document_id)
+                      if job.status in _WAITING and job.job_id not in merged]
+            if merged and not others:
                 # The merged job runs under the combined policy of every request it serves (1.7: the more
                 # restrictive wins), so a request that denies external transfer is never lost in a merge.
                 waiting = stores.jobs.get(merged[0])
@@ -383,14 +458,13 @@ class IngestionControl:
                 if stores.jobs.update_waiting_payload(
                         merged[0], {**waiting.payload, "data_policy": policy.to_contract()}) is not None:
                     return {"accepted": True, "job_ids": [merged[0]], "merged_into": merged[0]}
-                # A worker took the job between the check and the merge: a reprocess that is running refuses a
-                # new one (rule above), so the request is refused rather than run beside it.
-                if any(job.status in _WAITING for job in stores.jobs.list_for_document(document_id)):
-                    raise store_error("PHASE_MISMATCH", "the waiting reprocess started meanwhile")
-            record = stores.jobs.enqueue(reprocess_extract(
-                document_id, event_id, key, request.data_policy, context.actor.to_contract(),
+                # A worker took the job between the check and the merge: refused rather than run beside it.
+                raise store_error("PHASE_MISMATCH", "the waiting reprocess started meanwhile")
+            record = self._replace_waiting(
+                facts, event_id, key, request.data_policy, context.actor,
                 source_reading=(settled[0].to_contract() if settled[0] else {}) if settled else None,
-                page_ocr=page_ocr_setting.payload_of(*settled_ocr[0]) if settled_ocr else None))
+                page_ocr=page_ocr_setting.payload_of(*settled_ocr[0]) if settled_ocr else None,
+                declared=(settled, settled_ocr))
             return {"accepted": True, "job_ids": [record.job_id]}
 
         return self._control(context, document_id, "reprocess", apply, rule)

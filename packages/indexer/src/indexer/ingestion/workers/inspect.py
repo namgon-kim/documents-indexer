@@ -152,4 +152,4 @@ def run(ctx: JobContext) -> None:
     # extract first, then judge the document before its publication (3.13 #51)
     ctx.finish(result, phase=ProcessingPhase.EXTRACTING,
                expected={ProcessingPhase.INSPECTING, ProcessingPhase.ASSESSING_SECURITY},
-               next_jobs=[extract_after(ctx.document_id, ctx.record.job_id, ctx.record.job.priority)])
+               next_jobs=[extract_after(ctx.document_id, ctx.record.job_id, ctx.record.job.priority, ctx.payload)])

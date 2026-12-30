@@ -366,6 +366,13 @@ class PostgresPublicationStore:
                 return manifest
             return self._save(conn, with_status(manifest, PublicationStatus.ABORTED, self._clock()))
 
+    def discard(self, publication_id: PublicationId) -> PublicationManifest:
+        with self._db.transaction() as conn:
+            manifest = self._manifest(conn, publication_id, "FOR UPDATE")
+            if check_abort(manifest):
+                return manifest
+            return self._save(conn, with_status(manifest, PublicationStatus.ABORTED, self._clock()))
+
     def get(self, publication_id: PublicationId) -> PublicationManifest | None:
         with self._db.transaction() as conn:
             row = self._db.one(conn, "SELECT record FROM {publication}.manifests WHERE publication_id = %s",

@@ -319,6 +319,8 @@ class LayoutRun:
             self.state = self._take_over(source)
             stored = self.state.get("page_ocr")
             self.page_ocr = page_ocr_setting.Applied.from_json(stored) if stored else None
+        elif (taken := self._inherit(source)) is not None:
+            self.state = taken
         else:
             units, identified, unidentified = self._identify(plan_units)
             self.state = {"source": source, "units": [unit.to_json() for unit in units], "results": {},
@@ -384,6 +386,39 @@ class LayoutRun:
                 found.setdefault(reference, NativeImage(reference, reference.removeprefix("sha256:"),
                                                         item.get("_image_format") or "", item["_image_bytes"]))
         return list(found.values())
+
+    def _inherit(self, source: str) -> dict[str, Any] | None:
+        """The plan and confirmed results of the waiting extraction this one replaced (3.16 `payload.takeover`), so
+        nothing already read is paid for twice: only for the same source and the same page OCR. A request sent and not
+        seen completed is not sent again (its unit is failed, as for an interrupted attempt); earlier failures are not
+        carried over. None when there is nothing to take over."""
+        previous = self.ctx.payload.get("takeover")
+        job = self.ctx.runtime.stores.jobs.get(previous) if previous else None
+        old = (job.progress or {}).get(PROGRESS_KEY) if job is not None else None
+        if not old or old.get("source") != source or old.get("page_ocr") != (
+                self.page_ocr.to_json() if self.page_ocr is not None else None):
+            return None
+        results = {}
+        for unit_id, key in old.get("results", {}).items():
+            try:
+                with self.ctx.runtime.stores.objects.get(key) as stream:
+                    data = stream.read()
+            except StoreError as error:
+                if error.code != "RESOURCE_NOT_FOUND":
+                    raise
+                continue  # gone: that unit is read again
+            results[unit_id] = self.ctx.put_object(
+                f"{document_prefix(self.ctx.document_id)}/raw/{self.ctx.record.job_id}/attempt-"
+                f"{self.ctx.fence.fencing_token}/{unit_id}.json", BytesIO(data))
+        running = old.get("running") or {}
+        unconfirmed = {running["unit_id"]} if running.get("sent") else set()
+        unconfirmed |= {item["unit_id"] for item in old.get("left_behind", ())}
+        if self.images is not None:
+            self.images.images = [NativeImage.from_json(item) for item in old.get("native", ())]
+        return {**copy.deepcopy(old), "results": results, "failures": {}, "running": None,
+                "failed": sorted(unconfirmed - set(results)), "last_error": None, "sent_pages": [],
+                "resent_pages": 0, "image_bytes": 0, "images_sent": 0,
+                **({"models": dict(old["models"])} if "models" in old else {})}
 
     def _take_over(self, source: str) -> dict[str, Any]:
         """The plan of a reprocess of the unprocessed ranges (3.12 `scope = unprocessed`): the plan and the stored

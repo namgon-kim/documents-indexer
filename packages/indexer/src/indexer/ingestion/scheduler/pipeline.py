@@ -52,15 +52,17 @@ def retry_inspect(document_id: DocumentId, event_id: str) -> NewJob:
     return _job(JobKind.INSPECT, document_id, f"inspect:{document_id}:retry:{event_id}")
 
 
-def extract_after(document_id: DocumentId, parent_job: JobId, priority: int = PRIORITY_UPLOAD) -> NewJob:
-    """The extraction right after the inspection."""
-    return _job(JobKind.EXTRACT, document_id, f"extract:{parent_job}", parent=parent_job, priority=priority)
+def extract_after(document_id: DocumentId, parent_job: JobId, priority: int = PRIORITY_UPLOAD,
+                  payload: Mapping[str, Any] | None = None) -> NewJob:
+    """The extraction right after the inspection; `payload`: what a request gave the waiting inspection (3.16)."""
+    return _job(JobKind.EXTRACT, document_id, f"extract:{parent_job}", parent=parent_job, priority=priority,
+                payload=payload)
 
 
 def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[str, Any],
                       data_policy: DataPolicy, requested_by: dict[str, Any] | None = None, *,
                       source_reading: Mapping[str, Any] | None = None,
-                      page_ocr: Mapping[str, Any] | None = None) -> NewJob:
+                      page_ocr: Mapping[str, Any] | None = None, takeover: str | None = None) -> NewJob:
     """A reprocess of the whole document from `extract` (3.12); the request fields are the merge key and the
     requester's policy (`data_policy`) applies to the whole reprocess. `source_reading`: the declaration this
     reprocess reads the source with (the document's own after the request's change; empty: none), when the request
@@ -72,7 +74,15 @@ def reprocess_extract(document_id: DocumentId, event_id: str, request: Mapping[s
                                                       **({"source_reading": dict(source_reading)}
                                                          if source_reading is not None else {}),
                                                       **(dict(page_ocr) if page_ocr is not None else {}),
-                                                      **({"requested_by": requested_by} if requested_by else {})})
+                                                      **({"requested_by": requested_by} if requested_by else {}),
+                                                      **({"takeover": takeover} if takeover else {})})
+
+
+def replaced_extract(document_id: DocumentId, event_id: str, payload: Mapping[str, Any],
+                     priority: int = PRIORITY_UPLOAD) -> NewJob:
+    """The first-pass extraction a new request put in the place of the waiting one (3.16): still the first pass."""
+    return _job(JobKind.EXTRACT, document_id, f"extract:{document_id}:replace:{event_id}", payload=payload,
+                priority=priority)
 
 
 def publish_after(document_id: DocumentId, extract_job: JobId, generation: Generation,
