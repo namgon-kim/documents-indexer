@@ -1420,7 +1420,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `source_reading` | `SourceReadingChange` | N | 텍스트 원본을 읽는 방식의 변경(2.4 `SourceReading`). 생략한 필드는 기존 지정을 유지하고 `"auto"`는 지정을 취소한다 |
 | `scope` | `all` \| `unprocessed` | N | 생략하면 `all`(문서 전체). `unprocessed`는 활성 세대를 만든 추출의 파싱 계획에서 읽지 못했거나(`failed`) 읽지 않은(`deferred`) 쪽·이미지만 모델로 다시 읽는다(아래 "미처리 범위 재처리"). `region_ids`·`requested_route`·`model_selection`·`from_step`과 함께 쓸 수 없다 |
 
-- 대상 영역·사유·`requested_route`·`model_selection`·`from_step`·`source_reading`이 모두 같은 대기 중 요청만 합친다. 응답은 `{ accepted: boolean, job_ids: JobId[], merged_into?: JobId }`다. 질문 경로는 결과를 기다리지 않는다.
+- 대기 중인 작업이 있을 때의 처리(대체·합침·유지)는 3.16 "대기 작업의 폐기"를 따른다. 응답은 `{ accepted: boolean, job_ids: JobId[], merged_into?: JobId }`다. 질문 경로는 결과를 기다리지 않는다.
 - 재처리 요청을 하나의 작업으로 합쳐 새 모델 호출을 수행할 때는 결합 정책을 만족하고 실제 처리 조건이 같아야 한다. 이미 적법하게 생성된 불변 결과는 새 외부 전송이 발생하지 않고 현재 접근·보존·처리 조건을 만족하면 기존 재사용 규칙으로 활용할 수 있다. 재사용으로 새로운 외부 전송 금지를 우회하지 않는다.
 - **미처리 범위 재처리 (`scope = unprocessed`, #57):** 모델 호출만 부분적으로 하고, 문서 모델 생성과 게시는 문서 전체 재처리와 같은 완전한 새 세대 방식이다. 임의의 영역 단위 재처리(`region_ids`)는 이 규칙에 들어 있지 않으며 계속 `CAPABILITY_UNAVAILABLE`이다.
   - **기준 세대:** 요청을 받을 때의 활성 세대와 그 세대를 만든 추출이 기록한 파싱 계획·단위 결과다. 마지막으로 실행한 작업이 아니다. 작업은 이 기준 세대를 고정해 쓰며, 그 사이 활성 세대가 바뀌면 새 활성 세대 기준으로 다시 판단한다.
@@ -1636,7 +1636,7 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `a` 자동 교정 | 항목의 영역 이미지와 글 | 구조 판정, 글자 교정, 오탈자 추천 |
 | `b` 품질 개선 | 항목의 글 흐름(이미지 없음) | 줄 바꿈·띄어쓰기, 쪽 경계의 이어짐 |
 
-**글의 출처** — 읽기가 선언하는 값이며 글 내용으로 추정하지 않는다. `TextSource`: `file`(파일의 글자를 직접 읽음. 원본 직접 읽기, PDF 텍스트층과 그 글자로 만든 표), `image_reading`(이미지를 보고 읽음. OCR·VLM·문서 분석). 한 문서에 둘이 섞일 수 있다. 파일에 이미 들어 있는 보이지 않는 OCR 층은 `file`도 `image_reading`도 아닌 `embedded_ocr`이며, 원본 위치를 알 수 없으므로 항목을 만들지 않는다.
+**글의 출처** — 읽기가 선언하는 값이며 글 내용으로 추정하지 않는다. `TextSource`: `file`(파일의 글자를 직접 읽음. 원본 직접 읽기, PDF 텍스트층과 그 글자로 만든 표), `image_reading`(이미지를 보고 읽음. OCR·VLM·문서 분석). 한 문서에 둘이 섞일 수 있다. 파일에 이미 들어 있는 보이지 않는 OCR 층은 `embedded_ocr`이다. 작성자가 쓴 글이 아니라 그림을 미리 읽은 결과이므로 글자 교정 대상이며, 쪽 안의 자리는 믿을 수 없어 **쪽 전체 이미지**와 대조한다.
 
 **`UnresolvedKind`**
 
@@ -1647,9 +1647,9 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `unplaced_text` | a | 읽기 흐름에서의 자리를 모르는 글(2.5 `paragraph_bounds` 없음) | 앞 요소 지정 \| 흐름 밖 |
 | `unlinked_note` | a | 규칙(2.9)으로 연결하지 못한 캡션·각주 | 대상 요소 \| 대상 없음 |
 | `reading_disagreement` | a | 정밀 분석 답이 텍스트층의 글을 다 담지 않은 쪽 | 어느 읽기가 원본과 같은지 |
-| `transcription` | a | `image_reading` 글의 영역마다 하나. 이미지 분석은 확신도를 주지 않으므로 오독 지점을 미리 가를 수 없다 | 고친 글 \| 그대로 |
+| `transcription` | a | `image_reading` 글의 영역마다, `embedded_ocr` 글은 쪽마다 하나. 이미지 분석은 확신도를 주지 않으므로 오독 지점을 미리 가를 수 없다 | 고친 글 \| 그대로 |
 | `line_break` | b | `unstated` 본문 글 안의 줄 바꿈 | 고친 글(아래 검사) |
-| `page_boundary` | b | 5.4의 경계 문맥이 있는 본문 쌍 | `continues` \| `separate` |
+| `page_boundary` | b | 5.4의 경계 문맥이 있는 본문 쌍 | `continues`(사이에 공백을 두는지 `space` \| `none`) \| `separate` |
 
 모든 종류의 답에 `undetermined`가 있다. 답하지 못한 항목은 미판별로 남고 원래 결과가 유지된다.
 
@@ -1672,13 +1672,13 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 | `detail` | 종류별 구조 | Y | 예: 표의 셀 목록, 경계 앞뒤의 글 |
 | `state` | `open` \| `resolved` \| `undetermined` \| `failed` | Y | |
 
-**질의와 답** — 항목 하나(같은 영역의 항목은 묶을 수 있다)마다 등록 모델을 `model_gateway`로 호출한다. 문서 전체를 한 번에 보내지 않는다. 요청은 `{ kind, text, detail, context: { before, after }, image? }`, 응답은 종류별 JSON `{ item_id, verdict, value? }`다. 형식이 틀리거나 목록에 없는 `verdict`, 요청하지 않은 `item_id`는 답이 아니며 항목은 `failed`다. 값을 추측해 채우지 않는다. 사용한 모델과 입력 해시는 처리 이력(3.8)에 남기고, 같은 `input_hash`·모델·지시문의 답은 다시 호출하지 않고 쓴다.
+**질의와 답** — 항목을 하나씩 보내지 않고 **묶어서** 등록 모델을 `model_gateway`로 호출한다. `a`는 쪽(원본 단위)의 이미지와 그 쪽의 모든 항목을 한 요청에 담고, `b`는 글만이므로 모델의 입력 한도 안에서 여러 쪽의 항목을 순서대로 한 요청에 담는다. 모델이 한 요청에 이미지를 여러 장 받으면 `a`도 여러 쪽을 묶는다. 요청은 `{ items: [{ item_id, kind, text, detail, context }], images? }`, 응답은 `{ answers: [{ item_id, verdict, value? }] }`다. 요청하지 않은 `item_id`는 버리고, 답이 없거나 형식이 틀렸거나 목록에 없는 `verdict`인 항목은 `failed`다. 다른 항목의 답은 그대로 쓴다. 값을 추측해 채우지 않는다. 사용한 모델과 입력 해시는 처리 이력(3.8)에 남기고, 같은 `input_hash`·모델·지시문의 답은 다시 호출하지 않고 쓴다.
 
 **답의 검사**
 - `line_break`: 공백·줄 바꿈·줄 끝 하이픈을 뺀 글자가 입력과 같아야 한다. 다르면 반영하지 않고 `undetermined`다.
 - `table_structure`: 셀이 겹치지 않는 격자여야 하고, `file` 글의 표는 글자 모음이 입력과 같아야 한다.
-- `transcription`: `image_reading` 글에만 만든다. `file` 글의 글자는 자동으로 바꾸지 않는다.
-- `page_boundary`: 글을 합치지 않는다. `continues`면 2.9 관계(`origin = model_generated`)를 만든다(5.4).
+- `transcription`: `image_reading`·`embedded_ocr` 글에만 만든다. `file` 글의 글자는 자동으로 바꾸지 않는다.
+- `page_boundary`: `continues`면 2.9 관계(`origin = model_generated`)를 만들고, 검색 표현과 모델에 주는 글에서는 두 글을 이어 붙인다(5.4). 요소는 쪽별로 따로 두어 원본 위치와 인용을 유지한다.
 
 **반영.** 답은 원래 읽기 결과에 적용해 새 세대를 만든다. 저장해 둔 읽기 결과를 재사용하며 문서를 다시 파싱하지 않는다. 검색·답변·인용·화면은 그 활성 세대를 따른다. 게시 조건(품질 게이트, 3.13 보안 판별·승인)은 재처리와 같다.
 
@@ -1694,11 +1694,28 @@ leased ──(임대 만료)──→ queued      (fencing_token 증가)
 - 정밀 분석(`PageOcr.whole_document`)을 쓴 문서는 `b`를 실행하지 않는다(이중 처리). 파서가 빠뜨려 텍스트층에서 채운 글과 실패한 쪽도 같다. `b`의 상태는 `not_applicable`이다.
 - `b`만 반영한 문서에 `a`를 실행하면 화면이 경고를 보이고, 실행 요청은 `confirm_rerun_b = true`를 담아야 한다. `a` 뒤에 `b`를 다시 판정한다.
 - `external_transfer = denied`인 문서는 `data_location = local`인 모델만 쓴다. 승인 상태가 `pending`·`rejected`이면 실행하지 않는다.
-- 문서당 질의 항목 상한은 운영자 설정 `refinement_item_limit`(제품 기본값 200)이다. 실행 전에 항목 수를 보이며, 상한으로 남은 항목은 `open`이다.
+- 문서당 모델 호출 상한은 운영자 설정 `refinement_call_limit`(제품 기본값 200)이다. 실행 전에 항목 수와 예상 호출 수를 보이며, 상한으로 남은 항목은 `open`이다.
 
 **`RefinementStageState`**: `{ stage, state: none | not_applicable | not_run | completed | partial | failed, item_counts: map<state, integer> }`. `none`은 대상 항목이 없음, `not_run`은 실행하지 않음(상한으로 남은 항목만 있는 경우 포함)이다.
 
-**처리 중 요청.** 문서에 끝나지 않은 처리 작업이 있으면 그 문서의 변경 요청은 삭제(`cancel` 포함)만 받고 나머지는 `CONTROL_NOT_ALLOWED`다. 이 규칙은 보조 판정뿐 아니라 모든 처리에 적용한다(3.14의 `pause`·`resume`은 처리를 제어하는 요청이므로 유지한다). 검색은 이전 활성 세대로 계속한다. 시스템이 거는 작업은 거절하지 않고 차례를 기다린다. 보조 판정 작업은 시간 상한(운영 설정)을 넘으면 남은 항목을 `failed`로 끝낸다.
+**처리 중과 대기.** "처리 중"은 작업이 임대되어(`leased`) DB 반영이나 모델 요청을 실제로 수행하는 상태다. 처리 중인 문서의 변경 요청은 삭제(`cancel` 포함)와 `pause`(다음 체크포인트에서 멈출 뿐 결과를 바꾸지 않는다)만 받고 나머지는 `CONTROL_NOT_ALLOWED`다. 대기(`queued`, `retry_wait`, `paused`, 임대가 만료되어 회수된 작업)와 오탈자 선택 대기에서는 새 요청을 받는다. 검색은 이전 활성 세대로 계속한다.
+
+**대기 작업의 폐기.** 파이프라인은 `읽기(extract) → 보조 판정(refine_region) → 게시(publish)`다. 새 요청은 **자기가 다시 만드는 단계와 그 뒤 단계의 대기 작업만** 폐기하고, 앞 단계의 결과는 입력으로 쓴다.
+
+| 대기 중인 것 | 새 읽기 요청(재처리) | 새 보조 판정·오탈자 적용 요청 |
+|---|---|---|
+| `extract` | 폐기하고 새 요청으로 대체 | 유지. 보조 판정 선택을 그 작업에 합친다 |
+| `refine_region` | 폐기(입력이 바뀐다). 선택은 새 작업에 넘긴다 | 폐기하고 대체. 선택은 합친다 |
+| 저장을 마쳤고 게시 전인 세대의 `publish` | `publish`를 폐기하고 그 세대는 게시하지 않는다 | `publish`를 폐기하고 **그 세대를 입력으로** 판정한 뒤 한 번만 게시한다 |
+| 오탈자 추천 생성 | 폐기 | 영향 없음. 추천 생성은 세대를 만들지 않으므로 다른 작업을 폐기하지 않는다 |
+| 삭제 | 폐기하지 않는다 | 폐기하지 않는다 |
+
+- 대체하는 요청은 폐기하는 요청의 데이터 정책을 결합하고(1.7, 더 엄한 쪽), 새 요청이 지정하지 않은 `source_reading`·`page_ocr`·`RefinementSelection`은 폐기하는 요청의 값을 이어받는다. 지정한 값은 새 요청이 우선한다.
+- 첫 수집의 대기 작업을 대체하면 첫 수집 작업으로 남는다(단계·실패 의미가 바뀌지 않는다). 승인 대기 문서의 거부 규칙(3.12)은 그대로다.
+- **다시 호출하지 않는 결과:** 작업을 폐기해도 확인된 쪽·이미지 읽기와 항목의 답(`input_hash`·모델·지시문이 같은 것)은 남아 재사용한다.
+- **게시 중 폐기:** 게시 목록이 `preparing`·`ready`로 남은 대기 작업을 폐기하면 `aborted` 절차(4.2: 비노출 쓰기 제거 확인)를 따른다. `committing` 이후는 폐기하지 않는다.
+- **동시성:** 판정·폐기·등록은 한 트랜잭션에서 문서 행 → 처리 행 → 작업 행의 순서로 잠근다. 폐기는 상태가 여전히 대기인 작업만 바꾸는 조건부 갱신이며, 그 사이 임대된 작업이 하나라도 있으면 전체를 되돌리고 `CONTROL_NOT_ALLOWED`로 답한다. 폐기한 작업의 늦은 쓰기는 `fencing_token`으로 거부한다. 게시의 `expected_active_generation` 검사는 그대로다.
+- 보조 판정 작업이 시간 상한(운영 설정)을 넘으면 남은 항목을 `failed`로 끝낸다.
 
 ---
 
@@ -2074,7 +2091,7 @@ preparing → ready → committing → active → superseded → retired
 - 정확 일치의 발생 위치·횟수는 문서 모델에서 실제 원본 발생을 기준으로 센다. 같은 표·도식의 구조값이 `Element.text`에 직렬화되어 있어도 구조값과 직렬화 텍스트를 중복 집계하지 않는다. 모델 생성 표현(요약 등, `generated = true`)과 같은 요소의 여러 파생 표현에서 반복된 내용은 원본의 발생으로 세지 않는다. `ExactMatchCoverage`는 `result_unit`에 맞춰 일치 문서 수·일치 요소 수·발생 수를 함께 준다.
 - **데이터셋 표의 정확 일치:** 요약 텍스트·검색 표현이 아니라 원본 셀만 대조한다. 요소가 가진 셀(작은 표는 모든 셀, 큰 표는 머리글 셀)과, 표 데이터셋 `cells` 층의 `norm`(2.5.8)으로 질의 프로세스에서 고른 후보 셀을 기존 일치 규칙으로 확정한다. 후보가 상한(5,000셀)을 넘거나 조회가 실패한 표, 데이터셋을 읽을 수 없는 표는 그 원본 단위를 확인하지 못한 범위(`scope_completeness.unconfirmed_ranges`)로 남긴다.
 
-**`BoundaryContext`**: `{ side: "before" | "after", element_ref: ElementRef, excerpt: string, truncated: boolean, source_locations: SourceLocation[], provenance: Provenance, quality_status: QualityStatus }`. 결과 요소의 글이 이 본문과 이어지는지는 **확인되지 않았다.** 연결 관계(2.9 `continues`)를 만들거나 저장하지 않고, 두 글을 합치지 않는다. 예외는 보조 판정 `b`가 `continues`로 판정한 쌍이다(3.16). 그때도 글은 합치지 않고, 관계의 출처를 `model_generated`로 밝힌다.
+**`BoundaryContext`**: `{ side: "before" | "after", element_ref: ElementRef, excerpt: string, truncated: boolean, source_locations: SourceLocation[], provenance: Provenance, quality_status: QualityStatus }`. 결과 요소의 글이 이 본문과 이어지는지는 **확인되지 않았다.** 연결 관계(2.9 `continues`)를 만들거나 저장하지 않고, 두 글을 합치지 않는다. 예외는 보조 판정 `b`가 `continues`로 판정한 쌍이다(3.16). 이 쌍(여러 쪽에 이어지면 연속한 요소 전체)은 **하나의 검색 표현**으로 이어 붙여 순위 검색·정확 일치·임베딩·모델 입력의 대상으로 삼는다. 표현은 구성 요소 전부를 가리키며, 인용과 원본 위치는 요소별로 남는다. 구성 요소의 개별 표현은 만들지 않아 같은 글이 두 번 걸리지 않는다. 관계의 출처는 `model_generated`로 밝힌다.
 
 **판단 기준**은 파일 형식이 아니라 요소를 만든 읽기 결과가 문단 경계를 주는가다(2.5 `Element.paragraph_bounds`).
 
