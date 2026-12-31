@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 from indexer.contract.jobs import JobKind, JobStatus
 from indexer.contract.model_refs import TaskType
+from indexer.contract.review import TextSource, UnresolvedKind
 from indexer.element_types import default_registry
 from indexer.element_types.represent import represent_elements
 from indexer.ingestion import refinement
@@ -145,16 +146,61 @@ def test_a_review_is_refused_while_the_document_is_processing(world):
 
 
 def test_table_answers_must_be_a_grid_of_the_same_characters():
-    from types import SimpleNamespace
-
-    from indexer.contract.review import TextSource, UnresolvedKind
-
     item = SimpleNamespace(kind=UnresolvedKind.TABLE_STRUCTURE, text_source=TextSource.FILE,
                            detail={"rows": [[{"text": "ab"}, {"text": "c"}]]})
-    good = [[{"text": "a", "rowspan": 1, "colspan": 1}], [{"text": "bc", "rowspan": 1, "colspan": 1}]]
+    good = [[{"text": "ab", "rowspan": 1, "colspan": 1}], [{"text": "c", "rowspan": 1, "colspan": 1}]]
     assert refinement._table_html(good, item)
+    assert refinement._table_html([[{"text": "a"}], [{"text": "bc"}]], item) is None  # a word cut and rejoined
     assert refinement._table_html([[{"text": "a"}], [{"text": "c"}]], item) is None  # a character lost
     assert refinement._table_html([[{"text": "a"}, {"text": "b"}], [{"text": "c"}]], item) is None  # a hole
+
+
+@pytest.mark.parametrize("rows, kept", [
+    ([["12", "c d"]], True),
+    ([["12 c d"]], True),  # merged
+    ([["12", "c", "d"]], True),  # split between words
+    ([["21", "c d"]], False),  # the number's digits reordered
+    ([["1", "2c d"]], False),  # a number cut, its part joined to a word
+    ([["12c d"]], False),  # two words joined
+    ([["c d", "12"]], False),  # values exchanged
+])
+def test_a_corrected_table_keeps_each_word_and_number_of_the_file(rows, kept):
+    item = SimpleNamespace(kind=UnresolvedKind.TABLE_STRUCTURE, text_source=TextSource.FILE,
+                           detail={"rows": [[{"text": "12"}, {"text": "c d"}]]})
+    answered = [[{"text": text} for text in row] for row in rows]
+    assert (refinement._table_html(answered, item) is not None) is kept
+
+
+def test_wrapped_lines_of_two_columns_may_be_merged():
+    cell = lambda text, **span: {"text": text, **span}
+    item = SimpleNamespace(kind=UnresolvedKind.TABLE_STRUCTURE, text_source=TextSource.FILE,
+                           detail={"rows": [[cell("a1"), cell("b1")], [cell("a2"), cell("b2")]]})
+    assert refinement._table_html([[cell("a1 a2"), cell("b1 b2")]], item)
+    assert refinement._table_html([[cell("a1 b2"), cell("b1 a2")]], item) is None
+
+
+@pytest.mark.parametrize("text, value, verdict", [
+    ("the sen-\ntence of 12", "the sentence of 12", "corrected"),
+    ("pages 10-\n20", "pages 1020", "undetermined"),
+    ("rows 12 34", "rows 1234", "undetermined"),
+])
+def test_a_line_break_repair_keeps_the_numbers(text, value, verdict):
+    item = SimpleNamespace(kind=UnresolvedKind.LINE_BREAK, text=text, item_id="i")
+    assert refinement.checked(item, "corrected", value).verdict == verdict
+
+
+@pytest.mark.parametrize("failed", [set(), {1, 2}])
+def test_no_quality_stage_for_a_document_read_by_the_whole_document_parser(world, failed):
+    reviewer = Reviewer(world, _join_lines)
+    world.whole_by_default = True
+    world.ingestion.runtime.gateway.gateway.failed = failed  # its text layer is what is left of a failed page
+    document_id = _published(world, "first\nsecond", "third")
+    record = world.ingestion.control.review_record(document_id)[1]
+    assert not [item for item in record.items if item.stage == "b"]
+    state = world.ingestion.control.refinement(context(USER), document_id)
+    assert next(stage for stage in state["stages"] if stage["stage"] == "b")["state"] == "not_applicable"
+    _run_b(world, document_id)
+    assert not reviewer.asked
 
 
 def _suggester(world, *, offset=0):

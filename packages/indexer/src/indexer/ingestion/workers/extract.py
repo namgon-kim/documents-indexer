@@ -120,7 +120,8 @@ def parser_output(ctx: JobContext, record: DocumentRecord
                         failed_pages=frozenset(assembly.failed_pages), units=specs,
                         source_text_recall=assembly.text_recall,
                         incomplete_pages=frozenset(assembly.incomplete_pages),
-                        layout_pages=frozenset(assembly.layout_pages)), missing, _fresh(ctx, run), \
+                        layout_pages=frozenset(assembly.layout_pages),
+                        whole_document_parser=run.page_ocr is not None and run.page_ocr.whole_document), missing, _fresh(ctx, run), \
         run.provenance()
 
 

@@ -103,7 +103,7 @@ def collect(output: ParserOutput, build: ModelBuild, stages: Sequence[ReviewStag
         after = elements[index + 1].text[:_CONTEXT_CHARS] if index + 1 < len(elements) else ""
         return {"before": before, "after": after}
 
-    whole_document = bool(output.layout_pages)  # read whole by a parser that recognizes layout: no stage b
+    whole_document = output.whole_document_parser  # chosen for the document, whatever the parser delivered: no stage b
     for index, element in enumerate(elements):
         if element.element_id not in build.raw_of or element.purpose.value == "notice":
             continue
@@ -148,13 +148,44 @@ def collect(output: ParserOutput, build: ModelBuild, stages: Sequence[ReviewStag
 
 # --- answers -----------------------------------------------------------------------------------------------------
 
+def _values_kept(before: list[tuple[int, int, str]], after: list[tuple[int, int, str]]) -> bool:
+    """Whether cells `(line, column, text)` hold the words and numbers of the cells before, each whole and in order:
+    read by lines or read by columns. Cells may be merged, or split between words; a word is never cut, joined or
+    reordered. A change that keeps neither reading order cannot be told from a value put elsewhere."""
+    def words(cells, key):
+        return [word for *_, text in sorted(cells, key=key) for word in text.split()]
+
+    return any(words(before, key) == words(after, key) for key in (lambda cell: cell[:2], lambda cell: cell[1::-1]))
+
+
+def _placed(rows: Sequence[Sequence[Mapping[str, Any]]]) -> list[tuple[int, int, str]]:
+    """(line, column, text) of each cell, where a table of these rows shows it."""
+    taken: set[tuple[int, int]] = set()
+    placed = []
+    for line, row in enumerate(rows):
+        column = 0
+        for cell in row:
+            while (line, column) in taken:
+                column += 1
+            across = cell.get("colspan", 1)
+            taken |= {(line + i, column + j) for i in range(cell.get("rowspan", 1)) for j in range(across)}
+            placed.append((line, column, cell["text"]))
+            column += across
+    return placed
+
+
+def _numbers(text: str) -> list[str]:
+    return re.findall(r"\d+", text)
+
+
 def _characters(text: str) -> str:
     """The characters a line-break repair must not change: everything but blank space and a line-end hyphen."""
     return re.sub(r"\s+", "", re.sub(r"-\s*\n\s*", "", text))
 
 
 def _table_html(rows: Any, item: UnresolvedItem) -> str | None:
-    """The answered cells as a table; None when they are not a grid or, for the file's own text, change characters."""
+    """The answered cells as a table; None when they are not a grid or, for the file's own text, change its words
+    (`_values_kept`)."""
     if not isinstance(rows, list) or not rows or not all(isinstance(row, list) for row in rows):
         return None
     taken: set[tuple[int, int]] = set()
@@ -182,11 +213,8 @@ def _table_html(rows: Any, item: UnresolvedItem) -> str | None:
     width = max(column for _, column in taken) + 1
     if len(taken) != width * len(rows):  # a hole: the rows do not make one grid
         return None
-    if item.text_source == TextSource.FILE:
-        before = "".join(cell["text"] for row in item.detail["rows"] for cell in row)
-        after = "".join(cell["text"] for row in rows for cell in row)
-        if sorted(re.sub(r"\s+", "", before)) != sorted(re.sub(r"\s+", "", after)):
-            return None
+    if item.text_source == TextSource.FILE and not _values_kept(_placed(item.detail["rows"]), _placed(rows)):
+        return None
     return "<table>" + "".join(markup) + "</table>"
 
 
@@ -222,7 +250,8 @@ def checked(item: UnresolvedItem, verdict: Any, value: Any) -> Answer | None:
             return Answer(item, "unchanged")
         if verdict != "corrected" or not isinstance(value, str) or not value.strip():
             return None
-        if item.kind == UnresolvedKind.LINE_BREAK and _characters(value) != _characters(item.text):
+        if item.kind == UnresolvedKind.LINE_BREAK and (_characters(value) != _characters(item.text)
+                                                       or _numbers(value) != _numbers(item.text)):
             return undetermined
         return Answer(item, "corrected", value)
     if verdict == "separate":

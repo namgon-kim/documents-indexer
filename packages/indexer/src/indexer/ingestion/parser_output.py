@@ -94,6 +94,8 @@ class ParserOutput:
     # Pages a parser that recognizes layout read whole. Only there is a kind it did not return absent: a page read
     # from its text layer, by its pictures alone or by a text-only OCR was not looked at for tables.
     layout_pages: frozenset[int] = frozenset()
+    # The whole-document parser was chosen to read the document (2.4), whether or not it delivered any page.
+    whole_document_parser: bool = False
     # The parser that read parts of a document read from its source (the pictures of an Office or HWP document):
     # what it read is its reading, not the source's own statement (`ingestion.table_sources`). None when none did.
     parser_provider: str | None = None

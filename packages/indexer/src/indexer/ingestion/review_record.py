@@ -74,7 +74,7 @@ def stage_states(record: ReviewRecord) -> list[RefinementStageState]:
     for stage in ReviewStage:
         items = [item for item in record.items if item.stage == stage]
         counts = {state: sum(item.state == state for item in items) for state in ItemState}
-        if stage == ReviewStage.B and record.output.layout_pages:
+        if stage == ReviewStage.B and record.output.whole_document_parser:
             state = StageState.NOT_APPLICABLE
         elif not items:
             state = StageState.NONE
