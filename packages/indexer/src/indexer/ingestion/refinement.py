@@ -178,9 +178,11 @@ def _numbers(text: str) -> list[str]:
     return re.findall(r"\d+", text)
 
 
-def _characters(text: str) -> str:
-    """The characters a line-break repair must not change: everything but blank space and a line-end hyphen."""
-    return re.sub(r"\s+", "", re.sub(r"-\s*\n\s*", "", text))
+def _same_characters(before: str, after: str) -> bool:
+    """Whether a line-break repair changed only blank space and line-end hyphens. Each such hyphen may be kept or
+    dropped: the string alone does not say whether it belongs to the word (`COVID-19`) or only broke it."""
+    pieces = (re.escape(re.sub(r"\s+", "", piece)) for piece in re.split(r"-(?=\s*\n)", before))
+    return re.fullmatch("-?".join(pieces), re.sub(r"\s+", "", after)) is not None
 
 
 def _table_html(rows: Any, item: UnresolvedItem) -> str | None:
@@ -250,7 +252,7 @@ def checked(item: UnresolvedItem, verdict: Any, value: Any) -> Answer | None:
             return Answer(item, "unchanged")
         if verdict != "corrected" or not isinstance(value, str) or not value.strip():
             return None
-        if item.kind == UnresolvedKind.LINE_BREAK and (_characters(value) != _characters(item.text)
+        if item.kind == UnresolvedKind.LINE_BREAK and (not _same_characters(item.text, value)
                                                        or _numbers(value) != _numbers(item.text)):
             return undetermined
         return Answer(item, "corrected", value)

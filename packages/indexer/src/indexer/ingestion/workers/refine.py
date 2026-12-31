@@ -38,7 +38,7 @@ from indexer.store.base import new_uuid7
 
 LOG = logging.getLogger("indexer.ingestion.refine")
 PROGRESS_KEY = "review"
-PROMPT_VERSION = "review-2"  # of PROMPT: raised with it, so answers to the older one are asked again
+PROMPT_VERSION = "review-3"  # of PROMPT and the check of its answers: raised with either, so both are asked again
 TYPO_PROMPT_VERSION = "typo-1"  # of TYPO_PROMPT, likewise
 UNCHANGING = ("undetermined", "unchanged", "confirmed", "separate", "outside", "none")
 BATCH_CHARS = 12_000  # of one text-only request (unmeasured)
@@ -61,7 +61,7 @@ Verdicts by item kind:
 - unlinked_note: "target" (value: the element_id of the target) | "none"
 - transcription: "unchanged" | "corrected" (value: the text exactly as the image shows it)
 - line_break: "unchanged" | "corrected" (value: the same characters with line breaks and spacing repaired only;
-  never join or split a number)
+  keep or drop a hyphen at a line end as the word requires; never join or split a number)
 - page_boundary: "continues" (value: "space" or "none") | "separate"
 Every kind also takes "undetermined"."""
 

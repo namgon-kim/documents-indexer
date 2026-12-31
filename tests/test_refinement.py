@@ -182,6 +182,11 @@ def test_wrapped_lines_of_two_columns_may_be_merged():
 @pytest.mark.parametrize("text, value, verdict", [
     ("the sen-\ntence of 12", "the sentence of 12", "corrected"),
     ("pages 10-\n20", "pages 1020", "undetermined"),
+    ("pages 10-\n20", "pages 10-20", "corrected"),
+    ("the COVID-\n19 wave", "the COVID-19 wave", "corrected"),  # a hyphen of the word itself stays
+    ("a well-\nknown sen-\ntence", "a well-known sentence", "corrected"),  # each line end on its own
+    ("the COVID-\n19 wave", "the COVID 19 wave-", "undetermined"),
+    ("a well-known sen-\ntence", "a wellknown sentence", "undetermined"),  # not at a line end
     ("rows 12 34", "rows 1234", "undetermined"),
 ])
 def test_a_line_break_repair_keeps_the_numbers(text, value, verdict):
