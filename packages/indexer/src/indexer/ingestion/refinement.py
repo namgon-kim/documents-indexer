@@ -175,6 +175,8 @@ def _table_html(rows: Any, item: UnresolvedItem) -> str | None:
             tag = "th" if cell.get("header") is True else "td"
             cells.append(f'<{tag} rowspan="{down}" colspan="{across}">{html.escape(cell["text"])}</{tag}>')
         markup.append("<tr>" + "".join(cells) + "</tr>")
+    if not taken:  # no cell: not a grid
+        return None
     width = max(column for _, column in taken) + 1
     if len(taken) != width * len(rows):  # a hole: the rows do not make one grid
         return None

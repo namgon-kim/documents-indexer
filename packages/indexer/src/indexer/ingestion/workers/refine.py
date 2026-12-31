@@ -326,7 +326,12 @@ class _Reviewer:
             answered = {}
         for item in batch:  # only what was asked: other ids are dropped
             given = answered.get(item.item_id)
-            answer = refinement.checked(item, given.get("verdict"), given.get("value")) if given else None
+            try:
+                answer = refinement.checked(item, given.get("verdict"), given.get("value")) if given else None
+            except Exception as error:  # noqa: BLE001 - an answer of any shape fails its own item, not the job
+                log_event(LOG, "review answer could not be checked", logging.WARNING,
+                          document_id=self.ctx.document_id, error_code=type(error).__name__)
+                answer = None
             if answer is None:
                 self.failed.add(item.item_id)
             else:

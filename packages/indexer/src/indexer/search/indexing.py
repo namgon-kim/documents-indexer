@@ -33,6 +33,7 @@ from indexer.contract.publication import (
     PublicationManifest,
 )
 from indexer.contract.search import EmbeddingRecord, Representation, RepresentationMembership
+from indexer.contract.values import CharSpan, ElementRange, ElementRef
 from indexer.element_types import BundleRegistry, default_registry
 from indexer.element_types.bundle import element_ref
 from indexer.element_types.represent import represent_elements
@@ -115,10 +116,18 @@ class IndexWriter:
         registry = self.registry or default_registry()
         by_id = {element.element_id: element for element in elements}
 
+        ranges: dict = {}  # representation id → element id → the range of the element's text it holds
+
+        def ref(item: Representation, element_id: str) -> ElementRef:
+            held = ranges.get(item.representation_id, {}).get(element_id)
+            found = element_ref(by_id[element_id])
+            return found if held is None else found.model_copy(update={"range": ElementRange(
+                kind="char_span", char_span=CharSpan(start=held[0], end=held[1]))})
+
         def membership(item: Representation) -> RepresentationMembership:
             return RepresentationMembership(
                 publication_id=manifest.publication_id, representation_id=item.representation_id,
-                element_refs=[element_ref(by_id[element_id]) for element_id in item.element_ids],
+                element_refs=[ref(item, element_id) for element_id in item.element_ids],
                 quality_status=by_id[item.element_ids[0]].quality_status, validity=document.validity,
                 effective_date=document.effective_date, semantic_type=told(item).semantic_type,
                 language=told(item).language)
@@ -131,7 +140,8 @@ class IndexWriter:
 
         overview = self.models.get_overview(manifest.document_id, manifest.generation)
         representations = represent_elements(elements, registry.get,
-                                            self.models.list_relations(manifest.document_id, manifest.generation))
+                                            self.models.list_relations(manifest.document_id, manifest.generation),
+                                            ranges)
         texts = self.table_texts(elements) if self.table_texts is not None else None
         earlier: list[tuple[Representation, OverviewAnalysis]] = []  # read once, in one order, for both uses
 

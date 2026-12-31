@@ -88,7 +88,7 @@ from indexer.contract.values import (
 from indexer.element_types import default_registry
 from indexer.element_types.boundaries import unread_pages
 from indexer.element_types.bundle import element_ref
-from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES
+from indexer.element_types.represent import NOT_FACT_ROLES, NOT_REPRESENTED_ROLES, TextRun, text_runs
 from indexer.embedding_input import split_text_ranges
 from indexer.failures import error_of
 from indexer.observability import log_event
@@ -106,6 +106,7 @@ from indexer.search.lexical_rules import (
     identifiers,
     lexical_search,
     prioritize_identifiers,
+    words,
 )
 from indexer.search.overview import GENERATED_KINDS
 from indexer.search.scope import Scope
@@ -473,26 +474,49 @@ class SearchService:
              if item.document_id in by_publication])
         # Group by element handle (5.5): the best-ranked representation stands for its element.
         candidates: dict[tuple, dict] = {}
+        read: dict[tuple, Element | None] = {}
+
+        def element_at(handle: tuple) -> Element | None:
+            if handle not in read:
+                read[handle] = self.models.get_element(*handle)
+            return read[handle]
+
+        # a representation of a run holds several elements: the parts the scope admits, each with its own words
+        part_scope = replace(scope, section_element_ids=None)  # sections are the representation's (one for a run)
+        query_words = [word.casefold() for word in words(request.query)]
         for key, score in fused:
             item = representations.get(key)
             member = memberships.get((by_publication.get(item.document_id), key)) if item else None
             if member is None:
                 continue
-            ref = member.element_refs[0]
-            handle = (ref.document_id, ref.generation, ref.element_id)
-            entry = candidates.setdefault(handle, {"ref": ref, "key": key, "score": score, "channels": set(),
-                                                   "keys": []})
-            entry["channels"].update(matched[key])
-            entry["keys"].append(key)
+            parts = []
+            for ref in member.element_refs:
+                handle = (ref.document_id, ref.generation, ref.element_id)
+                text = None  # the whole representation is this element's
+                if ref.range is not None:
+                    element = element_at(handle)
+                    if element is None or (len(member.element_refs) > 1 and not _in_scope(element, part_scope, {})):
+                        continue
+                    text = element.text[ref.range.char_span.start:ref.range.char_span.end]
+                parts.append((handle, ref, text))
+            # the part holding more of the query's words stands first; otherwise reading order
+            parts.sort(key=lambda part: -sum(word in (part[2] or "").casefold() for word in query_words))
+            for handle, ref, text in parts:
+                entry = candidates.setdefault(handle, {"ref": ref, "key": key, "score": score, "channels": set(),
+                                                       "keys": [], "own": {}, "run": len(member.element_refs) > 1})
+                entry["channels"].update(matched[key])
+                entry["keys"].append(key)
+                entry["own"][key] = texts[key] if text is None else text
         # An element holds the query's identifiers when any of its representations does (not only the best one).
         wanted = identifiers(request.query)
         ordered = prioritize_identifiers(
             list(candidates), lambda handle: "\n".join(texts[key] for key in candidates[handle]["keys"]),
             wanted)[:retrieval_top_n]
-        elements = {handle: self.models.get_element(*handle) for handle in ordered}
+        elements = {handle: element_at(handle) for handle in ordered}
         ordered = [handle for handle in ordered if elements[handle] is not None]
         for handle in ordered:  # what of the element matched: its best representations, in rank order
-            candidates[handle]["matched"] = "\n".join(texts[key] for key in candidates[handle]["keys"][:MATCHED_KEYS])
+            candidates[handle]["matched"] = "\n".join(
+                candidates[handle]["own"][key] for key in candidates[handle]["keys"][:MATCHED_KEYS])
         retrieved = len(ordered)
         reranked_count, rerank_error = None, None
         if request.rerank and ordered:
@@ -556,7 +580,18 @@ class SearchService:
             return allowed, None, None, set(allowed)
         take = min(rerank_top_n, len(allowed))
         # the part of each candidate the search matched (a long element's start would hide a match deep inside)
-        documents = [focused_excerpt(rerank_text(elements[handle]), representation=candidates[handle].get("matched"),
+        runs: dict[tuple, dict] = {}
+
+        def content(handle: tuple) -> str:  # a part of a run is judged by the whole run's text
+            if candidates[handle]["run"]:
+                key = handle[:2]
+                if key not in runs:
+                    runs[key] = text_runs(self.models.list_relations(*key),
+                                          lambda element_id: self.models.get_element(*key, element_id))
+                if (run := runs[key].get(handle[2])) is not None:
+                    return run.text
+            return rerank_text(elements[handle])
+        documents = [focused_excerpt(content(handle), representation=candidates[handle].get("matched"),
                                      limit=RERANK_CHARS) for handle in allowed]
         try:
             result = self.gateway.rerank(decision, call, request.query, documents, take).value
@@ -601,7 +636,7 @@ class SearchService:
             after = decode_cursor(request.cursor, binding)
         except StoreError as error:
             raise SearchError(error.error) from error
-        matched: list[tuple[Element, list[Occurrence]]] = []
+        matched: list[tuple[Element, list[Occurrence], list[Element]]] = []
         gaps: list[SourceRange] = []
         for target in targets:
             found, missing = self._scan(target, scope, conditions)
@@ -616,8 +651,8 @@ class SearchService:
         matched.sort(key=lambda item: _row_key(item[0], "element"))
         if unit == "document":
             firsts: dict[str, tuple] = {}
-            for element, occurrences in matched:
-                firsts.setdefault(element.document_id, (element, occurrences))
+            for element, occurrences, reached in matched:
+                firsts.setdefault(element.document_id, (element, occurrences, reached))
             rows = list(firsts.values())
         else:
             rows = matched
@@ -625,12 +660,23 @@ class SearchService:
         remaining = [row for row in rows if last is None or _row_key(row[0], unit) > last]
         page = remaining[:request.limit]
         has_more = len(remaining) > len(page)
+        runs = {key: self._runs(*key) for key in {(item[0].document_id, item[0].generation) for item in page}}
+
+        def excerpt(element: Element, reached: list[Element]) -> str:
+            if not reached:
+                return element.text[:EXCERPT_CHARS]
+            run = runs[element.document_id, element.generation][element.element_id]  # a match going past the page
+            before, after = run.around(element.element_id)
+            start = len(before) + max(0, len(element.text) - EXCERPT_CHARS // 2)
+            return run.text[start:len(run.text) - len(after) + EXCERPT_CHARS // 2]
         hits = [SearchHit(
             element_ref=element_ref(element), score=None, matched_channels=[SearchChannel.EXACT_MATCH],
-            excerpt=element.text[:EXCERPT_CHARS], generated=False, source_locations=element.source_locations,
+            excerpt=excerpt(element, reached), generated=False,
+            source_locations=[*element.source_locations,
+                              *(location for part in reached for location in part.source_locations)],
             provenance=element.provenance, quality_status=element.quality_status,
             **({"occurrences": occurrences, "occurrence_count": len(occurrences)} if unit == "occurrence" else {}))
-            for element, occurrences in page]
+            for element, occurrences, reached in page]
         gap_documents = {item.document_id for item in gaps}
         ranges = _ranges(targets)
         completed = _ranges([target for target in targets if target.document_id not in gap_documents])
@@ -638,9 +684,9 @@ class SearchService:
             state="partial", reasons=[CoverageGapReason.UNPROCESSED], unconfirmed_ranges=gaps))
         coverage = ExactMatchCoverage(
             conditions=list(conditions), scanned_document_count=len(targets),
-            matched_document_count=len({element.document_id for element, _ in matched}),
+            matched_document_count=len({item[0].document_id for item in matched}),
             matched_element_count=len(matched),
-            occurrence_count=sum(len(occurrences) for _, occurrences in matched) if unit == "occurrence" else None,
+            occurrence_count=sum(len(item[1]) for item in matched) if unit == "occurrence" else None,
             scope_completeness=completeness, exhausted=not has_more)
         outcome = "partial" if gaps else "ok" if matched else "empty"
         next_cursor = encode_cursor(json.dumps(list(_row_key(page[-1][0], unit))), binding) if has_more else None
@@ -653,13 +699,18 @@ class SearchService:
             counts=SearchCounts(retrieved_count=len(rows), reranked_count=None, returned_count=len(hits)),
             exact_coverage=coverage)
 
+    def _runs(self, document_id: DocumentId, generation: int) -> dict[str, TextRun]:
+        return text_runs(self.models.list_relations(document_id, generation),
+                         lambda element_id: self.models.get_element(document_id, generation, element_id))
+
     def _scan(self, target: Target, scope: Scope, conditions: Sequence[ExactMatchCondition]
-              ) -> tuple[list[tuple[Element, list[Occurrence]]], list[SourceRange]]:
+              ) -> tuple[list[tuple[Element, list[Occurrence], list[Element]]], list[SourceRange]]:
         """Matched elements of one document generation and the source units it could not confirm."""
         elements = self._elements(target.document_id, target.generation)
         by_id = {element.element_id: element for element in elements}
-        found: list[tuple[Element, list[Occurrence]]] = []
+        found: list[tuple[Element, list[Occurrence], list[Element]]] = []
         gaps: list[SourceRange] = []
+        runs = text_runs(self.models.list_relations(target.document_id, target.generation), by_id.get)
         for element in elements:
             if not _in_scope(element, scope, by_id):
                 continue
@@ -682,9 +733,14 @@ class SearchService:
                     continue
                 occurrences = dataset_occurrences(element, cells, conditions)
             else:
-                occurrences = occurrences_in(element, conditions)
+                run = runs.get(element.element_id)
+                admitted = {part.element_id for part in (run.parts if run else ()) if _in_scope(part, scope, by_id)}
+                occurrences, reached = occurrences_in_run(element, conditions, run, admitted)
+                if occurrences:
+                    found.append((element, occurrences, reached))
+                continue
             if occurrences:
-                found.append((element, occurrences))
+                found.append((element, occurrences, []))
         return found, gaps + self._unextracted(target, scope)
 
     def _unextracted(self, target: Target, scope: Scope) -> list[SourceRange]:
@@ -864,6 +920,36 @@ def occurrences_in(element: Element, conditions: Sequence[ExactMatchCondition]) 
     return [Occurrence(char_span=CharSpan(start=start, end=end), source_location=location,
                        element_range=ElementRange(kind="char_span", char_span=CharSpan(start=start, end=end)))
             for start, end in _all_spans(element.text, conditions)]
+
+
+def occurrences_in_run(element: Element, conditions: Sequence[ExactMatchCondition], run: TextRun | None,
+                       admitted: set[str]) -> tuple[list[Occurrence], list[Element]]:
+    """`occurrences_in` for an element that may be a part of a run (3.16 `continues`): matched with the run's text
+    around it, so a value split by a page break is found and half of it is not taken for a whole one. A match
+    belongs to the element it starts in (`char_span`: its share there) and counts only when every part it reaches is
+    `admitted`. Returns the occurrences and the later parts they reach."""
+    if run is None or _grid(element) is not None:
+        return occurrences_in(element, conditions), []
+    before, after = run.around(element.element_id)
+    location, length = element.source_locations[0], len(element.text)
+    index, later, offset = run.position(element.element_id), [], length
+    for between, part in zip(run.between[index:], run.parts[index + 1:], strict=True):
+        offset += len(between)
+        later.append((offset, part))
+        offset += len(part.text)
+    found, reached = [], {}
+    for first, last in _all_spans(before + element.text + after, conditions):
+        start, end = first - len(before), last - len(before)
+        if not 0 <= start < length:
+            continue
+        touched = [part for at, part in later if at < end]
+        if any(part.element_id not in admitted for part in touched):
+            continue
+        reached |= {part.element_id: part for part in touched}
+        span = CharSpan(start=start, end=min(end, length))
+        found.append(Occurrence(char_span=span, source_location=location,
+                                element_range=ElementRange(kind="char_span", char_span=span)))
+    return found, list(reached.values())
 
 
 def dataset_occurrences(element: Element, cells: dict[tuple[int, int], str],

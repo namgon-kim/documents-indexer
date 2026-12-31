@@ -40,7 +40,8 @@ from indexer.datasets.query import QueryTarget
 from indexer.datasets.views import quote
 from indexer.element_types import default_registry
 from indexer.element_types.bundle import element_ref
-from indexer.search.service import matched_spans, occurrences_in, rerank_text
+from indexer.element_types.represent import TextRun, text_runs
+from indexer.search.service import matched_spans, occurrences_in, occurrences_in_run, rerank_text
 from indexer.store.base import decode_cursor, encode_cursor
 from indexer.store.errors import StoreError
 from indexer.store.model.interface import ModelStore
@@ -319,6 +320,35 @@ def _scope_entry(models: ModelStore, publication: PublicationStore, scope: RunSc
         cursor = page.continuation.next_cursor
 
 
+def _runs(models: ModelStore, targets: list[_Target]) -> dict[str, TextRun]:
+    """The runs of text (3.16 `continues`) the targets' generations hold, by element id."""
+    runs: dict[str, TextRun] = {}
+    for document_id, generation in sorted({(item.element.document_id, item.element.generation) for item in targets}):
+        runs |= text_runs(models.list_relations(document_id, generation),
+                          lambda element_id, key=(document_id, generation): models.get_element(*key, element_id))
+    return runs
+
+
+def _run_matches(runs: dict[str, TextRun], targets: list[_Target], condition: ExactMatchCondition) -> dict[str, str]:
+    """Element id → the excerpt of its own words, for the run parts scanned whole that a match stands in. A match is
+    decided with the run's text around it and counts only when every part it reaches is scanned; each of those parts
+    is evidence with its own text and place."""
+    whole = {item.element.element_id: item.element for item in targets if item.within is None}
+    found: dict[str, str] = {}
+    crossed: dict[str, str] = {}
+    for element_id, element in whole.items():
+        run = runs.get(element_id)
+        if run is None:
+            continue
+        occurrences, reached = occurrences_in_run(element, [condition], run, set(whole))
+        if occurrences:
+            span = occurrences[-1 if reached else 0].char_span  # the crossing one is the last
+            found[element_id] = element.text[max(0, span.start - 80):span.end + 80]
+        for part in reached:
+            crossed.setdefault(part.element_id, part.text[:EXCERPT_CHARS])
+    return crossed | found
+
+
 def _dataset(datasets: DatasetAccess, element: Element):
     if not (element.extension and element.element_type == ElementType.TABLE
             and element.extension.data.get("representation") == "dataset"):
@@ -441,11 +471,18 @@ def _scan(models: ModelStore, datasets: DatasetAccess, publication: PublicationS
     given: list[CheckedRange] = list(request.scan_scope)
     matches: list[tuple[ElementRef, int, str, Element]] = []
     scanned: list[CheckedRange] = []
+    runs = _runs(models, targets)
+    across = {index: _run_matches(runs, targets, condition) for index, condition in enumerate(request.scan_conditions)
+              if isinstance(condition, ExactMatchCondition)}
     for target in targets:
         scope.check_deadline()
         for index, condition in enumerate(request.scan_conditions):
             try:
-                excerpt = _evaluate(datasets, scope, target, condition)
+                element_id = target.element.element_id
+                if index in across and target.within is None and element_id in runs:
+                    excerpt = across[index].get(element_id)
+                else:
+                    excerpt = _evaluate(datasets, scope, target, condition)
             except _NotInRange:
                 unhonored |= target.entries
                 continue

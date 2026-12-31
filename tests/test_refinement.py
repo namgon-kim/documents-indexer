@@ -367,3 +367,30 @@ def test_suggestion_calls_already_made_are_not_made_again(world):
         refine._keep = keep
     assert failed and len(suggester.calls) == 1
     assert [item.before for item in _suggestions(world, document_id)] == ["recieve"]
+
+
+@pytest.mark.parametrize("rows", [[[]], [[], []]])
+def test_a_table_answer_without_a_cell_is_not_applied(rows):
+    from types import SimpleNamespace
+
+    from indexer.contract.review import TextSource, UnresolvedKind
+
+    item = SimpleNamespace(kind=UnresolvedKind.TABLE_STRUCTURE, text_source=TextSource.FILE,
+                           detail={"rows": [[{"text": "a"}]]})
+    assert refinement._table_html(rows, item) is None
+
+
+def test_an_answer_that_cannot_be_checked_fails_only_its_item(world, monkeypatch):
+    checked = refinement.checked
+
+    def breaking(item, verdict, value):
+        if item.kind.value == "page_boundary":
+            raise TypeError("an answer of an unexpected shape")
+        return checked(item, verdict, value)
+
+    monkeypatch.setattr(refinement, "checked", breaking)
+    Reviewer(world, _join_lines)
+    document_id = _published(world, "first\nsecond", "third")
+    _run_b(world, document_id)
+    assert [job.status for job in _jobs(world, document_id, JobKind.REFINE_REGION)] == [JobStatus.SUCCEEDED]
+    assert any(element.text == "first second" for element in _elements(world, document_id))
