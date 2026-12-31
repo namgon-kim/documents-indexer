@@ -42,6 +42,8 @@ export const GROUPS: { label: string; pages: { page: Page; label: string }[] }[]
 export const TASKS: Record<string, { page: Page; label: string; description: string }> = {
   layout_analysis: { page: "ingestion", label: "정밀 분석", description: "문서(쪽 전체)를 통째로 읽어 제목·표 같은 구조까지 추출합니다. 문서가 복잡하거나 여러 요소가 섞여 있을 때 쓰며 비용이 많이 듭니다. 업로드·재처리에서 문서마다 지정한 때만 호출합니다. Upstage Document Parse나 비전 모델(VLM)을 지정합니다." },
   ocr: { page: "ingestion", label: "이미지 분석", description: "이미지 한 장씩 글자를 읽습니다. PDF의 그림과 스캔된 쪽(쪽 전체가 사진인 쪽), 이미지 파일, Office·HWP 문서의 그림이 대상입니다. Upstage OCR이나 비전 모델(VLM)을 지정합니다." },
+  image_review: { page: "ingestion", label: "자동 교정 모델", description: "문서에서 확정하지 못한 구조를 원본 쪽 이미지와 대조해 판정하고, 이미지에서 읽은 글자를 교정합니다. 문서에서 자동 교정을 켠 때만 호출합니다. 비전 모델(VLM)을 지정합니다." },
+  text_review: { page: "ingestion", label: "품질 개선·오탈자 추천 모델", description: "글의 흐름만으로 줄 바꿈과 쪽을 넘는 문단을 판정하고(품질 개선), 파일 글의 오탈자를 추천합니다(자동 교정). 문서에서 켠 때만 호출합니다. 언어 모델(LLM)을 지정합니다." },
   embedding: { page: "embedding", label: "기본 임베딩 모델", description: "신규 문서의 색인에 사용하는 기본 모델입니다. 기존 색인의 검색은 해당 공간과 호환되는 질의 인코더를 사용합니다." },
   document_summarization: { page: "embedding", label: "문서 개요 생성 모델", description: "색인할 때 문서 개요와 구역 요약을 만들어 넓은 질문의 탐색 진입점으로 씁니다. 답변의 근거로는 쓰지 않고 원문을 다시 확인합니다. 지정하지 않으면 만들지 않습니다." },
   reranking: { page: "search", label: "재순위 모델", description: "검색 후보의 관련도를 다시 평가합니다. 사용할 수 없는 경우 기존 검색 순위를 유지할 수 있습니다." },

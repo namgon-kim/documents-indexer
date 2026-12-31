@@ -394,3 +394,23 @@ def test_an_answer_that_cannot_be_checked_fails_only_its_item(world, monkeypatch
     _run_b(world, document_id)
     assert [job.status for job in _jobs(world, document_id, JobKind.REFINE_REGION)] == [JobStatus.SUCCEEDED]
     assert any(element.text == "first second" for element in _elements(world, document_id))
+
+
+@pytest.mark.parametrize("task, model_type, capability", [
+    (TaskType.TEXT_REVIEW, "llm", ["text_generation", "structured_output"]),
+    (TaskType.IMAGE_REVIEW, "vlm", ["image_input"])])
+def test_a_registered_default_model_is_called_over_its_adapter(tmp_path, task, model_type, capability):
+    """No stand-in gateway: registry, decision and adapter are the real ones, the provider is a mock transport."""
+    from indexer.model_gateway import ModelCall
+
+    from tests.support.models import ALLOWED, make_world, model, provider, put_task_default
+
+    models = make_world(tmp_path)
+    models.service.put_provider(provider(), credential=None)
+    models.service.put_model(model("reviewer", model_type=model_type, capabilities=capability))
+    put_task_default(models.service, task, "reviewer", [], context(USER).actor, None)
+    models.http.responses["/chat/completions"] = [(200, {"choices": [{"message": {"content": "{}"}}]})]
+    gateway = models.gateway()
+    call = ModelCall(task, ALLOWED, (), phase="processing")
+    gateway.run(gateway.decide(call), call, lambda adapter: adapter.complete({"messages": []}, timeout=1.0))
+    assert [request.url.path for request in models.http.requests][-1].endswith("/chat/completions")

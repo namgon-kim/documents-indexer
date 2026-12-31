@@ -132,7 +132,7 @@ def test_configuration_catalog_matches_adapters_and_wired_tasks(api):
     tasks = {item["task_type"]: item for item in config["tasks"]}
     assert {key for key, item in tasks.items() if item["active"]} == {
         "layout_analysis", "ocr", "embedding", "reranking", "agent_reasoning", "answer_generation",
-        "security_assessment", "document_summarization",
+        "security_assessment", "document_summarization", "image_review", "text_review",
     }
     # the page reader and the image reader are two model types of one adapter, each with its own declaration
     upstage = {item["model_type"]: item for item in adapters["upstage"]["model_types"]}

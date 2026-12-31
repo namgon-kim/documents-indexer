@@ -99,7 +99,7 @@ def _outcome(outcome: ValidationOutcome) -> dict[str, Any]:
 ACTIVE_TASKS = frozenset({
     TaskType.LAYOUT_ANALYSIS, TaskType.OCR, TaskType.EMBEDDING, TaskType.RERANKING,
     TaskType.AGENT_REASONING, TaskType.ANSWER_GENERATION, TaskType.SECURITY_ASSESSMENT,
-    TaskType.DOCUMENT_SUMMARIZATION,
+    TaskType.DOCUMENT_SUMMARIZATION, TaskType.IMAGE_REVIEW, TaskType.TEXT_REVIEW,
 })
 
 
