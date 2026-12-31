@@ -1,5 +1,7 @@
 """Text a review found to run on across a page boundary (3.16 `continues`): every path that searches it reads the run
 as one text and cites each part where it stands."""
+from dataclasses import replace
+
 import pytest
 
 from tests.support.contract_suite import implementations
@@ -69,3 +71,32 @@ def test_the_code_scan_finds_a_value_split_by_a_page_break_and_cites_both_parts(
     assert scan("ABC-123", targets) == {first: "the code is ABC-", second: "123 as listed"}
     assert scan("ABC-123", targets[:1]) == {}  # the range holds half of it
     assert scan("123", targets) == {}  # the second half is not a value of its own
+
+
+@pytest.mark.parametrize("text", ["cafe\u0301 sales", "\u1112\u1161\u11ab\u1100\u1173\u11af \ub9e4\ucd9c", "  a\u0316\u0301b c "])
+def test_a_range_in_normalized_text_is_found_in_the_text_as_it_stands(text):
+    import unicodedata
+
+    from indexer.element_types.represent import _own_span
+    from indexer.embedding_input import embedding_text
+
+    normalized = embedding_text(text)
+    assert unicodedata.normalize("NFC", text[slice(*_own_span(text, 0, len(normalized)))]).strip() == normalized
+    for first in range(len(normalized)):
+        for last in range(first + 1, len(normalized) + 1):
+            own = unicodedata.normalize("NFC", text[slice(*_own_span(text, first, last))])
+            assert normalized[first:last] in own
+
+
+def test_a_part_that_normalization_changes_is_still_cited_with_its_own_words(world, monkeypatch):
+    from indexer.ingestion.routes import pdf_pages
+
+    read = pdf_pages.page_chars
+    # the text layer holds "e" and a combining accent apart, as a file may
+    monkeypatch.setattr(pdf_pages, "page_chars", lambda page: [
+        replace(char, text="\u0301") if char.text == "~" else char for char in read(page)])
+    _, snapshot = _joined(world, "the cafe~ sales are", "one hundred billion")
+    for query in ("sales", "billion"):
+        hits = world.ingestion.search.search(ranked(snapshot, query)).hits.items
+        assert sorted((_pages(hit)[0], hit.excerpt) for hit in hits) == [
+            (1, "the cafe\u0301 sales are"), (2, "one hundred billion")]

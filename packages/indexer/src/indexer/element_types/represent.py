@@ -18,6 +18,7 @@ Rules of this version (`REPRESENTATION_VERSION`), ported from the PoC chunking:
   `table_summary` and a `dataset_schema` from the element text (columns and their types), rows stay in the dataset.
 - Model-generated kinds (`section_summary`, `document_overview`) are not produced here.
 """
+import unicodedata
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 
@@ -248,6 +249,34 @@ def text_runs(relations: Sequence[Relation], element_of: Callable[[str], Element
     return runs
 
 
+def _own_span(text: str, first: int, last: int) -> tuple[int, int]:
+    """The range of `text` that holds characters `first` to `last` of `embedding_text(text)`. Normalization can join
+    several characters into one, so a range is widened to the whole of what was joined."""
+    segments: list[str] = []  # the pieces of `text` that are normalized each on its own
+    for char in text:
+        if segments and (unicodedata.combining(char)
+                         or unicodedata.normalize("NFC", segments[-1] + char)
+                         != unicodedata.normalize("NFC", segments[-1]) + unicodedata.normalize("NFC", char)):
+            segments[-1] += char
+        else:
+            segments.append(char)
+    normalized = [unicodedata.normalize("NFC", segment) for segment in segments]
+    whole = unicodedata.normalize("NFC", text)
+    if "".join(normalized) != whole:  # no position can be told apart: the element's whole text
+        return 0, len(text)
+    lead = len(whole) - len(whole.lstrip())
+    first, last = first + lead, last + lead
+    start, end, position, offset = 0, len(text), 0, 0
+    for segment, piece in zip(segments, normalized, strict=True):
+        if position <= first < position + len(piece):
+            start = offset
+        if position < last <= position + len(piece):
+            end = offset + len(segment)
+        position += len(piece)
+        offset += len(segment)
+    return start, end
+
+
 def _run_representations(run: TextRun, context: RepresentContext
                          ) -> list[tuple[Representation, dict[ElementId, tuple[int, int]]]]:
     """Block chunks of a run. Each names only the parts whose text it holds, with the range of each part's text it
@@ -271,10 +300,8 @@ def _run_representations(run: TextRun, context: RepresentContext
                               [part.element_id for part, _, _ in covered], _join(_prefix(context), chunk),
                               head.element_type, context.section_element_id, pages,
                               head.text_role in NOT_FACT_ROLES)
-        # offsets in the element's own text; a text the normalization changes has no exact range
-        ranges = {part.element_id: (first + lead, last + lead) for part, first, last in covered
-                  if (lead := len(part.text) - len(part.text.lstrip())) >= 0
-                  and part.text[lead:].startswith(embedding_text(part.text))}
+        # every part gets a range: without one a part would be read as holding the whole representation
+        ranges = {part.element_id: _own_span(part.text, first, last) for part, first, last in covered}
         result.append((item, ranges))
     return result
 
