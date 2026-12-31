@@ -4,6 +4,7 @@ from the same reading with the answers applied (contract 3.16). Nothing is parse
 Stage `a` asks about one page per call, with its picture; stage `b` asks about the text of as many items as one input
 takes. Answers are kept in the job's `progress` as they arrive, so a retried job asks only what is left."""
 import base64
+import hashlib
 import json
 import logging
 import time
@@ -37,7 +38,9 @@ from indexer.store.base import new_uuid7
 
 LOG = logging.getLogger("indexer.ingestion.refine")
 PROGRESS_KEY = "review"
-PROMPT_VERSION = "review-1"
+PROMPT_VERSION = "review-1"  # of PROMPT: raised with it, so answers to the older one are asked again
+TYPO_PROMPT_VERSION = "typo-1"  # of TYPO_PROMPT, likewise
+UNCHANGING = ("undetermined", "unchanged", "confirmed", "separate", "outside", "none")
 BATCH_CHARS = 12_000  # of one text-only request (unmeasured)
 CALL_TIMEOUT = 180.0
 TASKS = {ReviewStage.A: TaskType.IMAGE_REVIEW, ReviewStage.B: TaskType.TEXT_REVIEW}
@@ -87,21 +90,25 @@ def run(ctx: JobContext) -> None:
     suggestions, asked_texts = refinement.stale(corrected, stored.suggestions), list(stored.asked_texts)
     if selection.a:
         found, asked = reviewer.suggest(refinement.typo_elements(output, corrected), set(asked_texts))
-        suggestions += [item for item in found if item.suggestion_id not in {old.suggestion_id for old in suggestions}]
+        known = {item.suggestion_id for item in suggestions}
+        suggestions += {item.suggestion_id: item for item in found if item.suggestion_id not in known}.values()
         asked_texts += sorted(asked)
     review = ReviewRecord(stored.output, items, list(reviewer.answers.values()), stages, stored.missing,
                           stored.provenance, suggestions, stored.overrides, asked_texts)
-    changing = [answer for answer in review.answers
-                if answer.verdict not in ("undetermined", "unchanged", "confirmed", "separate", "outside", "none")]
+    # compared with what the reviewed generation holds: a new answer can also take a correction out again
+    current = {item.item_id: item.input_hash for item in [*a_items, *b_items]}
+    review.applied = sorted(
+        ([answer.item.item_id, answer.verdict, answer.value] for answer in review.answers
+         if current.get(answer.item.item_id) == answer.item.input_hash and answer.verdict not in UNCHANGING),
+        key=lambda change: change[0])
     chosen = load_choices(ctx.runtime.stores.objects, ctx.document_id).overrides
     held = {item.override_id for item in stored.overrides if item.application_state == "applied"}
-    if not changing and {item.override_id for item in chosen} <= held:
+    if review.applied == stored.applied and {item.override_id for item in chosen} <= held:
         _keep(ctx, base, review)
         return
 
     def apply(build_of, options):
         built = build_of(output, options)
-        current = {item.item_id: item.input_hash for item in b_items}
         answers = reviewer.remapped(ReviewStage.A, built) + [
             answer for answer in reviewer.answers.values() if answer.item.stage == ReviewStage.B
             and current.get(answer.item.item_id) == answer.item.input_hash]
@@ -166,6 +173,18 @@ class _Reviewer:
             return item.model_copy(update={"state": refinement.state_of(self.answers[item.item_id])})
         return item.model_copy(update={"state": ItemState.FAILED if item.item_id in self.failed else ItemState.OPEN})
 
+    def needs(self, item: UnresolvedItem, asked: dict[str, Any]) -> bool:
+        """Whether the item is to be asked of `asked`. An answer about another picture is one about another input and
+        is dropped; one of another model or prompt stays until a new one replaces it (3.16)."""
+        if not self.known(item):
+            return True
+        before = self.answers[item.item_id].asked
+        if before == asked:
+            return False
+        if before is not None and before["image"] != asked["image"]:
+            del self.answers[item.item_id]
+        return True
+
     def structured(self):
         """The reading with the structure answers applied, and its model."""
         answers = [answer for answer in self.answers.values() if answer.item.stage == ReviewStage.A]
@@ -189,15 +208,14 @@ class _Reviewer:
             value = answer.value
             if answer.verdict in ("target", "after"):
                 value = first.get(self.original.raw_of.get(value))
-            renamed.append(refinement.Answer(item, answer.verdict, value))
+            renamed.append(replace(answer, item=item, value=value))
         return renamed
 
     def suggest(self, elements, asked: set[str]):
         """(typo suggestions, the text hashes asked about): one call per source unit, with its text alone."""
         found, done = list(self.suggested), set(self.asked)
-        pending = [element for element in elements if refinement.text_hash(element) not in asked | done]
         gateway = self.ctx.runtime.gateway
-        if not pending or gateway is None:
+        if not elements or gateway is None:
             return found, done
         document = self.ctx.processing_document(self.record)
         call = ModelCall(TaskType.TEXT_REVIEW, document.data_policy, (document.document_id,), phase="processing")
@@ -208,6 +226,9 @@ class _Reviewer:
             return found, done
         if decision is None:
             return found, done
+        asker = _asker(decision, TYPO_PROMPT_VERSION)
+        keys = {element.element_id: refinement.typo_key(element, asker) for element in elements}
+        pending = [element for element in elements if keys[element.element_id] not in asked | done]
         units: dict[str, list] = {}
         for element in pending:
             units.setdefault(element.source_locations[0].source_unit_id, []).append(element)
@@ -237,7 +258,7 @@ class _Reviewer:
                         by_id = {item.element_id: item for item in batch}
                         found += [item for raw in given if raw.get("element_id") in by_id
                                   and (item := refinement.suggestion(by_id[raw["element_id"]], raw))]
-                        done |= {refinement.text_hash(item) for item in batch}
+                        done |= {keys[item.element_id] for item in batch}
                         self.suggested, self.asked = list(found), set(done)
                         self._save()
                     batch, size = [], 0
@@ -247,8 +268,7 @@ class _Reviewer:
         return found, done
 
     def ask(self, stage: ReviewStage, items: Sequence[UnresolvedItem]) -> None:
-        pending = [item for item in items if not self.known(item)]
-        if not pending:
+        if not items:
             return
         gateway = self.ctx.runtime.gateway
         document = self.ctx.processing_document(self.record)
@@ -260,21 +280,25 @@ class _Reviewer:
             return
         if decision is None:
             return
+        asker = _asker(decision, PROMPT_VERSION)
         if stage == ReviewStage.A:
             with self.ctx.source_file(self.record) as path:
-                for batch, image in self._pages(path, pending):
-                    self._send(decision, call, batch, image)
+                for page, image in self._pages(path, items):
+                    asked = {**asker, "image": hashlib.sha256(image).hexdigest()}
+                    if batch := [item for item in page if self.needs(item, asked)]:
+                        self._send(decision, call, batch, image, asked)
         else:
+            asked = {**asker, "image": None}
             batch, size = [], 0
-            for item in pending:
+            for item in [item for item in items if self.needs(item, asked)]:
                 length = len(item.text) + len(json.dumps(item.detail, ensure_ascii=False))
                 if batch and size + length > BATCH_CHARS:
-                    self._send(decision, call, batch, None)
+                    self._send(decision, call, batch, None, asked)
                     batch, size = [], 0
                 batch.append(item)
                 size += length
             if batch:
-                self._send(decision, call, batch, None)
+                self._send(decision, call, batch, None, asked)
 
     def _pages(self, path, items: Sequence[UnresolvedItem]):
         """(items, picture) per page. Items the source has no picture for are not asked and stay open."""
@@ -294,16 +318,17 @@ class _Reviewer:
             if image is not None:
                 yield batch, image
 
-    def _send(self, decision, call: ModelCall, batch: list[UnresolvedItem], image: bytes | None) -> None:
+    def _send(self, decision, call: ModelCall, batch: list[UnresolvedItem], image: bytes | None,
+              asked: dict[str, Any]) -> None:
         self.ctx.checkpoint()
         if self.calls >= self.ctx.runtime.settings.refinement_call_limit:
             return  # the rest stay open
         if time.monotonic() >= self.deadline:
             self.failed.update(item.item_id for item in batch)
             return
-        asked = {"items": [{"item_id": item.item_id, "kind": item.kind.value, "text": item.text,
-                            "detail": item.detail} for item in batch]}
-        content: Any = json.dumps(asked, ensure_ascii=False)
+        question = {"items": [{"item_id": item.item_id, "kind": item.kind.value, "text": item.text,
+                               "detail": item.detail} for item in batch]}
+        content: Any = json.dumps(question, ensure_ascii=False)
         if image is not None:
             content = [{"type": "text", "text": content}, {"type": "image_url", "image_url": {
                 "url": "data:image/png;base64," + base64.b64encode(image).decode()}}]
@@ -317,8 +342,8 @@ class _Reviewer:
         except Exception as error:  # noqa: BLE001 - the items of this call stay unresolved; the others go on
             if input_too_long(error) and len(batch) > 1:
                 half = len(batch) // 2
-                self._send(decision, call, batch[:half], image)
-                self._send(decision, call, batch[half:], image)
+                self._send(decision, call, batch[:half], image, asked)
+                self._send(decision, call, batch[half:], image, asked)
                 return
             log_event(LOG, "review call failed", logging.WARNING, document_id=self.ctx.document_id,
                       items=len(batch), error_code=getattr(getattr(error, "error", None), "code",
@@ -336,14 +361,18 @@ class _Reviewer:
                 self.failed.add(item.item_id)
             else:
                 self.failed.discard(item.item_id)
-                self.answers[item.item_id] = answer
+                self.answers[item.item_id] = replace(answer, asked=asked)
         self._save()
 
     def _save(self) -> None:
         self.ctx.update_progress({PROGRESS_KEY: {
             "answers": [answer.to_json() for answer in self.answers.values()], "failed": sorted(self.failed),
-            "calls": self.calls, "prompt": PROMPT_VERSION,
+            "calls": self.calls,
             "suggestions": [item.to_contract() for item in self.suggested], "asked": sorted(self.asked)}})
+
+
+def _asker(decision, prompt: str) -> dict[str, str]:
+    return {"model_id": decision.model.model_id, "settings_hash": decision.model.settings_hash, "prompt": prompt}
 
 
 def _order(output, original: ModelBuild, answers) -> list[int]:

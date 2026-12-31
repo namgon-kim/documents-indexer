@@ -42,13 +42,15 @@ class Answer:
     item: UnresolvedItem
     verdict: str
     value: Any = None
+    # who was asked and how (`model_id`, `settings_hash`, `prompt`, `image`): reused only for the same (3.16)
+    asked: Mapping[str, Any] | None = None
 
     def to_json(self) -> dict[str, Any]:
-        return {"item": self.item.to_contract(), "verdict": self.verdict, "value": self.value}
+        return {"item": self.item.to_contract(), "verdict": self.verdict, "value": self.value, "asked": self.asked}
 
     @classmethod
     def from_json(cls, data: Mapping[str, Any]) -> "Answer":
-        return cls(UnresolvedItem.model_validate(data["item"]), data["verdict"], data.get("value"))
+        return cls(UnresolvedItem.model_validate(data["item"]), data["verdict"], data.get("value"), data["asked"])
 
 
 def _digest(value: Any) -> str:
@@ -308,6 +310,11 @@ def _relation(kind: RelationType, source: Element, target: Element, joint: str |
 
 def text_hash(element: Element) -> str:
     return canonical_hash(element.text)
+
+
+def typo_key(element: Element, asked: Mapping[str, Any]) -> str:
+    """What one request for suggestions was: the element, its text and who was asked (3.16)."""
+    return canonical_hash({"element": element.element_id, "text": element.text, **asked})
 
 
 def typo_elements(output: ParserOutput, build: ModelBuild) -> list[Element]:

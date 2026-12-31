@@ -1,5 +1,6 @@
 """Unresolved items and their review (contract 3.16): a fake model answers the batched questions."""
 import json
+from types import SimpleNamespace
 
 import pytest
 from indexer.contract.jobs import JobKind, JobStatus
@@ -21,6 +22,7 @@ class Reviewer:
     def __init__(self, w, answer):
         w.whole_by_default = False  # pages are read from their text layer: stage b applies (3.16)
         self.gateway, self.answer, self.asked = w.ingestion.runtime.gateway, answer, []
+        self.settings_hash = "sha256:first"
         w.ingestion.runtime.gateway = self
 
     def __getattr__(self, name):
@@ -28,11 +30,12 @@ class Reviewer:
 
     def decide(self, call):
         if call.task_type in (TaskType.IMAGE_REVIEW, TaskType.TEXT_REVIEW):
-            return call.task_type
+            model = SimpleNamespace(model_id=f"reviewer-{call.task_type.value}", settings_hash=self.settings_hash)
+            return SimpleNamespace(task_type=call.task_type, model=model)
         return self.gateway.decide(call)
 
     def run(self, decision, call, operation):
-        if decision not in (TaskType.IMAGE_REVIEW, TaskType.TEXT_REVIEW):
+        if decision.task_type not in (TaskType.IMAGE_REVIEW, TaskType.TEXT_REVIEW):
             return self.gateway.run(decision, call, operation)
         outer = self
 
@@ -41,7 +44,7 @@ class Reviewer:
                 content = payload["messages"][-1]["content"]
                 text = content[0]["text"] if isinstance(content, list) else content
                 items = json.loads(text)["items"]
-                outer.asked.append((decision, [item["kind"] for item in items]))
+                outer.asked.append((decision.task_type, [item["kind"] for item in items]))
                 answers = [{"item_id": item["item_id"], **outer.answer(item)} for item in items]
                 return {"choices": [{"message": {"content": json.dumps({"answers": answers})}}]}
 
@@ -160,7 +163,7 @@ def _suggester(world, *, offset=0):
 
     class Suggester(Reviewer):
         def run(self, decision, call, operation):
-            if decision != TaskType.TEXT_REVIEW:
+            if decision.task_type != TaskType.TEXT_REVIEW:
                 return super().run(decision, call, operation)
 
             class Adapter:
@@ -321,7 +324,7 @@ def test_suggestions_left_after_one_is_applied_point_at_their_words(world):
 def _suggester_of(world, words):
     class Suggester(Reviewer):
         def run(self, decision, call, operation):
-            if decision != TaskType.TEXT_REVIEW:
+            if decision.task_type != TaskType.TEXT_REVIEW:
                 return super().run(decision, call, operation)
 
             class Adapter:
@@ -414,3 +417,90 @@ def test_a_registered_default_model_is_called_over_its_adapter(tmp_path, task, m
     call = ModelCall(task, ALLOWED, (), phase="processing")
     gateway.run(gateway.decide(call), call, lambda adapter: adapter.complete({"messages": []}, timeout=1.0))
     assert [request.url.path for request in models.http.requests][-1].endswith("/chat/completions")
+
+
+# --- an answer is reused only for the same input, model and prompt (3.16) ------------------------------------------
+
+def _boundary(w, verdict):
+    """A two-page document whose page boundary `verdict["now"]` answers; `verdict["now"]` None fails the call."""
+    def answer(item):
+        if verdict["now"] is None:
+            raise RuntimeError("the model cannot be reached")
+        return verdict["now"] if item["kind"] == "page_boundary" else {"verdict": "undetermined"}
+
+    reviewer = Reviewer(w, answer)
+    return reviewer, _published(w, "the sales are", "one hundred billion")
+
+
+def _links(w, document_id):
+    generation = w.stores.publication.generation_state(document_id).active_generation
+    return generation, [item.relation_type for item in w.stores.models.list_relations(document_id, generation)
+                        if item.relation_type == "continues"]
+
+
+def test_the_same_model_and_prompt_are_not_asked_again_even_when_undetermined(world):
+    verdict = {"now": {"verdict": "undetermined"}}
+    reviewer, document_id = _boundary(world, verdict)
+    _run_b(world, document_id)
+    calls = len(reviewer.asked)
+    verdict["now"] = {"verdict": "continues", "value": "space"}
+    _run_b(world, document_id)
+    assert len(reviewer.asked) == calls and _links(world, document_id)[1] == []
+
+
+@pytest.mark.parametrize("change", ["model", "prompt"])
+def test_another_model_or_prompt_is_asked_and_its_answer_can_take_a_correction_out(world, monkeypatch, change):
+    from indexer.ingestion.workers import refine
+
+    verdict = {"now": {"verdict": "continues", "value": "space"}}
+    reviewer, document_id = _boundary(world, verdict)
+    _run_b(world, document_id)
+    before, links = _links(world, document_id)
+    calls = len(reviewer.asked)
+    assert links
+    if change == "model":
+        reviewer.settings_hash = "sha256:second"
+    else:
+        monkeypatch.setattr(refine, "PROMPT_VERSION", "review-next")
+    verdict["now"] = {"verdict": "undetermined"}
+    _run_b(world, document_id)
+    after, links = _links(world, document_id)
+    assert len(reviewer.asked) == calls + 1 and after != before and links == []
+
+
+def test_an_answer_stays_when_asking_another_model_fails(world):
+    verdict = {"now": {"verdict": "continues", "value": "space"}}
+    reviewer, document_id = _boundary(world, verdict)
+    _run_b(world, document_id)
+    held = _links(world, document_id)
+    calls = len(reviewer.asked)
+    reviewer.settings_hash, verdict["now"] = "sha256:second", None
+    _run_b(world, document_id)
+    assert _links(world, document_id) == held
+    verdict["now"] = {"verdict": "separate"}
+    _run_b(world, document_id)  # the failed model has given no answer: it is asked again
+    assert _links(world, document_id)[1] == [] and len(reviewer.asked) == calls + 2  # the failed one and this
+
+
+def test_an_answer_about_another_picture_is_dropped():
+    from types import SimpleNamespace
+
+    from indexer.ingestion.workers import refine
+
+    asked = {"model_id": "m", "settings_hash": "s", "prompt": "p", "image": "one"}
+    item = SimpleNamespace(item_id="i")
+    reviewer = SimpleNamespace(answers={"i": SimpleNamespace(asked=asked)}, known=lambda item: True)
+    assert not refine._Reviewer.needs(reviewer, item, dict(asked))
+    assert refine._Reviewer.needs(reviewer, item, {**asked, "settings_hash": "t"}) and reviewer.answers
+    assert refine._Reviewer.needs(reviewer, item, {**asked, "image": "two"}) and not reviewer.answers
+
+
+def test_suggestions_are_asked_again_of_another_model(world):
+    suggester = _suggester_of(world, {"recieve": "receive"})
+    document_id = _published(world, "please recieve this")
+    _correct(world, document_id)
+    _correct(world, document_id)
+    assert len(suggester.calls) == 1
+    suggester.settings_hash = "sha256:second"
+    _correct(world, document_id)
+    assert len(suggester.calls) == 2 and len(_suggestions(world, document_id)) == 1

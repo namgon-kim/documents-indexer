@@ -1,6 +1,6 @@
 """What is kept beside a generation for review (3.16): the original reading, every usable answer given about it and
 the generation's items with their states. A later review applies the answers to the same reading again, so nothing is
-parsed or asked twice."""
+parsed again and the same question is not asked of the same model twice."""
 import json
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -41,7 +41,8 @@ class ReviewRecord:
     suggestions: list[TypoSuggestion] = field(default_factory=list)
     # the person's choices as they stand in this generation (`Choices` is what is in force)
     overrides: list[Override] = field(default_factory=list)
-    asked_texts: list[str] = field(default_factory=list)  # text hashes suggestions were already asked about
+    asked_texts: list[str] = field(default_factory=list)  # requests for suggestions already answered (`typo_key`)
+    applied: list[list[Any]] = field(default_factory=list)  # the answers this generation holds: [item, verdict, value]
 
     def stream(self) -> BytesIO:
         return BytesIO(json.dumps({
@@ -49,7 +50,8 @@ class ReviewRecord:
             "answers": [answer.to_json() for answer in self.answers],
             "stages": [stage.value for stage in self.stages], "missing": self.missing,
             "provenance": self.provenance, "suggestions": [item.to_contract() for item in self.suggestions],
-            "overrides": [item.to_contract() for item in self.overrides], "asked_texts": self.asked_texts}, ensure_ascii=False).encode())
+            "overrides": [item.to_contract() for item in self.overrides], "asked_texts": self.asked_texts,
+            "applied": self.applied}, ensure_ascii=False).encode())
 
 
 def load(objects, document_id: str, generation: int) -> ReviewRecord | None:
@@ -63,7 +65,8 @@ def load(objects, document_id: str, generation: int) -> ReviewRecord | None:
                         [Answer.from_json(answer) for answer in data["answers"]],
                         [ReviewStage(stage) for stage in data["stages"]], data["missing"], data["provenance"],
                         [TypoSuggestion.model_validate(item) for item in data["suggestions"]],
-                        [Override.model_validate(item) for item in data["overrides"]], data["asked_texts"])
+                        [Override.model_validate(item) for item in data["overrides"]], data["asked_texts"],
+                        data["applied"])
 
 
 def stage_states(record: ReviewRecord) -> list[RefinementStageState]:
